@@ -11,9 +11,9 @@
 -- = The empty region and its components
 --
 -- An occupied key's empty region is the unit-cell space outside the union of the
--- closed convex pieces of its solid: the space strictly above the folded
--- surface (see "Hetoimasia.Terrain.Geometry"), except that a bank's flat half,
--- which has no piece, is open down to the base. Corner mask 15 has none. Every
+-- closed convex pieces of its solid: the space strictly above the surface (see
+-- "Hetoimasia.Terrain.Geometry"), except that a bank's flat corner, which has no
+-- piece, is open down to the base. Corner mask 15 has none. Every
 -- other key has exactly one connected empty component: the region lies above a graph, so every empty point is joined
 -- straight up to the top face, and the top face's open part is connected.
 -- Component membership is
@@ -29,10 +29,13 @@
 -- coordinates are @(y, z)@ on the East and West faces, @(x, z)@ on the North and
 -- South faces and @(x, y)@ on the Top and Bottom faces, each in @[0, 1]@, so a
 -- face shared by two neighbors has the same coordinates seen from either cell.
--- A key's single-high bank opens its base over the half of the footprint under
--- its flat half, and both opposite-high valleys open no bottom area, because
--- their creases are covered. A side may be partly open or sealed according to
--- the height function: nothing here equates an unset corner with a sealed side. Full air
+-- A single-high bank opens its base over the triangle opposite its high corner,
+-- an eighth of the footprint: for corner mask 1 the triangle @(1, 1)@,
+-- @(1, 1/2)@, @(1/2, 1)@. No other key opens its base. The exact polygons of a
+-- key's open base are
+-- @concatMap (openingPieces . portalOpening) (portalsOn BottomFace (keyOpenings key))@,
+-- and 'openingContains' decides whether a point is in one of the openings.
+-- A side may be partly open or sealed according to the height function: nothing here equates an unset corner with a sealed side. Full air
 -- ('airOpenings') is one component open over the whole of all six faces; it is not
 -- a shape.
 --

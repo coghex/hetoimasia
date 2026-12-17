@@ -268,22 +268,20 @@ referenceSpec = describe "the committed maps against the independent reference" 
             (mask, i, j, refTight h) `shouldBe` (mask, i, j, 1)
             fst (refSpan h) < snd (refSpan h) `shouldBe` True
 
-  it "leave the zero-volume half of a single high corner clear: no opaque texel where the mask's own flat half projects" $ \loaded → do
+  it "leave the zero-volume corner opposite a single high corner clear: no opaque texel where the mask's own flat triangle projects alone" $ \loaded → do
     let opaqueAt mask = [(i, j) | (i, j) ← allTexelCoordinates, let (_, _, _, a) = texel (mapOf loaded Ordinary mask) i j, a == 255]
-    -- The north-west bank is a wedge above the diagonal v = 40, and the south-east bank one below it.
-    [p | p@(_, j) ← opaqueAt 1, j >= 40] `shouldBe` []
-    [p | p@(_, j) ← opaqueAt 4, j < 40] `shouldBe` []
-    -- The north-east bank is a wedge right of the vertical u = 48, and the south-west bank one left of it.
-    [p | p@(i, _) ← opaqueAt 2, i < 48] `shouldBe` []
-    [p | p@(i, _) ← opaqueAt 8, i >= 48] `shouldBe` []
+    -- The cut opposite the north-west corner projects to the line v = 52, and the one opposite the south-east to v = 28.
+    [p | p@(_, j) ← opaqueAt 1, j >= 52] `shouldBe` []
+    [p | p@(_, j) ← opaqueAt 4, j < 28] `shouldBe` []
+    -- The cut opposite the north-east corner projects to the vertical u = 24, and the one opposite the south-west to u = 72.
+    [p | p@(i, _) ← opaqueAt 2, i < 24] `shouldBe` []
+    [p | p@(i, _) ← opaqueAt 8, i >= 72] `shouldBe` []
     forM_ [1, 2, 4, 8] $ \mask → opaqueAt mask `shouldSatisfy` (not . null)
 
-  it "show the external wedge surfaces of the opposite-high masks 5 and 10, each plane's own normal and the walls" $ \loaded → do
-    -- NW and SE high: the planes z = 1 - x - y (normal (1,1,1)) and z = x + y - 1 (normal (-1,-1,1)).
-    coloursOf (mapOf loaded Ordinary 5) `shouldBe` sort [(201, 201, 201), (55, 55, 201), (255, 128, 128), (128, 255, 128)]
-    -- NE and SW high: the planes z = x - y (normal (-1,1,1)) and z = y - x (normal (1,-1,1)).
-    coloursOf (mapOf loaded Ordinary 10) `shouldBe` sort [(55, 201, 201), (201, 55, 201), (255, 128, 128), (128, 255, 128)]
-    opaqueCount (mapOf loaded Ordinary 5) `shouldSatisfy` (> 0)
+  it "show the level diamond, the four corner planes and the walls of the opposite-high masks 5 and 10, each plane's own normal" $ \loaded → do
+    -- The two masks show the same five top normals at different corners, and both walls.
+    let faces = sort [(128, 128, 255), (201, 201, 201), (55, 55, 201), (201, 55, 201), (55, 201, 201), (255, 128, 128), (128, 255, 128)]
+    forM_ [5, 10] $ \mask → coloursOf (mapOf loaded Ordinary mask) `shouldBe` faces
 
   it "draw mask 15 as the whole cube, distinct from every partial mask" $ \loaded → do
     let full = mapOf loaded Ordinary 15
@@ -354,7 +352,7 @@ normalsSpec = describe "the encoded normals" $ do
       Nothing → expectationFailure "the ramp bytes decode to no vector"
     decodeNormal (128, 128, 128) `shouldBe` Nothing
     -- Every hand-stated byte triple decodes to its facet's exact unit normal, within the quantization of the profile.
-    forM_ ([RefTop (a, b) | a ← [-1, 0, 1], b ← [-1, 0, 1]] <> [RefWallEast, RefWallSouth]) $ \facet → do
+    forM_ ([RefTop (a, b) | a ← [-1, 0, 1], b ← [-1, 0, 1]] <> [RefTop (a, b) | a ← [-1 / 2, 1 / 2], b ← [-1 / 2, 1 / 2]] <> [RefWallEast, RefWallSouth]) $ \facet → do
       let (a, b, c) = refNormal facet
           len = sqrt (fromRational (a * a + b * b + c * c)) ∷ Double
           (r, g, bl) = expectedBytes facet
@@ -370,12 +368,14 @@ normalsSpec = describe "the encoded normals" $ do
         s = (128, 255, 128)
         up = (128, 128, 255)
     coloursOf (mapOf loaded Ordinary 15) `shouldBe` sort [up, e, s]
-    -- A north-west bank shows its one sloped face only; its east and south walls have no volume.
-    coloursOf (mapOf loaded Ordinary 1) `shouldBe` [(201, 201, 201)]
+    -- A north-west bank shows its four sloped faces only, the corner's own, the diamond's and one along each
+    -- raised side; its east and south walls have no volume.
+    coloursOf (mapOf loaded Ordinary 1) `shouldBe` sort [(201, 201, 201), (180, 180, 232), (218, 128, 218), (128, 218, 218)]
     -- A north edge raised: the plane z = 1 - y (normal (0,1,1)) and the east wall.
     coloursOf (mapOf loaded Ordinary 3) `shouldBe` sort [(128, 218, 218), e]
-    -- A north-west corner lowered: the flat top, the ramp z = x + y (normal (-1,-1,1)) and both walls.
-    coloursOf (mapOf loaded Ordinary 14) `shouldBe` sort [up, (55, 55, 201), e, s]
+    -- A north-west corner lowered: the level corner opposite it, the corner's own plane z = x + y (normal
+    -- (-1,-1,1)), the diamond (normal (-1,-1,2)), one plane along each lowered side and both walls.
+    coloursOf (mapOf loaded Ordinary 14) `shouldBe` sort [up, (55, 55, 201), (76, 76, 232), (38, 128, 218), (128, 38, 218), e, s]
 
   it "keep the same world-fixed surface under all four facings: back-rotated, the top normals of a view are those of the world mask" $ \loaded →
     forM_ allViewFacings $ \facing → forM_ [1 .. 15] $ \world → do
@@ -403,7 +403,7 @@ sameFacet (Facet kind (V3 a b c)) facet = refNormal facet == (a, b, c) && kindOf
     kindOf RefBottom = BottomFace
 
 -- | Canvas positions of the lattice @{0, 1/4, 1/2, 3/4, 1}^3@ of every unit-cell
--- point: vertices, edge and facet midpoints, crease points and boundary points.
+-- point: vertices, edge and facet midpoints, points of the cuts and boundary points.
 latticeCanvas ∷ [(Rational, Rational)]
 latticeCanvas =
   nub
@@ -527,8 +527,8 @@ joinedSpec ∷ SpecWith Loaded
 joinedSpec = describe "joined cells composed by the planner's far-to-near key" $ do
   let scenes ∷ [(String, Scene)]
       scenes =
-        [ ("a bank, a block and a valley side by side", [((0, 0), 1), ((1, 0), 15), ((2, 0), 5), ((0, 1), 3), ((1, 1), 14)])
-        , ("opposing edges and the diagonal wedge forms", [((0, 0), 6), ((1, 0), 9), ((0, 1), 10), ((1, 1), 4), ((2, 1), 11)])
+        [ ("a bank, a block and two opposite high corners side by side", [((0, 0), 1), ((1, 0), 15), ((2, 0), 5), ((0, 1), 3), ((1, 1), 14)])
+        , ("opposing edges and the other diagonal forms", [((0, 0), 6), ((1, 0), 9), ((0, 1), 10), ((1, 1), 4), ((2, 1), 11)])
         ]
   forM_ scenes $ \(name, scene) →
     it ("paints " <> name <> " to the same frontmost surface as the solids' own geometry") $ \loaded →
@@ -689,7 +689,7 @@ generatorSpec = describe "the generator" $ do
             let titles = joinedTitleLines facing view
                 imageWidth = width ("joined-" <> name <> "-" <> suffix <> ".png")
             imageWidth `shouldSatisfy` (>= 16 + maximum (map (textWidth 2) titles))
-          width ("comparison-" <> name <> ".png") `shouldSatisfy` (>= 16 + textWidth 2 ("CPU GENERATED IMAGE EVIDENCE - NOT AN ENGINE SCREENSHOT - FACING " <> map toUpper name <> " - terrain-mapgen/2"))
+          width ("comparison-" <> name <> ".png") `shouldSatisfy` (>= 16 + textWidth 2 ("CPU GENERATED IMAGE EVIDENCE - NOT AN ENGINE SCREENSHOT - FACING " <> map toUpper name <> " - terrain-mapgen/3"))
         map fst files `shouldSatisfy` ("evidence-index.json" `elem`)
         evidenceFiles inputs `shouldBe` files
 

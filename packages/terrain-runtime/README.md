@@ -146,14 +146,14 @@ compile account nothing, and holds its source until its retirement completes.
 
 **Where the game runs.** The chunk function runs only on the service's generation workers (`configGenerationWorkers`, 2 by default, at
 least one), each packing one chunk at a time and forcing the whole of `packChunk`'s result before it reports. The sky-level function runs
-there for a chunk's columns, and on the caller's thread for a read's own column, once, before the admitting transaction and only when
+there for a chunk's columns, and on the caller's thread for a read's own column (a knowledge read's own and the four beside it), once each, before the admitting transaction and only when
 the answer can depend on it (a cell inside the stated levels, a column range that meets them), and only for a read admission would
 take. Admission first decides the read with no level asked, in one transaction: it refuses it or settles it there, or, for a read it
 would take, writes nothing; the level is then asked and the read submitted again, every check made anew (a refusal that only the
 chunks the level asks for decide is made there). A read whose answer can depend on the level is never a request without it; a
 column read that returns no run, starts below the lowest level and reaches into the stated levels settles `TooManyRuns` at
 admission and loads nothing. That call is the caller's: no request exists while it runs, and nothing waits for it. A worker also
-works out a held chunk's pockets for the arena's reveal chain (the kernel's `groundChunk`, which calls the sky-level function and never
+works out a held chunk's pockets for the arena's reveal chain or for the knowledge read in hand (the kernel's `groundChunk`, which calls the sky-level function and never
 the chunk function), whole before it reports; a worker packs one chunk or analyses one at a time, taking the oldest of either, and an
 analysis whose sky-level function throws ends with the failure a throwing chunk has, its text logged. Nothing of the game runs on the
 owner or inside a transaction.
@@ -187,6 +187,45 @@ a dispatched one when its call ends. A walk that finds no cell answers the named
 has no such level, with the demand it holds. Until it stops the read fails exactly when the model names it among a failed job's
 owners.
 
+**Knowledge reads.** `knowledgeAt` answers one evaluation of the kernel's `queryCell` at one committed version, with the answer type it
+has over a recipe and the revisions it was read at. Its sky levels are those of its tile's column and of the four beside it, each where
+it lies in the supported coordinates. They are asked as a cell read's one is: on the caller's thread, each once, after the refusals
+that need no function, only for a read admission would take, and only when the tile or the cell above it lies between the stated
+levels. The first that throws or answers outside the stated levels settles the read `Generator (ColumnSkyFailed column)`, naming its
+column.
+
+The levels fix the read's whole demand, admitted or refused at once as a cell read's is and never changed after:
+
+* the tile's region with the tile's cell, and its chunk where the untouched cell is read from it (`askedChunks`);
+* unless the levels say the tile is open sky, for each cell across its six faces that is read from its chunk by its own column's
+  level, that region's chunk alone, with no cell.
+
+Demands of one region are one. A tile inside a chunk names one region and a tile at a chunk's corner four, so a service whose queries
+may name fewer refuses that tile (`RefusedInvalid`). The extent bounds the tile only. What the read loads is explicit work, and reveals
+as any load does. The read does not wait for the reveal chain: it answers what is known at its version. A chunk of the demand that
+fails to load settles the read with that chunk's failure, `ChunkThrew` or `ChunkRefused`, naming it. An answer whose content or
+knowledge revision has moved before it settles is read again with the demand it has.
+
+**The knowledge read in hand (D-23 as amended).** A read that asks for a chunk is evaluated over analysed chunks, and at most one read
+of the service holds any. It takes the hand once its whole demand is in memory, so in hand it never waits for a load. Reads that are
+ready wait for the hand in the order they came to need it, and one that waits takes no turn of the owner. In hand, its chunks are
+analysed one after another on the generation workers; then its pinned read runs under the gates and the line every pinned read has.
+Each step of that read is given the analysed chunks and keeps none of them. The staging of its answer, its end for whatever reason
+(cancelled, failed, its arena or the service closed) or its admission again ends the hand in one step (`endReadHand`), which releases
+every one. A read that asks for no chunk takes no hand.
+
+The reads hold at most four analysed chunks, one being made counted, apart from the chains' two: neither waits for the other's. An
+analysis a worker has claimed when its read ends stays counted until the worker reports, its result is dropped, and no other analysis
+for a read starts before then. One place removes their records (`dropOrphanReadAnalyses`). Their memory is a second reservation from
+the staging bank at construction, 16 MiB when the chunk figure is not zero: four analysed chunks of at most 2,598,728 bytes, about
+3.42 MB to make one, at most about 383 KB of face openings and one packed chunk of 18,008 bytes, about 14.2 MB. With both reservations
+and the default retained allowance the default staging bank leaves the model 83,886,080 bytes, against a minimum of 67,086,480.
+`inspectLimits` has the row "knowledge reads' analysed chunks", and `inspectInvariants` checks the read in hand, the count, and that at
+most one is being made.
+
+An analysis whose sky-level function throws settles the read `ChunkThrew` with that chunk, the text logged. The evaluation naming a
+chunk the demand does not ask for is a defect of the service: the read settles `HostFailure` and the defect is recorded.
+
 **Views.** `setViewDemand` is admitted as over a recipe, under the same shares, caps and refusals. A demanded region asks for its chunk
 exactly when one of its levels lies between the stated lowest and highest; the caller never says which. Setting a demand calls neither
 function. A job created for a view keeps no sky level: its load makes cells from the region's held chunk and the stated levels alone
@@ -215,14 +254,14 @@ has left memory is dropped. Ground is outside a transaction's memory, and no fig
 
 **Analysed chunks.** A chunk's pockets are far larger than its packed bytes, so they are made on a generation worker for the piece of
 chain work in hand and held only by that piece's record (D-23): the generator keeps no table of them, and the piece's end is their
-only release. The service holds at most two analysed chunks, one being made counted; a piece names at most two, so the count needs no
+only release. The chains hold at most two analysed chunks, one being made counted; a piece names at most two, so the count needs no
 turn and no queue, and a piece that needs one while two are counted waits in hand for a report. An analysis a worker has claimed when
 its piece ends is the worker's to let go of: it stays counted until the worker reports, and its result is dropped. One place
 removes an analysed chunk's record (`dropOrphanAnalyses`), and only one no worker has claimed and no plan in the slot still holds;
 the piece's end, an arena's end, the service's close and a worker's report or exit all go through it. Their memory, 8 MiB
 each (`analysedChunkBytes`: what the analysis of the chunk with the most pockets keeps alive beside its packed chunk, 2,598,728 bytes,
 with what making it takes beyond that), is reserved from the staging bank at construction when the chunk figure is not zero; no bank,
-cap or limit moves. `inspectLimits` has the row "analysed chunks", and `inspectInvariants` reads the piece's record and holds the count
+cap or limit moves. The knowledge read in hand has a count and a reservation of its own. `inspectLimits` has the row "analysed chunks", and `inspectInvariants` reads the piece's record and holds the count
 to two. A plan's pages are evaluated before its transaction is admitted, so a run that has begun to write keeps no analysed ground.
 
 **Asks.** The chain asks for a chunk with the model's `AskChunk` and releases it with `ReleaseChunkAsk`. Only the piece in hand holds
@@ -277,9 +316,9 @@ chunk is recorded as wanted, and every held chunk is staged. With work owed it i
 `DiscoveryPending` otherwise. The knowledge revision is the store's: it advances exactly when hidden space becomes known. Air that
 touches the sky was never hidden, so revealing it moves nothing; hidden air joined to it does.
 
-**Not yet.** Through a function arena's lease `removeAt`, `narrowAt`, `replaceAt`, `knowledgeAt` and `requestRegionSnapshot` are
-`RefusedInvalid` before admission and create nothing, settlement-seam forms included: what the chain reveals cannot be read yet
-(WGS-26), and no edit reveals (WGS-5).
+**Not yet.** Through a function arena's lease `removeAt`, `narrowAt`, `replaceAt` and `requestRegionSnapshot` are
+`RefusedInvalid` before admission and create nothing, settlement-seam forms included: no edit reveals (WGS-5), and what is known is
+read a cell at a time (regional snapshots are WGS-6).
 `editedIn`, leases, `arenaStatus`, `growArena`, `retryArena` and close work as for a recipe. A native attach, by name or from a lease,
 reaches either kind. `attachRecipeArenaWith` and `attachRecipeArenaFromWith` restrict an attach to recipe arenas: one that resolves to a
 function arena settles `NotFound` where the lease would be issued and issues none. The Lua adapter attaches only through them, and
@@ -316,6 +355,7 @@ values.
 | A function arena's chunks (`GenChunks`): those it holds and those a call made that no completion has published | The owner (a completion publishes, a victim drops, a job's end discards); a generation worker writes an arrival; the transaction that lets go of a call after the close | Reads' evaluation on the owner; inspection (`inspectInvariants` checks the held chunks are those the model charges) | Owner, worker | The resident bank's chunk charges; an arrival is paid by the chunk reservations of the jobs that took it | A held chunk until its region or chunk is a victim, or the arena retires; an arrival until it is published or its last taker ends |
 | A function arena's reveal chain (`stateChains`: the chunks owed their staging, the count of wanted chunks the store holds, and the pass: its store version and reader pin, the pieces it has tried, one page of wanted chunks at the version it was read at and the last want tried), the piece in hand (`statePiece`: its target, asks, named chunks and ground) and the line's head (`stateLineHead`) | The owner thread, in transactions of the service's state; and any transaction that applies a model event (a port's admission or view demand whose report drops the piece's ask or fails its load, `applyEvent`) or ends the arena (a lease's release, a client's end, the service's close, a worker's guard: `endChainOf`, `leaveLine`); a chunk's arrival and departure and the model's dropped asks and failed loads mark it | The owner; inspection | Owner | One chain per function arena; one piece in the service, at most three asks | Ends with the arena (`endChainOf`); its piece's asks go with `RetireArena` |
 | Analyses (`stateAnalyses`) and the analysed chunks (the piece in hand's ground) | The owner's chain creates one; a worker claims it and reports it into the piece's ground, or its guard lets it go; the piece's end releases them | The owner, the workers, inspection (`inspectLimits`, `inspectInvariants`) | Any, one transaction at a time | At most two in the service, 8 MiB each reserved from staging | Released when the piece ends, the arena closes or the service closes; a claimed one when its worker reports |
+| The knowledge read in hand (`stateReadHand`: its request, chunks, attempt and ground, the only holder of its analysed chunks), its analyses (`stateReadAnalyses`) and the places of the reads that wait for it (`stateHandLine`) | The owner: its choice writes the places, a read's preparation takes the hand and asks for each analysis; a worker claims an analysis and reports it into the ground, or its guard lets it go; any transaction that ends the read or admits it again ends the hand (`endReadHand`) | The owner, the workers, inspection (`inspectLimits`, `inspectInvariants`) | Any, one transaction at a time | One read in the service; at most four analyses, one being made at a time; 16 MiB reserved from staging | Released when the read's answer is staged, the read ends or is admitted again; a claimed analysis when its worker reports |
 | Generation calls (`stateCalls`), takers (`stateTakers`) and each job's kept sky level (one word of the model's job record) | The owner's dispatch creates a call; a worker claims it and lets go by its report or its guard; the owner gives its result to the jobs that wait; the closing transaction removes every unclaimed call | The owner, the workers, inspection | Any, one transaction at a time | One call per region; claimed calls at most the workers; jobs as the model bounds them | A call ends when its result is taken or the close removes it; a claimed one stays until its worker lets go; a job's sky level ends with the job |
 | Running-work record (`RunningWork`: every accepted load job as granted and as its coverage must hold it; the preparation; each borrow's regions; each view description's regions) | The owner thread (running marks, preparation, a job's end) and the port transactions that admit the work (a job's grant, a borrow, a view's demand), each in the transaction of the model event it mirrors | Inspection only (`inspectCensusSTM`); no production decision reads it | Owner and port | What the model bounds (jobs, holds, views) plus one preparation | Each entry ends with the work it describes (a job's report, the owner's safe point, a borrow's release, a view's clearing); the owner's terminal step empties the owner's |
 
@@ -885,8 +925,9 @@ accepted before can now be refused at that bound: a column of 1,024 one-level pa
 levels apart compiles to 16,777,224 bytes and is `source_complexity`.
 The compile account and the source it compiles are frozen legacy: they gain no feature, are unsupported, and are kept so that existing content runs; their own examples still run until the slices that move fixtures onto a function source replace them.
 The service gives its model the configured chunk figure (`limitChunkBytes`, `maxPackedChunkBytes` by default), so the model's
-minimum budgets include it, and a configuration whose staging after the retained allowance and the analysed chunks' reservation (two
-of `analysedChunkBytes`, when the chunk figure is not zero) is below that minimum fails construction.
+minimum budgets include it, and a configuration whose staging after the retained allowance and the analysed chunks' reservations (two
+of `analysedChunkBytes` for the chains and 16 MiB for the knowledge read in hand, when the chunk figure is not zero) is below that
+minimum fails construction.
 A chunk figure of zero starts as before, serves recipe arenas and refuses an open over a generator. The number of generation workers is
 the one figure a function arena adds.
 The service adds the approved caps of four arenas, 64 arena leases and eight views,

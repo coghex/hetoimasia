@@ -1080,6 +1080,11 @@ and it shares no bytes with the store (`envSharedBytes` is 0).
 | a cell an air run or an exact run covers | no chunk |
 | any other cell, or the pockets of a chunk | that chunk |
 
+`mkFunctionEnvWithSkies limits source skies ground` is the same environment with the sky levels of the columns named in `skies`
+given, so that no operation over it calls the source's sky-level function. The caller asked each level, and each is inside the stated
+levels. `queryCell` of a tile needs the levels of the tile's column and of the four beside it, and of no other. An operation that
+needs the level of a column not named suspends naming the chunk of the cell it was reading.
+
 A read of a chunk that was not supplied suspends the operation naming it (`LookupChunk`), and
 nothing is staged: `EditSuspended`, `NarrowSuspended`, `PlaceSuspended` and `MissingRecord`.
 A batch that needs one returns `Stalled` with no candidate, even when inspections before it

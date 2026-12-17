@@ -54,7 +54,7 @@ add (a, b, c) (d, e, f) = (a + d, b + e, c + f)
 
 -- | The faces of a key gathered by kind, as sorted (kind, (corners, vector
 -- area)) pairs: the distinct corners of the kind's facets and the sum of their
--- vector areas. Two triangulations of one folded surface compare equal.
+-- vector areas. Two divisions of one surface compare equal.
 faceSet ∷ ShapeKey → [(FaceKind, ([P], P))]
 faceSet key =
   sort

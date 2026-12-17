@@ -5,7 +5,7 @@
 -- the highest occupied cell; a removed corner cell is retained and reads as
 -- air; and the two authorities that decide where empty space passes (the
 -- opening geometry and discovery) agree on every corner shape beside air, with
--- the worked lower-block case and both sealed valleys checked against literals.
+-- the worked lower-block case and both opposite-high pairs checked against literals.
 -- A read over held ground that answers 'Left' fails the example.
 module Test.Terrain.CornerAdmission (spec) where
 
@@ -120,16 +120,16 @@ knownOf at tile = case observedValue (at tile) of
 
 agreement ∷ Spec
 agreement = describe "the opening geometry and discovery" $ do
-  it "expose the lower solid under a NW-high bank over x+y>1 and discover it known" $
+  it "expose the lower solid under a NW-high bank over its open corner and discover it known" $
     forM_ [Just ("stone", 15)] $ \block → do
       let at = discoveryOf (bankWorld 1 block)
       snd (knownOf at (0, 0, 1)) `shouldBe` VoidKnown
       fst (knownOf at (0, 0, 0)) `shouldBe` SolidKnown
-  it "connect the voids when air replaces that block, and report the shared opening as area one half" $ do
+  it "connect the voids when air replaces that block, and report the shared opening as area one eighth" $ do
     let at = discoveryOf (bankWorld 1 Nothing)
     snd (knownOf at (0, 0, 0)) `shouldBe` VoidKnown
-    sum (map connectionArea (connectCells (mustTile 0 0 0) airOpenings (mustTile 0 0 1) (keyOpenings (cornerKey 1)))) `shouldBe` (1 / 2)
-  it "open no route and expose no solid through either low-diagonal valley's base" $
+    sum (map connectionArea (connectCells (mustTile 0 0 0) airOpenings (mustTile 0 0 1) (keyOpenings (cornerKey 1)))) `shouldBe` (1 / 8)
+  it "open no route and expose no solid through the base of either opposite-high pair" $
     forM_ [5, 10] $ \mask → do
       let sealedBelow = discoveryOf (bankWorld mask (Just ("stone", 15)))
           airBelow = bankWorld mask Nothing

@@ -9,17 +9,19 @@
 --
 -- A mask whose four corners lie in one plane, the two diagonal sums being
 -- equal (the full block, the four single-side slopes, and air), is one patch
--- over the whole square. Every other mask is folded along one diagonal into
--- two triangles that interpolate their corner heights. The crease is chosen
--- so that a lone high or low corner is joined to its two neighbours, and two
--- opposite high corners are separated by the line joining the two lows. A
--- crease is an internal cut shared by both triangles, so the surface is
--- continuous across it.
+-- over the whole square. For every other mask each side's midpoint is at the
+-- mean height of the side's two corners, and joining adjacent midpoints cuts
+-- the footprint into five patches: a diamond and, at each corner, a triangle of
+-- an eighth of the footprint. The midpoints of opposite sides have equal sums,
+-- so the diamond is planar whatever the mask. Each corner therefore raises a
+-- quarter of the cell's volume, and two patches share an edge, an internal cut,
+-- on which their heights agree.
 --
 -- The solid over a patch is the region between the base and the surface
 -- above the patch's footprint. It is convex. The solid of a mask is the union
--- of the solids over its patches that have positive volume; a patch whose
--- corners are all at the base is flat and thin, and has no solid.
+-- of the solids over its patches that have positive volume, at most five. A
+-- patch whose corners are all at the base has no solid: the triangle opposite
+-- a single high corner.
 --
 -- State, ownership and lifetime: none. Pure functions over immutable values.
 module Hetoimasia.Terrain.Internal.Corner
@@ -50,10 +52,13 @@ data Patch = Patch
 cornerPatches ∷ CornerMask → [Patch]
 cornerPatches mask
   | height 0 + height 2 == height 1 + height 3 = [patch [northWest, northEast, southEast, southWest]]
-  | creaseJoinsNortheastSouthwest value =
-      [patch [northWest, northEast, southWest], patch [northEast, southEast, southWest]]
   | otherwise =
-      [patch [northWest, northEast, southEast], patch [northWest, southEast, southWest]]
+      [ patch [north, east, south, west]
+      , patch [northWest, north, west]
+      , patch [northEast, east, north]
+      , patch [southEast, south, east]
+      , patch [southWest, west, south]
+      ]
   where
     value = fromIntegral (cornerMaskValue mask) ∷ Int
     height ∷ Int → Rational
@@ -62,14 +67,11 @@ cornerPatches mask
     northEast = V3 1 0 (height 1)
     southEast = V3 1 1 (height 2)
     southWest = V3 0 1 (height 3)
-
--- | Whether the crease of a folded mask runs between the north-east and
--- south-west corners, rather than between the north-west and south-east
--- corners. A lone high corner and a lone low corner join their two
--- neighbours, and two opposite high corners are separated by the line joining
--- the two lows.
-creaseJoinsNortheastSouthwest ∷ Int → Bool
-creaseJoinsNortheastSouthwest value = value `elem` [1, 4, 5, 11, 14]
+    north = midpoint northWest northEast
+    east = midpoint northEast southEast
+    south = midpoint southEast southWest
+    west = midpoint southWest northWest
+    midpoint a b = scaleBy (1 / 2) (a `plus` b)
 
 -- | The patch over a strictly convex footprint whose corners, given in order
 -- around it, lie in one plane.
@@ -90,11 +92,12 @@ patch corners = case corners of
     inside = scaleBy (1 / fromIntegral (length corners)) (foldr plus (V3 0 0 0) corners)
     edge a b = wall a b inside
 
--- | The vertical half-space over the edge from @a@ to @b@, away from @c@.
+-- | The vertical half-space over the edge from @a@ to @b@, away from @c@. The
+-- larger component of its normal is one, so a cell side's normal is a unit.
 wall ∷ V3 → V3 → V3 → (Maybe Side, Plane)
 wall a@(V3 ax ay _) (V3 bx by _) c = (side, Plane normal (dot normal a))
   where
-    outward = V3 (by - ay) (ax - bx) 0
+    outward = scaleBy (1 / max (abs (by - ay)) (abs (ax - bx))) (V3 (by - ay) (ax - bx) 0)
     normal = if dot outward (c `minus` a) > 0 then scaleBy (-1) outward else outward
     side
       | ay == 0 && by == 0 = Just North
@@ -103,14 +106,15 @@ wall a@(V3 ax ay _) (V3 bx by _) c = (side, Plane normal (dot normal a))
       | ax == 0 && bx == 0 = Just West
       | otherwise = Nothing
 
--- | The plane through three corners with an upward normal. The corners are
--- not collinear in the footprint, so the vertical component is nonzero.
+-- | The plane through three corners, its normal pointing up with a vertical
+-- component of one. The corners are not collinear in the footprint, so the
+-- cross product's vertical component is nonzero.
 top ∷ V3 → V3 → V3 → Plane
 top a b c = Plane normal (dot normal a)
   where
     raw = cross (b `minus` a) (c `minus` a)
     V3 _ _ rise = raw
-    normal = if rise < 0 then scaleBy (-1) raw else raw
+    normal = scaleBy (1 / rise) raw
 
 -- | Whether the patch has positive volume: some corner is above the base.
 patchHasVolume ∷ Patch → Bool
