@@ -492,28 +492,37 @@ noChecks _ _ _ = pure ()
 -- not asked yet, until a run asks nothing new: then no callback has run since that run read the session and the state, which
 -- are given to the decision with the recorded answers: the decision cannot call the host, and it has no state but the one read
 -- after every check. Every request the decision consults was asked, because the checks
--- consult what the decision does on the same state.
+-- consult what the decision does on the same state. A session that closes during the step (open when the step began, closed
+-- by one of its callbacks) is asked nothing more: before each callback not yet asked the session is read, and once it has
+-- closed the request counts as not eligible without a call, so the checks end and the decision gets the closed session. A
+-- session already closed when the step began is asked as before (the close settles what it asks about).
 hostFirst ∷ Service → (Host → St → Admission → STM ()) → (Host → St → Admission → STM a) → STM a
-hostFirst svc checks decision = settle Map.empty
-  where
-    settle known = do
-      open ← sessionOpen (serviceAdmission svc)
-      st ← readSt svc
-      adm ← readTVar (serviceEditBank svc)
-      asked ← newTVar known
-      checks (Host open (asking asked)) st adm
-      answers ← readTVar asked
-      -- a run that asked nothing new ran no callback: the session and the state it read are those after every check
-      if Map.size answers > Map.size known
-        then settle answers
-        else decision (Host open (\rid _ → pure (Map.findWithDefault False rid answers))) st adm
-    asking asked rid req =
-      Map.lookup rid <$> readTVar asked >>= \case
-        Just answer → pure answer
-        Nothing → do
-          answer ← endpointEligible (reqEndpoint req)
-          modifyTVar' asked (Map.insert rid answer)
-          pure answer
+hostFirst svc checks decision = do
+  openAtStart ← sessionOpen (serviceAdmission svc)
+  let closedSinceStart = if openAtStart then not <$> sessionOpen (serviceAdmission svc) else pure False
+      asking asked rid req =
+        Map.lookup rid <$> readTVar asked >>= \case
+          Just answer → pure answer
+          Nothing →
+            closedSinceStart >>= \case
+              -- not recorded: no callback ran, so the checks end on the closed session
+              True → pure False
+              False → do
+                answer ← endpointEligible (reqEndpoint req)
+                modifyTVar' asked (Map.insert rid answer)
+                pure answer
+      settle known = do
+        open ← sessionOpen (serviceAdmission svc)
+        st ← readSt svc
+        adm ← readTVar (serviceEditBank svc)
+        asked ← newTVar known
+        checks (Host open (asking asked)) st adm
+        answers ← readTVar asked
+        -- a run that asked nothing new ran no callback: the session and the state it read are those after every check
+        if Map.size answers > Map.size known
+          then settle answers
+          else decision (Host open (\rid _ → pure (Map.findWithDefault False rid answers))) st adm
+  settle Map.empty
 
 registerClientSTM ∷ Service → STM (Either Refused Client)
 registerClientSTM svc =
