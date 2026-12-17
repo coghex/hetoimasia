@@ -217,8 +217,8 @@ every one. A read that asks for no chunk takes no hand.
 The reads hold at most four analysed chunks, one being made counted, apart from the chains' two: neither waits for the other's. An
 analysis a worker has claimed when its read ends stays counted until the worker reports, its result is dropped, and no other analysis
 for a read starts before then. One place removes their records (`dropOrphanReadAnalyses`). Their memory is a second reservation from
-the staging bank at construction, 16 MiB when the chunk figure is not zero: four analysed chunks of at most 2,598,728 bytes, about
-3.42 MB to make one, at most about 383 KB of face openings and one packed chunk of 18,008 bytes, about 14.2 MB. With both reservations
+the staging bank at construction, 16 MiB when the chunk figure is not zero: four analysed chunks of 2,598,728 bytes, at
+most about 383 KB of further face openings in each, about 3.42 MB to make one and one packed chunk of 18,008 bytes, about 15.4 MB. With both reservations
 and the default retained allowance the default staging bank leaves the model 83,886,080 bytes, against a minimum of 67,086,480.
 `inspectLimits` has the row "knowledge reads' analysed chunks", and `inspectInvariants` checks the read in hand, the count, and that at
 most one is being made.
