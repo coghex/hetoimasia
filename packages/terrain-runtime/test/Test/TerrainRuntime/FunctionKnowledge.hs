@@ -5,14 +5,17 @@
 -- a function was called.
 module Test.TerrainRuntime.FunctionKnowledge (spec) where
 
+import Control.Concurrent.STM
 import Control.Monad (forM_, void)
 import Data.Set (Set)
 import qualified Data.Set as Set
-import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord)
+import Hetoimasia.Terrain.Cell (Column (..))
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, axisValue)
 import qualified Hetoimasia.Terrain.Discovery as D
-import Hetoimasia.Terrain.Generated (packChunk, withGenerated)
+import Hetoimasia.Terrain.Generated (GeneratedShape (..), Stretch (..), packChunk, withGenerated)
 import Hetoimasia.Terrain.Residency (ArenaId (..), LimitsSpec (..), mkLimits)
 import Hetoimasia.Terrain.Runtime
+import Hetoimasia.Terrain.Runtime.Settlement
 import Test.Hspec
 import Test.TerrainRuntime.Fixtures
 import Test.TerrainRuntime.FunctionArena.Rig
@@ -60,18 +63,88 @@ spec = describe "Knowledge reads over a function arena" $ do
       void (readAll svc lease [inside])
       settleChecks svc
 
-  it "fails with the chunk across a face when the generator throws for it, and answers a cell inside the chunk after" $ do
+  it "fails with the chunk across a face when the generator throws for it, answers a cell inside the chunk after, and fails with the chunk when its analysis throws" $ do
     rig ← newRig
     setFault rig westChunk (Just Throws)
     withCave rig (facesConfig 4) $ \svc _ lease → do
       okOf (knowledgeAt svc lease westFace) >>= await svc >>= (`shouldBe` Left (Failed (Generator (ChunkThrew westChunk)))) . fmap knowledgeValue
       void (readAll svc lease [tile 104 56 40])
       restIdle svc lease
+      -- the chunk is held: the sky level of a column of it, none of the read's own, is asked by its analysis alone
+      setSkyFault rig (column 96 48) (Just SkyThrows)
+      okOf (knowledgeAt svc lease (tile 104 56 40)) >>= await svc >>= (`shouldBe` Left (Failed (Generator (ChunkThrew (RegionCoord 6 3 1))))) . fmap knowledgeValue
+      setSkyFault rig (column 96 48) Nothing
+      void (readAll svc lease [tile 104 56 40])
       inspectInvariants svc >>= (`shouldBe` [])
       inspectBacked svc >>= (`shouldBe` [])
 
+  it "counts the analysis of a read cancelled while it is made until it ends, and then answers the read that waited" $ do
+    rig ← newRig
+    withCave rig (facesConfig 4) $ \svc _ lease → do
+      known ← readTwice svc lease [inside, westFace]
+      -- both reads' chunks are held: a column of the first's chunk, none of the read's own, holds its analysis
+      holdSky rig (column 176 48)
+      host ← newHost False
+      cancelled ← okOf (knowledgeWith svc (hostEndpoint svc Nothing host) lease inside)
+      awaitSkyHeld rig (column 176 48)
+      waiting ← okOf (knowledgeAt svc lease westFace)
+      cancel svc cancelled `shouldReturn` CancelWon
+      settledOf host `shouldReturn` [Cancelled]
+      analysed svc `shouldReturn` [1]
+      inspectInvariants svc `shouldReturn` []
+      releaseSky rig (column 176 48)
+      answer ← knowledgeValue <$> (await svc waiting >>= expectSuccess)
+      [answer] `shouldBe` drop 1 known
+      restIdle svc lease
+      analysed svc `shouldReturn` [0]
+      settleChecks svc
+
+  it "reads again an answer that waits for its host while the cell becomes known" $ do
+    rig ← newRig
+    withCave rig (facesConfig 4) $ \svc client lease → do
+      hidden ← readTwice svc lease [tunnel]
+      map D.cellVoid hidden `shouldBe` [D.VoidUnknown]
+      host ← newHost False
+      request ← okOf (knowledgeWith svc (hostEndpoint svc Nothing host) lease tunnel)
+      waitFor (readTVar (hostReady host) >>= check . (>= 1))
+      void (mouthView svc client lease)
+      restIdle svc lease
+      grant host
+      _ ← waitFor (readTVar (hostSettled host) >>= check . not . null)
+      revision ← knowledgeOf svc lease
+      settledOf host >>= \case
+        [Succeeded (AKnowledge answer)] → (D.cellVoid (knowledgeValue answer), knowledgeRevision answer) `shouldBe` (D.VoidKnown, revision)
+        other → expectationFailure ("settled as " <> show other)
+      atomically (takeSTM svc request) `shouldReturn` Taken
+      settleChecks svc
+
+  it "takes each neighbour's sky level from its own column, and fails with that column when it throws or is outside the levels" $ do
+    rig ← newRig
+    withRigService rig (wholeConfig 16 4) $ \svc → do
+      client ← okOf (registerClient svc)
+      lease ← okOf (openGeneratedArena svc client "main" (generatorOver rig stepWorld)) >>= await svc >>= expectSuccess
+      forM_ [SkyThrows, SkyOutside] $ \fault → do
+        setSkyFault rig (column 95 56) (Just fault)
+        okOf (knowledgeAt svc lease westFace) >>= await svc >>= (`shouldBe` Left (Failed (Generator (ColumnSkyFailed (column 95 56))))) . fmap knowledgeValue
+      setSkyFault rig (column 95 56) Nothing
+      chunksGenerated rig `shouldReturn` Set.empty
+      -- under its own column's sky the block's west neighbour is open: it needs no chunk, and the block is known by it
+      first ← readTwice svc lease [westFace]
+      map D.cellSolid first `shouldBe` [D.SolidKnown]
+      chunksGenerated rig `shouldReturn` Set.fromList [RegionCoord 6 3 1]
+      -- and the block beside it, the other way: covered by its east neighbour's column, not by its own
+      second ← readTwice svc lease [tile 95 56 39, tile 95 56 40]
+      generated ← chunksGenerated rig
+      generated `shouldBe` Set.fromList [RegionCoord 6 3 1, westChunk]
+      referenceOf stepWorld generated [westFace, tile 95 56 39, tile 95 56 40] >>= (first <> second `shouldBe`)
+      settleChecks svc
+
 -- ---------------------------------------------------------------------------
 -- The cells
+
+-- | A cell of the tunnel's air, hidden until the mouth is loaded.
+tunnel ∷ TileCoord
+tunnel = tile 16 8 8
 
 -- | The tunnel's air, its walls, rock away from it, and open sky.
 caveCells ∷ [TileCoord]
@@ -97,6 +170,16 @@ cornerChunks = [RegionCoord 3 3 1, RegionCoord 2 3 1, RegionCoord 3 2 1, RegionC
 westChunk ∷ RegionCoord
 westChunk = RegionCoord 5 3 1
 
+-- | Rock without a hole, under a sky at level 40 over the region west of 'westFace' and at level 80 elsewhere.
+stepWorld ∷ World
+stepWorld = World (\c → if decomposedX c == 5 then 40 else 80) $ \(RegionCoord x _ z) _ _ → case z of
+  0 → [SolidStretch 32 Rock FullBlock]
+  1 → [SolidStretch (if x == 5 then 8 else 32) Rock FullBlock]
+  2 | x /= 5 → [SolidStretch 16 Rock FullBlock]
+  _ → []
+  where
+    decomposedX c = axisValue (columnX c) `div` 16
+
 -- ---------------------------------------------------------------------------
 -- The limits
 
@@ -111,7 +194,11 @@ caveConfig = knowledgeConfig caveSpec (smallestOf caveSpec + 8 * chunkFigure)
 -- | The rig's limits for queries of the given number of regions, of the columns @x < 9@, @y < 9@ of a region, over a bank that
 -- holds every chunk the examples load.
 facesConfig ∷ Integer → Config
-facesConfig regions = knowledgeConfig ((generatedSpec 2 0) {specQueryRegions = regions, specQueuedCommands = 9, specExtentX = 9, specExtentY = 9}) (16 * 1024 * 1024)
+facesConfig = wholeConfig 9
+
+-- | The same with the given number of columns along x.
+wholeConfig ∷ Integer → Integer → Config
+wholeConfig columns regions = knowledgeConfig ((generatedSpec 2 0) {specQueryRegions = regions, specQueuedCommands = 9, specExtentX = columns, specExtentY = 9}) (16 * 1024 * 1024)
 
 knowledgeConfig ∷ LimitsSpec → Integer → Config
 knowledgeConfig given resident = defaultConfig {configLimits = either (error . show) id (mkLimits given {specResidentBytes = resident})}
@@ -136,12 +223,19 @@ readTwice svc lease cells = do
   restIdle svc lease
   readAll svc lease cells <* restIdle svc lease
 
+-- | The analysed chunks counted for knowledge reads.
+analysed ∷ Service → IO [Integer]
+analysed svc = (\rows → [toInteger (limitRowCounted r) | r ← rows, limitRowName r == "knowledge reads' analysed chunks"]) <$> inspectLimits svc
+
 -- | What the kernel answers of the cells over a store it builds from these chunks, each staged and its obligations worked to the end,
 -- with all of them supplied.
 reference ∷ Set RegionCoord → [TileCoord] → IO [D.CellKnowledge]
-reference chunks cells = do
+reference = referenceOf caveWorld
+
+referenceOf ∷ World → Set RegionCoord → [TileCoord] → IO [D.CellKnowledge]
+referenceOf world chunks cells = do
   rig ← newRig
-  withGenerated (generatorOver rig caveWorld) (fail . show) $ \source → do
+  withGenerated (generatorOver rig world) (fail . show) $ \source → do
     packed ← mapM (either (fail . show) pure . packChunk source) (Set.toList chunks)
     let env = D.mkFunctionEnv D.defaultDiscoveryLimits source (foldr (D.withChunk . D.groundChunk source) D.noGround packed)
         allowance = D.allowanceOf (D.envLimits env)

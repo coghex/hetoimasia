@@ -135,6 +135,9 @@ spec = describe "A function arena's reveal chain" $ do
       waitDrain (atRest svc)
       statusDiscovery <$> atomically (heldStatusSTM svc lease) `shouldReturn` DiscoveryPending
       readCellIn svc lease (tile 40 40 8)
+      -- and what is known of a cell, which waits for no chain
+      void (okOf (knowledgeAt svc lease (tile 40 40 8)) >>= await svc >>= expectSuccess)
+      statusDiscovery <$> atomically (heldStatusSTM svc lease) `shouldReturn` DiscoveryPending
       waitDrain (atRest svc)
       inspectInvariants svc >>= (`shouldBe` [])
       inspectBacked svc >>= (`shouldBe` [])
