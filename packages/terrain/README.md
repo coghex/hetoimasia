@@ -2031,6 +2031,14 @@ A chunk figure of zero gives each bank the figures it had before chunks. These m
 reserves a removal's figures, and two cells are admitted only under limits whose edit bank and explicit reserve, reckoned with a chunk figure of zero, hold both
 (`limitEditCells`), whatever the query cap; other limits answer `Invalid (EditTooLarge ...)`. `defaultLimits` holds two.
 
+An edit may ask for its cells' generated chunks, and one that does meets a second ceiling, `limitEditChunkCells`: 0, 1 or 2
+cells. It is 0 under a chunk figure of zero. Otherwise it is the most cells, each in a region of its own, whose retained
+growth the edit bank holds and whose other charges the explicit reserve, reckoned with the chunk figure, holds with the chunk
+figure added once in the resident bank and once in staging for each cell. Either ceiling may be the smaller, and an edit that
+asks may write the smaller of the two; an edit that asks for nothing is held to `limitEditCells` alone. No minimum above
+counts an asking edit: limits whose reserve does not hold one cell with its chunk are valid and refuse every edit that asks.
+`defaultLimits` holds two asking cells.
+
 `defaultLimits` is the approved initial CPU profile, sized for a normal laptop
 (hundreds of megabytes), and satisfies them:
 
@@ -2113,6 +2121,10 @@ is refused (`EditNotFunded`) while it still waits for a victim's release. A comm
 lowers a region's charge, so the runtime reports only what an edited region occupies
 beyond it: what one edit shrinks is room a later one fills.
 
+An edit that asks for its cells' chunks is charged for them as a query is: the job that loads a chunk reserves the chunk
+figure in the resident bank and in staging, and a held chunk is charged at its packed bytes. The edit's own reservations are
+the same whether it asks or not, and its commit leaves each chunk it asked for held, at the bytes it had.
+
 ### Admission
 
 Admission is the only point where work answers busy (a hold or handoff duplicate
@@ -2188,7 +2200,17 @@ only explicit work still loads the chunk for is dropped and its region pending, 
 nor loaded, chunk included, and leaves a held chunk as it is. A held chunk is kept by an
 interest that asked for it (a view's or a reveal chain's against camera work only) and by a live
 (waiting, queued or running) asking job, and by nothing else: a region may hold its chunk and no detail, listed by `modelRegions` with an empty
-coverage and charged the chunk alone. Holds, handoffs and edits keep detail, never a chunk.
+coverage and charged the chunk alone. Holds, handoffs and edits that ask for nothing keep detail, never a chunk.
+
+**An edit's chunks.** An edit says for each of its cells whether it asks for the chunk of the cell's region
+(`SubmitRemoval`, `SubmitReplacement`); a region's demand asks when any of its cells does. The edit is admitted for all of its
+regions with the chunks it asked for, or for none, each region by the rule a query's asking demand for the same cells has.
+Two checks come after the duplicate-request check and before the arena's and the revision's: under a chunk figure of zero an
+asking edit is `Invalid (ChunksDisabled ...)`, and one of more cells than `limitEditChunkCells` is
+`Invalid (EditTooLarge ...)`. Its interest keeps the chunk, as a query's does, until the edit commits or is withdrawn, or a
+failed job drops the interest; the request and its reservations then stay until its owner withdraws it. The commit is accepted
+only when every cell the edit names is resident and every chunk it asked for at submission is held, whether or not its
+interest is still there; otherwise it is `ContractFailure (EditBeforeResident ...)`. The terrain service asks for no chunk yet.
 
 **The reveal chain's asks.** An arena incarnation's reveal chain is a third owner of
 interests (`OwnerChain`), beside a request and a view: it asks for chunks nobody else asked
