@@ -1555,8 +1555,9 @@ data Pass = Pass
   , -- | The oldest reader pin at the pass's first plan that a reader blocked ('Nothing': no reader blocked one).
     passPin ∷ !(Maybe (Maybe Word64))
   , passBatchTried ∷ !Bool
-  , -- | The held chunks whose staging the pass has tried.
-    passStaged ∷ !(Set RegionCoord)
+  , -- | The chunks the pass has tried, as a held chunk's staging or as a wanted chunk: ONE MARK PER CHUNK for both, so a chunk is
+    -- tried at most once in a pass whichever way it is reached.
+    passTried ∷ !(Set RegionCoord)
   , -- | The page of wanted chunks last read, less those tried. It counts only at the store version it was read at.
     passPage ∷ !(Maybe WantPage)
   , -- | The last wanted chunk the pass tried: it reads on after it ('Nothing': from the first).

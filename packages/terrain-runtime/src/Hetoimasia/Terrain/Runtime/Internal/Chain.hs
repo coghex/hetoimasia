@@ -150,11 +150,12 @@ planning st aid = case stateSlot st of
 nextOf ∷ Arena → Chain → Next
 nextOf arena c
   | queued, not (passBatchTried p) = NextPiece ChainBatch
-  | r : _ ← [r | r ← Set.toAscList (chainUnstaged c), Set.notMember r (passStaged p)] = NextPiece (ChainStage r)
-  | Just page ← current, r : _ ← pageChunks page = NextPiece (ChainWant r)
+  | r : _ ← [r | r ← Set.toAscList (chainUnstaged c), Set.notMember r (passTried p)] = NextPiece (ChainStage r)
+  -- a wanted chunk the pass tried already (as a staging) is stepped past: its want stays owed, for the next pass
+  | Just page ← current, r : _ ← [r | r ← pageChunks page, Set.notMember r (passTried p)] = NextPiece (ChainWant r)
   | Just page ← current, pageLast page = Exhausted
   | passWantsEnd p == Just version = Exhausted
-  | chainWantedCount c > 0 = NextRead (passLastWant p)
+  | chainWantedCount c > 0 = NextRead (wantCursor version p)
   | otherwise = Exhausted
   where
     p = chainPass c
@@ -296,12 +297,15 @@ chainPlanValid st aid = case Map.lookup aid (stateArenas st) of
       ChainStage region → Set.member region (chainUnstaged (chainOf st aid))
       _ → True
 
--- | Whether an analysis's report is the piece in hand's to keep: the piece it was made for, in this arena, naming its chunk, and
--- not ended. Checked in the transaction that applies the report.
+-- | WHETHER AN ANALYSIS IS THE PIECE IN HAND'S, the one check its claim and its report share: its arena live and not paused, and
+-- the piece it was made for in hand, in this arena, naming its chunk, and not ended. Checked in the transaction that claims it
+-- and in the one that applies its report: a report after a pause keeps nothing (its charge goes by the existing path).
 analysisCurrent ∷ St → ArenaId → RegionCoord → AnalysisRec → Bool
-analysisCurrent st aid region rec = case statePiece st of
+analysisCurrent st aid region rec = live && case statePiece st of
   Just p → pieceArena p == aid && pieceAttempt p == analysisAttempt rec && region `elem` pieceNamed p && isNothing (pieceEnd p)
   Nothing → False
+  where
+    live = maybe False (null . conditions . arenaStore) (Map.lookup aid (stateArenas st))
 
 -- | The plan of the piece in hand once it is ready ('chainReady'), over the analysed chunks it named: the staging of its chunk, or
 -- a batch, under limits of one structural update once its batch named a third chunk. 'Nothing' when it is not ready.
@@ -421,12 +425,20 @@ chainReadSTM startRead svc st0 aid after = do
           True <$ modifyChain svc aid (\c → c {chainReadFrom = Just (WantRead version after (chainWantedCount c))})
         False → pure False
 
--- | A piece counted as tried in its pass: a want off the page, and the place the pass reads on after.
+-- | WHERE THE PASS READS ITS WANTED CHUNKS ON FROM: after the last it tried, or past a page of the store's version now whose
+-- chunks left were all tried already, as stagings (their wants stay owed; the pass steps past them). The one cursor the read's
+-- offer, its lifetime check and its result's check share.
+wantCursor ∷ Word64 → Pass → Maybe RegionCoord
+wantCursor version p = case passPage p of
+  Just page | pageVersion page == version, not (null (pageChunks page)) → Just (last (pageChunks page))
+  _ → passLastWant p
+
+-- | A piece counted as tried in its pass, by its chunk's one mark: and a want off the page, and the place the pass reads on after.
 tried ∷ ChainTarget → Pass → Pass
 tried target p = case target of
   ChainBatch → p {passBatchTried = True}
-  ChainStage region → p {passStaged = Set.insert region (passStaged p)}
-  ChainWant region → p {passPage = fmap (\page → page {pageChunks = filter (/= region) (pageChunks page)}) (passPage p), passLastWant = Just region}
+  ChainStage region → p {passTried = Set.insert region (passTried p)}
+  ChainWant region → p {passTried = Set.insert region (passTried p), passPage = fmap (\page → page {pageChunks = filter (/= region) (pageChunks page)}) (passPage p), passLastWant = Just region}
 
 -- | A new pass of the arena at its store's version now, with nothing tried (and its pause, as seen).
 freshPass ∷ Service → ArenaId → Bool → STM ()
@@ -616,7 +628,7 @@ chainReadOver svc aid recordCause outcome = do
    Nothing → pure False
    Just rd → do
     modifyChain svc aid (\c → c {chainReadFrom = Nothing})
-    let current = version == Just (readVersion rd) && readFrom rd == passLastWant p0
+    let current = version == Just (readVersion rd) && Just (readFrom rd) == fmap (`wantCursor` p0) version
     current <$ when current (do
       recordCause
       case outcome of
@@ -636,7 +648,7 @@ chainReadAlive st aid = case (Map.lookup aid (stateArenas st), chainReadFrom c) 
   (Just arena, Just rd) →
     null (conditions (arenaStore arena))
       && readVersion rd == storeVersion (arenaStore arena)
-      && readFrom rd == passLastWant (chainPass c)
+      && readFrom rd == wantCursor (storeVersion (arenaStore arena)) (chainPass c)
   _ → False
   where
     c = chainOf st aid

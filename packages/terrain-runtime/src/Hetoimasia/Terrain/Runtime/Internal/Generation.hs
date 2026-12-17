@@ -52,7 +52,6 @@ import Hetoimasia.Terrain.Coordinate (RegionCoord)
 import Hetoimasia.Terrain.Generated (GeneratedSource, PackedChunk, heldChunk, packChunk)
 import Hetoimasia.Terrain.Residency (RegionKey)
 import Hetoimasia.Terrain.Runtime.Internal.Chain (analysisCurrent)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Model (conditions)
 import Hetoimasia.Terrain.Runtime.Internal.Core
 import Hetoimasia.Terrain.Runtime.Internal.Types
 
@@ -90,8 +89,6 @@ claimSTM svc index = do
         [ (analysisSerial rec, Right (key, rec, ground))
         | (key@(aid, region), rec) ← Map.toList (stateAnalyses st)
         , AnalysisUnclaimed ← [analysisPhase rec]
-        , Just arena ← [Map.lookup aid (stateArenas st)]
-        , null (conditions (arenaStore arena))
         , analysisCurrent st aid region rec
         , Just ground ← [pieceGround <$> statePiece st]
         ]
@@ -164,7 +161,7 @@ reportAnalysisSTM svc index key@(aid, region) keep result = do
           -- the worker has let go of it; one no piece in hand owns goes by the one place that removes analyses
           dropOrphanAnalyses svc
       where
-        current = statePhase st /= Closing && Map.member aid (stateArenas st) && analysisCurrent st aid region rec
+        current = statePhase st /= Closing && analysisCurrent st aid region rec
     _ → pure ()
 
 -- | A worker lets go of its call with its result. While the service is open the result is kept for the owner (the chunk written

@@ -549,7 +549,9 @@ startGather svc key aid what =
 -- | THE READ GATE, as the owner's choice reads it, without its side effects: no new pinned read starts while the grant goes first,
 -- the storage service's queue is full, or the pressure the owner recorded still holds.
 readsHeld ∷ Service → Host → St → A.Admission → STM Bool
-readsHeld svc host st adm = do
+readsHeld svc host st adm = if not (hostOpen host) then pure True else do
+  -- a closed session holds every read: nothing is asked of the host then (a callback that would throw is the close's, not a defect
+  -- of a read the close settles); the session read after the callbacks is the one the decision is given
   storage <- Storage.snapshotOf (serviceStorage svc)
   pressed <- case stateStoragePressure st of
     Nothing → pure False

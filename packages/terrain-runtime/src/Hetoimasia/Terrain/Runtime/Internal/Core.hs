@@ -308,16 +308,21 @@ modifyChain svc aid f = modifySt svc $ \st → case Map.lookup aid (stateArenas 
 
 -- | A CHUNK OF A FUNCTION ARENA ARRIVED and is held: it is owed its staging. If the piece in hand asked for it, it joins the
 -- arena's current pass; if not, its arrival starts the arena's pass afresh, every piece counting as not tried, so work that a
--- failed load of that chunk ended goes on now that it is held.
+-- failed load of that chunk ended goes on now that it is held. The piece's own chunk keeps its mark (it is being tried in this
+-- pass: one that fails waits for the next); another chunk the piece asked is owed its staging in this pass.
 chainChunkArrived ∷ Service → ArenaId → RegionCoord → STM ()
 chainChunkArrived svc aid region = do
   st ← readSt svc
   let asked = maybe False (\p → pieceArena p == aid && region `elem` pieceAsks p) (statePiece st)
+      own = maybe False (\p → pieceArena p == aid && pieceTarget p `elem` [ChainWant region, ChainStage region]) (statePiece st)
       version = maybe 0 (storeVersion . arenaStore) (Map.lookup aid (stateArenas st))
   modifyChain svc aid $ \c →
     c
       { chainUnstaged = Set.insert region (chainUnstaged c)
-      , chainPass = if asked then (chainPass c) {passStaged = Set.delete region (passStaged (chainPass c))} else newPass version
+      , chainPass =
+          if not asked
+            then newPass version
+            else if own then chainPass c else (chainPass c) {passTried = Set.delete region (passTried (chainPass c))}
       }
   -- a pass started afresh: the arena's read waiting in the line is a read from the start, and takes a new place ('leaveLine')
   unless asked $ modifySt svc (\s → s {stateReadLine = Map.delete (ReadOfChain aid) (stateReadLine s)})
@@ -325,7 +330,7 @@ chainChunkArrived svc aid region = do
 -- | A chunk of a function arena left memory: one not staged is owed nothing on that account, and its next arrival is staged.
 chainChunkLeft ∷ Service → ArenaId → RegionCoord → STM ()
 chainChunkLeft svc aid region = modifyChain svc aid $ \c →
-  c {chainUnstaged = Set.delete region (chainUnstaged c), chainPass = (chainPass c) {passStaged = Set.delete region (passStaged (chainPass c))}}
+  c {chainUnstaged = Set.delete region (chainUnstaged c), chainPass = (chainPass c) {passTried = Set.delete region (passTried (chainPass c))}}
 
 -- | THE LINE IS SETTLED: its head's try ended, or the head is owed nothing any more, or its arena paused, closed or retired. The
 -- line is left empty and every arena's pass starts afresh, at its store's version now; the first piece refused for room after
