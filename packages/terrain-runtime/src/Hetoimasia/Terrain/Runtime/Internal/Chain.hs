@@ -57,8 +57,10 @@
 -- commits nothing. The owner's choice is one transaction that waits on the state it reads, so any change a check could see wakes
 -- it, and against unchanged state the chains do nothing.
 --
--- State, owner, thread, lifetime: the chains and the piece are the service's, written by the owner thread only, in transactions
--- of the service's state; an arena's chain ends with the arena ('endChainOf').
+-- State, owner, thread, lifetime: the chains, the piece and the line's head are the service's, written in transactions of the
+-- service's state by the owner thread, and by the transactions that apply a model event (a port's admission or view demand that
+-- drops the piece's ask or fails its load, 'applyEvent') or end an arena (a lease's release, a client's end, the service's close,
+-- a worker's guard); an arena's chain ends with the arena ('endChainOf').
 module Hetoimasia.Terrain.Runtime.Internal.Chain
   ( chainReady
   , chainPlanner
@@ -131,9 +133,15 @@ data Next
   | NextRead !(Maybe RegionCoord)
   | Exhausted
 
--- | Whether the arena holds the chunk, as the model charges it.
+-- | Whether the arena holds the chunk, as the model charges it, and is not evicting it (as the owner's preparation reads it).
 held ∷ St → ArenaId → RegionCoord → Bool
-held st aid region = or [isJust (R.regionChunkBytes r) | r ← R.modelRegions (stateModel st), R.regionArena r == aid, R.regionCoord r == region]
+held st aid region =
+  or
+    [ isJust (R.regionChunkBytes r) && not (R.regionEvicting r) && not (R.regionChunkEvicting r)
+    | r ← R.modelRegions (stateModel st)
+    , R.regionArena r == aid
+    , R.regionCoord r == region
+    ]
 
 -- | Whether the slot runs a plan of the chains, as its grant recorded ('slotChain').
 chainPlanRunning ∷ St → Bool
@@ -224,6 +232,8 @@ chainSteps st
       [ ReadWants aid after
       | (aid, arena, c) ← inTurn
       , not (paused arena)
+      -- a pass a pause stopped is not read on: it starts afresh first ('Afresh')
+      , not (chainPauseSeen c)
       , isNothing (chainReadFrom c)
       , Map.notMember (GatherChain aid) (stateGathers st)
       , NextRead after ← [nextOf arena c]
@@ -405,7 +415,7 @@ chainStepSTM svc = go False
           takeInHand svc (headArena h) (headTarget h) True
       Choose aid target → do
         -- tried in this pass, whatever the try's end
-        modifyChain svc aid (\c → c {chainPass = tried target (chainPass c)})
+        modifyChain svc aid (\c → c {chainPass = tried target c})
         takeInHand svc aid target False
       ReadWants _ _ → pure ()
 
@@ -433,12 +443,20 @@ wantCursor version p = case passPage p of
   Just page | pageVersion page == version, not (null (pageChunks page)) → Just (last (pageChunks page))
   _ → passLastWant p
 
--- | A piece counted as tried in its pass, by its chunk's one mark: and a want off the page, and the place the pass reads on after.
-tried ∷ ChainTarget → Pass → Pass
-tried target p = case target of
+-- | A piece counted as tried in its pass: a held chunk by its one mark; a want by the place the pass reads on after, the page
+-- before it dropped (the wanted chunks it stepped past were tried already), and a mark only if its chunk is held now.
+tried ∷ ChainTarget → Chain → Pass
+tried target c = case target of
   ChainBatch → p {passBatchTried = True}
   ChainStage region → p {passTried = Set.insert region (passTried p)}
-  ChainWant region → p {passTried = Set.insert region (passTried p), passPage = fmap (\page → page {pageChunks = filter (/= region) (pageChunks page)}) (passPage p), passLastWant = Just region}
+  ChainWant region →
+    p
+      { passTried = if Set.member region (chainUnstaged c) then Set.insert region (passTried p) else passTried p
+      , passPage = fmap (\page → page {pageChunks = drop 1 (dropWhile (/= region) (pageChunks page))}) (passPage p)
+      , passLastWant = Just region
+      }
+  where
+    p = chainPass c
 
 -- | A new pass of the arena at its store's version now, with nothing tried (and its pause, as seen).
 freshPass ∷ Service → ArenaId → Bool → STM ()
@@ -541,7 +559,9 @@ chainCommitted svc aid = do
     case pieceTarget p of
       ChainStage region → staged region
       ChainWant region → staged region
-      ChainBatch → pure ()
+      -- the head's batch committed (tried as any piece of its pass, its chunks all held): the asks the head recorded are no
+      -- longer its batch's, and the line settles as after the head's try
+      ChainBatch → forM_ (stateLineHead st) $ \h → when ((headArena h, headTarget h) == (aid, ChainBatch)) (leaveLine svc)
     endPiece svc EndDone
   where
     staged region = do
@@ -628,7 +648,7 @@ chainReadOver svc aid recordCause outcome = do
    Nothing → pure False
    Just rd → do
     modifyChain svc aid (\c → c {chainReadFrom = Nothing})
-    let current = version == Just (readVersion rd) && Just (readFrom rd) == fmap (`wantCursor` p0) version
+    let current = not (chainPauseSeen c0) && version == Just (readVersion rd) && Just (readFrom rd) == fmap (`wantCursor` p0) version
     current <$ when current (do
       recordCause
       case outcome of
@@ -647,6 +667,7 @@ chainReadAlive ∷ St → ArenaId → Bool
 chainReadAlive st aid = case (Map.lookup aid (stateArenas st), chainReadFrom c) of
   (Just arena, Just rd) →
     null (conditions (arenaStore arena))
+      && not (chainPauseSeen c)
       && readVersion rd == storeVersion (arenaStore arena)
       && readFrom rd == wantCursor (storeVersion (arenaStore arena)) (chainPass c)
   _ → False

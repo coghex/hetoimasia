@@ -516,7 +516,7 @@ lineUpdate svc st adm held
     wanted = readsOfRequests svc st adm <> loads <> regathers <> chains
     kept = Map.restrictKeys (stateReadLine st) (Set.fromList (map fst wanted))
     -- whatever holds it, the line itself included ('readStart'): an older read that cannot start holds back none that can
-    newcomers = [key | (key, aid) ← wanted, Map.notMember key kept, readStart cap st adm held key aid == StartWait]
+    newcomers = [key | (key, aid) ← wanted, Map.notMember key kept, readStart cap st {stateReadLine = kept} adm held key aid == StartWait]
     line' = foldl' (\m (key, place) → Map.insert key place m) kept (zip newcomers [stateNextPlace st ..])
 
 -- | Whether new pinned reads wait for the grant. The first contender (the one 'grantable' grants)
@@ -837,7 +837,7 @@ perform svc = \case
   WCommit rid → takeTurn svc TurnRetry >> Step True <$> commitReq svc rid
   WRetry → takeTurn svc TurnDispatch >> retryPass svc >> done
   WDispatch → takeTurn svc TurnBacked >> Step True <$> dispatchJob svc
-  WRegather jid → takeTurn svc TurnBacked >> regatherJob svc jid >> done
+  WRegather jid → takeTurn svc TurnBacked >> (Step True <$> regatherJob svc jid)
   WOpen rid → do
     takeTurn svc TurnChain
     before <- atomically (readSt svc)
@@ -1053,16 +1053,27 @@ dispatchJob svc = do
 
 -- | Start again the pinned read of a dispatched load that waits in the line (the job kept its load-job slot and its charges):
 -- it starts, or waits again; only a read that is gone (its arena closed, its job ended) or bad pieces end the job.
-regatherJob ∷ Service → R.JobId → IO ()
+regatherJob ∷ Service → R.JobId → IO Bool
 regatherJob svc jid = do
   st <- atomically (readSt svc)
-  forM_ (Map.lookup jid (stateLoadJobs st)) $ \(aid, region, cover) → do
-    started <- case checkPieces region cover of
-      Left why → pure (Left why)
-      Right () → startedLoad <$> guardedSTM svc (startGather svc (GatherJob jid) aid (ReadLoad region cover))
-    forM_ (either Just (const Nothing) started) $ \why → do
-      defect <- atomically (forgetLoad svc jid >> finishJob svc jid (Left (SourceFailure (Text.pack why))))
-      forM_ defect $ \text → failWith svc (AccountingDefect text) []
+  -- whether it changed anything, as every take reports: a read it finds waiting changes nothing the choice did not see
+  case Map.lookup jid (stateLoadJobs st) of
+    Nothing → pure False
+    Just (aid, region, cover) → do
+      started <- case checkPieces region cover of
+        Left why → pure (Left why)
+        Right () →
+          ( \case
+              GatherWaits → Right False
+              other → True <$ startedLoad other
+          )
+            <$> guardedSTM svc (startGather svc (GatherJob jid) aid (ReadLoad region cover))
+      case started of
+        Right changed → pure changed
+        Left why → do
+          defect <- atomically (forgetLoad svc jid >> finishJob svc jid (Left (SourceFailure (Text.pack why))))
+          forM_ defect $ \text → failWith svc (AccountingDefect text) []
+          pure True
 
 -- | A dispatched load's read: started, or waiting in the line as a read to start again ('WRegather'), or failed.
 startedLoad ∷ GatherStart → Either String ()

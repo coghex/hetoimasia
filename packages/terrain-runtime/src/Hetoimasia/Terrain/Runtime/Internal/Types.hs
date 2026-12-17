@@ -1526,9 +1526,10 @@ data AnalysisResult
 -- obligation the store queues (its header's count). What it keeps is bounded by the arena's held chunks and one page of wanted
 -- chunks: nothing is kept per wanted chunk.
 --
--- State table row (see the package README): owner, the arena; writer, the owner thread only (its step, the slot's end, a chunk's
--- arrival or release, a publication); readers, the owner thread, status and the invariant check; lifetime, the arena's, ended
--- with its close or retirement.
+-- State table row (see the package README): owner, the arena; writers, the owner thread (its step, the slot's end, a chunk's
+-- arrival or release, a publication, a pause) and the port and closing transactions that end the arena (a lease's release, a
+-- client's end, the service's close, a worker's guard: 'endChainOf', 'leaveLine'); readers, the owner thread, status and the
+-- invariant check; lifetime, the arena's, ended with its close or retirement.
 data Chain = Chain
   { -- | The held chunks not staged since they arrived. A chunk that leaves memory before it was staged leaves this set.
     chainUnstaged ∷ !(Set RegionCoord)
@@ -1555,8 +1556,9 @@ data Pass = Pass
   , -- | The oldest reader pin at the pass's first plan that a reader blocked ('Nothing': no reader blocked one).
     passPin ∷ !(Maybe (Maybe Word64))
   , passBatchTried ∷ !Bool
-  , -- | The chunks the pass has tried, as a held chunk's staging or as a wanted chunk: ONE MARK PER CHUNK for both, so a chunk is
-    -- tried at most once in a pass whichever way it is reached.
+  , -- | The held chunks the pass has tried, as a staging or as a want: ONE MARK PER CHUNK for both, so a held chunk is tried at
+    -- most once in a pass whichever way it is reached. A mark goes when its chunk leaves memory ('chainChunkLeft'), so the marks
+    -- are bounded by the held chunks; a want tried is past the pass's place in the wanted chunks ('passLastWant'), with no mark.
     passTried ∷ !(Set RegionCoord)
   , -- | The page of wanted chunks last read, less those tried. It counts only at the store version it was read at.
     passPage ∷ !(Maybe WantPage)
@@ -1603,8 +1605,10 @@ data ChainTarget
 -- outside its own step (a dropped ask or a failed load, in the transaction that reported it), its attempt (a serial from
 -- 'stateNextCall', which its analyses carry), whether it is the head of the line tried when the line moved, and its ground.
 --
--- State table row (see the package README): owner, the service; writer, the owner thread only (its step, the slot's end, a model
--- report that drops its ask or fails its load, its publication, its arena's end); readers, the owner thread, the generation
+-- State table row (see the package README): owner, the service; writers, the owner thread (its step, the slot's end, its
+-- publication, its arena's pause) and any transaction that applies a model event or ends its arena: a port's admission or view
+-- demand whose model report drops its ask or fails its load ('applyEvent'), and the port and closing transactions that end the
+-- arena ('endChainOf'); readers, the owner thread, the generation
 -- workers' reports and the invariant check; lifetime, from its choice to its end, which releases its asks and analysed chunks in
 -- one step.
 data Piece = Piece
@@ -2045,7 +2049,8 @@ data St = St
   , -- | The arena whose piece ended last: another arena with work ready goes before it goes again.
     stateChainLast ∷ !(Maybe ArenaId)
   , -- | THE LINE OF READS: the place of each pinned read the owner found unable to start, kept until it starts or is no longer
-    -- wanted. The owner thread only; one number for each waiting read, so bounded by the requests, loads and arenas.
+    -- wanted. Written by the owner thread, and by the port and closing transactions that end an arena's chain ('leaveLine'); one
+    -- number for each waiting read, so bounded by the requests, loads and arenas.
     stateReadLine ∷ !(Map ReadKey Word64)
   , -- | The next place in the line of reads.
     stateNextPlace ∷ !Word64

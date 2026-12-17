@@ -85,6 +85,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Backed
   , changesOfRuns
   ) where
 
+import Control.Applicative ((<|>))
 import Control.Concurrent.STM
 import Control.Exception (Exception, evaluate, finally, uninterruptibleMask_)
 import Control.Monad (foldM, forM_, unless, void, when)
@@ -119,7 +120,7 @@ import qualified Hetoimasia.Terrain.Runtime.Backed.Txn as Txn
 import qualified Hetoimasia.Terrain.Runtime.Backed.WriteProbe as WriteProbe
 import Hetoimasia.Terrain.Palette (Palette, PaletteError, emptyPalette, internMaterial, internSourceMaterials)
 import Hetoimasia.Terrain.Generated (generatedMaterials)
-import Hetoimasia.Terrain.Runtime.Internal.Chain (chainPlanValid, chainPlanner, chainReadAlive, chainReadOver, chainReady, wantedPageSize)
+import Hetoimasia.Terrain.Runtime.Internal.Chain (chainPlanValid, chainPlanner, chainReadAlive, chainReadOver, chainReads, chainReady, wantedPageSize)
 import Hetoimasia.Terrain.Runtime.Internal.Core
 import Hetoimasia.Terrain.Runtime.Receipt (maxReceiptEntries)
 import Hetoimasia.Terrain.Runtime.Internal.Types hiding (OwnerPhase (..))
@@ -344,6 +345,8 @@ pauseArena svc aid condition fault = do
     when (isJust (arenaGenerator arena)) $ do
       modifyChain svc aid (\c → c {chainPauseSeen = True})
       when (fmap headArena (stateLineHead st) == Just aid) (leaveLine svc)
+      -- and the piece in hand in the arena ends at the gate now, whenever the pause ends: a pause stops its try and marks nothing
+      modifySt svc (\s → s {statePiece = fmap (\p → if pieceArena p == aid then p {pieceEnd = pieceEnd p <|> Just EndGate} else p) (statePiece s)})
     forM_ [rid | (rid, req) ← Map.toList (stateRequests st), reqArena req == Just aid, isPendingRemoval req] $ \rid →
       terminate svc rid (Failed (StorageFailed fault))
   where
@@ -710,7 +713,7 @@ readLive st key aid = Map.member aid (stateArenas st) && case key of
     Map.member jid (stateLoadJobs st)
       && any (\j → R.jobId j == jid && R.jobPhase j == R.JobRunningPhase) (R.modelJobs (stateModel st))
       && Map.notMember (GatherJob jid) (stateGathers st)
-  ReadOfChain a → statePhase st == Running && Map.notMember (GatherChain a) (stateGathers st)
+  ReadOfChain a → statePhase st == Running && any ((== a) . fst) (chainReads st) && Map.notMember (GatherChain a) (stateGathers st)
   ReadOfLoads → True
 
 -- | The arena a waiting read reads: for the loads not yet dispatched, the arena of the one the model would dispatch next.

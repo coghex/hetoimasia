@@ -308,7 +308,7 @@ modifyChain svc aid f = modifySt svc $ \st → case Map.lookup aid (stateArenas 
 
 -- | A CHUNK OF A FUNCTION ARENA ARRIVED and is held: it is owed its staging. If the piece in hand asked for it, it joins the
 -- arena's current pass; if not, its arrival starts the arena's pass afresh, every piece counting as not tried, so work that a
--- failed load of that chunk ended goes on now that it is held. The piece's own chunk keeps its mark (it is being tried in this
+-- failed load of that chunk ended goes on now that it is held. The piece's own chunk is marked tried (it is being tried in this
 -- pass: one that fails waits for the next); another chunk the piece asked is owed its staging in this pass.
 chainChunkArrived ∷ Service → ArenaId → RegionCoord → STM ()
 chainChunkArrived svc aid region = do
@@ -322,7 +322,7 @@ chainChunkArrived svc aid region = do
       , chainPass =
           if not asked
             then newPass version
-            else if own then chainPass c else (chainPass c) {passTried = Set.delete region (passTried (chainPass c))}
+            else (chainPass c) {passTried = (if own then Set.insert else Set.delete) region (passTried (chainPass c))}
       }
   -- a pass started afresh: the arena's read waiting in the line is a read from the start, and takes a new place ('leaveLine')
   unless asked $ modifySt svc (\s → s {stateReadLine = Map.delete (ReadOfChain aid) (stateReadLine s)})
@@ -489,9 +489,9 @@ noChecks _ _ _ = pure ()
 -- the host (the session; each request's eligibility, through 'hostEligible') on the state as it stands, and record every answer:
 -- they decide nothing and write nothing but what the host's callbacks write. A callback may change the state (release a lease,
 -- acknowledge a receipt, close an arena or the session), so the checks run again on the state after it, asking only what was
--- not asked yet, until a run asks nothing new: then no callback has run since the state was read. The session and the state
--- are read after that, and only then given to the decision, with the recorded answers: the decision cannot call the host, and
--- it has no state but the one read after every check. Every request the decision consults was asked, because the checks
+-- not asked yet, until a run asks nothing new: then no callback has run since that run read the session and the state, which
+-- are given to the decision with the recorded answers: the decision cannot call the host, and it has no state but the one read
+-- after every check. Every request the decision consults was asked, because the checks
 -- consult what the decision does on the same state.
 hostFirst ∷ Service → (Host → St → Admission → STM ()) → (Host → St → Admission → STM a) → STM a
 hostFirst svc checks decision = settle Map.empty
@@ -503,13 +503,10 @@ hostFirst svc checks decision = settle Map.empty
       asked ← newTVar known
       checks (Host open (asking asked)) st adm
       answers ← readTVar asked
+      -- a run that asked nothing new ran no callback: the session and the state it read are those after every check
       if Map.size answers > Map.size known
         then settle answers
-        else do
-          open' ← sessionOpen (serviceAdmission svc)
-          st' ← readSt svc
-          adm' ← readTVar (serviceEditBank svc)
-          decision (Host open' (\rid _ → pure (Map.findWithDefault False rid answers))) st' adm'
+        else decision (Host open (\rid _ → pure (Map.findWithDefault False rid answers))) st adm
     asking asked rid req =
       Map.lookup rid <$> readTVar asked >>= \case
         Just answer → pure answer
