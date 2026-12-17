@@ -930,7 +930,11 @@ editExamples = describe "edits that ask for their chunks" $ do
     -- with their chunks, 2 x (299,264 + 148 + 66 + 150,000) = 898,956, while the staging reserve holds them.
     let whole = atMinimum baseSpec {specChunkBytes = 150000, specQueryRegions = 1, specExtentX = 16, specExtentY = 16, specExtentZ = 32}
     explicitMinimumBytes whole ResidentBank `shouldBe` 871152
-    fmap figures (mk whole) `shouldReturn` (2, 1)
+    wide ← mk whole
+    figures wide `shouldBe` (2, 1)
+    -- Every written cell counts, not only those that ask: two cells of one region, one asking.
+    w0 ← opened wide
+    stepRefused w0 (SubmitReplacement (RequestId 1) a1 rev0 [(cell0, True), (tileAt 1 0 0, False)]) `shouldReturn` Invalid (EditTooLarge 2 1)
     figures defaultLimits `shouldBe` (2, 2)
 
 -- | Every job of an admission funded: none waits for a victim.
