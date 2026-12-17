@@ -599,6 +599,8 @@ spec = describe "the package and import boundary" $ do
                , -- the host-published examples open an arena over the game's function through the terrain package's public generator
                  -- module
                  "Hetoimasia.Terrain.Generated"
+               , -- The public surface formula, which the replacement group resolves a reloaded corner mask through.
+                 "Hetoimasia.Terrain.Geometry"
                , "Hetoimasia.Terrain.Query"
                , "Hetoimasia.Terrain.Residency"
                , "Hetoimasia.Terrain.Runtime"
