@@ -31,6 +31,7 @@ spec = describe "Generated chunks in the residency model" $ do
   loadExamples
   releaseExamples
   victimExamples
+  editExamples
   cameraExamples
 
 -- ---------------------------------------------------------------------------
@@ -558,7 +559,7 @@ releaseExamples = describe "failures, refused reports and commits" $ do
     (m5, b) ← stepOk m0 (ask 2 r0 c0)
     j2 ← onlyJob b
     m6 ← dispatchUntil m5 j2
-    m7 ← loaded m6 (SubmitRemoval (RequestId 3) a1 rev0 (tileAt 1 0 0)) 0
+    m7 ← loaded m6 (SubmitRemoval (RequestId 3) a1 rev0 (tileAt 1 0 0) False) 0
     (m8, committed) ← stepOk m7 (RemovalCommitted (RequestId 3) (Revision 1) 72 0)
     reportDecision committed `shouldBe` Committed (Revision 1) 0 [owner 2] [] [j2]
     (m9, superseded) ← stepOk m8 (JobCompleted j2 oneCellCost (chunk + 1))
@@ -570,14 +571,14 @@ releaseExamples = describe "failures, refused reports and commits" $ do
   it "keeps a held chunk through a commit, and makes none held from a job the commit superseded" $ do
     m0 ← opened roomy
     m1 ← loadedAndWithdrawn m0 1 (ask 1 r0 c0) 250
-    m2 ← loaded m1 (SubmitRemoval (RequestId 2) a1 rev0 (tileAt 1 0 0)) 0
+    m2 ← loaded m1 (SubmitRemoval (RequestId 2) a1 rev0 (tileAt 1 0 0) False) 0
     (m3, _) ← stepOk m2 (RemovalCommitted (RequestId 2) (Revision 1) 72 0)
     chunkOf m3 r0 `shouldBe` Just 250
     -- A running chunk job in another region.
     (m4, b) ← stepOk m3 (SubmitQuery (RequestId 3) a1 (Revision 1) [chunkDemand r1 c0])
     j3 ← onlyJob b
     m5 ← dispatchUntil m4 j3
-    m6 ← loaded m5 (SubmitRemoval (RequestId 4) a1 (Revision 1) (tileAt 17 0 0)) 0
+    m6 ← loaded m5 (SubmitRemoval (RequestId 4) a1 (Revision 1) (tileAt 17 0 0) False) 0
     (m7, committed) ← stepOk m6 (RemovalCommitted (RequestId 4) (Revision 2) 72 0)
     reportDecision committed `shouldBe` Committed (Revision 2) 0 [owner 3] [] [j3]
     (m8, late) ← complete m7 j3 300
@@ -593,7 +594,7 @@ releaseExamples = describe "failures, refused reports and commits" $ do
     j ← onlyJob a
     (m3, _) ← stepOk m2 (plain 3 r0 c0)
     (m4, _) ← withdraw m3 2
-    (m5, removal) ← stepOk m4 (SubmitRemoval (RequestId 4) a1 rev0 (tileAt 1 0 0))
+    (m5, removal) ← stepOk m4 (SubmitRemoval (RequestId 4) a1 rev0 (tileAt 1 0 0) False)
     jobsOf removal `shouldBe` []
     (m6, committed) ← stepOk m5 (RemovalCommitted (RequestId 4) (Revision 1) 72 0)
     reportDecision committed `shouldBe` Committed (Revision 1) 0 [owner 3] [j] []
@@ -702,7 +703,7 @@ victimExamples = describe "chunks as victims" $ do
     m2 ← chunkOnly m1 (3, r1)
     residentOf m2 `shouldBe` (2 * 18008, 0)
     -- Two one-cell jobs in regions with no detail and two segments' growth: 2 x 404 + 2 x 66 = 940.
-    (m3, short) ← stepOk m2 (SubmitReplacement (RequestId 5) a1 rev0 [tileAt 0 0 0, tileAt 16 0 0])
+    (m3, short) ← stepOk m2 (SubmitReplacement (RequestId 5) a1 rev0 [(tileAt 0 0 0, False), (tileAt 16 0 0, False)])
     let adm = admission short
     (admissionVictims adm, admissionDeferred adm) `shouldBe` ([], 524)
     case admissionChunkVictims adm of
@@ -761,7 +762,7 @@ victimExamples = describe "chunks as victims" $ do
     -- One hold region: a resident bank of 2,658, its minimum.
     m0 ← opened (chunky (\s → s {specHoldRegions = 1, specResidentBytes = 2658}))
     m1 ← loadedAndWithdrawn m0 1 (ask 1 r0 c0) 400
-    (m2, _) ← stepOk m1 (SubmitRemoval (RequestId 2) a1 rev0 (tileAt 0 0 0))
+    (m2, _) ← stepOk m1 (SubmitRemoval (RequestId 2) a1 rev0 (tileAt 0 0 0) False)
     (m3, _) ← stepOk m2 (query 3 [demand r3 both, demand r4 both])
     -- 738 + 66 + 1,104 leave 750; a region and its chunk need 952.
     (m4, short) ← stepOk m3 (ask 6 r5 both)
@@ -783,6 +784,111 @@ victimExamples = describe "chunks as victims" $ do
     (m12, reload) ← stepOk m11 (queryAt (Revision 1) 5 [chunkDemand r0 c1])
     j5 ← onlyJob reload
     fmap jobLoadsChunk (jobInfo m12 j5) `shouldReturn` True
+
+-- ---------------------------------------------------------------------------
+
+-- | A removal of one cell, and a replacement of these, that ask for their regions' chunks.
+removalAsking ∷ Integer → TileCoord → Event
+removalAsking rid tile = SubmitRemoval (RequestId (fromInteger rid)) a1 rev0 tile True
+
+replacementAsking ∷ Integer → [TileCoord] → Event
+replacementAsking rid tiles = SubmitReplacement (RequestId (fromInteger rid)) a1 rev0 [(t, True) | t ← tiles]
+
+editExamples ∷ Spec
+editExamples = describe "edits that ask for their chunks" $ do
+  it "loads a removal's chunk as a query's, keeps it from an admission that needs the room, and commits with it held" $ do
+    m0 ← opened tight
+    (asQuery, q) ← stepOk m0 (ask 1 r0 c0)
+    queried ← onlyJob q >>= jobInfo asQuery
+    (m1, a) ← stepOk m0 (removalAsking 1 (tileAt 0 0 0))
+    j ← onlyJob a
+    x ← jobInfo m1 j
+    x `shouldBe` queried
+    (jobLoadsChunk x, jobActive x, jobScratch x) `shouldBe` (True, 404 + 400, 332 + 400)
+    -- Beside the job: the segment's growth, the retained growth, the command and the interest, and the staging.
+    ledgersOf m1 `shouldBe` Ledgers (0, 804 + 66) (0, 72) (160 + 64, 732 + 576)
+    m2 ← dispatchUntil m1 j
+    (m3, _) ← complete m2 j 250
+    chunkOf m3 r0 `shouldBe` Just 250
+    -- r0 is older than r1, and 654 + 420 of 2,236 are in use: 1,356 more are 194 short.
+    m4 ← loadedAndWithdrawn m3 2 (plain 2 r1 both) 0
+    (m5, short) ← stepOk m4 (query 3 [chunkDemand r2 both, demand r3 c0])
+    (admissionVictims (admission short), admissionChunkVictims (admission short)) `shouldBe` ([(a1, r1)], [])
+    (m6, _) ← stepOk m5 (RemovalCommitted (RequestId 1) (Revision 1) 72 0)
+    chunkOf m6 r0 `shouldBe` Just 250
+    fst (residentOf m6) `shouldBe` 338 + 250 + 420
+
+  it "loads only the chunk for a removal whose cell is resident, and nothing where the chunk is held" $ do
+    m0 ← opened roomy
+    m1 ← loadedAndWithdrawn m0 1 (plain 1 r0 c0) 0
+    (m2, a) ← stepOk m1 (removalAsking 2 (tileAt 0 0 0))
+    x ← onlyJob a >>= jobInfo m2
+    (coverageIsEmpty (jobCoverage x), jobLoadsChunk x, jobActive x) `shouldBe` (True, True, 400)
+    m3 ← loadedAndWithdrawn m0 1 (ask 1 r0 c0) 250
+    (_, held) ← stepOk m3 (removalAsking 2 (tileAt 0 0 0))
+    (admissionJobs (admission held), admissionShared (admission held)) `shouldBe` ([], [r0])
+
+  it "admits a replacement in two regions with both chunks or not at all, and commits it only when both are held" $ do
+    -- Four regions a query, so that the reserves hold two asking cells; the resident bank at its minimum, 4 x 1,118.
+    limits ← mk (chunkySpec (\s → s {specQueryRegions = 4, specResidentBytes = 4472}))
+    m0 ← opened limits
+    let tiles = [tileAt 0 0 0, tileAt 16 0 0]
+    -- 1,464 free: two one-cell jobs and two segments' growth need 940, one chunk 1,340 and two chunks 1,740.
+    (m1, _) ← stepOk m0 (query 1 [chunkDemand r2 both, chunkDemand r3 both, demand r4 both, demand r5 both])
+    stepRefused m1 (replacementAsking 2 tiles) >>= (`shouldSatisfy` \case
+      Busy (NoEligibleEviction 276 0 _) → True
+      _ → False)
+    _ ← stepOk m1 (SubmitReplacement (RequestId 2) a1 rev0 (zip tiles [True, False]))
+    (m2, _) ← withdraw m1 1
+    (m3, both2) ← stepOk m2 (replacementAsking 2 tiles)
+    map snd (admissionJobs (admission both2)) `shouldBe` [r0, r1]
+    map jobLoadsChunk (modelJobs m3) `shouldBe` [True, True]
+    residentOf m3 `shouldBe` (0, 1740)
+    -- Both cells resident and r0's chunk held: the one job loads r1's chunk and no cell.
+    m4 ← loadedAndWithdrawn m0 1 (ask 1 r0 c0) 250
+    m5 ← loadedAndWithdrawn m4 2 (plain 2 r1 c0) 0
+    (m6, a) ← stepOk m5 (replacementAsking 3 tiles)
+    j ← onlyJob a
+    x ← jobInfo m6 j
+    (jobRegion x, coverageIsEmpty (jobCoverage x), jobLoadsChunk x) `shouldBe` (r1, True, True)
+    [(requestResidentActive r, requestResidentDeferred r) | r ← modelRequests m6] `shouldBe` [(132, 0)]
+    m7 ← dispatchUntil m6 j
+    let commit = ReplacementCommitted (RequestId 3) (Revision 1) 144 [(r0, 0), (r1, 0)]
+    stepRefused m7 commit `shouldReturn` ContractFailure (EditBeforeResident (RequestId 3))
+    (m8, _) ← complete m7 j 300
+    (m9, committed) ← stepOk m8 commit
+    reportDecision committed `shouldBe` Committed (Revision 1) 0 [] [] []
+    (chunkOf m9 r0, chunkOf m9 r1) `shouldBe` (Just 250, Just 300)
+    residentOf m9 `shouldBe` (2 * 338 + 250 + 300, 0)
+
+  it "refuses an asking edit of more cells than the limits hold with their chunks, whatever the arena's state" $ do
+    let removing = SubmitRemoval (RequestId 1) a1
+        cell0 = tileAt 0 0 0
+        -- One-cell regions, a chunk figure of 2,048 and banks at their minimum, with this query cap.
+        sized n =
+          let s = baseSpec {specChunkBytes = 2048, specQueryRegions = n}
+           in s {specResidentBytes = minimumBytes s ResidentBank, specStagingBytes = minimumBytes s StagingBank}
+        figures l = (limitEditCells l, limitEditChunkCells l)
+    limitEditChunkCells tiny `shouldBe` 0
+    t0 ← opened tiny
+    stepRefused t0 (removing (Revision 7) cell0 True) `shouldReturn` Invalid (ChunksDisabled r0)
+    -- One region a query: the reserves hold 2,535 and 2,604 bytes, and one cell with its chunk needs
+    -- 339 + 148 + 66 + 2,048 = 2,601 and 160 + 576 + 64 + 332 + 2,048 = 3,180.
+    map (explicitMinimumBytes (sized 1)) [ResidentBank, StagingBank] `shouldBe` [2535, 2604]
+    one ← mk (sized 1)
+    figures one `shouldBe` (1, 0)
+    o0 ← opened one
+    stepRefused o0 (removing (Revision 7) cell0 True) `shouldReturn` Invalid (EditTooLarge 1 0)
+    _ ← stepOk o0 (removing rev0 cell0 False)
+    -- Three regions a query: 7,605 and 7,556 hold two cells with their chunks (5,202 and 6,232), while without the
+    -- chunk figure the staging reserve is 1,412, short of a two-cell edit's 2,136.
+    map (explicitMinimumBytes (sized 3)) [ResidentBank, StagingBank] `shouldBe` [7605, 7556]
+    three ← mk (sized 3)
+    figures three `shouldBe` (1, 2)
+    h0 ← opened three
+    forM_ [True, False] $ \asks →
+      stepRefused h0 (SubmitReplacement (RequestId 1) a1 rev0 [(cell0, asks), (tileAt 16 0 0, asks)]) `shouldReturn` Invalid (EditTooLarge 2 1)
+    figures defaultLimits `shouldBe` (2, 2)
 
 -- | Every job of an admission funded: none waits for a victim.
 fundedAll ∷ HasCallStack ⇒ Model → [JobId] → IO ()
@@ -807,7 +913,7 @@ cameraExamples = describe "camera work" $ do
       (m1, _) ← stepOk m0 (SetCameraDemand v1 a1 [demand r0 c0])
       jView ← onlyJobOf m1
       m2 ← dispatchUntil m1 jView
-      m3 ← loaded m2 (SubmitRemoval (RequestId 1) a1 rev0 (tileAt 1 0 0)) 0
+      m3 ← loaded m2 (SubmitRemoval (RequestId 1) a1 rev0 (tileAt 1 0 0) False) 0
       (m4, committed) ← stepOk m3 (RemovalCommitted (RequestId 1) (Revision 1) 72 0)
       reportDecision committed `shouldBe` Committed (Revision 1) 0 [OwnerView v1] [] [jView]
       map viewPending (modelViews m4) `shouldBe` [[r0]]

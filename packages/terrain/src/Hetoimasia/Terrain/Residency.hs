@@ -144,7 +144,12 @@
 -- admitted for all of their regions or for none. 'SubmitReplacement' reserves a
 -- removal's figures for each cell, and two cells are admitted only under limits
 -- whose edit bank and explicit reserve, without the chunk figure, hold both ('limitEditCells'), whatever
--- the query cap; other limits refuse them ('EditTooLarge'). Work for every
+-- the query cap; other limits refuse them ('EditTooLarge'). An edit may ask for the generated chunks of its
+-- cells' regions. It is then admitted with those chunks or not at all, its interest keeps them as a query's
+-- does, and its commit needs every chunk it asked for held, as it needs its cells resident
+-- ('EditBeforeResident'). Such an edit meets a second ceiling, reckoned with the chunk figure
+-- ('limitEditChunkCells', zero when that figure is), and may write the smaller of the two; an edit that asks
+-- for nothing meets no new check. Work for every
 -- other region of the arena carries over to the new revision; queued work for a changed region is
 -- dropped, running work for it is marked stale and its result is discarded, and
 -- the owners whose demand lost work are reported so that a camera demand can be
@@ -203,6 +208,7 @@ module Hetoimasia.Terrain.Residency
   , limitExtent
   , limitExplicitStagingBytes
   , limitEditCells
+  , limitEditChunkCells
   , limitCameraRegionStagingBytes
   , limitExplicitResidentBytes
   , limitHoldRegions

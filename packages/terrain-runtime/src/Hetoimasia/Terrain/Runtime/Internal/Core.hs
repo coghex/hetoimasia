@@ -795,6 +795,10 @@ editDemands tiles =
   | (region, cover) ← Map.toAscList (Map.fromListWith R.coverageUnion [(R.demandRegion d, R.demandCoverage d) | d ← map tileDemand tiles])
   ]
 
+-- | An edit's cells as the model takes them, none asking for its region's generated chunk.
+noAsk ∷ [TileCoord] → [(TileCoord, Bool)]
+noAsk = map (\tile → (tile, False))
+
 -- | What a replacement reads: the 3 x 3 columns around each entry, the levels the detour test looks over (the entry's
 -- and the two beside it, which hold the cells themselves too). A column two entries share at different levels is read
 -- once for each; the runs of one read replace equal runs of the other.
@@ -1565,7 +1569,7 @@ decide editStep svc st rid = \case
                       Full → pure full
                       _ →
                         let tiles = packedTiles request
-                         in admitEdit lease (Just (replacePrecondition request)) (CReplace request) (editDemands tiles) (\here revision → R.SubmitReplacement rid here revision tiles)
+                         in admitEdit lease (Just (replacePrecondition request)) (CReplace request) (editDemands tiles) (\here revision → R.SubmitReplacement rid here revision (noAsk tiles))
                 _ → pure invalid
     Right _ → pure notYet
   -- A NARROWING is refused before admission when the pair is no narrowing (air, a corner solid of
@@ -1633,7 +1637,7 @@ decide editStep svc st rid = \case
     -- A WHOLE-CELL REMOVAL OR A NARROWING: any live lease of the arena, creator or attached, may submit one. A stale precondition
     -- settles at once; a paused arena takes no new history: the edit settles at once with the fault its pause recorded
     -- (requirement 8), never left hanging and never repeated after recovery.
-    editCommand lease tile precondition cmd = admitEdit lease precondition cmd [tileDemand tile] (\aid revision → R.SubmitRemoval rid aid revision tile)
+    editCommand lease tile precondition cmd = admitEdit lease precondition cmd [tileDemand tile] (\aid revision → R.SubmitRemoval rid aid revision tile False)
     -- every edit's admission: its demand and the model event that reserves it
     admitEdit lease precondition cmd demands event = case liveArena lease of
       Left short → pure (Left short)
@@ -2649,9 +2653,9 @@ readmitSTM svc rid = do
                     | Just level ← stagedSurfaceLevel (reqPhase req) → either (const demands) id (demandAtLevel column level)
                   _ → demands
                 event = case reqCmd req of
-                  CRemove tile _ → R.SubmitRemoval rid aid (arenaRevision arena) tile
-                  CNarrow tile _ _ _ → R.SubmitRemoval rid aid (arenaRevision arena) tile
-                  CReplace request → R.SubmitReplacement rid aid (arenaRevision arena) (packedTiles request)
+                  CRemove tile _ → R.SubmitRemoval rid aid (arenaRevision arena) tile False
+                  CNarrow tile _ _ _ → R.SubmitRemoval rid aid (arenaRevision arena) tile False
+                  CReplace request → R.SubmitReplacement rid aid (arenaRevision arena) (noAsk (packedTiles request))
                   _ → R.SubmitQuery rid aid (arenaRevision arena) demands'
             outcome <- applyEvent svc event
             either (const (pure ())) (noteJobSkies svc (reqCmd req)) outcome

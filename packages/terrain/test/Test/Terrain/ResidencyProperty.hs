@@ -109,8 +109,8 @@ eventFor m (k, a, b) = case k `mod` 22 of
   2 → SubmitQuery fresh arena (revisionOf arena) [queryDemandFor m a b]
   -- Some edits write two cells, in one region or two.
   3
-    | b `mod` 5 == 4 → SubmitReplacement fresh arena (revisionOf arena) [tileFor a b, tileFor (a + b + 1) (b + 1)]
-    | otherwise → SubmitRemoval fresh arena (revisionOf arena) (tileFor a b)
+    | b `mod` 5 == 4 → SubmitReplacement fresh arena (revisionOf arena) [(tileFor a b, False), (tileFor (a + b + 1) (b + 1), False)]
+    | otherwise → SubmitRemoval fresh arena (revisionOf arena) (tileFor a b) False
   4 → SetCameraDemand (ViewId (fromIntegral (a `mod` 2))) arena [queryDemandFor m b a, queryDemandFor m (b + 1) (a + 2)]
   5 → ClearCameraDemand (ViewId (fromIntegral (a `mod` 2)))
   6 → if b `mod` 4 == 0 then Withdraw (maybe fresh requestId (pick (modelRequests m) a)) else advanceEdit
@@ -151,7 +151,7 @@ eventFor m (k, a, b) = case k `mod` 22 of
     _ → Dispatch
   _ → case pick [r | r ← modelRequests m, requestRemoval r] a of
     Just r → commitOf r
-    Nothing → SubmitRemoval fresh arena (revisionOf arena) (tileFor a b)
+    Nothing → SubmitRemoval fresh arena (revisionOf arena) (tileFor a b) False
   where
     fresh = RequestId (modelClock m + 1)
     arena = maybe (ArenaId 1) arenaId (pick [x | x ← modelArenas m, arenaPhase x == ArenaLive] a)
@@ -217,7 +217,7 @@ oracleClasses ∷ Model → Event → Either Refusal Report → Maybe (Verdict, 
 oracleClasses prior event result = do
   (rid, arena, rev, demands, removal) ← case event of
     SubmitQuery r a v ds → Just (r, a, v, ds, False)
-    SubmitRemoval r a v tile → let (region, local) = decomposeTile tile in Just (r, a, v, [RegionDemand region (coverageTile local) False], True)
+    SubmitRemoval r a v tile asks → let (region, local) = decomposeTile tile in Just (r, a, v, [RegionDemand region (coverageTile local) asks], True)
     _ → Nothing
   info ← listToMaybe [x | x ← modelArenas prior, arenaId x == arena, arenaPhase x == ArenaLive]
   if arenaRevision info == rev && rid `notElem` [requestId r | r ← modelRequests prior] then Just () else Nothing
@@ -582,7 +582,7 @@ inCapRequests m picks = case [a | a ← modelArenas m, arenaPhase a == ArenaLive
           ((x, j) : _) → either (const Nothing) Just (tileCoord (toInteger (x `mod` 3) * 16 + toInteger (j `mod` 2)) 0 (toInteger (fromMaybe (0 ∷ Int) (pick [0, 5, 1, 2] j))))
           [] → Nothing
      in [("query", SubmitQuery (RequestId 1000000) a rev demands) | not (null demands)]
-          <> [("removal", SubmitRemoval (RequestId 1000001) a rev t) | Just t ← [tile]]
+          <> [("removal", SubmitRemoval (RequestId 1000001) a rev t False) | Just t ← [tile]]
           <> [("camera", SetCameraDemand (ViewId 7) a demands) | not (null demands)]
 
 -- | A request within its caps is never invalid for capacity in any state: the
