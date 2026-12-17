@@ -315,8 +315,8 @@ each of the 15 occupied masks its own shape key, exact quarter turns and the
 view-facing selection that leaves world keys unchanged; the canonical solid of
 every key, its faces, side coverage, point membership, and ray and segment
 contact with their edge, vertex and in-plane tie-breaking and the refusal of
-non-finite or zero-length input; the folded surface height, convex pieces and
-external facets of every key against a translation of the approved reference;
+non-finite or zero-length input; the surface height, convex pieces and external
+facets of every key against an independent statement of the approved formula;
 and the exact empty components and openings of every corner mask on the six
 cell faces (TRA-13): all four orientations against a hand table of areas and a
 height-rule oracle, the area neighbors share integrated independently,
