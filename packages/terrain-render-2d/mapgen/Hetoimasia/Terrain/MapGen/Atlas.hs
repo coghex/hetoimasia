@@ -37,9 +37,10 @@ import Hetoimasia.Terrain.MapGen.Png (encodeRgba)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 
--- | The atlas recipe: any change to the layout, the packing or the manifest's text raises it.
+-- | The atlas recipe: any change to the layout, the packing or the manifest's text raises it. The
+-- manifest's text holds the digests of the maps it packs, so a change to the bake raises it too.
 atlasRecipeVersion ∷ String
-atlasRecipeVersion = "terrain-mapgen/atlas-3"
+atlasRecipeVersion = "terrain-mapgen/atlas-4"
 
 -- | The committed atlas directory under the fixture directory, beside the facemap catalog.
 atlasDirectoryRelative ∷ FilePath

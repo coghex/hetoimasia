@@ -3,10 +3,10 @@
 --
 -- The oracle shares no code with the library. It reads a 'SourceSpec' as plain
 -- data through the naive scan of "Test.Terrain.Model", derives each shape's
--- height from the approved folded-surface reference of
+-- height from the approved reference of
 -- "Test.Terrain.CornerOracle" (mask 15 the full block, mask 0 air), takes a
 -- cell's base to be open wherever that height is zero (so a lone corner opens
--- half its base and two opposite corners open none), decides whether two
+-- an eighth of its base and two opposite corners open none), decides whether two
 -- face-adjacent cells connect by testing exact rational sample points of the
 -- shared face for membership in both open regions, and floods an explicit
 -- finite window cell by cell. Its expected topology therefore comes from
@@ -114,8 +114,8 @@ openOn content face (u, v) = case face of
 -- | The sample points of a 32 × 32 grid over the unit square: the centre of each
 -- grid cell in the first coordinate and a quarter of the way up in the second,
 -- so that no point lies on a line @x = c@, @y = c@, @x + y = c@ or @x - y = c@ for
--- a multiple @c@ of @1/2@. A zero-thickness line (the crease of a diagonal
--- pair of corners) therefore holds no sample, and a region bounded by such lines
+-- a multiple @c@ of @1/2@. A zero-thickness line (a lowered side at the base)
+-- therefore holds no sample, and a region bounded by such lines
 -- holds one only when it has area.
 samples ∷ [(Rational, Rational)]
 samples = [((fromIntegral a + 0.5) / 32, (fromIntegral b + 0.25) / 32) | a ← [0 .. 31 ∷ Int], b ← [0 .. 31 ∷ Int]]

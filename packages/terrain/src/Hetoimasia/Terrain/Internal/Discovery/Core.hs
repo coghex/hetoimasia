@@ -2087,11 +2087,10 @@ certifyCells cellOf entryTiles changes = do
         forM_ byTile $ \(t, (_, final)) → forM_ (rowOf centres t) $ \r → writeArray tags r (shapeTag final)
         pure tags
       rows = Rows {rowCentres = centres, rowCount = n, rowValid = valid, rowOld = oldTags, rowFinal = finalTags}
-      changed = [r | (t, _) ← byTile, Just r ← [rowOf centres t]]
       (before, skyBefore) = flood rows oldTags
       (after, skyAfter) = flood rows finalTags
-      keyAt tags i = shapeTable ! fromIntegral (tags ! i)
-      -- the final void that shares positive volume with an old void, by the old void's component: -1 for none, -2 for two
+      -- the final void that shares positive volume with an old void, by the old void's component: -1 for none, -2 for two. Two voids
+      -- of one cell always share volume ('voidsOverlap'), so a cell that has one before and after carries it over
       kept =
         accumArray
           (\held f → if held == -1 || held == f then f else -2)
@@ -2101,7 +2100,6 @@ certifyCells cellOf entryTiles changes = do
           | i ← [0 .. n - 1]
           , before ! i >= 0
           , after ! i >= 0
-          , i `notElem` changed || voidsOverlap (keyAt oldTags i) (keyAt finalTags i)
           ] ∷ UArray Int Int8
       sound o = let f = kept ! o in f /= -2 && (f == -1 || not (skyBefore ! o) || skyAfter ! fromIntegral f)
   pure (all sound [0 .. n - 1])

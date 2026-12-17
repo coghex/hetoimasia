@@ -659,17 +659,18 @@ historySpecs = describe "a history of ordinary edits and replacements" $ do
     revision partial `shouldBe` revision before
     candidateKnowledgeOf w partial [((3, 3, 3), corner "stone" 1)] `shouldBe` True
     candidateKnowledgeOf w partial [((3, 3, 3), corner "stone" 15)] `shouldBe` False
-  it "gives a void that shares no volume with the one it replaces a fresh identity" $ do
+  it "keeps a known void known, under the class it had, when a reshape exchanges which corner is low" $ do
     let w = field
+        classAt ret = observedValue (queryCellClass (worldEnv w) (retainedProvider ret) (mustTile 3 3 3))
     st ← history w [Narrow (3, 3, 3) 7, Step 4]
     let before = stateRetained st
     cellVoid (knowledgeOf w before (3, 3, 3)) `shouldBe` VoidKnown
+    -- the void the new shape opens over its own low corner is known at once, through the space the two share
+    candidateKnowledgeOf w before [((3, 3, 3), corner "stone" 13)] `shouldBe` True
     st1 ← history w [Narrow (3, 3, 3) 7, Step 4, Place [((3, 3, 3), corner "stone" 13)]]
     let after = stateRetained st1
-        node = BornNode (authContent (hAuthority (retainedHeader after))) (mustTile 3 3 3)
-    cellVoid (knowledgeOf w after (3, 3, 3)) `shouldBe` VoidUnknown
-    nodeClass w after node `shouldBe` node
-    knownVoids w (drain (worldEnv w) after) `shouldSatisfy` Set.member (3, 3, 3)
+    cellVoid (knowledgeOf w after (3, 3, 3)) `shouldBe` VoidKnown
+    classAt after `shouldBe` classAt before
   it "keeps the identity of a void through a joint restoration in one run, and of its untouched suffix" $ do
     let w = field
         column = [(2, 3, z) | z ← [3, 2, 1, 0]]
