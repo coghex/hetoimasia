@@ -790,12 +790,12 @@ the one knowledge read in hand holds at most four analysed chunks of its own,
 made one at a time, beside the chain's two, so knowledge reads and the chain
 never wait for each other's. 16 MiB more is reserved from staging for them at
 construction, 32 MiB in all. No bank, cap or limit moves: the default
-configuration keeps 16,161,824 bytes of staging above the model's minimum. By
+configuration keeps 16,799,600 bytes of staging above the model's minimum. By
 #908's measured parts the reads' worst case is about 14.2 MB; WGS-26 measures
 it and stops for the owner if it does not fit. This replaces "knowledge reads
-take turns at the two" above. Rejected: the same four at 8 MiB each (default
-staging falls 615,392 bytes below the model's minimum, so a bank would rise;
-24 MiB would leave 7,773,216 bytes); sharing the chain's two by turns (the
+take turns at the two" above. Rejected: the same four at 8 MiB each (it fits
+default staging with 22,384 bytes above the model's minimum, which is no
+headroom; 24 MiB would leave 8,410,992); sharing the chain's two by turns (the
 kernel's query answered a neighbour at a time, and knowledge reads and the
 chain waiting for each other).
 
