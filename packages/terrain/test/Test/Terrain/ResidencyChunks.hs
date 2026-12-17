@@ -855,6 +855,13 @@ editExamples = describe "edits that ask for their chunks" $ do
     m7 ← dispatchUntil m6 j
     let commit = ReplacementCommitted (RequestId 3) (Revision 1) 144 [(r0, 0), (r1, 0)]
     stepRefused m7 commit `shouldReturn` ContractFailure (EditBeforeResident (RequestId 3))
+    -- Should the job fail, the edit's interest in r1 is gone and the commit still needs the chunk it asked for.
+    (f1, failed) ← stepOk m7 (JobFailed j)
+    reportDecision failed `shouldBe` JobFailedFor j [owner 3] [] []
+    stepRefused f1 commit `shouldReturn` ContractFailure (EditBeforeResident (RequestId 3))
+    (f2, _) ← withdraw f1 3
+    ledgersOf f2 `shouldBe` Ledgers (2 * 338 + 250, 0) (0, 0) (0, 0)
+    -- Should it complete, the commit is accepted.
     (m8, _) ← complete m7 j 300
     (m9, committed) ← stepOk m8 commit
     reportDecision committed `shouldBe` Committed (Revision 1) 0 [] [] []
