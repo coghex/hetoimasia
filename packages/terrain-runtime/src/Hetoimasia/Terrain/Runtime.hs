@@ -957,7 +957,9 @@ inspectStagedReadSTM svc (Request tag rid)
 -- and no charged chunk is missing. A chunk that has arrived is with a job that took it, or with the ended call that made it,
 -- whose result the owner has yet to give; and every job a call or an arrival is with is a job the model holds. Its reveal chain
 -- owes staging only to chunks it holds, holds at most three asks, and keeps an analysed chunk only of a chunk its plan named and
--- whose analysis was made. The service holds at most two analyses. One read of the state and of every such arena's chunks, in
+-- whose analysis was made. The chains hold at most two analyses. The knowledge read in hand is an admitted read that asks for the
+-- chunks it names, keeps an analysed chunk only of one of them whose analysis it made, and the reads hold at most four analyses, one
+-- of them at most being made. One read of the state and of every such arena's chunks, in
 -- one transaction.
 inspectInvariants ∷ Service → IO [String]
 inspectInvariants svc = atomically $ do
@@ -1002,10 +1004,31 @@ inspectInvariants svc = atomically $ do
              , region `notElem` pieceNamed p
                  || fmap (\rec → (analysisAttempt rec, analysisPhase rec)) (Map.lookup (pieceArena p, region) (stateAnalyses st)) /= Just (pieceAttempt p, AnalysisEnded AnalysisMade)
              ]
+  -- the knowledge read in hand is a live read of the table, admitted, that asks for the chunks it names, and its ground holds only
+  -- those of them whose analysis it made
+  hand <- case stateReadHand st of
+    Nothing → pure []
+    Just h@ReadHand {handGround = PieceGround _ _ analysedVar} → do
+      analysed <- readTVar analysedVar
+      let asks = maybe [] (\req → if reqModel req then knowledgeChunks st req else []) (Map.lookup (handRequest h) (stateRequests st))
+      pure $
+        [ "the knowledge read in hand, " <> show (handRequest h) <> ", names chunks " <> show (handChunks h) <> " but its request asks for " <> show asks
+        | null asks || handChunks h /= asks
+        ]
+          <> [ "the knowledge read in hand keeps an analysed chunk of " <> show region <> " that it does not ask for, or whose analysis it did not make"
+             | region <- Map.keys analysed
+             , region `notElem` handChunks h
+                 || fmap (\rec → (analysisAttempt rec, analysisPhase rec)) (Map.lookup (handArena h, region) (stateReadAnalyses st)) /= Just (handAttempt h, AnalysisEnded AnalysisMade)
+             ]
+  let readAnalyses = Map.elems (stateReadAnalyses st)
+      making = length [() | rec <- readAnalyses, case analysisPhase rec of AnalysisEnded _ → False; _ → True]
   pure
     ( invariants (serviceConfig svc) st
         <> concat chunks
         <> piece
+        <> hand
+        <> ["the knowledge reads hold " <> show (length readAnalyses) <> " analysed chunks, more than " <> show readAnalysedChunkLimit | length readAnalyses > readAnalysedChunkLimit]
+        <> ["the knowledge reads have " <> show making <> " analyses being made, more than one" | making > 1]
         <> ["jobs " <> show stale <> " wait for a call or hold an arrival but have ended" | not (null stale)]
         <> ["the service holds " <> show (Map.size (stateAnalyses st)) <> " analysed chunks, more than " <> show analysedChunkLimit | Map.size (stateAnalyses st) > analysedChunkLimit]
     )
@@ -1109,7 +1132,7 @@ backedQuiescentSTM svc = (reading >>= throwSTM . QuiescenceReading) `catchSTM` \
       offered <- contenders host st
       -- and no reveal chain has a step to take or an analysis being made
       let stepping = not (null (chainSteps st))
-      let analysing = or [True | rec <- Map.elems (stateAnalyses st), not (ended (analysisPhase rec))]
+      let analysing = or [True | rec <- Map.elems (stateAnalyses st) <> Map.elems (stateReadAnalyses st), not (ended (analysisPhase rec))]
           ended = \case
             AnalysisEnded _ → True
             _ → False
@@ -1284,7 +1307,7 @@ inspectCensusSTM svc = do
             (case reqPhase req of Done → True; _ → False)
             ghost
             (case reqCmd req of CRemove {} → 1; CNarrow {} → 1; CReplace request → length (packedTiles request); _ → 0)
-            (case reqCmd req of CReplace {} → RecordReplacement; CSettledReplace → RecordReplacement; COvertaken → RecordReplacement; CReplayed {} → RecordReplay; CConflicted → RecordConflict; CAnswered → RecordDelivered; CEdited units _ → edited req units; CEditedRead units _ → edited req units; CEditedSettled units → edited req units; CCell {} → RecordRead; CColumn _ range _ → RecordColumn (columnRunsCharged (configQueryLimits (serviceConfig svc)) range); CSurface {} → RecordRead; CGeneratedSurface {} → RecordRead; CKnowledge {} → RecordRead; CRegions {} → RecordRead; CSettledRead {} → RecordRead; _ → RecordOther)
+            (case reqCmd req of CReplace {} → RecordReplacement; CSettledReplace → RecordReplacement; COvertaken → RecordReplacement; CReplayed {} → RecordReplay; CConflicted → RecordConflict; CAnswered → RecordDelivered; CEdited units _ → edited req units; CEditedRead units _ → edited req units; CEditedSettled units → edited req units; CCell {} → RecordRead; CColumn _ range _ → RecordColumn (columnRunsCharged (configQueryLimits (serviceConfig svc)) range); CSurface {} → RecordRead; CGeneratedSurface {} → RecordRead; CKnowledge {} → RecordRead; CGeneratedKnowledge {} → RecordRead; CRegions {} → RecordRead; CSettledRead {} → RecordRead; _ → RecordOther)
         | req ← Map.elems reqs
         ]
       -- an edited read is charged for its regions and a unit more when its host prepares its settlement ('editedUnits')

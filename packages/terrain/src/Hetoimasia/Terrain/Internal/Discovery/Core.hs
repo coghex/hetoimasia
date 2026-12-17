@@ -32,6 +32,7 @@ module Hetoimasia.Terrain.Internal.Discovery.Core
   , Recipe (..)
   , mkEnv
   , mkFunctionEnv
+  , mkFunctionEnvWithSkies
   , envLimits
   , envSharedBytes
   , envRecipe
@@ -219,7 +220,7 @@ import Hetoimasia.Terrain.Internal.Discovery.Limits
 import Hetoimasia.Terrain.Internal.Discovery.Records
 import Hetoimasia.Terrain.Internal.Discovery.Volume (solidAdded, voidAdded, voidsOverlap)
 import Hetoimasia.Terrain.Internal.Discovery.Work (Piece (..), WorkFetch (..), WorkKey (..), WorkLookup (..), WorkProvider (..), WorkRecord, backingProvider, emptyBacking, workBytes, workKeyBytes)
-import Hetoimasia.Terrain.Internal.Generated (Chunks, GeneratedSource, HeldSource (..), PackedChunk, chunkRegion, generatedHighest, generatedLowest, generatedMaterialList, generatedSky, groundCellAt, heldRegions, holdChunk, noChunks, regionSupported)
+import Hetoimasia.Terrain.Internal.Generated (Chunks, GeneratedSource, HeldSource (..), PackedChunk, chunkRegion, generatedHighest, generatedLowest, generatedMaterialList, generatedSky, groundCellAt, heldRegions, holdChunk, noChunks, regionSupported, withColumnSkies)
 import Hetoimasia.Terrain.Internal.Pockets (CellClass (..), ChunkPockets, PocketId (..), Pocket (..), cellClass, chunkPockets, pocketList)
 import Hetoimasia.Terrain.Internal.Source (Source, sourceMaterialList)
 import Hetoimasia.Terrain.Geometry (FaceKind (..))
@@ -282,6 +283,13 @@ mkEnv limits source conn = Env (RecipeGround (Recipe source conn (memberIndex co
 -- The caller makes a new one whenever it supplies more ground; nothing is kept between operations.
 mkFunctionEnv ∷ DiscoveryLimits → GeneratedSource s → Ground s → Env
 mkFunctionEnv limits source ground = Env (FunctionGround source ground) limits
+
+-- | 'mkFunctionEnv' with the sky levels of named columns given, as 'Hetoimasia.Terrain.Generated.withSkyLevel' gives one to a read:
+-- no operation over the environment calls the source's sky-level function. The levels are the caller's to have asked, each inside the
+-- stated levels. 'queryCell' of a tile reads the levels of the tile's column and of the four beside it and of no other. An operation
+-- that needs the level of a column not named suspends naming the chunk of the cell it was reading.
+mkFunctionEnvWithSkies ∷ DiscoveryLimits → GeneratedSource s → [(Column, Integer)] → Ground s → Env
+mkFunctionEnvWithSkies limits source skies = mkFunctionEnv limits (withColumnSkies skies source)
 
 -- | The recipe of a recipe environment.
 envRecipe ∷ Env → Maybe Recipe

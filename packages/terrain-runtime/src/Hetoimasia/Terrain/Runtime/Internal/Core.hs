@@ -30,6 +30,10 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , leaveLine
   , slotHoldsGround
   , dropOrphanAnalyses
+  , readAnalysedChunkLimit
+  , readAnalysisReservation
+  , dropOrphanReadAnalyses
+  , endReadHand
   , orphanAnalyses
   , analysisClaimed
   , recordDefect
@@ -54,6 +58,11 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , admit
   , admitRead
   , AskedSky (..)
+  , AskedSkies (..)
+  , knowledgeColumns
+  , knowledgeSkies
+  , namedSkies
+  , knowledgeChunks
   , replacementRefusalSTM
   , readAnswer
   , columnAnswer
@@ -296,6 +305,20 @@ analysisReservation limits
   | R.limitChunkBytes limits == 0 = 0
   | otherwise = fromIntegral analysedChunkLimit * analysedChunkBytes
 
+-- | The analysed chunks the knowledge read in hand holds at most, one being made counted: a tile's own chunk and those across its
+-- faces, of which a cell of a chunk's corner meets three.
+readAnalysedChunkLimit ∷ Int
+readAnalysedChunkLimit = 4
+
+-- | What the staging bank reserves at construction for the knowledge read in hand, beside the chains' reservation: 16 MiB when the
+-- chunk figure is not zero. One analysis is made at a time for a read, so it holds at most four finished ones' bytes and what making
+-- one takes beyond them: by 'analysedChunkBytes'' parts 4 x 2,598,728 bytes, about 3.42 MB of working memory, at most about 383 KB of
+-- face openings and the one packed input of 18,008 bytes, about 14.2 MB.
+readAnalysisReservation ∷ R.Limits → Word64
+readAnalysisReservation limits
+  | R.limitChunkBytes limits == 0 = 0
+  | otherwise = 16 * 1024 * 1024
+
 -- | A function arena's chain, or a new one.
 chainOf ∷ St → ArenaId → Chain
 chainOf st aid = Map.findWithDefault newChain aid (stateChains st)
@@ -388,6 +411,25 @@ dropOrphanAnalyses ∷ Service → STM ()
 dropOrphanAnalyses svc = do
   st ← readSt svc
   modifySt svc (\cur → cur {stateAnalyses = foldr Map.delete (stateAnalyses cur) (orphanAnalyses st)})
+
+-- | THE ONE PLACE THAT REMOVES THE RECORDS OF READS' ANALYSED CHUNKS: those the read in hand does not own and no worker has claimed.
+-- The hand's end and a worker's report or exit go through it.
+dropOrphanReadAnalyses ∷ Service → STM ()
+dropOrphanReadAnalyses svc = modifySt svc $ \st →
+  let owned rec = maybe False ((== analysisAttempt rec) . handAttempt) (stateReadHand st)
+   in st {stateReadAnalyses = Map.filter (\rec → analysisClaimed rec || owned rec) (stateReadAnalyses st)}
+
+-- | THE END OF A KNOWLEDGE READ'S HAND, in one step, whatever ends it: its answer's staging, its end ('releaseReq') or its admission
+-- again ('readmitSTM'). Every analysed chunk it holds is released; an analysis a worker has claimed stays counted until that worker
+-- reports, and its result is dropped. A read that waits for the hand gives up its place. Nothing for any other request.
+endReadHand ∷ Service → RequestId → STM ()
+endReadHand svc rid = do
+  st ← readSt svc
+  when (Map.member rid (stateHandLine st)) $ modifySt svc (\cur → cur {stateHandLine = Map.delete rid (stateHandLine cur)})
+  forM_ (stateReadHand st) $ \hand → when (handRequest hand == rid) $ do
+    emptyGround (handGround hand)
+    modifySt svc (\cur → cur {stateReadHand = Nothing})
+    dropOrphanReadAnalyses svc
 
 analysisClaimed ∷ AnalysisRec → Bool
 analysisClaimed rec = case analysisPhase rec of
@@ -562,7 +604,8 @@ data Submission
   | SubRemove !ArenaLease !TileCoord !(Maybe Precondition)
   | -- | A conditional narrowing: the cell the caller observed and the corners it keeps.
     SubNarrow !ArenaLease !TileCoord !Cell !CornerMask !(Maybe Precondition)
-  | SubKnowledge !ArenaLease !TileCoord
+  | -- | What is known of a cell, with the sky levels its answer can depend on if its caller asked them.
+    SubKnowledge !ArenaLease !TileCoord !AskedSkies
   | -- | A replacement of one or two observed cells under an operation identity: the operation and its exact request.
     SubReplace !ArenaLease !OperationId !ReceiptRequest
   | -- | The creator's growth of an arena's allowance to a size in bytes.
@@ -610,6 +653,31 @@ data Short
 data AskedSky = SkyNotAsked | SkyAsked {-# UNPACK #-} !Int64
   deriving stock (Eq, Show)
 
+-- | A knowledge read's sky levels as its submission carries them: not yet asked, or asked on its caller's thread.
+data AskedSkies = SkiesNotAsked | SkiesAsked {-# UNPACK #-} !KnowledgeSkies
+  deriving stock (Eq, Show)
+
+-- | The columns whose sky levels what is known of a tile can depend on, in the order 'KnowledgeSkies' keeps their levels: its own, and
+-- the four beside it, each where it lies in the supported coordinates.
+knowledgeColumns ∷ TileCoord → [Maybe Column]
+knowledgeColumns tile = [columnOf <$> either (const Nothing) Just (translateTile dx dy 0 tile) | (dx, dy) ← [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)]]
+  where
+    columnOf (TileCoord x y _) = Column x y
+
+-- | The levels asked for 'knowledgeColumns', in its order; none for a column with none.
+knowledgeSkies ∷ [Maybe Int64] → KnowledgeSkies
+knowledgeSkies levels = case map (fromMaybe minBound) levels of
+  [own, a, b, c, d] → KnowledgeSkies own a b c d
+  _ → noSkies
+
+noSkies ∷ KnowledgeSkies
+noSkies = KnowledgeSkies minBound minBound minBound minBound minBound
+
+-- | The levels a knowledge read keeps, each with the column it was asked for.
+namedSkies ∷ TileCoord → KnowledgeSkies → [(Column, Integer)]
+namedSkies tile (KnowledgeSkies own a b c d) =
+  [(column, toInteger level) | (Just column, level) ← zip (knowledgeColumns tile) [own, a, b, c, d], level /= minBound]
+
 busyWhy ∷ R.Refusal → Short
 busyWhy refusal = case refusal of
   R.Busy reason → ShortRefused (RefusedBusy (BusyModel reason))
@@ -653,12 +721,50 @@ functionDemands source = \case
   CGeneratedSurface column lo hi sky
     | lo >= hi → Right []
     | otherwise → either (Left . show) Right (mkZRange (toInteger lo) (toInteger hi)) >>= columnDemands column >>= withChunks (asked sky column lo hi)
+  CGeneratedKnowledge tile skies _ → Right (knowledgeDemands source tile skies)
   _ → Left "not a read over a function"
   where
     asked ∷ ReadSky → Column → Int64 → Int64 → Set.Set RegionCoord
     asked SkyNotNeeded _ _ _ = Set.empty
     asked (SkyAt level) column lo hi = Set.fromList (askedChunks source column (toInteger level) (toInteger lo) (toInteger hi))
     withChunks chunks demands = Right [d {R.demandChunk = Set.member (R.demandRegion d) chunks} | d ← demands]
+
+-- | THE WHOLE DEMAND OF A KNOWLEDGE READ over a function source, fixed by the tile and the sky levels its caller asked: the tile's
+-- region with the tile's cell, and its chunk where the untouched cell is read from it; and, unless the stated levels and its column's
+-- level say the tile is open sky, for each cell across its six faces that is read from its chunk, by its own column's level, that
+-- region's chunk and no cell. Demands of one region are one: at most four. The extent bounds the tile alone.
+knowledgeDemands ∷ GeneratedSource s → TileCoord → KnowledgeSkies → [RegionDemand]
+knowledgeDemands source tile@(TileCoord _ _ z) skies =
+  [R.RegionDemand region cover asks | (region, (cover, asks)) ← Map.toAscList (Map.fromListWith joined (own : ours <> across))]
+  where
+    levels = namedSkies tile skies
+    level = toInteger (axisValue z)
+    cell = tileDemand tile
+    own = (R.demandRegion cell, (R.demandCoverage cell, False))
+    chunkOnly region = (region, (R.coverageDifference (R.demandCoverage cell) (R.demandCoverage cell), True))
+    joined (c, a) (c', a') = (R.coverageUnion c c', a || a')
+    ours = map chunkOnly (asked tile)
+    across
+      | openSky = []
+      | otherwise =
+          [ chunkOnly region
+          | (dx, dy, dz) ← [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]
+          , Right beside ← [translateTile dx dy dz tile]
+          , region ← asked beside
+          ]
+    openSky = level >= generatedLowest source && (level >= generatedHighest source || maybe False (level >=) (skyAt tile))
+    skyAt (TileCoord x y _) = lookup (Column x y) levels
+    asked at@(TileCoord x y az) = maybe [] (\sky → askedChunks source (Column x y) sky (toInteger (axisValue az)) (toInteger (axisValue az) + 1)) (skyAt at)
+
+-- | A knowledge read's command over a function source, with the count of the regions it demands.
+generatedKnowledge ∷ GeneratedSource s → TileCoord → KnowledgeSkies → Cmd
+generatedKnowledge source tile skies = CGeneratedKnowledge tile skies (length (knowledgeDemands source tile skies))
+
+-- | The chunks a request's knowledge read asks for, from its command: none for a read that asks for none, or any other request.
+knowledgeChunks ∷ St → Req → [RegionCoord]
+knowledgeChunks st req = case (reqCmd req, reqArena req >>= \aid → Map.lookup aid (stateArenas st) >>= arenaGenerator) of
+  (CGeneratedKnowledge tile skies _, Just (GenSource source _ _)) → [R.demandRegion d | d ← knowledgeDemands source tile skies, R.demandChunk d]
+  _ → []
 
 -- | Whether an arena is over a function.
 functionArena ∷ Arena → Bool
@@ -676,6 +782,8 @@ noteJobSkies svc cmd report = case (skyOf cmd, R.reportDecision report) of
       CCell _ sky → sky
       CColumn _ _ sky → sky
       CGeneratedSurface _ _ _ sky → sky
+      -- the jobs that load no cell ask no level of it
+      CGeneratedKnowledge _ (KnowledgeSkies own _ _ _ _) _ | own /= minBound → SkyAt own
       _ → SkyNotNeeded
 
 -- | The jobs a call or an arrived chunk is with: those that wait for each call and those that took each arrival.
@@ -776,6 +884,7 @@ commandRanges surfaceWindow = \case
   COvertaken → []
   CAnswered → []
   CKnowledge _ → []
+  CGeneratedKnowledge {} → []
   CRegions {} → []
   CEdited {} → []
   CEditedRead {} → []
@@ -1130,6 +1239,14 @@ limitRows config st =
       ( w (length [() | Just p ← [statePiece st], region ← pieceNamed p, Just rec ← [Map.lookup (pieceArena p, region) (stateAnalyses st)], analysisAttempt rec == pieceAttempt p])
           + w (length [() | rec ← Map.elems (stateAnalyses st), not (owned rec)])
       )
+  , -- and the knowledge reads' own, held as the read in hand names them, with one whose read has ended while a worker made it
+    LimitRow
+      "knowledge reads' analysed chunks"
+      (if readAnalysisReservation (configLimits config) == 0 then 0 else w readAnalysedChunkLimit)
+      (w (Map.size (stateReadAnalyses st)))
+      ( w (length [() | Just hand ← [stateReadHand st], region ← handChunks hand, Just rec ← [Map.lookup (handArena hand, region) (stateReadAnalyses st)], analysisAttempt rec == handAttempt hand])
+          + w (length [() | rec ← Map.elems (stateReadAnalyses st), not (maybe False ((== analysisAttempt rec) . handAttempt) (stateReadHand st))])
+      )
   , LimitRow "retained bank" (configRetainedBytes config) (retainedBankUse config st) (sum [bytes | (_, bytes) ← Map.elems (rwHolds (stateWork st))] + sum [bytes | (_, bytes) ← Map.elems (rwRegional (stateWork st))] + sum (Map.elems (editedRecordsOwed st)) + sum (map recordOf requestsAndGhosts) + receiptHeld)
   ]
   where
@@ -1241,9 +1358,12 @@ buildOwnerOf st aid arena = do
 
 
 -- | Whether a request still wants what it reads: it is in the table and is no overtaken replacement. A gather for a request that
--- does not is cancelled and drained, and its outcome, failed or not, is discarded: the one test the gathers ask.
+-- does not is cancelled and drained, and its outcome, failed or not, is discarded: the one test the gathers ask. A knowledge read
+-- that needs analysed chunks wants its gather only while it is the read in hand: admitted again, it takes the hand and reads afresh.
 requestReads ∷ St → RequestId → Bool
-requestReads st rid = maybe False (not . isOvertaken . reqCmd) (Map.lookup rid (stateRequests st))
+requestReads st rid = maybe False wants (Map.lookup rid (stateRequests st))
+  where
+    wants req = not (isOvertaken (reqCmd req)) && (null (knowledgeChunks st req) || fmap handRequest (stateReadHand st) == Just rid)
 
 -- | THE ONE TRANSITION INTO OVERTAKEN: a content commit has passed a pending replacement's precondition. Its model record, with every
 -- reservation, its demand, entries and operation identity are given up (the receipt slot stays reserved under the request), and it
@@ -1309,6 +1429,7 @@ readRegions = \case
     | lo >= hi → Just 0
     | otherwise → Just (fromInteger ((toInteger hi - 1) `div` regionLevelsInteger - toInteger lo `div` regionLevelsInteger + 1))
   CKnowledge {} → Just 1
+  CGeneratedKnowledge _ _ n → Just n
   _ → Nothing
 
 -- | How many regions a request demands of the model: those of its demand, or, of a read whose answer is staged or settled, the
@@ -1468,7 +1589,7 @@ decide editStep svc st rid = \case
     Left short → Left short
     Right _ → Left (ShortFailed failure)
   SubSurface lease column asked → surfaceCommand lease column asked
-  SubKnowledge lease tile → recipeOnly lease (dataCommand lease (CKnowledge tile))
+  SubKnowledge lease tile asked → knowledgeCommand lease tile asked
   SubGrow lease bytes → case liveArena lease of
     Left short → pure (Left short)
     Right (_, _, _, arena) → case proposeGrowth (arenaStore arena) bytes of
@@ -1579,8 +1700,8 @@ decide editStep svc st rid = \case
       | otherwise → editCommand lease tile precondition (CNarrow tile expected target precondition)
   where
     config = serviceConfig svc
-    -- WHAT IS NOT YET SERVED OVER A FUNCTION ARENA is refused before admission and creates nothing: surfaces, edits, knowledge and
-    -- regional snapshots, until their slices
+    -- WHAT IS NOT YET SERVED OVER A FUNCTION ARENA is refused before admission and creates nothing: edits and regional snapshots,
+    -- until their slices
     notYet = Left (ShortRefused (RefusedInvalid "not yet served over an arena whose ground is a function"))
     recipeOnly lease admitted = case liveArena lease of
       Right (_, _, _, arena) | functionArena arena → pure notYet
@@ -1667,6 +1788,21 @@ decide editStep svc st rid = \case
                   | otherwise → Left (ShortNeedsSky generator)
                 decided → decided
         _ → dataCommand lease (command SkyNotNeeded)
+    -- A KNOWLEDGE READ over a recipe is decided as ever. Over a function arena its demand follows from five sky levels
+    -- ('knowledgeDemands'), which it needs where its cell, or the one above it, lies between the stated levels. Submitted with none
+    -- asked, it is decided as a cell read is, on its one cell with the model's step not kept: a refusal or an outcome settled at once
+    -- applies here, and a read admission would take is 'ShortNeedsSky'. With its levels its whole demand is admitted or refused at once.
+    knowledgeCommand lease tile@(TileCoord _ _ z) asked = case liveArena lease of
+      Left short → pure (Left short)
+      Right (_, _, _, arena) → case (asked, arenaGenerator arena) of
+        (_, Nothing) → dataCommand lease (CKnowledge tile)
+        (SkiesAsked skies, Just (GenSource source _ _)) → dataCommand lease (generatedKnowledge source tile skies)
+        (SkiesNotAsked, Just generator@(GenSource source _ _))
+          | readsSky source (toInteger (axisValue z)) (toInteger (axisValue z) + 2) →
+              dataCommandWith preview lease (generatedKnowledge source tile noSkies) <&> \case
+                Right _ → Left (ShortNeedsSky generator)
+                decided → decided
+          | otherwise → dataCommand lease (generatedKnowledge source tile noSkies)
     preview event = readSt svc <&> \cur → snd (R.step (stateModel cur) event)
     -- A SURFACE READ over a recipe is decided as ever. Over a function arena it states its whole demand at admission: a column
     -- read's of the levels its answer can lie in ('surfaceLevels'), which needs its column's sky level where the stated levels
@@ -1773,6 +1909,7 @@ releaseReq svc rid req = do
           COpen name _ _ _ | Just (ClaimPending claimed) <- Map.lookup name (stateNames st), claimed == rid → Map.delete name (stateNames st)
           _ → stateNames st
       }
+  endReadHand svc rid
   when (reqModel req) (withdrawRecord svc rid req)
   case reqCmd req of
     CRegions _ hid → regionalRequestEnded svc rid hid
@@ -2546,8 +2683,8 @@ modelLimitsFor config =
       { R.specResidentBytes = bytes R.ResidentBank
       -- every command slot can hold an edit of two cells, a removal's retained figure for each
       , R.specEditBytes = min R.limitCeiling (slot R.CommandSlot * toInteger maxReceiptEntries * toInteger R.removalRetainedBytes)
-      -- and the chains' analysed chunks, reserved from staging at construction (D-23)
-      , R.specStagingBytes = bytes R.StagingBank - toInteger (configRetainedBytes config) - toInteger (analysisReservation limits)
+      -- and the chains' analysed chunks and the knowledge read in hand's, reserved from staging at construction (D-23)
+      , R.specStagingBytes = bytes R.StagingBank - toInteger (configRetainedBytes config) - toInteger (analysisReservation limits) - toInteger (readAnalysisReservation limits)
       , R.specLoadJobs = slot R.LoadJobSlot
       , R.specQueuedCommands = slot R.CommandSlot
       , R.specPinsPerView = slot R.ViewPinSlot
@@ -2636,6 +2773,8 @@ readmitSTM svc rid = do
       -- a surface with no demand has nothing in the model to admit again
       cmd | demandlessCmd cmd → pure ()
       _ → do
+        -- a knowledge read in hand is not ready until it is admitted again
+        endReadHand svc rid
         when (reqModel req) (withdrawRecord svc rid req)
         case demandsOf (arenaGround arena) (reqCmd req) of
           Left why → terminate svc rid (Failed (SourceFailure (Text.pack why)))

@@ -2,10 +2,24 @@
 -- covered air becomes known when air touching it is known. Over the rig of "Test.TerrainRuntime.FunctionArena.Rig" with a world
 -- of rock under a sky at level 80, in which air is carved: a cave whose mouth is open to the sky in one chunk, runs down through
 -- the two chunks under it, and from the lowest runs sideways into the next footprint and up one chunk there; and smaller pieces
--- of hidden air apart from it. Knowledge cannot be read over a function arena yet, so the examples observe the chain by the
--- chunks generated, by whether the knowledge revision moved and by status, each read once the owner is at rest. They assert
+-- of hidden air apart from it. The examples observe the chain by the chunks generated, by whether the knowledge revision moved and by status, each read once the owner is at rest. They assert
 -- outcomes, never order, timing, step counts or how often a function was called.
-module Test.TerrainRuntime.RevealChain (spec) where
+module Test.TerrainRuntime.RevealChain
+  ( spec
+
+    -- * The cave's world and its readings, for "Test.TerrainRuntime.FunctionKnowledge"
+  , caveWorld
+  , cave
+  , sideCell
+  , withCave
+  , mouthView
+  , readCellIn
+  , evict
+  , chunksGenerated
+  , onOwner
+  , knowledgeOf
+  , restIdle
+  ) where
 
 import Control.Concurrent (ThreadId)
 import Control.Concurrent.STM

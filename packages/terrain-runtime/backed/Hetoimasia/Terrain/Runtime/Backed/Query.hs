@@ -20,6 +20,7 @@ module Hetoimasia.Terrain.Runtime.Backed.Query
   , queryCharge
   , queryFetching
   , stepQuery
+  , stepQueryWith
   , cancelQuery
   , endQuery
   , queryVersion
@@ -32,7 +33,8 @@ import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import qualified Data.Text as Text
 import Data.Word (Word64)
-import Hetoimasia.Terrain.Discovery (Lookup, Observed (..), Provider, Unresolved (..))
+import Hetoimasia.Terrain.Coordinate (RegionCoord)
+import Hetoimasia.Terrain.Discovery (Lookup (..), Observed (..), Provider, Unresolved (..))
 import Hetoimasia.Terrain.Runtime.Backed.Backend
 import Hetoimasia.Terrain.Runtime.Backed.Fault
 import Hetoimasia.Terrain.Runtime.Backed.Gather (GatherRefusal (..), gatherPinLimit, lostTicket, supplied)
@@ -88,6 +90,8 @@ data QProgress a
   = QMore
   | QBlocked !(STM ())
   | QDone !a
+  | -- | The query stopped at a chunk its caller did not supply, as a plan's stop is reported ('Unresolved' 'LookupChunk').
+    QNeedsChunk !RegionCoord
   | QFailed !Handling
   | QDrained
 
@@ -129,7 +133,12 @@ endQuery store q = snd (releaseReader (qToken q) store)
 
 -- | One step: take a finished read's outcome, or run the query once (which may ask for one page).
 stepQuery ∷ Io → Closing → Store → Query a → IO (Query a, QProgress a)
-stepQuery io closing store q = case qFetch q of
+stepQuery io closing store q = stepQueryWith io closing store (qRun q) q
+
+-- | 'stepQuery' evaluating this function in place of the query's own, for this step only: the query it returns keeps its own, so
+-- ground the function closes over is held by its caller alone.
+stepQueryWith ∷ Io → Closing → Store → (Provider → Observed a) → Query a → IO (Query a, QProgress a)
+stepQueryWith io closing store run q = case qFetch q of
   Just (page, ticket) → do
     finished ← atomically (pollTicket (ioService io) ticket)
     if not finished
@@ -146,11 +155,12 @@ stepQuery io closing store q = case qFetch q of
     | qDraining q → pure (q, QDrained)
     | otherwise → case readerProviderFor store (qToken q) (qWindow q) of
         Left why → pure (q, QFailed (HandleDefect (Text.pack ("a query's own pin was refused: " <> show why))))
-        Right provider → case observedValue (qRun q provider) of
+        Right provider → case observedValue (run provider) of
           Right answer → pure (q, QDone answer)
           Left (Inconsistent why) → pure (q, QFailed (HandlePause CondIntegrity (FaultIntegrity (FromRecords why))))
           Left (ReadLimit n) → pure (q, QFailed (HandleDefect (Text.pack ("a query passed its read limit: " <> show n))))
           Left (QueryCapacity c) → pure (q, QFailed (HandleDefect (Text.pack ("a query passed its capacity: " <> show c))))
+          Left (MissingRecord (LookupChunk region)) → pure (q, QNeedsChunk region)
           Left (MissingRecord key) → case readerMissing store (qToken q) (qWindow q) key of
             Left why → pure (q, QFailed (HandleDefect (Text.pack ("a query's own pin was refused: " <> show why))))
             Right (Left why) → pure (q, QFailed (HandlePause CondIntegrity (FaultIntegrity (FromStore why))))

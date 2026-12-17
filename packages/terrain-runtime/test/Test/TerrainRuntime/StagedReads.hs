@@ -310,8 +310,9 @@ spec = describe "A staged read waiting for its grant" $ forM_ [False, True] $ \p
         atomically (usageSTM svc) >>= (`shouldBe` [])
         settleChecks svc
   where
-    -- the default bank cannot reserve a snapshot of the default cap's regions: this one can
-    funded = defaultConfig {configRetainedBytes = configRetainedBytes defaultConfig + regionSnapshotReservation (fromIntegral (limitHoldRegions (configLimits defaultConfig)))}
+    -- the default bank cannot reserve a snapshot of the default cap's regions: this one can. Beside it half the default allowance,
+    -- which leaves the staging bank what the service's own reservations need
+    funded = defaultConfig {configRetainedBytes = configRetainedBytes defaultConfig `div` 2 + regionSnapshotReservation (fromIntegral (limitHoldRegions (configLimits defaultConfig)))}
     -- every credit a read can hold: the model's command slots, staging bank and holds, the retained bank, and the regional charges
     held svc = do
       model ← inspectModelSTM svc

@@ -480,7 +480,6 @@ notYet =
       refusedWith <$> removeAt svc lease (tile 0 0 5) Nothing >>= (`shouldSatisfy` isInvalid)
       refusedWith <$> narrowAt svc lease (tile 0 0 5) solid (either (error . show) id (mkCornerMask 14)) Nothing >>= (`shouldSatisfy` isInvalid)
       refusedWith <$> replaceAt svc lease identity request >>= (`shouldSatisfy` isInvalid)
-      refusedWith <$> knowledgeAt svc lease (tile 0 0 5) >>= (`shouldSatisfy` isInvalid)
       refusedWith <$> requestRegionSnapshot svc lease [region 0 0 0] >>= (`shouldSatisfy` isInvalid)
       footprint svc `shouldReturn` held0
       chunkCalls rig `shouldReturn` []

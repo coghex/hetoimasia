@@ -37,8 +37,9 @@ spec = describe "A settled read's record, untaken" $
     [row | row@(_, held, charged) ← found, held > charged] `shouldBe` []
   where
     regions cap = [region (toInteger i) 0 0 | i ← [0 .. cap - 1]] ∷ [RegionCoord]
-    -- the default bank cannot reserve a snapshot of the default cap's regions: this one can, so the cap is what is measured
-    funded = defaultConfig {configRetainedBytes = configRetainedBytes defaultConfig + regionSnapshotReservation (fromIntegral (limitHoldRegions (configLimits defaultConfig)))}
+    -- the default bank cannot reserve a snapshot of the default cap's regions: this one can, so the cap is what is measured. Beside it half
+    -- the default allowance, which leaves the staging bank what the service's own reservations need
+    funded = defaultConfig {configRetainedBytes = configRetainedBytes defaultConfig `div` 2 + regionSnapshotReservation (fromIntegral (limitHoldRegions (configLimits defaultConfig)))}
 
     measured (name, submit, charged, demanded) = do
       loads ← newIORef (0 ∷ Int)
