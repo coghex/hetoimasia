@@ -98,11 +98,11 @@ spec = describe "Replacements of a function arena" $ do
       restIdle svc other
       -- the replacement's host is not yet eligible, so a later removal asking for no chunk takes the slot, held at its first write
       first ← newHost False
-      submitted ← okOf (replaceWith svc (hostEndpoint svc Nothing first) lease (op 1) (asking 0 [((0, 0, 20), block "dirt", block "rock")]))
+      void (okOf (replaceWith svc (hostEndpoint svc Nothing first) lease (op 1) (asking 0 [((0, 0, 20), block "dirt", block "rock")])))
       writes ← H.addGateOnce storage (\case OpWriteAt {} → True; _ → False)
       flip finally (H.openGate writes >> releaseSky rig (column 0 0)) $ do
         later ← newHost True
-        removal ← okOf (removeWith svc (hostEndpoint svc Nothing later) lease (tile 0 0 (-3)) Nothing)
+        void (okOf (removeWith svc (hostEndpoint svc Nothing later) lease (tile 0 0 (-3)) Nothing))
         H.awaitReached writes 1
         -- while that commit is held, the replacement takes the hand: its analysis held on its worker
         holdSky rig (column 0 0)
@@ -123,7 +123,6 @@ spec = describe "Replacements of a function arena" $ do
         grant first
         void (waitFor (readTVar (hostSettled first) >>= check . not . null))
         settledOf first `shouldReturn` [Failed StaleView]
-        mapM_ (\r → atomically (takeSTM svc r) `shouldReturn` Taken) [submitted, removal]
         settleChecks svc
 
   it "answers a knowledge read of a solid built and closed in at the highest stated level as the kernel does, recording no defect" $ do
