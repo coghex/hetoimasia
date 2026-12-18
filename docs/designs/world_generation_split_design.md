@@ -2141,8 +2141,9 @@ for the manager's ordering:
 > example that needs one moved stops the work and goes to the manager for
 > the owner. Suite time is reported, never a pass condition.
 >
-> Filed as #944. It deletes three modules whole (the sealing module, the
-> store's closure module with its builder, the backed compile module) and
+> Filed as #944. It deletes two modules whole (the sealing module and the
+> backed compile module), all but two examples of the store's closure
+> module, and
 > twelve single examples, five of them rows of two tables that generate
 > examples, and moves nothing. Four
 > assertions in the deleted modules are not about a build or a compile;
@@ -2160,6 +2161,12 @@ for the manager's ordering:
 > paths that assert the compile account (WGS-38), the preparation
 > examples' wait on it (WGS-36), the backed oracle's check of it (each
 > module's slice).
+>
+> Revised after readiness round 2 (2026-12-18): the rule holds inside the
+> emptied modules too. Two examples of the store's closure module assert
+> what ordinary edits and maintenance do to the boundary counts, which
+> function ground has as well and nothing else covers; they stay with the
+> module and its builder for WGS-39.
 
 - **Outcome:** no example of `hetoimasia-terrain-runtime`'s suites has a
   sealing replacement, a closure's build, the compile at an open or the
@@ -2169,7 +2176,7 @@ for the manager's ordering:
 - **Scope:** deleted under D-8 as amended, each listed with its reason and,
   where an assertion is not about the recipe, what covers it: the examples
   of a sealing replacement and its closure's build (the `Sealing` module,
-  the store's closure module with its builder, and those that sit in other
+  the store's closure examples but two, and those that sit in other
   modules, each named); the examples of the compile of a recipe's
   connectivity at an open and of its account (the backed compile module);
   the examples of the recipe's validation and limits at an open. No example
@@ -2264,7 +2271,9 @@ for the manager's ordering:
   function ground.
 - **Scope:** the store's scenes and the modules that use them (`Bounds`,
   `Evidence`, `Placement`, `Protocol`, `Regions`, `Replay`, `Tagged`) with
-  their full-depth forms, moved or deleted under the owner's rule.
+  their full-depth forms, moved or deleted under the owner's rule. It
+  decides the two examples WGS-10 left in the store's closure module, and
+  the builder.
 - **Phase:** 3
 - **Depends on:** WGS-38
 - **Ordering:** `not on the critical path`
