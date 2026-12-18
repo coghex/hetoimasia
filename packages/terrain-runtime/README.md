@@ -179,8 +179,13 @@ or refused at once, as that column read's would be: `RefusedInvalid` over the ra
 `RefusedBusy` without room. Before the sky level is asked come a column outside the extent, a level under the lowest outside it, a
 range limit below one with such a level, and the model's decision on that one tile, its step not kept: whatever refuses the tile
 refuses every demand the level could give. An empty demand (no level under the lowest and a sky level at the lowest) takes its
-command slot and its place in the arena's order, submits nothing to the model, whatever the caps, and settles with no cell. Once
-admitted the read asks for no more capacity. The owner walks the column from the top down, one region's levels a step, each once that
+command slot and its place in the arena's order, submits nothing to the model, whatever the caps, and settles with no cell unless a
+solid was placed above its sky level (below). Once admitted the read asks for no more capacity. Before its walk the read looks at and
+above its column's sky level, a read whose demand is empty too: there the ground is air, so a solid cell is a stored change, read from
+the stored changes alone, under the read's own charge, asking the model for no region, chunk, job or room. Its first read finds the
+column's last run; while that ends above the sky level, it reads at most a region's height of levels at a time from the top down,
+each read stepping over a gap no run covers. The highest solid cell there is its answer, however high it was placed: the read gives up
+its demand in one transaction and holds none, and the configured extent has no part in it. With none there the walk goes on. The owner walks the column from the top down, one region's levels a step, each once that
 region's part of the demand is resident, and stops at the first solid cell without waiting for the regions below. It then gives up the
 rest of its demand in one transaction, admitted again for its answer's tile alone; the jobs no interest needs end as any such job does,
 a dispatched one when its call ends. A walk that finds no cell answers the named material under the lowest, or no cell where the column
@@ -195,15 +200,16 @@ demand of its first admission and walks again from the top, never answering from
 **Knowledge reads.** `knowledgeAt` answers one evaluation of the kernel's `queryCell` at one committed version, with the answer type it
 has over a recipe and the revisions it was read at. Its sky levels are those of its tile's column and of the four beside it, each where
 it lies in the supported coordinates. They are asked as a cell read's one is: on the caller's thread, each once, after the refusals
-that need no function, only for a read admission would take, and only when the tile or the cell above it lies between the stated
-levels. The first that throws or answers outside the stated levels settles the read `Generator (ColumnSkyFailed column)`, naming its
+that need no function, only for a read admission would take, and only when the tile, the cell above it or the cell below it lies
+between the stated levels. The first that throws or answers outside the stated levels settles the read `Generator (ColumnSkyFailed column)`, naming its
 column.
 
 The levels fix the read's whole demand, admitted or refused at once as a cell read's is and never changed after:
 
 * the tile's region with the tile's cell, and its chunk where the untouched cell is read from it (`askedChunks`);
-* unless the levels say the tile is open sky, for each cell across its six faces that is read from its chunk by its own column's
-  level, that region's chunk alone, with no cell.
+* for each cell across its six faces that is read from its chunk by its own column's level, that region's chunk alone, with no
+  cell, whatever the tile is: a solid built in open sky looks across its faces, and the cell below it can be generated ground. It is
+  still at most four regions and four chunks.
 
 Demands of one region are one. A tile inside a chunk names one region and a tile at a chunk's corner four, so a service whose queries
 may name fewer refuses that tile (`RefusedInvalid`). The extent bounds the tile only. What the read loads is explicit work, and reveals
@@ -212,26 +218,26 @@ fails to load settles the read with that chunk's failure, `ChunkThrew` or `Chunk
 knowledge revision has moved before it settles is read again with the demand it has.
 
 **The request in hand (D-23 as amended).** A knowledge read that asks for a chunk, and an [edit](#edits-of-a-function-arena) that
-asked for its cell's chunk, are evaluated over analysed chunks, and at most one request of the service holds any. A read takes the
-hand once its whole demand is in memory, an edit once it is the edit its arena would offer for the slot but for its ground (every
-condition of that offer holds and its chunk is held), so in hand neither waits for a load. Requests that are ready wait for the hand
+asked for its cells' chunks, one or two, are evaluated over analysed chunks, and at most one request of the service holds any. A read
+takes the hand once its whole demand is in memory, an edit once it is the edit its arena would offer for the slot but for its ground
+(every condition of that offer holds and every chunk it asked for is held), so in hand neither waits for a load. Requests that are ready wait for the hand
 in one line: a request waiting there keeps its place, newly ready ones are appended in admission order, and a place is dropped when
 its request stops being ready. Ready is one rule for both (`readyForHand`): the request needs the hand and its next step could run
 by the preparation's own rule (not behind the slot or a growth, in a phase that prepares), judged with the hand's own decision set
 aside, as if the hand were free and the request first in line. The owner's choice writes the line by it, the step that takes the
 hand decides by it again, and the quiescence reading counts by it. One that waits takes no turn of the owner. In hand, a read's chunks are analysed one after another on
 the generation workers, then its pinned read runs under the gates and the line every pinned read has, each step given the analysed
-chunks and keeping none; an edit has its one chunk analysed, is then offered for the slot as any edit is, and plans in the slot's
-transaction. The hand ends in one step (`endReadHand`), which releases every analysed chunk: a read's at the staging of its answer,
+chunks and keeping none; an edit has its one or two chunks analysed, one after another, is then offered for the slot as any edit
+is, and plans in the slot's transaction. The hand ends in one step (`endReadHand`), which releases every analysed chunk: a read's at the staging of its answer,
 its end for whatever reason (cancelled, failed, its arena or the service closed) or its admission again; an edit's when its plan's
 transaction ends, published or not, and when it stops being the edit its arena would offer for any reason but a fresh staging
 (settled, cancelled, its arena paused, closed or owing maintenance, its host no longer eligible). While the slot runs the edit's plan
-and that plan still holds its planner, the hand outlives the edit's end: the planner holds the analysed chunk, so it stays counted
+and that plan still holds its planner, the hand outlives the edit's end: the planner holds the analysed chunks, so they stay counted
 and no other request takes the hand until that transaction ends, cancelled or not. An edit staged again keeps the hand and its
-analysed chunk, which depend on the chunk alone. Nothing that holds the slot waits for the hand. A request that asks for no
+analysed chunks, which depend on the chunks alone. Nothing that holds the slot waits for the hand. A request that asks for no
 chunk takes no hand.
 
-The request in hand holds at most four analysed chunks (an edit one), one being made counted, apart from the chains' two: neither
+The request in hand holds at most four analysed chunks (an edit one or two), one being made counted, apart from the chains' two: neither
 waits for the other's. An analysis a worker has claimed when its request ends stays counted until the worker reports, its result is
 dropped, and no other analysis for a request in hand starts before then. One place removes their records (`dropOrphanReadAnalyses`).
 Their memory is a second reservation from the staging bank at construction, 16 MiB when the chunk figure is not zero: four analysed
@@ -337,34 +343,42 @@ touches the sky was never hidden, so revealing it moves nothing; hidden air join
 
 ### Edits of a function arena
 
-Through a function arena's lease `removeAt`, `removeWith`, `narrowAt` and `narrowWith` are admitted, staged, ordered, decided and
-answered as over a recipe arena, with every refusal and outcome decided at or before admission a recipe arena's, in its order, and
-these differences (WGS-5):
+Through a function arena's lease `removeAt`, `removeWith`, `narrowAt`, `narrowWith`, `replaceAt` and `replaceWith` are admitted,
+staged, ordered, decided and answered as over a recipe arena, with every refusal and outcome decided at or before admission a recipe
+arena's, in its order, and these differences (WGS-5 and WGS-34):
 
 * **Its chunk.** An edit's demand is its cell's, and it asks for the region's chunk exactly when the tile lies between the stated
   levels, whatever its column's sky level: a cell of open sky between them asks too, and a tile below the lowest or at or above the
-  highest asks for none. The ask goes to the model at admission and wherever the edit is admitted again; under limits that hold no
-  asking cell (`limitEditChunkCells` of 0) an asking edit is `RefusedInvalid` and creates nothing.
+  highest asks for none. A replacement's demand is its cells', each asking by the same rule; two cells of one region ask for one
+  chunk. The asks go to the model at admission and wherever the edit is admitted again, and the whole demand is admitted or refused at
+  once; an edit that asks and writes more cells than the limits hold with their chunks (`limitEditChunkCells`, two under the default
+  configuration) is `RefusedInvalid` and creates nothing.
+* **A replacement's checks.** Before admission they are a recipe arena's, in its order: the receipt table; for a free identity, that
+  the request is well formed, its final materials checked against those the generator declares; `EditTooLarge` by its shape changes;
+  a free receipt slot. Replay, an identity conflict, a busy table, a stale view, cancellation, acknowledgment and what a receipt
+  outlives are a recipe arena's.
 * **No function of the game.** An edit never asks a sky level on its caller's thread, nor anywhere but on the generation workers.
-* **Its staging.** It is staged from the stored changes it read and the chunk the arena holds, by the kernel's removal and narrowing
-  over function ground, read with the stated levels alone, by a recipe arena's rules. A read that lacks the chunk the edit's interest
-  keeps is the service's defect: the edit settles `Failed (HostFailure …)` and the defect is recorded.
-* **Its plan.** An edit that asked for its chunk takes the [hand](#function-arenas) and plans over that chunk analysed, in
+* **Its staging.** It is staged from the stored changes it read and the chunks the arena holds, by the kernel's removal, narrowing and
+  replacement over function ground, read with the stated levels alone, by a recipe arena's rules: a replacement is judged stale,
+  unchanged or advancing. Over a function arena no replacement seals and no closure is built, as the kernel has it. A read that lacks
+  a chunk the edit's interest keeps is the service's defect: the edit settles `Failed (HostFailure …)` and the defect is recorded.
+* **Its plan.** An edit that asked for chunks takes the [hand](#function-arenas) and plans over them analysed, in
   `mkFunctionEnvWithSkies` with no level named; a plan that names a chunk it was not given is the service's defect, as above, and
   nothing is published. An analysis that fails settles the edit `Failed (Generator …)` with the failure, as a knowledge read's does
   (a sky-level function that throws there is `ChunkThrew` of the chunk's region), and ends the hand. An edit that asked for no chunk
   takes no hand and plans over the same environment with no chunk.
-* **Its commit** is a recipe arena's: the answer, the revision and the stored change of the one cell. The chunk it asked for is held
-  at the commit, as the model requires; the commit ends the committing edit's interest in it and no other, and the chunk stays held
-  and charged until nothing keeps it. The obligation the commit queues is the [reveal chain's](#function-arenas), whose plans run
+* **Its commit** is a recipe arena's: the answer, the revision and the stored change of each cell, a replacement's two in one
+  decision, one content revision if either changes and none if neither does, with its receipt in the same transaction. The chunks it
+  asked for are held at the commit, as the model requires; the commit ends the committing edit's interest in them and no other, and
+  they stay held and charged until nothing keeps them. The obligation the commit queues is the [reveal chain's](#function-arenas), whose plans run
   over `mkFunctionEnvWithSkies` with the piece's analysed chunks; no plan or query over a function arena uses an environment that can
   call the game.
 
 A later cell, column, surface or knowledge read answers what the kernel answers over the stored changes and the ground, and an edited
-region whose detail or chunk left memory loads again and reads the same; only the edited cell's change is stored, so `editedIn` names
-no region an edit did not. `replaceAt` and `requestRegionSnapshot` stay `RefusedInvalid` before admission and create nothing,
-settlement-seam forms included: a replacement over generated ground is the next slice, and what is known is read a cell at a time
-(regional snapshots are WGS-6).
+region whose detail or chunk left memory loads again and reads the same, also a region that needs no chunk and holds placed cells;
+only the edited cells' changes are stored, so `editedIn` names no region an edit did not. A cell replaced by its generated cell is
+kept as no change, as the kernel has it, and its region stays an edited region. `requestRegionSnapshot` stays `RefusedInvalid` before
+admission and creates nothing, settlement-seam forms included: what is known is read a cell at a time (regional snapshots are WGS-6).
 
 `editedIn`, leases, `arenaStatus`, `growArena`, `retryArena` and close work as for a recipe. A native attach, by name or from a lease,
 reaches either kind. `attachRecipeArenaWith` and `attachRecipeArenaFromWith` restrict an attach to recipe arenas: one that resolves to a
@@ -402,7 +416,7 @@ values.
 | A function arena's chunks (`GenChunks`): those it holds and those a call made that no completion has published | The owner (a completion publishes, a victim drops, a job's end discards); a generation worker writes an arrival; the transaction that lets go of a call after the close | Reads' evaluation on the owner; inspection (`inspectInvariants` checks the held chunks are those the model charges) | Owner, worker | The resident bank's chunk charges; an arrival is paid by the chunk reservations of the jobs that took it | A held chunk until its region or chunk is a victim, or the arena retires; an arrival until it is published or its last taker ends |
 | A function arena's reveal chain (`stateChains`: the chunks owed their staging, the count of wanted chunks the store holds, and the pass: its store version and reader pin, the pieces it has tried, one page of wanted chunks at the version it was read at and the last want tried), the piece in hand (`statePiece`: its target, asks, named chunks and ground) and the line's head (`stateLineHead`) | The owner thread, in transactions of the service's state; and any transaction that applies a model event (a port's admission or view demand whose report drops the piece's ask or fails its load, `applyEvent`) or ends the arena (a lease's release, a client's end, the service's close, a worker's guard: `endChainOf`, `leaveLine`); a chunk's arrival and departure and the model's dropped asks and failed loads mark it | The owner; inspection | Owner | One chain per function arena; one piece in the service, at most three asks | Ends with the arena (`endChainOf`); its piece's asks go with `RetireArena` |
 | Analyses (`stateAnalyses`) and the analysed chunks (the piece in hand's ground) | The owner's chain creates one; a worker claims it and reports it into the piece's ground, or its guard lets it go; the piece's end releases them | The owner, the workers, inspection (`inspectLimits`, `inspectInvariants`) | Any, one transaction at a time | At most two in the service, 8 MiB each reserved from staging | Released when the piece ends, the arena closes or the service closes; a claimed one when its worker reports |
-| The request in hand, a knowledge read or an edit (`stateReadHand`: its request, chunks, attempt and ground, the only holder of its analysed chunks), its analyses (`stateReadAnalyses`) and the places of the requests that wait for it (`stateHandLine`) | The owner: its choice writes the places, a request's preparation takes the hand and asks for each analysis; a worker claims an analysis and reports it into the ground, or its guard lets it go; any transaction that ends the request, admits a read again, ends an edit's plan or finds an edit no longer offered ends the hand (`endReadHand`) | The owner, the workers, inspection (`inspectLimits`, `inspectInvariants`) | Any, one transaction at a time | One request in the service; at most four analyses (an edit one), one being made at a time; 16 MiB reserved from staging | Released when a read's answer is staged, the request ends or a read is admitted again, an edit's plan transaction ends or the edit is no longer offered; a claimed analysis when its worker reports |
+| The request in hand, a knowledge read or an edit (`stateReadHand`: its request, chunks, attempt and ground, the only holder of its analysed chunks), its analyses (`stateReadAnalyses`) and the places of the requests that wait for it (`stateHandLine`) | The owner: its choice writes the places, a request's preparation takes the hand and asks for each analysis; a worker claims an analysis and reports it into the ground, or its guard lets it go; any transaction that ends the request, admits a read again, ends an edit's plan or finds an edit no longer offered ends the hand (`endReadHand`) | The owner, the workers, inspection (`inspectLimits`, `inspectInvariants`) | Any, one transaction at a time | One request in the service; at most four analyses (an edit one or two), one being made at a time; 16 MiB reserved from staging | Released when a read's answer is staged, the request ends or a read is admitted again, an edit's plan transaction ends or the edit is no longer offered; a claimed analysis when its worker reports |
 | Generation calls (`stateCalls`), takers (`stateTakers`) and each job's kept sky level (one word of the model's job record) | The owner's dispatch creates a call; a worker claims it and lets go by its report or its guard; the owner gives its result to the jobs that wait; the closing transaction removes every unclaimed call | The owner, the workers, inspection | Any, one transaction at a time | One call per region; claimed calls at most the workers; jobs as the model bounds them | A call ends when its result is taken or the close removes it; a claimed one stays until its worker lets go; a job's sky level ends with the job |
 | Running-work record (`RunningWork`: every accepted load job as granted and as its coverage must hold it; the preparation; each borrow's regions; each view description's regions) | The owner thread (running marks, preparation, a job's end) and the port transactions that admit the work (a job's grant, a borrow, a view's demand), each in the transaction of the model event it mirrors | Inspection only (`inspectCensusSTM`); no production decision reads it | Owner and port | What the model bounds (jobs, holds, views) plus one preparation | Each entry ends with the work it describes (a job's report, the owner's safe point, a borrow's release, a view's clearing); the owner's terminal step empties the owner's |
 
