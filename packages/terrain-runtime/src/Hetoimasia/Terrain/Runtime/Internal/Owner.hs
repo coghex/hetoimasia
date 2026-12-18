@@ -1698,8 +1698,18 @@ prepareReq svc rid = do
       let ranges = commandRanges (surfaceCursor st rid (arenaRevision arena)) cmd
        in started aid ((case cmd of CSurface {} → ReadSurface; _ → ReadRuns) ranges (keepCap ranges cmd))
   where
-    -- a step in hand is taken only in a transaction that finds the service and its parent session open
-    handStep = guardedSTM svc . hostFirst svc noChecks $ \host now _ → if not (hostOpen host) || statePhase now /= Running then pure False else handStepSTM svc rid
+    -- a step in hand is taken only in a transaction that finds the service and its parent session open; AN EDIT TAKES THE HAND ONLY
+    -- WHILE IT IS READY, decided again in the take by the one predicate the choice wrote the line by ('editsForHand'), its host's
+    -- eligibility asked first: one whose host or standing changed since the choice takes nothing, and the next choice drops its place
+    handStep = guardedSTM svc . hostFirst svc takeChecks $ \host now _ →
+      if not (hostOpen host) || statePhase now /= Running
+        then pure False
+        else do
+          ready ← if taking now then elem rid <$> editsForHand host now else pure True
+          if ready then handStepSTM svc rid else pure False
+      where
+        taking now = maybe False isEdit (Map.lookup rid (stateRequests now)) && fmap handRequest (stateReadHand now) /= Just rid
+        takeChecks host now _ = when (taking now) (void (editsForHand host now))
 
 -- | Tell the host of a request whose command decides its outcome ('isDecided') that it is ready. A readiness callback that
 -- fails is a provider defect, as for any staged work ('stage').

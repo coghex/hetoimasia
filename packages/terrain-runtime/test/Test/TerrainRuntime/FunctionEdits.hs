@@ -6,19 +6,20 @@
 module Test.TerrainRuntime.FunctionEdits (spec) where
 
 import Control.Concurrent (ThreadId, forkIO, myThreadId)
-import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar, takeMVar, tryPutMVar)
 import Control.Concurrent.STM
 import Control.Exception (ErrorCall (..), SomeException, finally, throwIO, try)
-import Control.Monad (void)
+import Control.Monad (void, when)
 import qualified Data.Set as Set
 import Data.Text (Text)
+import qualified Data.Text as Text
 import Hetoimasia.Terrain.Cell (Cell (..), Column, ZRange, materialIdString, mkMaterialId, zRangeHi, zRangeLo)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, axisValue)
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Generated (GeneratedShape (..), Stretch (..))
 import qualified Hetoimasia.Terrain.Query as Q
 import Data.Either (isRight)
-import Hetoimasia.Terrain.Residency (ArenaId (..), LimitsSpec (..), RegionInfo (..), RequestInfo (..), Revision (..), mkLimits, modelRegions, modelRequests)
+import Hetoimasia.Terrain.Residency (ArenaId (..), LimitsSpec (..), RegionInfo (..), RequestInfo (..), Revision (..), limitEditChunkCells, mkLimits, modelRegions, modelRequests)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Settlement
 import Hetoimasia.Terrain.Shape (CornerMask, mkCornerMask)
@@ -45,6 +46,25 @@ spec = describe "Edits of a function arena" $ do
       owner ← ownerThreads rig
       onThreads rig (Set.insert editor owner) `shouldReturn` []
       chunkCallsOf rig (RegionCoord 0 0 (-1)) `shouldReturn` 0
+      settleChecks svc
+
+  it "asks for its cell's chunk for open sky between the stated levels and for none at the highest, and is refused where the limits hold no asking cell" $ do
+    rig ← newRig
+    withRigService rig editConfig $ \svc → do
+      (_, lease) ← openGenerated svc rig "main"
+      okOf (removeAt svc lease (tile 0 0 45) Nothing) >>= await svc >>= (`shouldBe` Right (RemoveAnswer (ArenaId 0) (Revision 0) False))
+      okOf (removeAt svc lease (tile 0 0 128) Nothing) >>= await svc >>= (`shouldBe` Right (RemoveAnswer (ArenaId 0) (Revision 0) False))
+      chunkCalls rig `shouldReturn` [RegionCoord 0 0 1]
+      settleChecks svc
+    -- one region a query and a one-cell extent, as the kernel's own case has it: the explicit reserves hold no cell with its chunk
+    let noAsking = configOf ((generatedSpec 2 0) {specQueryRegions = 1, specExtentX = 1, specExtentY = 1, specExtentZ = 1}) (16 * 1024 * 1024)
+    limitEditChunkCells (configLimits noAsking) `shouldBe` 0
+    other ← newRig
+    withRigService other noAsking $ \svc → do
+      (_, lease) ← openGenerated svc other "main"
+      refusedWith <$> removeAt svc lease (tile 0 0 0) Nothing >>= (`shouldSatisfy` \case Just (RefusedInvalid why) → "EditTooLarge" `Text.isInfixOf` why; _ → False)
+      okOf (removeAt svc lease (tile 0 0 (-32)) Nothing) >>= await svc >>= (`shouldBe` Right (RemoveAnswer (ArenaId 0) (Revision 1) True))
+      chunkCalls other `shouldReturn` []
       settleChecks svc
 
   it "makes a pocket of covered air known once the cell between it and known air is removed" $ do
@@ -120,6 +140,46 @@ spec = describe "Edits of a function arena" $ do
       void (await svc edit)
       analysed svc `shouldReturn` [0]
       inspectInvariants svc `shouldReturn` []
+
+  it "gives an edit the hand only while it is ready: one whose host turns ineligible after the choice queues no analysis" $ do
+    rig ← newRig
+    arrived ← newEmptyMVar
+    release ← newEmptyMVar
+    armed ← newTVarIO False
+    seen ← newTVarIO (0 ∷ Int)
+    -- after arming, the edit's first preparation is its staging and its second the step that takes the hand: held there
+    let held = Probe $ \case
+          PointPreparing _ → do
+            on ← readTVarIO armed
+            when on $ do
+              n ← atomically (modifyTVar' seen (+ 1) >> readTVar seen)
+              when (n == 2) (putMVar arrived () >> readMVar release)
+          _ → pure ()
+    withRigServiceUsing rig editConfig held $ \svc → (`finally` tryPutMVar release ()) $ do
+      (_, lease) ← openGenerated svc rig "main"
+      (_, other) ← openGenerated svc rig "other"
+      -- the edit's chunk loaded first and the reveal chain done with it, so that only the hand would analyse it again
+      void (readCell svc lease (tile 0 0 20))
+      restIdle svc lease
+      host ← newHost True
+      atomically (writeTVar armed True)
+      edit ← okOf (removeWith svc (hostEndpoint svc Nothing host) lease (tile 0 0 20) Nothing)
+      bounded (takeMVar arrived)
+      atomically (writeTVar (hostEligible host) False)
+      since ← length <$> skyCalls rig
+      void (tryPutMVar release ())
+      -- a read of another arena answered once the owner has passed the take
+      materialOf . cellValue <$> readCell svc other (tile 128 0 20) `shouldReturn` Just "dirt"
+      workers ← workerThreads rig
+      later ← drop since . reverse <$> skyCalls rig
+      [c | (c, t) ← later, t `Set.member` workers, inChunk (RegionCoord 0 0 0) c] `shouldBe` []
+      analysed svc `shouldReturn` [0]
+      settledOf host `shouldReturn` []
+      grant host
+      void (waitFor (readTVar (hostSettled host) >>= check . not . null))
+      settledOf host `shouldReturn` [Succeeded (ARemoved (RemoveAnswer (ArenaId 0) (Revision 1) True))]
+      atomically (takeSTM svc edit) `shouldReturn` Taken
+      settleChecks svc
 
   it "fails an edit whose analysis fails, moving no revision, and then answers a knowledge read and commits a removal elsewhere" $ do
     rig ← newRig
