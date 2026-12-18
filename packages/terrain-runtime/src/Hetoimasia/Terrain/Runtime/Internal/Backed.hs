@@ -63,6 +63,8 @@ module Hetoimasia.Terrain.Runtime.Internal.Backed
     -- * The slot
   , Contender (..)
   , contenders
+  , editsForHand
+  , editHandLost
   , grantSlot
   , stepSlot
   , slotGoesOn
@@ -88,7 +90,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Backed
 import Control.Applicative ((<|>))
 import Control.Concurrent.STM
 import Control.Exception (Exception, evaluate, finally, uninterruptibleMask_)
-import Control.Monad (foldM, forM_, unless, void, when)
+import Control.Monad (foldM, forM, forM_, unless, void, when)
 import Data.Int (Int64)
 import Data.List (sortOn)
 import qualified Data.Map.Strict as Map
@@ -122,7 +124,7 @@ import Hetoimasia.Terrain.Palette (Palette, PaletteError, emptyPalette, internMa
 import Hetoimasia.Terrain.Generated (generatedMaterials)
 import Hetoimasia.Terrain.Runtime.Internal.Chain (chainPlanValid, chainPlanner, chainReadAlive, chainReadOver, chainReads, chainReady, wantedPageSize)
 import Hetoimasia.Terrain.Runtime.Internal.Core
-import Hetoimasia.Terrain.Runtime.Internal.Hand (groundedRun, knowledgeRun)
+import Hetoimasia.Terrain.Runtime.Internal.Hand (HandNeed (..), editEnv, groundedRun, handNeed, knowledgeRun)
 import Hetoimasia.Terrain.Runtime.Receipt (maxReceiptEntries)
 import Hetoimasia.Terrain.Runtime.Internal.Types hiding (OwnerPhase (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Service
@@ -502,7 +504,8 @@ stepOpen svc ops rid = do
       -- AN OPEN OVER A FUNCTION COMPILES NOTHING and charges the compile account nothing: its environment is the function's with
       -- no ground supplied, and its palette the declared materials
       | FunctionSource (GenSource source _ _) ← openGround task → do
-          env ← evaluate (D.mkFunctionEnv (configDiscovery config) source D.noGround)
+          -- the environment that calls no function of the game: no plan or query over the arena can call one through it
+          env ← evaluate (D.mkFunctionEnvWithSkies (configDiscovery config) source [] D.noGround)
           prepared ← preparePalette svc (openGround task)
           atomically $ do
             s ← readSt svc
@@ -1063,7 +1066,7 @@ contenders host st = do
   -- per-arena admission order: a removal takes the slot only when no earlier data request of its
   -- arena, with an eligible host, is still to commit (a later removal never overtakes an earlier
   -- read or removal, so a stream of later removals cannot keep making an earlier read stale)
-  firstPending ← foldM firstOf Map.empty (sortOn (reqSeq . snd) (Map.toList (stateRequests st)))
+  firstPending ← firstPendingOf host st
   explicit ← fmap concat . traverse (eligibleRemoval firstPending) $ sortOn (reqSeq . snd) (Map.toList (stateRequests st))
   -- explicit work WAITS while an accepted removal of a live, unpaused arena has an eligible host,
   -- even when none is ready to take the slot this instant: after every commit the others re-stage
@@ -1142,39 +1145,12 @@ contenders host st = do
     notDone = \case
       Done → False
       _ → True
-    firstOf acc (rid, req) = case reqArena req of
-      Just aid
-        | not (Map.member aid acc)
-        , dataCmd (reqCmd req)
-        , notDone (reqPhase req) → do
-            eligible ← hostEligible host rid req
-            pure (if eligible then Map.insert aid rid acc else acc)
-      _ → pure acc
-    dataCmd = \case
-      CCell {} → True
-      CColumn {} → True
-      CSurface {} → True
-      CGeneratedSurface {} → True
-      CRemove {} → True
-      CNarrow {} → True
-      CReplace {} → True
-      COvertaken → True
-      CKnowledge {} → True
-      CGeneratedKnowledge {} → True
-      _ → False
     eligibleRemoval firstPending (rid, req) = case (reqCmd req, reqPhase req, reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st)) of
-      (cmd, StagedPhase sg, Just (aid, arena))
-        | Just target ← editTarget (arenaPalette arena) cmd
-        , Just effect ← stagedEditEffectOf st rid req sg
-        , Map.lookup aid firstPending `elem` [Nothing, Just rid]
-        -- only an edit whose effect is to advance the revision contends for the writer: one the commit will settle stale (its precondition
-        -- is past) or unchanged never reaches storage, so no storage failure can reach it
-        , effect == EditAdvances || effect == EditSeals
-        , stagedRevision sg == arenaRevision arena
-        -- nor does one judged at a store version since replaced: it is staged again first
-        , not (storeMoved rid arena (stagedWork sg))
-        , null (conditions (arenaStore arena))
-        , not (needsMaintenance aid) → do
+      (_, StagedPhase _, Just (aid, arena))
+        | Just (target, effect) ← stagedOffer st rid req
+        , editStandsBut st firstPending rid req aid arena
+        -- an edit that asked for its chunk is offered only in hand, its chunk analysed ('editEnv' plans over it)
+        , isNothing (editChunkOf st req) || handNeed st rid req == HandRead → do
             eligible ← hostEligible host rid req
             let offered
                   | effect /= EditSeals = [ContendRemoval rid aid target]
@@ -1231,6 +1207,103 @@ contenders host st = do
     selectable work aid arena =
       not (idle (aid, work) arena) && maybe True (notElem work . faultSetAside) (Map.lookup CondIo (arenaFaults arena))
 
+-- | The first pending data request of each arena whose host is eligible, in admission order: the one request of its arena that may
+-- take the slot ('contenders').
+firstPendingOf ∷ Host → St → STM (Map.Map ArenaId RequestId)
+firstPendingOf host st = foldM firstOf Map.empty (sortOn (reqSeq . snd) (Map.toList (stateRequests st)))
+  where
+    firstOf acc (rid, req) = case reqArena req of
+      Just aid
+        | not (Map.member aid acc)
+        , dataCmd (reqCmd req)
+        , not (isDone req) → do
+            eligible ← hostEligible host rid req
+            pure (if eligible then Map.insert aid rid acc else acc)
+      _ → pure acc
+    dataCmd = \case
+      CCell {} → True
+      CColumn {} → True
+      CSurface {} → True
+      CGeneratedSurface {} → True
+      CRemove {} → True
+      CNarrow {} → True
+      CReplace {} → True
+      COvertaken → True
+      CKnowledge {} → True
+      CGeneratedKnowledge {} → True
+      _ → False
+
+-- | What an edit's staging offers for the slot: its target and its effect, when it is staged as advancing the revision (or sealing),
+-- at the arena's current revision and store version. Only an edit whose effect is to advance the revision contends for the writer:
+-- one the commit will settle stale (its precondition is past) or unchanged never reaches storage, so no storage failure can reach
+-- it; nor does one judged at a store version since replaced: it is staged again first.
+stagedOffer ∷ St → RequestId → Req → Maybe (EditTarget, EditEffect)
+stagedOffer st rid req = case (reqPhase req, reqArena req >>= \aid → Map.lookup aid (stateArenas st)) of
+  (StagedPhase sg, Just arena)
+    | Just target ← editTarget (arenaPalette arena) (reqCmd req)
+    , Just effect ← stagedEditEffectOf st rid req sg
+    , effect == EditAdvances || effect == EditSeals
+    , stagedRevision sg == arenaRevision arena
+    , not (storeMoved rid arena (stagedWork sg)) →
+        Just (target, effect)
+  _ → Nothing
+
+-- | WHETHER AN EDIT'S ARENA LETS IT TAKE THE SLOT, its staging and its host aside: the arena unpaused and owing no maintenance, and
+-- the edit the first pending data request of its arena with an eligible host ('firstPendingOf').
+editStandsBut ∷ St → Map.Map ArenaId RequestId → RequestId → Req → ArenaId → Arena → Bool
+editStandsBut st firstPending rid req aid arena =
+  not (isDone req)
+    && Map.lookup aid firstPending `elem` [Nothing, Just rid]
+    && null (conditions (arenaStore arena))
+    && not (Set.member aid (stateNeedsMaintenance st))
+
+-- | THE EDITS THAT NEED THE HAND and do not have it, in admission order (D-23 as amended): each asked for its chunk, which is held,
+-- and is the edit its arena would offer for the slot but for its ground ('stagedOffer', 'editStandsBut', its host eligible). An
+-- edit that will settle stale or unchanged never needs it.
+editsForHand ∷ Host → St → STM [RequestId]
+editsForHand host st = do
+  firstPending ← firstPendingOf host st
+  fmap concat . forM (sortOn (reqSeq . snd) (Map.toList (stateRequests st))) $ \(rid, req) → case (editChunkOf st req, reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st)) of
+    (Just region, Just (aid, arena))
+      | fmap handRequest (stateReadHand st) /= Just rid
+      , isJust (stagedOffer st rid req)
+      , editStandsBut st firstPending rid req aid arena
+      , chunkHeld st aid region → do
+          eligible ← hostEligible host rid req
+          pure [rid | eligible]
+    _ → pure []
+
+-- | THE EDIT IN HAND THAT LOST IT: one that stopped being an edit its arena would offer for any reason but a fresh staging (its arena
+-- paused, closed or owing maintenance, another request of its arena first, its host no longer eligible). Never while the slot
+-- runs its plan, whose transaction's end ends the hand; an edit that ended has already given it up ('releaseReq').
+editHandLost ∷ Host → St → STM (Maybe RequestId)
+editHandLost host st = case stateReadHand st of
+  Just hand
+    | rid ← handRequest hand
+    , Just req ← Map.lookup rid (stateRequests st)
+    , isJust (editChunkOf st req)
+    , not (planned rid) → case reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st) of
+        Nothing → pure (Just rid)
+        Just (aid, arena) → do
+          firstPending ← firstPendingOf host st
+          eligible ← if editStandsBut st firstPending rid req aid arena then hostEligible host rid req else pure False
+          pure (if eligible then Nothing else Just rid)
+  _ → pure Nothing
+  where
+    planned rid = case stateSlot st of
+      Just task | SlotRemoval srid ← slotWork task → srid == rid
+      _ → False
+
+-- | Whether a function arena holds a region's chunk and is not letting it go, as the model charges it.
+chunkHeld ∷ St → ArenaId → RegionCoord → Bool
+chunkHeld st aid region =
+  or
+    [ isJust (R.regionChunkBytes r) && not (R.regionEvicting r) && not (R.regionChunkEvicting r)
+    | r ← R.modelRegions (stateModel st)
+    , R.regionArena r == aid
+    , R.regionCoord r == region
+    ]
+
 -- | Grant the slot: the transaction's worst-case credits are reserved first (Foreground: the
 -- protected staging is its own; the cache it needs beside every reader pin is what the edit
 -- bank's configuration was validated for), then the run starts planning against the committed
@@ -1266,12 +1339,16 @@ grantSlot svc host st adm contender = if not (hostOpen host) then pure False els
       refusal ← case target of
         TargetBuild → serviceBuildRefusal svc
         _ → pure Nothing
-      txn aid arena (SlotRemoval rid) $ case target of
-        TargetRemove tile → removalPlanner (arenaEnv arena) (arenaStore arena) tile
-        TargetNarrow tile mask → narrowingPlanner (arenaEnv arena) (arenaStore arena) tile mask
-        TargetReplace entries → replacementPlanner (arenaEnv arena) (arenaStore arena) entries
-        TargetClose entries → closurePlanner (arenaEnv arena) (arenaStore arena) entries
-        TargetBuild → buildPlanner (maybe id (\why _ → BuildExhausted why NoWork) refusal) (arenaEnv arena) (arenaStore arena)
+      -- an edit's plan over a function arena runs over the environment that calls no function of the game, with its analysed chunk
+      -- ('editEnv'); one with no analysed chunk in hand is not granted. Over a recipe it is the arena's own.
+      editEnv st rid arena >>= \case
+        Nothing → pure False
+        Just env → txn aid arena (SlotRemoval rid) $ case target of
+          TargetRemove tile → removalPlanner env (arenaStore arena) tile
+          TargetNarrow tile mask → narrowingPlanner env (arenaStore arena) tile mask
+          TargetReplace entries → replacementPlanner (arenaEnv arena) (arenaStore arena) entries
+          TargetClose entries → closurePlanner (arenaEnv arena) (arenaStore arena) entries
+          TargetBuild → buildPlanner (maybe id (\why _ → BuildExhausted why NoWork) refusal) (arenaEnv arena) (arenaStore arena)
     ContendAbandon aid → live aid $ \arena → txn aid arena SlotAbandon (abandonPlanner (arenaStore arena))
     ContendDiscovery aid → live aid $ \arena → case arenaGenerator arena of
       Nothing → txn aid arena SlotDiscovery (discoveryPlanner (arenaEnv arena) (arenaStore arena))

@@ -45,10 +45,10 @@ import Data.Word (Word64)
 import Hetoimasia.Foundation.Log (Component, logError, logInfo, unsafeComponent)
 import Hetoimasia.Foundation.Resource (Scoped, composeCleanup)
 import Hetoimasia.Foundation.Worker (StopToken, WorkerDefinition, stopRequested, workerDefinition)
-import Hetoimasia.Terrain.Cell (Cell (..), Column)
+import Hetoimasia.Terrain.Cell (Cell (..), Column, zRangeHi, zRangeLo)
 import Hetoimasia.Terrain.Changes (CellReplacement (..), Changes, narrowedCell)
-import Hetoimasia.Terrain.Coordinate (RegionCoord (..), axisValue, decomposeTile, regionLevels)
-import Hetoimasia.Terrain.Generated (Chunks, GeneratedSource, chunkGround, holdChunk, holding, packedChunkBytes, withSkyLevel)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..), axisMinValue, axisValue, decomposeTile, regionLevels)
+import Hetoimasia.Terrain.Generated (Chunks, GeneratedSource, chunkGround, generatedLowest, holdChunk, holding, packedChunkBytes, withSkyLevel)
 import Hetoimasia.Terrain.Runtime.Backed.LoadJob (runGeneratedJob)
 import qualified Hetoimasia.Terrain.Query as Q
 import qualified Hetoimasia.Terrain.Discovery as D
@@ -270,6 +270,8 @@ choiceChecks svc stopping host st adm = when (isNothing (earlyWork (hostOpen hos
   pressed <- maybe (pure False) (\mark → (== mark) <$> pressureMark svc) (stateStoragePressure st)
   unless (statePhase st == Closing || isJust (stateSlot st) || pressed) (void (grantStuck host st adm storage))
   yieldToGrant <- readsYield host st adm storage
+  void (editHandLost host st)
+  void (editsForHand host st)
   void (pickRequestWork svc host st adm (yieldToGrant || Storage.snQueued storage >= maxQueuedJobs || pressed))
   void (grantNext svc host st adm)
 
@@ -316,11 +318,16 @@ chooseWork svc stopping host st adm = do
       -- THE LINE'S BOOKS ARE KEPT IN THE CHOICE'S OWN TRANSACTION, never as a step: places no longer wanted are dropped and each
       -- read found waiting is given one ('lineUpdate'), and the choice is made by the line as updated. Only when the owner
       -- would otherwise wait is a change of the line the result itself ('WLine'), as a transaction that waits keeps no writes.
+      -- AN EDIT IN HAND THAT LOST IT gives it up in the choice's own transaction, its analysed chunk released ('editHandLost')
+      lost <- readSt svc >>= editHandLost host
+      forM_ lost (endReadHand svc)
       -- the state with the writes above (a pressure mark cleared, a defect recorded): no host check has run since it was read
       stNow <- readSt svc
       let admNow = adm
-      -- and so are the places of the knowledge reads that wait for the hand ('handLine')
-      let handChange = handLine stNow (readsForHand svc stNow)
+      -- and so are the places of the knowledge reads and the edits that wait for the hand, in admission order ('handLine')
+      edits <- editsForHand host stNow
+      let ready = map fst (sortOn snd [(rid, reqSeq req) | rid <- readsForHand svc stNow <> edits, Just req <- [Map.lookup rid (stateRequests stNow)]])
+          handChange = handLine stNow ready
           handed = maybe stNow (\(line, next) → stNow {stateHandLine = line, stateNextPlace = next}) handChange
       forM_ handChange $ \(line, next) → modifySt svc (\s → s {stateHandLine = line, stateNextPlace = next})
       let lineChange = lineUpdate svc handed admNow holdReads
@@ -393,7 +400,7 @@ chooseWork svc stopping host st adm = do
         Nothing
           | stuck → pure WReport
           -- a change of the line must commit before the owner waits: a place found while it sleeps is recorded
-          | isJust lineChange || isJust handChange → pure WLine
+          | isJust lineChange || isJust handChange || isJust lost → pure WLine
           | otherwise → foldr orElse retry [wait >> pure work | (wait, work) ← backedWaits]
 
 -- | Whether the job the model would dispatch next can start its pinned read: the dispatch is
@@ -748,11 +755,19 @@ requestReadNeed _ st _ rid req = case reqCmd req of
         _ → Just Nothing
   _
     | Map.member (GatherRequest rid) (stateGathers st) → Nothing
-    | otherwise → case handNeed st rid req of
-        -- a knowledge read that waits for the hand, or in hand for an analysis, has nothing to prepare now
+    -- a knowledge read that waits for the hand, or in hand for an analysis, has nothing to prepare now
+    | CGeneratedKnowledge {} ← reqCmd req → case handNeed st rid req of
         HandWaits → Nothing
         HandStep → Just Nothing
         _ → Just <$> reqArena req
+    -- an edit's next step in hand starts no read
+    | editHandStep st rid req → Just Nothing
+    | otherwise → Just <$> reqArena req
+
+-- | Whether an edit's next step is a step in hand ('handStepSTM'): to take the hand, to have its chunk analysed, or to settle a failed
+-- analysis.
+editHandStep ∷ St → RequestId → Req → Bool
+editHandStep st rid req = isJust (editChunkOf st req) && handNeed st rid req == HandStep
 
 -- | Whether a request's preparation is ready, @started@ saying whether it has not started yet.
 requestPreparesWith ∷ Service → St → (RequestId → Req → Bool) → (RequestId, Req) → Bool
@@ -763,7 +778,8 @@ requestPreparesWith _ st notStarted = needsPrepare
     reqInfo = Map.fromList [(R.requestId i, i) | i <- R.modelRequests model]
     needsPrepare (rid, req) = not (behindSlot req) && not (behindGrowth req) && case reqPhase req of
       Waiting → satisfied rid req && notStarted rid req
-      StagedPhase sg → stale rid sg && notStarted rid req
+      -- an edit staged takes its next step in hand, or is staged again once its staging is stale
+      StagedPhase sg → (editHandStep st rid req || stale rid sg) && notStarted rid req
       Announced → False
       Done → False
       phase → maybe False (\r → readStale req r && notStarted rid req) (stagedReadOf phase)
@@ -791,15 +807,14 @@ requestPreparesWith _ st notStarted = needsPrepare
       CEdited {} → True
       -- A SURFACE'S WALK over a function arena takes its next step when that step's region's part of its demand is resident (and its
       -- chunk held, where the demand asks for it), whatever the regions below it hold; one with no demand settles in its turn
+      -- below its demand's levels it reads the stored changes alone, and waits for nothing of the model
       CGeneratedSurface _ lo hi _
         | lo >= hi → True
-        | otherwise →
-            reqModel req
-              && case reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st) of
-                Just (aid, arena) →
-                  let (_, top) = surfaceWalk st rid (arenaRevision arena) lo hi
-                   in all (regionOk aid) [d | d <- reqDemand req, (\(RegionCoord _ _ rz) → rz == stepRegion top) (R.demandRegion d)]
-                Nothing → False
+        | otherwise → case reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st) of
+            Just (aid, arena) →
+              let (_, top) = surfaceWalk st rid (arenaRevision arena) lo hi
+               in top <= lo || (reqModel req && all (regionOk aid) [d | d <- reqDemand req, (\(RegionCoord _ _ rz) → rz == stepRegion top) (R.demandRegion d)])
+            Nothing → False
       cmd →
         reqModel req
           && maybe False (\aid → all (regionOk aid) (reqDemand req)) (reqArena req)
@@ -1360,10 +1375,14 @@ stageFromRuns svc rid runs revision readAt = do
       -- hold every chunk the read named while its interest keeps them; no function of the game runs here
       FunctionSource (GenSource source _ chunks) → do
          held <- genHeld <$> readTVarIO chunks
-         case changesOfRuns config False runs of
+         case changesOfRuns config (editing (reqCmd req)) runs of
            Left why → atomically (terminate svc rid (Failed (HostFailure ("the runs a read gathered are not valid changes: " <> why))))
            Right changes → case reqCmd req of
              CGeneratedSurface column lo hi sky → walkStep st aid source held changes column lo hi sky
+             -- AN EDIT is staged from the stored changes it read and the chunk the arena holds, by the kernel's edit over function
+             -- ground read with the stated levels alone ('chunkGround'), by a recipe arena's rules of staging
+             CRemove tile _ → stageEdit aid (prepareRemovalOver (changeLimitsOf config) (chunkGround (holding source held)) changes tile)
+             CNarrow tile expected target _ → stageEdit aid (prepareNarrowingOver (changeLimitsOf config) (chunkGround (holding source held)) changes tile expected target)
              cmd → answer req aid (generatedAnswer config aid revision source held changes cmd)
       RecipeSource source → do
        let
@@ -1455,6 +1474,18 @@ stageFromRuns svc rid runs revision readAt = do
       CNarrow {} → True
       CReplace {} → True
       _ → False
+    -- an edit over a function arena, prepared under the request's credits: a read that lacks the chunk the edit's interest keeps is
+    -- the service's defect, the edit settling with it
+    stageEdit aid work =
+      running svc rid (tryNonAsync (probe svc (PointStaging rid) >> evaluate work)) >>= \case
+        Nothing → pure ()
+        Just (Left failure) → atomically (terminate svc rid (Failed (HostFailure (Text.pack ("preparation failed: " <> show failure)))))
+        Just (Right (Left lacking)) → do
+          let why = Text.pack ("an edit's staging lacked the chunk its interest keeps: " <> show lacking)
+          atomically (terminate svc rid (Failed (HostFailure why)))
+          failWith svc (OwnerDefect why) [("request", Text.pack (show rid))]
+        Just (Right (Right (Left why))) → atomically (terminate svc rid (Failed (HostFailure (Text.pack ("preparation refused: " <> why)))))
+        Just (Right (Right (Right prepared))) → void $ stage svc rid (Just aid) revision (StagedEdit prepared)
     -- publish a read's answer, computed under the request's credits (the surface window it kept is dropped with it)
     answer req aid work =
       running svc rid (atomically (modifySt svc (\s → s {stateSurfaceWindow = Map.delete rid (stateSurfaceWindow s)})) >> probe svc (PointCaptured rid aid revision) >> evaluate work) >>= \case
@@ -1472,15 +1503,23 @@ stageFromRuns svc rid runs revision readAt = do
     -- which was in the demand it held, and the regions below are asked for by it no longer; a request whose range is already that
     -- tile stages its answer. Not found, the walk goes on down from the step's floor, or, at the bottom of its range, stages the
     -- answer of no cell with the demand it holds.
+    --
+    -- AT THE BOTTOM OF A RANGE THAT ENDS AT THE LEVEL UNDER THE STATED LOWEST it READS ON DOWN: below that level only a stored change
+    -- can differ from the named material, so each step reads the stored changes of the one level under the last, with no region,
+    -- chunk, job or room asked of the model. A level no change covers, or a change leaves solid, is the answer; one a change leaves
+    -- empty sends the walk on from the bottom of that change, so a run of removed cells is crossed in one step. Found there, below
+    -- its demand, the read gives up its demand in one transaction, holding none as a surface read whose demand is empty holds none,
+    -- and stages its answer; at the lowest supported level it stages the answer of no cell with the demand it holds.
     walkStep ∷ St → ArenaId → GeneratedSource s → Chunks s → Changes → Column → Int64 → Int64 → ReadSky → IO ()
     walkStep st aid source held changes column lo hi sky = do
       let (_, top) = surfaceWalk st rid revision lo hi
-          floorAt = max lo (stepRegion top * regionLevelsI)
+          floorAt = surfaceStepFloor lo top
       -- the cursor is spent once the step runs, as a recipe surface's window is: only a step that goes on down writes another
       running svc rid (atomically (modifySt svc (\s → s {stateSurfaceWindow = Map.delete rid (stateSurfaceWindow s)})) >> probe svc (PointCaptured rid aid revision) >> evaluate (surfaceStep source held changes column sky floorAt top)) >>= \case
         Nothing → pure ()
         Just (Left failure) → atomically (terminate svc rid (Failed failure))
         Just (Right (Just found))
+          | level < lo → answerBelow found
           | (lo, hi) == (level, level + 1) → void $ stage svc rid (Just aid) revision (StagedAnswer (ASurface (SurfaceAnswer aid revision (Just found))))
           | otherwise → atomically $ do
               cur <- readSt svc
@@ -1496,14 +1535,43 @@ stageFromRuns svc rid runs revision readAt = do
           where
             level = axisValue (Q.occupiedLevel found)
         Just (Right Nothing)
-          | floorAt > lo → atomically $ modifySt svc $ \s → case Map.lookup rid (stateRequests s) of
-              Just q | (case reqPhase q of Done → False; _ → True) →
-                s
-                  { stateSurfaceWindow = Map.insert rid (revision, (lo, floorAt)) (stateSurfaceWindow s)
-                  , stateRequests = Map.adjust (\q' → q' {reqPhase = Waiting}) rid (stateRequests s)
-                  }
-              _ → s
+          | floorAt > lo → goOn floorAt
+          | Just next ← below floorAt → goOn next
           | otherwise → void $ stage svc rid (Just aid) revision (StagedAnswer (ASurface (SurfaceAnswer aid revision Nothing)))
+      where
+        -- the walk goes on with the levels under @next@, those of its range or, below it, every level down to the lowest supported
+        goOn next = atomically $ modifySt svc $ \s → case Map.lookup rid (stateRequests s) of
+          Just q | (case reqPhase q of Done → False; _ → True) →
+            s
+              { stateSurfaceWindow = Map.insert rid (revision, (if next > lo then lo else lowestI, next)) (stateSurfaceWindow s)
+              , stateRequests = Map.adjust (\q' → q' {reqPhase = Waiting}) rid (stateRequests s)
+              }
+          _ → s
+        lowestI = fromInteger axisMinValue
+        -- where the walk reads on from, having found no solid cell from its range's top down to @floorAt@: the range's bottom, where
+        -- that is the level under the stated lowest; below it, the bottom of the change that leaves @floorAt@ empty. Never below
+        -- the lowest supported level.
+        below floorAt
+          | floorAt <= lowestI = Nothing
+          | floorAt == lo, toInteger lo + 1 /= generatedLowest source = Nothing
+          | floorAt == lo = Just lo
+          | otherwise = case [toInteger (zRangeLo range) | (range, _) <- columnRunsGathered runs, zRangeLo range <= toInteger floorAt, toInteger floorAt < zRangeHi range] of
+              start : _ | start > toInteger lowestI → Just (fromInteger start)
+              _ → Nothing
+        -- the answer below the demand's levels: the demand given up and the command left with none, in one transaction at the
+        -- revision the step read, and then staged; one a commit has passed meanwhile is admitted again by that commit
+        answerBelow found = do
+          gaveUp <- atomically $ do
+            cur <- readSt svc
+            case (Map.lookup rid (stateRequests cur), Map.lookup aid (stateArenas cur)) of
+              (Just q, Just arena)
+                | (case reqPhase q of Done → False; _ → True)
+                , arenaRevision arena == revision → do
+                    when (reqModel q) (withdrawRecord svc rid q)
+                    modifySt svc (\s → s {stateRequests = Map.insert rid q {reqCmd = CGeneratedSurface column lo lo sky, reqModel = False, reqDemand = []} (stateRequests s)})
+                    pure True
+              _ → pure False
+          when gaveUp . void $ stage svc rid (Just aid) revision (StagedAnswer (ASurface (SurfaceAnswer aid revision (Just found))))
     -- the levels a surface read reads now: [lo, hi)
     surfaceWindow s column = case commandRanges (surfaceCursor s rid revision) (CSurface column) of
       [(_, lo, hi)] → Just (lo, hi)
@@ -1514,6 +1582,13 @@ stageFromRuns svc rid runs revision readAt = do
 -- left at this revision, or its whole range @[lo, hi)@.
 surfaceWalk ∷ St → RequestId → Revision → Int64 → Int64 → (Int64, Int64)
 surfaceWalk st rid revision lo hi = fromMaybe (lo, hi) (surfaceCursor st rid revision)
+
+-- | The floor of a walk's step whose levels end at @top@, over a demand whose levels start at @lo@: the floor of the region holding
+-- the level under @top@, not below @lo@; below @lo@, where it reads on under the stated lowest, the one level under @top@.
+surfaceStepFloor ∷ Int64 → Int64 → Int64
+surfaceStepFloor lo top
+  | top <= lo = top - 1
+  | otherwise = max lo (stepRegion top * regionLevelsI)
 
 -- | The vertical region of a walk's next step: the one holding the level under @top@.
 stepRegion ∷ Int64 → Int64
@@ -1599,23 +1674,28 @@ prepareReq svc rid = do
       case handNeed st rid req of
         HandWaits → pure False
         -- an analysis is created only in a transaction that finds the service and its parent session open
-        HandStep → guardedSTM svc . hostFirst svc noChecks $ \host now _ → if not (hostOpen host) || statePhase now /= Running then pure False else handStepSTM svc rid
+        HandStep → handStep
         _ → started aid (ReadGeneratedKnowledge tile skies)
+    -- an edit's next step in hand: it takes the hand, has its chunk analysed, or settles a failed analysis
+    _ | editHandStep st rid req → handStep
     CRegions regions _ → maybe (pure False) (\aid → started aid (ReadRegions regions)) (reqArena req)
     CEdited units regions →
       let prepares = isJust (endpointPrepare (reqEndpoint req))
        in maybe (pure False) (\aid → started aid (ReadEdited prepares (units - fromEnum prepares) regions)) (reqArena req)
-    -- a surface over a function reads the stored changes of its walk's next step, one region's levels; one with no demand is
-    -- answered with no cell, as the kernel answers it, and reads nothing
+    -- a surface over a function reads the stored changes of its walk's next step, one region's levels, and below its demand's levels
+    -- one level at a time; one with no demand is answered with no cell, as the kernel answers it, and reads nothing
     cmd@(CGeneratedSurface column lo hi _) → withArena req $ \(aid, arena) →
       let (_, top) = surfaceWalk st rid (arenaRevision arena) lo hi
-          ranges = [(column, max lo (stepRegion top * regionLevelsI), top)]
-       in if lo >= top
+          ranges = [(column, surfaceStepFloor lo top, top)]
+       in if lo >= hi
             then stage svc rid (Just aid) (arenaRevision arena) (StagedAnswer (ASurface (SurfaceAnswer aid (arenaRevision arena) Nothing)))
             else started aid (ReadRuns ranges (keepCap ranges cmd))
     cmd → withArena req $ \(aid, arena) →
       let ranges = commandRanges (surfaceCursor st rid (arenaRevision arena)) cmd
        in started aid ((case cmd of CSurface {} → ReadSurface; _ → ReadRuns) ranges (keepCap ranges cmd))
+  where
+    -- a step in hand is taken only in a transaction that finds the service and its parent session open
+    handStep = guardedSTM svc . hostFirst svc noChecks $ \host now _ → if not (hostOpen host) || statePhase now /= Running then pure False else handStepSTM svc rid
 
 -- | Tell the host of a request whose command decides its outcome ('isDecided') that it is ready. A readiness callback that
 -- fails is a provider defect, as for any staged work ('stage').
@@ -1705,8 +1785,8 @@ stageWith svc rid aid rev knowledge basis work0 =
                 _ → req {reqPhase = StagedPhase (Staged aid rev basis work settlement)}
           when (fresh && pending) $ do
             modifySt svc (\s → s {stateRequests = Map.insert rid staged (stateRequests s)})
-            -- a knowledge read's answer ends its hand: every analysed chunk it held is released
-            endReadHand svc rid
+            -- a knowledge read's answer ends its hand: every analysed chunk it held is released. An edit staged again keeps its own.
+            unless (isEdit req) (endReadHand svc rid)
             -- A failing readiness callback abandons this transaction: the work stays
             -- unstaged and cannot commit. The caller treats it as a provider defect.
             endpointReady (reqEndpoint req)
@@ -2206,6 +2286,10 @@ slotOver svc task done = do
          in s {stateArenas = Map.adjust (\a → a {arenaFaults = Map.adjust onRecord CondIo (arenaFaults a)}) aid (stateArenas s)}
   -- a reveal chain's plan, as its grant recorded: what its result means is the chain's even once the arena is gone
   let chain = slotChain task
+  -- AN EDIT'S HAND ENDS WITH ITS PLAN'S TRANSACTION, published or not: its analysed chunk is released
+  case slotWork task of
+    SlotRemoval rid → atomically (endReadHand svc rid)
+    _ → pure ()
   retired <- atomically $ do
     -- the analyses a chain's plan held until now go, if no piece owns them
     when chain (dropOrphanAnalyses svc)
@@ -2233,6 +2317,12 @@ slotOver svc task done = do
             _ → pure ()
           markMaintenance = modifySt svc (\s → s {stateNeedsMaintenance = Set.insert aid (stateNeedsMaintenance s)})
       atomically (chainSlotOver svc aid (slotBasis task) recordCause done) >>= either (\why → failWith svc (OwnerDefect why) [("arena", Text.pack (show aid))]) pure
+    -- AN EDIT'S PLAN THAT NAMED A CHUNK it was not given (over a function arena; a recipe's names none) is the service's defect:
+    -- the edit settles with it, nothing is published, and the defect is recorded
+    (SlotRemoval rid, NeedsChunk region) → do
+          let why = Text.pack ("an edit's plan named a chunk it was not given: " <> show region)
+          atomically (terminate svc rid (Failed (HostFailure why)))
+          failWith svc (OwnerDefect why) [("request", Text.pack (show rid))]
     -- a plan that is not a chain's, which reads a recipe's arena, suspended on a chunk: the defect it always was, handled as any
     -- aborted run's
     (_, NeedsChunk region) → aborted aid (slotWork task) (Txn.unsuppliedDefect region)

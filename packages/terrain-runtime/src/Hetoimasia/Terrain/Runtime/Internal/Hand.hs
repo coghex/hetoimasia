@@ -1,9 +1,17 @@
--- | The knowledge read in hand (D-23 as amended): which read over a function arena holds analysed chunks, and what it does next.
+-- | The request in hand (D-23 as amended): which knowledge read or edit over a function arena holds analysed chunks, and what it
+-- does next.
 --
 -- What is known of a cell of a function arena is one evaluation of the kernel's query over the analysed chunks its demand asks for,
--- at most four. At most one read of the service holds any at a time. A read needs the hand when its demand asks for a chunk and all
--- of its demand is in memory, so that it waits in hand for no load and no room. The reads that need it wait in a line of their own
--- ('handLine'), written by the owner's choice; a read that waits there takes no turn.
+-- at most four; an edit's plan runs over its one cell's chunk analysed. At most one request of the service holds any at a time. A
+-- read needs the hand when its demand asks for a chunk and all of its demand is in memory, so that it waits in hand for no load and
+-- no room. An edit that asked for its chunk needs it while it is the edit its arena would offer for the slot but for its ground,
+-- its chunk held ("Hetoimasia.Terrain.Runtime.Internal.Backed".'Hetoimasia.Terrain.Runtime.Internal.Backed.editsForHand'). The
+-- requests that need it wait in a line of their own ('handLine'), written by the owner's choice, in admission order; a request that
+-- waits there takes no turn.
+--
+-- In hand, an edit has its chunk analysed on a generation worker and is then offered for the slot; its plan runs over 'editEnv'.
+-- Its hand ends when its plan's transaction ends, and when it stops being an edit its arena would offer for any reason but a fresh
+-- staging; staged again, it keeps the hand and its analysed chunk, which depend on the chunk alone.
 --
 -- In hand, the read's steps are steps of its request's preparation: it takes the hand, has its chunks analysed one after another on
 -- the generation workers, and starts its pinned read once all are made, under the gates and the line every pinned read has. Each
@@ -19,6 +27,8 @@ module Hetoimasia.Terrain.Runtime.Internal.Hand
   , readAnalysisCurrent
   , groundedRun
   , knowledgeRun
+  , handChunksFor
+  , editEnv
   ) where
 
 import Control.Concurrent.STM
@@ -48,10 +58,11 @@ data HandNeed
     HandRead
   deriving stock (Eq, Show)
 
--- | The one decision of a read's standing, made by the owner's choice and again by the transaction that takes the step.
+-- | The one decision of a request's standing, made by the owner's choice and again by the transaction that takes the step. For an
+-- edit, 'HandRead' is its chunk analysed: it may be offered for the slot.
 handNeed ∷ St → RequestId → Req → HandNeed
 handNeed st rid req
-  | null (knowledgeChunks st req) = HandNone
+  | null (handChunksFor st req) = HandNone
   | otherwise = case stateReadHand st of
       Nothing
         | fmap fst (listToMaybe (sortOn snd (Map.toList (stateHandLine st)))) == Just rid → HandStep
@@ -60,6 +71,10 @@ handNeed st rid req
         | handRequest hand /= rid || beingMade st → HandWaits
         | all ((== Just (AnalysisEnded AnalysisMade)) . phaseOf st hand) (handChunks hand) → HandRead
         | otherwise → HandStep
+
+-- | The chunks a request has analysed in hand: a knowledge read's, or the one an edit asked for. None for any other request.
+handChunksFor ∷ St → Req → [RegionCoord]
+handChunksFor st req = knowledgeChunks st req <> maybe [] pure (editChunkOf st req)
 
 -- | Whether an analysis for a read is unclaimed or on a worker, one whose read has ended included: no other starts until it ends.
 beingMade ∷ St → Bool
@@ -98,14 +113,14 @@ handStepSTM svc rid = do
             Nothing → do
               attempt ← newAttempt svc
               ground ← PieceGround source chunks <$> newTVar Map.empty
-              let hand = ReadHand rid aid (knowledgeChunks st req) attempt ground
+              let hand = ReadHand rid aid (handChunksFor st req) attempt ground
               modifySt svc (\cur → cur {stateReadHand = Just hand, stateHandLine = Map.delete rid (stateHandLine cur)})
               True <$ analyseNext hand
             Just hand → case [(region, result) | region ← handChunks hand, Just (AnalysisEnded result) ← [phaseOf st hand region], result /= AnalysisMade] of
               (_, AnalysisFailed failure) : _ → True <$ terminate svc rid (Failed (Generator failure))
               -- the read's interest keeps its chunks in memory: one that left is the accounting's defect
               (region, _) : _ → do
-                let why = Text.pack ("a chunk a knowledge read holds left memory before it was analysed: " <> show region)
+                let why = Text.pack ("a chunk a request in hand holds left memory before it was analysed: " <> show region)
                 recordDefect svc (AccountingDefect why)
                 True <$ terminate svc rid (Failed (HostFailure why))
               [] → True <$ analyseNext hand
@@ -150,6 +165,27 @@ groundedRun st rid = case (stateReadHand st, Map.lookup rid (stateRequests st)) 
         let ground = foldr D.withChunk D.noGround (Map.elems analysed)
         pure (Just (queryOver (D.mkFunctionEnvWithSkies (D.envLimits (arenaEnv arena)) source (namedSkies tile skies) ground) tile))
   _ → pure Nothing
+
+-- | THE ENVIRONMENT AN EDIT'S PLAN RUNS OVER: a recipe arena's own; over a function arena the one that calls no function of the game
+-- ('D.mkFunctionEnvWithSkies'), with no level named, and the edit's analysed chunk supplied when it asked for one, read from its
+-- hand in the transaction that grants the slot. 'Nothing' for an edit that asked for its chunk and has no analysed chunk in hand.
+editEnv ∷ St → RequestId → Arena → STM (Maybe D.Env)
+editEnv st rid arena = case (arenaGenerator arena, Map.lookup rid (stateRequests st)) of
+  (Nothing, _) → pure (Just (arenaEnv arena))
+  (Just (GenSource source _ _), Just req)
+    | Nothing ← editChunkOf st req → pure (Just (D.mkFunctionEnvWithSkies limits source [] D.noGround))
+  (Just _, Just req)
+    | Just region ← editChunkOf st req
+    , Just hand ← stateReadHand st
+    , handRequest hand == rid
+    , PieceGround source _ analysedVar ← handGround hand → do
+        analysed ← readTVar analysedVar
+        pure $ case Map.lookup region analysed of
+          Just chunk → Just (D.mkFunctionEnvWithSkies limits source [] (D.withChunk chunk D.noGround))
+          Nothing → Nothing
+  _ → pure Nothing
+  where
+    limits = D.envLimits (arenaEnv arena)
 
 queryOver ∷ D.Env → TileCoord → D.Provider → D.Observed D.CellKnowledge
 queryOver env tile provider = D.queryCell env provider tile

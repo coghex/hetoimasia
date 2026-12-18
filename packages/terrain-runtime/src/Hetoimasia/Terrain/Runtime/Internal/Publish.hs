@@ -420,7 +420,8 @@ decide svc credit dec = do
             , case reqPhase q of Done → False; _ → True
             , case reqCmd q of CRemove {} → True; CNarrow {} → True; CReplace {} → True; CCell {} → True; CColumn {} → True; CSurface {} → True; CGeneratedSurface {} → True; CKnowledge {} → True; CGeneratedKnowledge {} → True; _ → False
             ]
-      forM_ others (readmitSTM svc)
+      -- a surface read starts over with the whole demand of its first admission ('restartSurfaceSTM')
+      forM_ others (\r → restartSurfaceSTM svc r >> readmitSTM svc r)
     regionGeneration st aid region =
       case [R.regionGeneration r | r ← R.modelRegions (stateModel st), R.regionArena r == aid, R.regionCoord r == region] of
         g : _ → Just g

@@ -63,6 +63,9 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , knowledgeSkies
   , namedSkies
   , knowledgeChunks
+  , editChunkOf
+  , editAsksChunk
+  , restartSurfaceSTM
   , replacementRefusalSTM
   , readAnswer
   , columnAnswer
@@ -286,7 +289,8 @@ applyEvent svc event = do
 -- | The bytes reserved from the staging bank for one analysed chunk (D-23, requirement 12 of #905): at least the most the
 -- service holds for one beside its packed chunk, while a worker makes it and while it is held. Measured on the chunk with the
 -- most pockets a generator can return (every covered cell a slope of its own, 8,192 pockets): the finished analysis keeps
--- 2,598,728 bytes alive beside its packed chunk (a walk of its heap); making it holds beside that at most about 3.42 MB (the
+-- at most 2,601,384 bytes alive beside its packed chunk: 2,598,728 by a walk of its heap before it kept sky levels, and at most
+-- 2,656 more for the levels of its columns and of those across its sides (#926). Making it holds beside that at most about 3.42 MB (the
 -- pieces, their lists, the union-find and the maps that group them, worked out from "Hetoimasia.Terrain.Internal.Pockets").
 -- The worker also holds the one packed chunk it was handed at its claim until it reports, the chunk figure at most (18,008
 -- bytes, 'maxPackedChunkBytes'), whether or not its arena still charges for it. 8 MiB covers all three (about 6.04 MB), and a
@@ -312,7 +316,7 @@ readAnalysedChunkLimit = 4
 
 -- | What the staging bank reserves at construction for the knowledge read in hand, beside the chains' reservation: 16 MiB when the
 -- chunk figure is not zero. One analysis is made at a time for a read, so it holds at most four finished ones' bytes and what making
--- one takes beyond them: by 'analysedChunkBytes'' parts 4 x 2,598,728 bytes, face openings of at most about 383 KB in each of the four
+-- one takes beyond them: by 'analysedChunkBytes'' parts 4 x 2,601,384 bytes, face openings of at most about 383 KB in each of the four
 -- (a chunk has 2,560 face cells), about 3.42 MB of working memory and the one packed input of 18,008 bytes, about 15.4 MB.
 readAnalysisReservation ∷ R.Limits → Word64
 readAnalysisReservation limits
@@ -722,6 +726,9 @@ functionDemands source = \case
     | lo >= hi → Right []
     | otherwise → either (Left . show) Right (mkZRange (toInteger lo) (toInteger hi)) >>= columnDemands column >>= withChunks (asked sky column lo hi)
   CGeneratedKnowledge tile skies _ → Right (knowledgeDemands source tile skies)
+  -- an edit's: its cell, and its region's chunk where it asks for it
+  CRemove tile _ → Right [editDemand (editAsksOver source tile) tile]
+  CNarrow tile _ _ _ → Right [editDemand (editAsksOver source tile) tile]
   _ → Left "not a read over a function"
   where
     asked ∷ ReadSky → Column → Int64 → Int64 → Set.Set RegionCoord
@@ -765,6 +772,46 @@ knowledgeChunks ∷ St → Req → [RegionCoord]
 knowledgeChunks st req = case (reqCmd req, reqArena req >>= \aid → Map.lookup aid (stateArenas st) >>= arenaGenerator) of
   (CGeneratedKnowledge tile skies _, Just (GenSource source _ _)) → [R.demandRegion d | d ← knowledgeDemands source tile skies, R.demandChunk d]
   _ → []
+
+-- | WHETHER AN EDIT ASKS FOR ITS CELL'S CHUNK: over a function arena, exactly when the cell lies between the stated levels, whatever
+-- its column's sky level, so a cell of open sky between them asks too; below the lowest or at or above the highest it asks for none.
+-- Never over a recipe.
+editAsksChunk ∷ Arena → TileCoord → Bool
+editAsksChunk arena tile = case arenaGenerator arena of
+  Just (GenSource source _ _) → editAsksOver source tile
+  Nothing → False
+
+editAsksOver ∷ GeneratedSource s → TileCoord → Bool
+editAsksOver source (TileCoord _ _ z) = level >= generatedLowest source && level < generatedHighest source
+  where
+    level = toInteger (axisValue z)
+
+-- | An edit's demand: its cell, asking for its region's chunk or not.
+editDemand ∷ Bool → TileCoord → RegionDemand
+editDemand asks tile = (tileDemand tile) {R.demandChunk = asks}
+
+-- | The chunk an edit of a function arena asks for, if it asks for one: its cell's region's. 'Nothing' for any other request.
+editChunkOf ∷ St → Req → Maybe RegionCoord
+editChunkOf st req = case (editTile (reqCmd req), reqArena req >>= \aid → Map.lookup aid (stateArenas st)) of
+  (Just tile, Just arena) | editAsksChunk arena tile → Just (fst (decomposeTile tile))
+  _ → Nothing
+  where
+    editTile = \case
+      CRemove tile _ → Just tile
+      CNarrow tile _ _ _ → Just tile
+      _ → Nothing
+
+-- | A SURFACE READ THAT A COMMIT SUPERSEDES STARTS OVER, before it is admitted again ('readmitSTM'): over a function arena its
+-- command names again the whole of the levels of its first admission ('surfaceLevels'), whatever one tile an earlier walk found,
+-- and its walk starts from the top at the new revision. Nothing for any other request.
+restartSurfaceSTM ∷ Service → RequestId → STM ()
+restartSurfaceSTM svc rid = modifySt svc $ \st → case Map.lookup rid (stateRequests st) of
+  Just req
+    | CGeneratedSurface column _ _ sky ← reqCmd req
+    , Just (GenSource source _ _) ← reqArena req >>= \aid → Map.lookup aid (stateArenas st) >>= arenaGenerator →
+        let (lo, hi) = surfaceLevels source sky
+         in st {stateRequests = Map.insert rid req {reqCmd = CGeneratedSurface column lo hi sky} (stateRequests st), stateSurfaceWindow = Map.delete rid (stateSurfaceWindow st)}
+  _ → st
 
 -- | Whether an arena is over a function.
 functionArena ∷ Arena → Bool
@@ -1243,7 +1290,8 @@ limitRows config st =
       ( w (length [() | Just p ← [statePiece st], region ← pieceNamed p, Just rec ← [Map.lookup (pieceArena p, region) (stateAnalyses st)], analysisAttempt rec == pieceAttempt p])
           + w (length [() | rec ← Map.elems (stateAnalyses st), not (owned rec)])
       )
-  , -- and the knowledge reads' own, held as the read in hand names them, with one whose read has ended while a worker made it
+  , -- and the request in hand's own (a knowledge read's or an edit's), held as it names them, with one whose request has ended while
+    -- a worker made it
     LimitRow
       "knowledge reads' analysed chunks"
       (if readAnalysisReservation (configLimits config) == 0 then 0 else w readAnalysedChunkLimit)
@@ -1646,7 +1694,7 @@ decide editStep svc st rid = \case
                     pure (Right (Insertion (CRegions regions (HoldId hid)) (Just lid) (leaseClient ls) (Just aid) False [] Nothing))
       where
         reservation = regionReservation (length regions)
-  SubRemove lease tile precondition → recipeOnly lease (editCommand lease tile precondition (CRemove tile precondition))
+  SubRemove lease tile precondition → editCommand lease tile precondition (CRemove tile precondition)
   -- A REPLACEMENT: the arena's table decides first (a retained receipt for this very request answers at once, whatever the content
   -- is now and with the table full; the identity held for another request conflicts; one still in flight is refused), then the
   -- request itself (a malformed entry or an undeclared final material is invalid), then the table's room. Only then is it admitted as
@@ -1698,18 +1746,14 @@ decide editStep svc st rid = \case
   -- admitted like a removal, and whether the cell is still the observed one is decided where the content is read.
   SubNarrow lease tile expected target precondition → case liveArena lease of
     Left short → pure (Left short)
-    Right (_, _, _, arena) | functionArena arena → pure notYet
     Right _
       | Nothing ← narrowedCell expected target → pure (Left (ShortRefused (RefusedInvalid "a narrowing must clear corners of an observed solid")))
       | otherwise → editCommand lease tile precondition (CNarrow tile expected target precondition)
   where
     config = serviceConfig svc
-    -- WHAT IS NOT YET SERVED OVER A FUNCTION ARENA is refused before admission and creates nothing: edits and regional snapshots,
-    -- until their slices
+    -- WHAT IS NOT YET SERVED OVER A FUNCTION ARENA is refused before admission and creates nothing: a replacement and a regional
+    -- snapshot, until their slices
     notYet = Left (ShortRefused (RefusedInvalid "not yet served over an arena whose ground is a function"))
-    recipeOnly lease admitted = case liveArena lease of
-      Right (_, _, _, arena) | functionArena arena → pure notYet
-      _ → admitted
     -- Whether a region set can never be a snapshot: decided before any region is enumerated beyond the
     -- hold's cap, from the request and the configuration alone.
     regionsInvalid regions
@@ -1757,8 +1801,11 @@ decide editStep svc st rid = \case
         Nothing → Right (Insertion cmd (Just lid) (leaseClient ls) (Just aid) False [] Nothing)
     -- A WHOLE-CELL REMOVAL OR A NARROWING: any live lease of the arena, creator or attached, may submit one. A stale precondition
     -- settles at once; a paused arena takes no new history: the edit settles at once with the fault its pause recorded
-    -- (requirement 8), never left hanging and never repeated after recovery.
-    editCommand lease tile precondition cmd = admitEdit lease precondition cmd [tileDemand tile] (\aid revision → R.SubmitRemoval rid aid revision tile False)
+    -- (requirement 8), never left hanging and never repeated after recovery. Over a function arena it asks for its cell's chunk
+    -- where the cell lies between the stated levels ('editAsksChunk'); the model refuses an ask its limits cannot hold as invalid.
+    editCommand lease tile precondition cmd =
+      let asks = either (const False) (\(_, _, _, arena) → editAsksChunk arena tile) (liveArena lease)
+       in admitEdit lease precondition cmd [editDemand asks tile] (\aid revision → R.SubmitRemoval rid aid revision tile asks)
     -- every edit's admission: its demand and the model event that reserves it
     admitEdit lease precondition cmd demands event = case liveArena lease of
       Left short → pure (Left short)
@@ -2777,8 +2824,9 @@ readmitSTM svc rid = do
       -- a surface with no demand has nothing in the model to admit again
       cmd | demandlessCmd cmd → pure ()
       _ → do
-        -- a knowledge read in hand is not ready until it is admitted again
-        endReadHand svc rid
+        -- a knowledge read in hand is not ready until it is admitted again; an edit in hand keeps it, and its analysed chunk, which
+        -- depend on the chunk alone: it is staged again
+        unless (isEdit req) (endReadHand svc rid)
         when (reqModel req) (withdrawRecord svc rid req)
         case demandsOf (arenaGround arena) (reqCmd req) of
           Left why → terminate svc rid (Failed (SourceFailure (Text.pack why)))
@@ -2792,8 +2840,8 @@ readmitSTM svc rid = do
                     | Just level ← stagedSurfaceLevel (reqPhase req) → either (const demands) id (demandAtLevel column level)
                   _ → demands
                 event = case reqCmd req of
-                  CRemove tile _ → R.SubmitRemoval rid aid (arenaRevision arena) tile False
-                  CNarrow tile _ _ _ → R.SubmitRemoval rid aid (arenaRevision arena) tile False
+                  CRemove tile _ → R.SubmitRemoval rid aid (arenaRevision arena) tile (editAsksChunk arena tile)
+                  CNarrow tile _ _ _ → R.SubmitRemoval rid aid (arenaRevision arena) tile (editAsksChunk arena tile)
                   CReplace request → R.SubmitReplacement rid aid (arenaRevision arena) (noAsk (packedTiles request))
                   _ → R.SubmitQuery rid aid (arenaRevision arena) demands'
             outcome <- applyEvent svc event
