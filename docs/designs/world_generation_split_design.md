@@ -49,7 +49,7 @@ concrete precondition
 - [x] WGS-32. Let an edit ask for its cells' chunks in the residency model — [#919]
 - [x] WGS-33. Answer sky levels from supplied ground in the discovery model — [#925]
 - [x] WGS-5. Remove and narrow a cell of generated ground — [#927]
-- [ ] WGS-34. Replace cells of generated ground
+- [x] WGS-34. Replace cells of generated ground — [#929]
 - [ ] WGS-10. Move the terrain service's suites onto function ground
 - [ ] WGS-6. Copy and draw generated ground
 - [ ] WGS-7. Read and edit a host-opened generated arena from Lua
@@ -1991,6 +1991,13 @@ for the manager's ordering:
 > for the chunk of every cell across its six faces that is read from its
 > chunk, whatever the tile itself is. It is still at most four regions and
 > four chunks, so D-23 stands and no figure moves.
+>
+> Filed as #929, after WGS-5 merged. Second manager decision of 2026-12-18,
+> also a delegated technical fork: before its walk a surface read reads its
+> column's stored changes at and above its sky level, and a solid cell there
+> is its answer. With such an answer it gives up its demand and holds none,
+> as WGS-5 has it for an answer below the lowest stated level. It never
+> seeks more capacity.
 
 - **Outcome:** a replacement commits over generated ground as it does over a
   recipe, and every read answers what was built.
@@ -2009,12 +2016,10 @@ for the manager's ordering:
   shaped by hand through edits reads as built; a knowledge read of a built
   cell closed in on every side answers; a surface read of a column built
   above its sky level answers the built top; a cell restored to its
-  generated value leaves no stored run.
+  generated value is kept as no change, as the kernel has it.
 - **Out of scope:** the group replacement of the falling-groups design, which
   inherits this path when it lands; moving existing suites (WGS-10).
-- **Open questions:** what a surface read's demand is above the sky level.
-  Processing designs the rule and brings options if a limit or a gameplay
-  question comes up.
+- **Open questions:** `None`
 
 ### WGS-10. Move the terrain service's suites onto function ground
 
