@@ -47,7 +47,7 @@ concrete precondition
 - [x] WGS-13. Run the reveal chain when a chunk loads — [#905]
 - [x] WGS-26. Knowledge reads over a function arena — [#916]
 - [x] WGS-32. Let an edit ask for its cells' chunks in the residency model — [#919]
-- [ ] WGS-33. Answer sky levels from supplied ground in the discovery model
+- [x] WGS-33. Answer sky levels from supplied ground in the discovery model — [#925]
 - [ ] WGS-5. Edit generated ground
 - [ ] WGS-10. Move the terrain service's suites onto function ground
 - [ ] WGS-6. Copy and draw generated ground
@@ -1908,6 +1908,11 @@ for the manager's ordering:
 > those. Keeping them with the analysed chunk needs no new kind of work in the
 > service: an operation that lacks a level names a chunk, and the chain
 > already loads and analyses a chunk a plan names.
+>
+> Filed as #925. Rechecked against the merged #916 before filing: its
+> environment reads a level it was not given as one below the lowest stated
+> level; this slice makes a lacking level suspend the operation instead. No
+> figure moves.
 
 - **Outcome:** the discovery model runs over a function source without calling
   either of its functions: sky levels come from levels its caller gives and
