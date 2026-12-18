@@ -1961,6 +1961,8 @@ for the manager's ordering:
 > starts over with the whole demand of its first admission. It also brings the
 > service's measured figure for an analysed chunk up to what WGS-33 made it.
 > No reservation changes.
+>
+> Merged as PR #928 (`79a4fe97f`).
 
 - **Outcome:** removal and narrowing commit over generated ground as they do
   over a recipe.
