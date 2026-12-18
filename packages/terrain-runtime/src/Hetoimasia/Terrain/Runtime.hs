@@ -1005,8 +1005,9 @@ inspectInvariants svc = atomically $ do
                  || fmap (\rec → (analysisAttempt rec, analysisPhase rec)) (Map.lookup (pieceArena p, region) (stateAnalyses st)) /= Just (pieceAttempt p, AnalysisEnded AnalysisMade)
              ]
   -- the request in hand, a knowledge read or an edit, is a live request of the table, admitted, that asks for the chunks it names (or
-  -- an edit whose plan the slot runs and which still holds its planner, whatever has become of the request), and its ground holds
+  -- an edit whose plan the slot still runs, whatever has become of the request: its hand ends with the slot), and its ground holds
   -- only those of them whose analysis it made
+  let slotRunsRemoval rid = maybe False ((== SlotRemoval rid) . slotWork) (stateSlot st)
   hand <- case stateReadHand st of
     Nothing → pure []
     Just h@ReadHand {handGround = PieceGround _ _ analysedVar} → do
@@ -1014,7 +1015,7 @@ inspectInvariants svc = atomically $ do
       let asks = maybe [] (\req → if reqModel req then knowledgeChunks st req <> maybe [] pure (editChunkOf st req) else []) (Map.lookup (handRequest h) (stateRequests st))
       pure $
         [ "the request in hand, " <> show (handRequest h) <> ", names chunks " <> show (handChunks h) <> " but its request asks for " <> show asks
-        | not (slotHoldsHand st (handRequest h))
+        | not (slotRunsRemoval (handRequest h))
         , null asks || handChunks h /= asks
         ]
           <> [ "the request in hand keeps an analysed chunk of " <> show region <> " that it does not ask for, or whose analysis it did not make"

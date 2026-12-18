@@ -8,7 +8,7 @@ module Test.TerrainRuntime.FunctionEdits (spec) where
 import Control.Concurrent (ThreadId, forkIO, myThreadId)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import Control.Concurrent.STM
-import Control.Exception (SomeException, finally, try)
+import Control.Exception (ErrorCall (..), SomeException, finally, throwIO, try)
 import Control.Monad (void)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -107,6 +107,19 @@ spec = describe "Edits of a function arena" $ do
       analysed svc `shouldReturn` [0]
       statusContentRevision <$> atomically (heldStatusSTM svc first) `shouldReturn` Revision 0
       settleChecks svc
+
+  it "ends an edit's hand with the owner when the owner ends while the edit's plan holds its chunk" $ do
+    rig ← newRig
+    let ends = Probe $ \case
+          PointGranted (Just _) _ → throwIO (ErrorCall "the owner ends at the edit's grant")
+          _ → pure ()
+    withRigServiceUsing rig editConfig ends $ \svc → do
+      (_, lease) ← openGenerated svc rig "main"
+      edit ← okOf (removeAt svc lease (tile 0 0 20) Nothing)
+      awaitOwnerStopped svc
+      void (await svc edit)
+      analysed svc `shouldReturn` [0]
+      inspectInvariants svc `shouldReturn` []
 
   it "fails an edit whose analysis fails, moving no revision, and then answers a knowledge read and commits a removal elsewhere" $ do
     rig ← newRig

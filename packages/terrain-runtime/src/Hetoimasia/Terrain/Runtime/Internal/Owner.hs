@@ -190,6 +190,8 @@ retireBackedSTM svc = do
       , stateDelivering = Map.empty
       , stateDeliveryGrants = 0
       }
+  -- a removal's planner is dropped or detached with the slot, so the edit's hand ends with it
+  forM_ (stateSlot st) (endSlotHand svc)
   -- the builds and deliveries are forgotten: a regional borrow whose request ended while either ran is
   -- released
   releaseAllOrphansSTM svc
@@ -1476,8 +1478,10 @@ stageFromRuns svc rid runs revision readAt = do
       _ → False
     -- an edit over a function arena, prepared under the request's credits: a read that lacks the chunk the edit's interest keeps is
     -- the service's defect, the edit settling with it
+    -- the preparation itself is forced under the credits too, as deep as a recipe's ('prepareRemoval'): the read's result and the
+    -- kernel's decision on it
     stageEdit aid work =
-      running svc rid (tryNonAsync (probe svc (PointStaging rid) >> evaluate work)) >>= \case
+      running svc rid (tryNonAsync (probe svc (PointStaging rid) >> evaluate work >>= traverse evaluate)) >>= \case
         Nothing → pure ()
         Just (Left failure) → atomically (terminate svc rid (Failed (HostFailure (Text.pack ("preparation failed: " <> show failure)))))
         Just (Right (Left lacking)) → do
@@ -2286,10 +2290,6 @@ slotOver svc task done = do
          in s {stateArenas = Map.adjust (\a → a {arenaFaults = Map.adjust onRecord CondIo (arenaFaults a)}) aid (stateArenas s)}
   -- a reveal chain's plan, as its grant recorded: what its result means is the chain's even once the arena is gone
   let chain = slotChain task
-  -- AN EDIT'S HAND ENDS WITH ITS PLAN'S TRANSACTION, published or not: its analysed chunk is released
-  case slotWork task of
-    SlotRemoval rid → atomically (endReadHand svc rid)
-    _ → pure ()
   retired <- atomically $ do
     -- the analyses a chain's plan held until now go, if no piece owns them
     when chain (dropOrphanAnalyses svc)

@@ -30,6 +30,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , leaveLine
   , slotHoldsGround
   , slotHoldsHand
+  , endSlotHand
   , dropOrphanAnalyses
   , readAnalysedChunkLimit
   , readAnalysisReservation
@@ -403,7 +404,7 @@ slotHoldsGround st aid = case stateSlot st of
   _ → False
 
 -- | Whether the slot runs this edit's plan and it still holds its planner, and with it the analysed chunk it was given from the
--- edit's hand.
+-- edit's hand. The transaction that takes the slot away ends that hand ('endSlotHand').
 slotHoldsHand ∷ St → RequestId → Bool
 slotHoldsHand st rid = case stateSlot st of
   Just task
@@ -412,6 +413,14 @@ slotHoldsHand st rid = case stateSlot st of
     , SlotTxn run ← slotRun task →
         Txn.runHoldsPlanner run
   _ → False
+
+-- | THE END OF AN EDIT'S HAND WITH ITS SLOT, in the transaction that takes the slot away from the task it ran: the end of a
+-- transaction that did not publish, a publication, and the owner's terminal step. Called once the slot no longer holds the plan's
+-- planner, it releases the hand of the removal the task ran, whatever has become of its request; nothing for any other task.
+endSlotHand ∷ Service → SlotTask → STM ()
+endSlotHand svc task = case slotWork task of
+  SlotRemoval rid → endReadHand svc rid
+  _ → pure ()
 
 -- | The analyses no piece in hand owns, which no plan the slot runs holds and no worker has claimed: dropped by
 -- 'dropOrphanAnalyses'.
@@ -442,7 +451,8 @@ dropOrphanReadAnalyses svc = modifySt svc $ \st →
 --
 -- WHILE THE SLOT RUNS THE EDIT'S PLAN AND THAT PLAN STILL HOLDS ITS PLANNER ('slotHoldsHand'), the hand is kept, its request's end
 -- notwithstanding: the planner holds the analysed chunk it was given, so the chunk stays counted and no other request takes the hand
--- until the transaction ends, cancelled or not, and the slot's end ends the hand ('slotOver', or the publication's).
+-- until the transaction that takes the slot away ends the hand ('endSlotHand'): the run's end, published or not, or the owner's
+-- terminal step.
 endReadHand ∷ Service → RequestId → STM ()
 endReadHand svc rid = do
   st ← readSt svc

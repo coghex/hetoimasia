@@ -1419,6 +1419,8 @@ stepSlot svc = do
               atomically $ do
                 readSt svc >>= \s0 → sameCommittedSTM aid s0 store'
                 modifySt svc (\s → (putStore aid store' s) {stateSlot = Nothing})
+                -- an edit's hand ends with its plan's transaction, in the transaction that takes its slot away
+                endSlotHand svc task
                 forM_ (slotCredit task) $ \g → modifyTVar' (serviceEditBank svc) (releaseCredit g)
                 markFreed svc
               pure (result task')
