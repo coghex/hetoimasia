@@ -51,7 +51,7 @@ concrete precondition
 - [x] WGS-5. Remove and narrow a cell of generated ground — [#927]
 - [x] WGS-34. Replace cells of generated ground — [#929]
 - [x] WGS-10. Delete the terrain service's examples whose subject is the recipe — [#944]
-- [ ] WGS-35. Put the terrain service's test fixture on a function arena, with its open, close, authority and budget examples
+- [x] WGS-35. Put the terrain service's test fixture on a function arena, with its open, close, authority and budget examples — [#946]
 - [ ] WGS-36. Move the terrain service's read examples onto a function arena
 - [ ] WGS-37. Move the terrain service's edit and receipt examples onto a function arena
 - [ ] WGS-38. Move the backed service's examples onto a function arena
@@ -2166,6 +2166,10 @@ for the manager's ordering:
 > what ordinary edits and maintenance do to the boundary counts, which
 > function ground has as well and nothing else covers; they stay with the
 > module and its builder for WGS-39.
+>
+> Merged as PR #945 (`6ce10ee3a`): 70 examples deleted, none moved, no
+> library file changed. The suite's listing went from 2,560 to 2,460 with
+> its multi-capability pass, and its CI run from 1,039 s to 707 s.
 
 - **Outcome:** no example of `hetoimasia-terrain-runtime`'s suites has a
   sealing replacement, a closure's build, the compile at an open or the
@@ -2199,6 +2203,20 @@ for the manager's ordering:
   D-8's stated consequence.
 
 ### WGS-35. Put the terrain service's test fixture on a function arena, with its open, close, authority and budget examples
+
+> Filed as #946 (manager sign-off, 2026-12-18). The fixture gains a
+> function side beside its recipe side: one ground that states exactly what
+> the recipe fixture builds, an open, the expected cell from the description
+> alone, and function forms of two small configurations with the chunk
+> figure. Of the ten modules' 114 examples, 93 move by their ground alone
+> (two with a named change), 11 are deleted (four duplicates, one that holds
+> only over a recipe arena, six rows of three tables covered by their
+> largest row), 7 open no arena and do not change, and 3 stay on a recipe:
+> one that takes a regional snapshot, for WGS-40, and two about a request
+> waiting to be admitted again, which need a new scenario over a function
+> arena and not a new ground, for WGS-41. That the 93 hold is a prediction,
+> nothing having been run; an example that does not hold stays on the
+> recipe side unchanged and named, for WGS-41.
 
 - **Outcome:** the service's shared test fixture opens a function arena over
   ground stated once, and the examples of open, close, authority and
