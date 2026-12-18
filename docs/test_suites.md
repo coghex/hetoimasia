@@ -59,13 +59,10 @@ cabal test hetoimasia-tests --test-show-details=direct
   exact normalized sampling rule at representable boundaries, and the `unit-normal-rgb-v1` validator. A new decoder or data-map
   rule belongs there.
 - `terrain-tests` (`packages/terrain/test/`, group `test.terrain`, the CPU project) owns the pure terrain kernel. Its
-  connectivity examples (TRA-18: `Test.Terrain.Connectivity`, `Test.Terrain.ConnectivityBounds`, with the independent flood
-  oracle `Test.Terrain.ConnectivityOracle` and the deterministic generators `Test.Terrain.ConnectivityFixtures`) own the
-  symbolic source compiler's contract: exact component families, exterior, canonical keys, the six preparation limits, quanta,
-  typed refusal and scale-independence. A new connectivity rule belongs there, not in a parallel suite.
-  Its discovery examples (TRA-19: `Test.Terrain.Discovery`, with the explicit flood-and-knowledge oracle and driver
-  `Test.Terrain.DiscoveryHarness`, which reuses `Test.Terrain.ConnectivityOracle` and builds function ground with
-  `Test.Terrain.StatedSource` from data `Test.Terrain.Model` reads) own the knowledge model's contract:
+  discovery examples (TRA-19: `Test.Terrain.Discovery`, with the explicit flood-and-knowledge oracle and driver
+  `Test.Terrain.DiscoveryHarness`, which uses the independent portal and flood oracle `Test.Terrain.ConnectivityOracle` and
+  builds function ground with `Test.Terrain.StatedSource` from data `Test.Terrain.Model` reads) own the knowledge model's
+  contract:
   initial knowledge, paired removal and obligation candidates, bounded resumable batches, knowledge queries, replay from
   retained records, validated limits and allowances, stale and foreign candidates, and the negative controls. A new discovery
   rule belongs there, and a domain fixture such as the bounded record provider stays beside it, not in
