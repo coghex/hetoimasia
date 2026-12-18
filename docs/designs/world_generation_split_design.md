@@ -1496,6 +1496,9 @@ for the manager's ordering:
 > so each ground is stated with stone below its lowest level. The six
 > examples of residency over the data layer keep the residency model and its
 > figures; the model is not told of chunks there.
+>
+> Merged as PR #937 (`8f7f31570`): 19 moved, 6 deleted, none left on a
+> recipe.
 
 - **Outcome:** the examples of resident detail and of residency over the
   data layer that guard behaviour nothing else covers stand on a function
