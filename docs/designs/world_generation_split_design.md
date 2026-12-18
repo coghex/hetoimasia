@@ -32,7 +32,7 @@ concrete precondition
 - [x] WGS-27. Remove, narrow and replace a cell over function ground — [#909]
 - [x] WGS-20. Move the read examples onto function ground — [#912]
 - [x] WGS-28. Move the retained-change examples onto function ground — [#934]
-- [ ] WGS-29. Move the resident-detail examples onto function ground
+- [x] WGS-29. Move the resident-detail examples onto function ground — [#936]
 - [ ] WGS-30. Move the discovery examples about narrowed cells onto function ground
 - [ ] WGS-31. Move the discovery examples about replaced cells onto function ground
 - [ ] WGS-21. Move the discovery closure examples and delete the last recipe examples of the kernel's suite
@@ -1487,6 +1487,15 @@ for the manager's ordering:
 - **Open questions:** `None`
 
 ### WGS-29. Move the resident-detail examples onto function ground
+
+> Filed as #936, in the form of #934. The issue decides each of the 25
+> examples itself: 19 move onto two grounds each stated once, and 6 of the
+> resident-detail module are deleted because every assertion they make is
+> made by an example that stays. Both recipes already have function ground's
+> shape (stone down to the lowest supported level, soil over it, air above),
+> so each ground is stated with stone below its lowest level. The six
+> examples of residency over the data layer keep the residency model and its
+> figures; the model is not told of chunks there.
 
 - **Outcome:** the examples of resident detail and of residency over the
   data layer that guard behaviour nothing else covers stand on a function
