@@ -1,18 +1,28 @@
--- | Replacing observed cells in the discovery model: the local detour test, the retained runs, the
--- identity and knowledge of the voids a replacement keeps or opens, and the replay of a history.
+-- | Replacing observed cells in the discovery model, over function ground: the outcome of a request, the
+-- retained runs, the identity and knowledge of the voids a replacement keeps or opens, and the replay of a
+-- history. Over a function source no request is put to the local detour test, and no example here is about it.
 --
--- The oracle shares nothing with the model's certificate. It applies the same edits to the tagged
--- overlay of "Hetoimasia.Terrain.Changes" ('replaceCells', 'removeCell', 'narrowCell'), reads every cell
--- of an explicit finite window from that value, and floods the voids of the window cell by cell, joining
--- two where their exact openings overlap over positive area. It decides whether two cells' voids share
--- positive volume, or whether a cell gains solid, by sampling the surface heights of a 32 x 32 grid of
+-- Every example that reads ground, but for one, stands on one of four grounds, each stated once below as a function scene
+-- ("Test.Terrain.DiscoveryHarness") and held with every chunk the examples' edits and queries need. No chunk
+-- is processed: every example starts from the empty retained state, or from records it builds by hand. That
+-- is sound for these grounds, where no untouched pocket of covered air connects across a chunk face, and an
+-- edit's own connections are found by its obligation. One example, about a void born by an edit that has not
+-- happened, builds no ground. The one still on a recipe is "removes a cell between two air runs of other voids
+-- within the smallest allowance, with the three longest chains walked": the chains it builds by hand name no
+-- ring, which a function source requires of every stored record of an unknown void. It goes with WGS-21 of #841.
+--
+-- The oracle shares nothing with the model's forest. It applies the same edits to the tagged overlay of
+-- "Hetoimasia.Terrain.Changes" ('replaceCells', 'removeCell', 'narrowCell') over the same held ground, reads
+-- every cell of an explicit finite window from that value, and floods the voids of the window cell by cell
+-- from the stated sky, joining two where their exact openings overlap over positive area. An edit or a read
+-- of the oracle that answers 'Left' for the ground fails the example. It decides whether two cells' voids
+-- share positive volume, or whether a cell gains solid, by sampling the surface heights of a 32 x 32 grid of
 -- footprint points, where the model decides them exactly from the heights at the vertices of the eight
--- sectors of the footprint. Every outcome of the model is compared with it for both orders of a request,
--- every cell of the window after every operation is compared with the overlay, and a history is replayed
--- from its records.
+-- sectors of the footprint. Every cell of the window after every operation of a history is compared with the
+-- overlay, and the history is replayed from its records.
 module Test.Terrain.DiscoveryReplacement (spec) where
 
-import Control.Monad (forM_, unless)
+import Control.Monad (forM_)
 import qualified Data.Map.Lazy as Lazy
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, isJust)
@@ -21,31 +31,46 @@ import Data.Set (Set)
 import qualified Data.Set as Set
 import Hetoimasia.Terrain.Cell (Cell (..), Column (..), MaterialId, cellShapeKey)
 import Hetoimasia.Terrain.Changes
-import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord (..), axisValue)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord (..))
 import Hetoimasia.Terrain.Discovery
+import Hetoimasia.Terrain.Generated (GroundFailure, HeldSource, holdChunk, holding, noChunks)
 import Hetoimasia.Terrain.Geometry (FaceKind (..), surfaceHeight)
 import Hetoimasia.Terrain.Opening (CellOpenings, airOpenings, cellComponents, connectCells, keyOpenings, openingArea, portalOpening, portalsOn)
 import Hetoimasia.Terrain.Query (cellAt)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Shape (CornerMask, ShapeKey, Side (..), allShapeKeys, mkCornerMask)
-import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), Source, SourceSpec (..))
 import Test.Hspec hiding (after, before)
 import Test.Terrain.ConnectivityOracle (Cell3, Window (..))
-import Test.Terrain.DiscoveryHarness (Rig (..), Scene (..), groundScene, newRig)
-import Test.Terrain.Model (cellOf, mustSource, mustTile, topEnd)
+import Test.Terrain.DiscoveryHarness (FnScene (..), Rig (..), Scene, fnGroundScene, groundScene, newRig)
+import Test.Terrain.Model (StatedGround (..), cellOf, mustTile, topEnd)
+import Test.Terrain.StatedSource (Region, packedOf, withStatedSource)
 
 -- ---------------------------------------------------------------------------
 -- Worlds
 
--- | A world: the scene, the source and the model's environment.
-data World = World
-  { worldScene ∷ Scene
-  , worldSource ∷ Source
+-- | A world: the scene, its ground held for the oracle, and the model's environment over the same packed chunks,
+-- under the default limits and under any others.
+data World = ∀ s. World
+  { worldScene ∷ FnScene
+  , worldGround ∷ HeldSource s
   , worldEnv ∷ Env
+  , worldUnder ∷ DiscoveryLimits → Env
   }
 
-worldOf ∷ Scene → World
-worldOf scene = World scene (mustSource (sceneSpec scene)) (rigEnv (newRig defaultDiscoveryLimits scene))
+-- | A scene's world over the chunks of these regions. What an untouched cell holds below the ground's lowest
+-- stated level, or at or above its sky, needs no chunk; what is /known/ of a cell can depend on the cells
+-- beside it, so the regions include those of the neighbours the examples ask about.
+worldOf ∷ [Region] → FnScene → World
+worldOf regions scene = withStatedSource (fnSceneGround scene) $ \source →
+  let packed = map (packedOf source) regions
+      supplied = foldr (withChunk . groundChunk source) noGround packed
+      under limits = mkFunctionEnv limits source supplied
+   in World
+        { worldScene = scene
+        , worldGround = holding source (foldr holdChunk noChunks packed)
+        , worldEnv = under defaultDiscoveryLimits
+        , worldUnder = under
+        }
 
 mask ∷ Int → CornerMask
 mask = either (error . show) id . mkCornerMask
@@ -62,63 +87,50 @@ cellMaterial name = case cellOf name 15 of
 fresh ∷ Retained
 fresh = newRetained (ArenaId 1)
 
--- | Stone below level 4 and open sky above it, over a window of x 12 to 19, which holds the boundary
--- between the regions of x 15 and x 16.
+-- | A yard: stone below level 4 and open sky above it, over a window of x 12 to 19, which holds the boundary
+-- between the regions of x 15 and x 16. Held with the chunks on every side of both, for the answers of whole regions.
 yard ∷ World
-yard = worldOf (groundScene "yard" 4 (12, 20) (0, 6) 3 [])
+yard =
+  worldOf
+    ([(x, 0, 0) | x ← [-1 .. 2]] <> [(x, y, 0) | x ← [0, 1], y ← [-1, 1]])
+    (fnGroundScene "yard" 4 (12, 20) (0, 6) 3 [])
 
--- | Two rooms of one level at level 2, x 1 to 4 and x 6 to 9, over y 1 to 13 and joined through the wall at
--- x 5 by the doorways given by their y. Everything else is stone, up to the top of the world.
-rooms ∷ [Integer] → World
-rooms doors = worldOf (Scene "rooms" built (Window (0, 11) (0, 15) (0, 5)) Nothing)
-  where
-    built =
-      SourceSpec
-        ["stone", "slab"]
-        [CornerLayerSpec Nothing Nothing "stone" 15]
-        ([PatchSpec x y 2 3 SpecAir | x ← [1 .. 4] <> [6 .. 9], y ← [1 .. 13]] <> [PatchSpec 5 y 2 3 SpecAir | y ← doors])
+-- | A field: stone below level 4 over 7 x 7 columns, with open sky above. Held with the chunks on all four sides, for
+-- the answers of a whole region.
+field ∷ World
+field = worldOf [(0, 0, 0), (-1, 0, 0), (1, 0, 0), (0, -1, 0), (0, 1, 0)] (fnGroundScene "field" 4 (0, 7) (0, 7) 4 [])
 
--- | Stone below level 4 with open sky above, a column of air at (4, 3), and at (3, 3): a ramp at level 0, air at level 1,
--- stone at level 2 and a ramp at level 3, all of one known source space through the column beside it.
+-- | The field as a recipe, for the one example still on one.
+recipeField ∷ Scene
+recipeField = groundScene "field" 4 (0, 7) (0, 7) 4 []
+
+-- | Two ramps: stone below level 4 with open sky above, a column of air at (4, 3), and at (3, 3): a ramp at level 0, air
+-- at level 1, stone at level 2 and a ramp at level 3, all of one known source space through the column beside it.
 ramps ∷ World
-ramps = worldOf (Scene "ramps" built (Window (1, 7) (1, 6) (-1, 7)) (Just 4))
-  where
-    built =
-      SourceSpec
-        ["stone", "slab"]
-        [CornerLayerSpec Nothing (Just 4) "stone" 15]
-        [PatchSpec 4 3 0 4 SpecAir, PatchSpec 3 3 0 1 (SpecCorner "stone" 12), PatchSpec 3 3 1 2 SpecAir, PatchSpec 3 3 3 4 (SpecCorner "stone" 12)]
+ramps =
+  worldOf
+    [(0, 0, 0)]
+    ( fnGroundScene
+        "ramps"
+        4
+        (1, 7)
+        (1, 6)
+        5
+        ([((4, 3, z), Nothing) | z ← [0 .. 3]] <> [((3, 3, 0), Just ("stone", 12)), ((3, 3, 1), Nothing), ((3, 3, 3), Just ("stone", 12))])
+    )
 
--- | The cell a scene's pairs are taken around: the pile and the doorways.
-focusOf ∷ World → Cell3
-focusOf w = case sceneName (worldScene w) of
-  "yard" → (15, 2, 3)
-  _ → (5, 3, 2)
-
--- | A corridor of three cells along x at level 2, y 3 (x 4 to 6), with a way round it that holds a contact of no area: a cell at
--- (5, 4) that touches the cell (4, 3) only along a vertical edge and joins the cell (6, 4), which joins the corridor's last cell.
-edgeBypass ∷ World
-edgeBypass = worldOf (Scene "edge" built (Window (2, 9) (1, 7) (0, 5)) Nothing)
-  where
-    built =
-      SourceSpec
-        ["stone", "slab"]
-        [CornerLayerSpec Nothing Nothing "stone" 15]
-        [PatchSpec x y 2 3 SpecAir | (x, y) ← [(4, 3), (5, 3), (6, 3), (5, 4), (6, 4)]]
-
--- | Stone to the top of the world, with the top two levels open at the given columns, and a passage at
--- the lower of them joining the columns, so that the passage's neighbourhood holds the top level of every
--- column beside it.
-topShafts ∷ [Integer] → World
-topShafts columns = worldOf (Scene "top" built (Window (1, 8) (2, 5) (-1, 4)) Nothing)
-  where
-    built =
-      SourceSpec
-        ["stone", "slab"]
-        [CornerLayerSpec Nothing Nothing "stone" 15]
-        ( [PatchSpec x 3 (topEnd - 2) topEnd SpecAir | x ← columns]
-            <> [PatchSpec x 3 (topEnd - 2) (topEnd - 1) SpecAir | x ← [minimum columns .. maximum columns], x `notElem` columns]
-        )
+-- | Two rooms and a doorway: rooms of one level at level 2, x 1 to 4 and x 6 to 9, over y 1 to 13, joined through the
+-- wall at x 5 by the doorway at y 3. Everything else is stone at every supported level, so the sky is stated at the top
+-- end of the levels.
+rooms ∷ World
+rooms =
+  worldOf
+    [(0, 0, 0)]
+    FnScene
+      { fnSceneName = "rooms"
+      , fnSceneGround = StatedGround ["stone", "slab"] topEnd [(topEnd, "stone", 15)] (((5, 3, 2), Nothing) : [((x, y, 2), Nothing) | x ← [1 .. 4] <> [6 .. 9], y ← [1 .. 13]])
+      , fnSceneWindow = Window (0, 11) (0, 15) (0, 5)
+      }
 
 -- ---------------------------------------------------------------------------
 -- Driving the model
@@ -129,10 +141,17 @@ allowance = allowanceOf . envLimits
 applied ∷ Candidate → Retained → Retained
 applied candidate = either (error . show) id . applyCandidate candidate
 
+-- | The answer of an edit or a read over held ground, or the failure of the example.
+answered ∷ Either GroundFailure a → a
+answered = either (\e → error ("held ground failed: " <> show e)) id
+
+-- | What the overlay over the world's held ground holds at a cell.
+overlayCell ∷ World → Changes → Cell3 → Cell
+overlayCell World {worldGround = ground} changes (x, y, z) = answered (cellAt ground changes (mustTile x y z))
+
+-- | An entry observing the cell of the untouched ground.
 entry ∷ World → Cell3 → Cell → CellReplacement
-entry w (x, y, z) final = CellReplacement tile (cellAt (worldSource w) emptyChanges tile) final
-  where
-    tile = mustTile x y z
+entry w = entryNow w emptyChanges
 
 -- | An entry observing the cell the model resolves at the tile.
 entryFrom ∷ World → Retained → Cell3 → Cell → CellReplacement
@@ -142,9 +161,7 @@ entryFrom w ret (x, y, z) final = CellReplacement tile (either (error . show) id
 
 -- | An entry observing what the oracle's value holds at the tile now.
 entryNow ∷ World → Changes → Cell3 → Cell → CellReplacement
-entryNow w changes (x, y, z) final = CellReplacement tile (cellAt (worldSource w) changes tile) final
-  where
-    tile = mustTile x y z
+entryNow w changes cell@(x, y, z) final = CellReplacement (mustTile x y z) (overlayCell w changes cell) final
 
 stage ∷ World → Retained → [CellReplacement] → Either Refusal PlaceOutcome
 stage w ret = stageReplacement (worldEnv w) (retainedHeader ret) (retainedProvider ret) (allowance (worldEnv w))
@@ -180,15 +197,12 @@ limitless = ChangeLimits 1000000
 
 -- | The overlay after a replacement, by the overlay's own operation.
 oracleApply ∷ World → Changes → [CellReplacement] → Changes
-oracleApply w changes entries = case replaceCells limitless (worldSource w) entries changes of
+oracleApply World {worldGround = ground} changes entries = case answered (replaceCells limitless ground entries changes) of
   Right o → replaceResult o
   Left e → error (show e)
 
 -- | The cells of the window the oracle floods, and what each holds.
 type Grid = Cell3 → Cell
-
-cellsAround ∷ [Cell3] → [Cell3]
-cellsAround centres = Set.toList (Set.fromList [(x + dx, y + dy, z + dz) | (x, y, z) ← centres, dx ← [-1, 0, 1], dy ← [-1, 0, 1], dz ← [-1, 0, 1], z + dz <= topEnd - 1])
 
 -- | The height of the surface of a cell at a footprint point; air has none.
 heightOf ∷ Cell → (Rational, Rational) → Rational
@@ -249,37 +263,8 @@ oracleFlood window grid = (labels, sky)
         , Just l ← [Map.lookup c labels]
         ]
 
--- | Whether the local detour test fails for a request over a value, by the rule of the design: the old and
--- the final voids of the window, each old component whose positive volume survives lies in one final
--- component, which reaches the sky when the old one did.
-oracleMaySeal ∷ World → Changes → [CellReplacement] → Bool
-oracleMaySeal w changes entries
-  | null changing || not (any adds changing) = False
-  | otherwise = not (all sound (Map.toList kept))
-  where
-    source = worldSource w
-    tileOf e = let TileCoord x y z = replaceTile e in (toInteger (axisValue x), toInteger (axisValue y), toInteger (axisValue z))
-    now c = let (x, y, z) = c in cellAt source changes (mustTile x y z)
-    changing = [e | e ← entries, replaceFinal e /= replaceObserved e]
-    adds e = oracleSolidAdded (replaceObserved e) (replaceFinal e)
-    byCell = Map.fromList [(tileOf e, replaceFinal e) | e ← changing]
-    window = cellsAround (map tileOf entries)
-    oldFlood = oracleFlood window now
-    final c = fromMaybe (now c) (Map.lookup c byCell)
-    newFlood = oracleFlood window final
-    kept =
-      Map.fromListWith
-        Set.union
-        [ (o, Set.singleton f)
-        | c ← window
-        , Just o ← [Map.lookup c (fst oldFlood)]
-        , Just f ← [Map.lookup c (fst newFlood)]
-        , Map.notMember c byCell || oracleVoidsShare (now c) (final c)
-        ]
-    sound (o, fs) = Set.size fs <= 1 && (not (Set.member o (snd oldFlood)) || all (`Set.member` snd newFlood) (Set.toList fs))
-
 -- ---------------------------------------------------------------------------
--- The certificate
+-- The outcome of a request
 
 classify ∷ Either Refusal PlaceOutcome → String
 classify r = case r of
@@ -295,37 +280,21 @@ stoneFull, slabFull ∷ Cell
 stoneFull = corner "stone" 15
 slabFull = corner "slab" 15
 
--- | The final cells the requests of the matrix give a cell.
-finals ∷ [Cell]
-finals = [Air, stoneFull, slabFull, corner "stone" 12, corner "stone" 6, corner "stone" 3, corner "stone" 7, corner "stone" 13, corner "stone" 1, corner "stone" 5, corner "stone" 14]
-
 orders ∷ [a] → [[a]]
 orders [a, b] = [[a, b], [b, a]]
 orders xs = [xs]
 
--- | The one outcome a request has, by the oracle: unchanged when every final cell equals its observed cell, else
--- refused for a detour or staged. The model must give exactly it in both orders.
-agrees ∷ World → Changes → Retained → [CellReplacement] → Expectation
-agrees w changes ret entries = do
-  let expected
-        | all (\e → replaceFinal e == replaceObserved e) entries = "unchanged"
-        | oracleMaySeal w changes entries = "may-seal"
-        | otherwise = "staged"
-      outcomes = [classify (stage w ret order) | order ← orders entries]
-  unless (all (== expected) outcomes) $
-    expectationFailure (show [(replaceTile e, replaceFinal e) | e ← entries] <> ": the oracle says " <> expected <> ", the model " <> show outcomes)
-
 spec ∷ Spec
 spec = describe "Terrain, Discovery of replaced cells" $ do
-  certificateSpecs
+  outcomeSpecs
   historySpecs
   identitySpecs
   volumeSpecs
   ceilingSpecs
   integritySpecs
 
-certificateSpecs ∷ Spec
-certificateSpecs = describe "the local detour test" $ do
+outcomeSpecs ∷ Spec
+outcomeSpecs = describe "the outcome of a request" $ do
   it "lets an open flat yard take a pile that reaches one full cell, across a region boundary, in either order" $ do
     let w = yard
         source = entry w (15, 2, 3) (corner "stone" 7)
@@ -337,72 +306,8 @@ certificateSpecs = describe "the local detour test" $ do
       let report = candidateReport c
       reportReads report `shouldSatisfy` (<= worstPlaceReads)
       reportWrites report `shouldSatisfy` (<= worstPlaceWrites)
-    agrees w emptyChanges fresh [source, pile]
-  it "refuses the same exchange at the sole doorway and leaves the base as it was" $ do
-    let w = rooms [3]
-        source = entry w (2, 6, 1) (corner "stone" 7)
-        door = entry w (5, 3, 2) stoneFull
-    forM_ (orders [source, door]) $ \request → classify (stage w fresh request) `shouldBe` "may-seal"
-    agrees w emptyChanges fresh [source, door]
-  it "passes a source edit that only adds void whatever stands beside it" $ do
-    let w = rooms [3]
-        removal = entry w (5, 1, 2) Air
-    classify (stage w fresh [removal]) `shouldBe` "staged"
-  it "passes a doorway closed beside another and refuses both closed together, in either order" $ do
-    let w = rooms [3, 4]
-        near = entry w (5, 3, 2) stoneFull
-        next = entry w (5, 4, 2) stoneFull
-    classify (stage w fresh [near]) `shouldBe` "staged"
-    classify (stage w fresh [next]) `shouldBe` "staged"
-    forM_ (orders [near, next]) $ \request → classify (stage w fresh request) `shouldBe` "may-seal"
-  it "takes the window of a matched unchanged entry too, so a detour beside it is seen" $ do
-    let w = rooms [3, 5]
-        closed = entry w (5, 3, 2) stoneFull
-        beside = entry w (5, 5, 2) Air
-    forM_ (orders [closed, beside]) $ \request → classify (stage w fresh request) `shouldBe` "staged"
-    agrees w emptyChanges fresh [closed, beside]
-  it "refuses a doorway closed beside a bypass outside the window, which only makes the test conservative" $ do
-    let w = rooms [3, 12]
-        door = entry w (5, 3, 2) stoneFull
-    classify (stage w fresh [door]) `shouldBe` "may-seal"
-    agrees w emptyChanges fresh [door]
-  it "refuses the last opening to the sky and two top openings that only a filled cell joins" $ do
-    let lone = topShafts [3]
-        topCell = entry lone (3, 3, topEnd - 1) stoneFull
-    classify (stage lone fresh [topCell]) `shouldBe` "may-seal"
-    agrees lone emptyChanges fresh [topCell]
-    let pair = topShafts [3, 5]
-        link = entry pair (4, 3, topEnd - 2) stoneFull
-    classify (stage pair fresh [link]) `shouldBe` "may-seal"
-    agrees pair emptyChanges fresh [link]
-  it "does not take a contact of no area for a detour" $ do
-    let w = edgeBypass
-        middle = entry w (5, 3, 2) stoneFull
-    classify (stage w fresh [middle]) `shouldBe` "may-seal"
-    agrees w emptyChanges fresh [middle]
-    -- the same way round, joined over an area, is a detour
-    let joined = worldOf (Scene "edge-joined" built (Window (2, 9) (1, 7) (0, 5)) Nothing)
-        built =
-          SourceSpec
-            ["stone", "slab"]
-            [CornerLayerSpec Nothing Nothing "stone" 15]
-            [PatchSpec x y 2 3 SpecAir | (x, y) ← [(4, 3), (5, 3), (6, 3), (4, 4), (5, 4), (6, 4)]]
-    classify (stage joined fresh [entry joined (5, 3, 2) stoneFull]) `shouldBe` "staged"
-  it "answers like the oracle for every final cell at every cell of each scene, in both orders for pairs" $ do
-    forM_ [yard, rooms [3], rooms [3, 4], rooms [3, 12]] $ \w → do
-      let scene = worldScene w
-          Window (x0, x1) (y0, y1) (z0, z1) = sceneWindow scene
-          cells = [(x, y, z) | x ← [x0 + 1 .. x1 - 2], y ← [y0 + 1 .. min (y1 - 2) (y0 + 6)], z ← [max (z0 + 1) 1 .. min (z1 - 2) 3]]
-      forM_ cells $ \c → forM_ finals $ \final → agrees w emptyChanges fresh [entry w c final]
-      -- and for every pair of cells in a patch of the scene where it matters, over a few final cells
-      let (fx, fy, fz) = focusOf w
-          patch = [(x, y, z) | x ← [fx - 1, fx, fx + 1], y ← [fy, fy + 1], z ← [fz - 1, fz, fz + 1]]
-          near (ax, ay, az) (bx, by, bz) = (ax, ay, az) < (bx, by, bz) && max (abs (ax - bx)) (max (abs (ay - by)) (abs (az - bz))) <= 1
-          pairs = [(a, b) | a ← patch, b ← patch, near a b]
-      forM_ pairs $ \(a, b) → forM_ [(fa, fb) | fa ← [Air, stoneFull, corner "stone" 7], fb ← [Air, stoneFull]] $ \(fa, fb) →
-        agrees w emptyChanges fresh [entry w a fa, entry w b fb]
   it "suspends on a record the provider has not supplied and never reads it as air or solid" $ do
-    let w = rooms [3]
+    let w = rooms
         door = entry w (5, 3, 2) stoneFull
         provider = (retainedProvider fresh) {fetchFloorRun = \c z → Unavailable (LookupFloor c z)}
     case stageReplacement (worldEnv w) (retainedHeader fresh) provider (allowance (worldEnv w)) [door] of
@@ -412,16 +317,8 @@ certificateSpecs = describe "the local detour test" $ do
     case stageReplacement (worldEnv w) (retainedHeader fresh) provider (allowance (worldEnv w)) [] of
       Right PlaceInvalid → pure ()
       other → expectationFailure (show other)
-  it "leaves a refused exchange's cells, knowledge and pending work as they were" $ do
-    let w = rooms [3]
-        base = removeAt w fresh (2, 6, 1)
-        before' = (retainedHeader base, retainedRecords base)
-        refused = [entryFrom w base (2, 6, 1) (corner "stone" 7), entryFrom w base (5, 3, 2) stoneFull]
-    classify (stage w base refused) `shouldBe` "may-seal"
-    (retainedHeader base, retainedRecords base) `shouldBe` before'
-    pendingObligations (retainedHeader base) `shouldBe` 1
-  it "reports a stale, unchanged or malformed request before it asks for a detour" $ do
-    let w = rooms [3]
+  it "reports a stale, unchanged or malformed request" $ do
+    let w = rooms
         door = entry w (5, 3, 2) stoneFull
         stale = door {replaceObserved = stoneFull}
         unchanged = (entry w (5, 3, 2) Air)
@@ -432,10 +329,12 @@ certificateSpecs = describe "the local detour test" $ do
     classify (stage w fresh []) `shouldBe` "invalid"
     classify (stage w fresh [door, door]) `shouldBe` "invalid"
     classify (stage w fresh [door, entry w (1, 1, 2) Air, entry w (2, 2, 2) Air]) `shouldBe` "invalid"
-    -- a stale partner makes a request that would be refused for a detour stale instead
+    -- a stale partner makes a request stale whatever its other entry is
     classify (stage w fresh [door, (entry w (1, 1, 2) stoneFull) {replaceObserved = stoneFull}]) `shouldBe` "stale"
     -- a request whose final cells equal the resolved ones changes nothing, with no obligation or revision
     classify (stage w fresh [unchanged, entry w (1, 1, 2) Air]) `shouldBe` "unchanged"
+    -- a request of one changed entry and one matched unchanged entry is staged, in either order
+    forM_ (orders [door, entry w (1, 1, 2) Air]) $ \request → classify (stage w fresh request) `shouldBe` "staged"
 
 -- ---------------------------------------------------------------------------
 -- Histories
@@ -463,7 +362,7 @@ stateRetained (State ret _) = ret
 windowCellsOf ∷ World → [Cell3]
 windowCellsOf w = [(x, y, z) | x ← [x0 .. x1 - 1], y ← [y0 .. y1 - 1], z ← [z0 .. z1 - 1]]
   where
-    Window (x0, x1) (y0, y1) (z0, z1) = sceneWindow (worldScene w)
+    Window (x0, x1) (y0, y1) (z0, z1) = fnSceneWindow (worldScene w)
 
 -- | The cells whose void is known once the edits are applied and every obligation finished: the components
 -- of a flood over the window that hold the open sky, the top of the world or a void known before that
@@ -472,14 +371,12 @@ oracleKnown ∷ World → Changes → Changes → Set Cell3 → Set Cell3
 oracleKnown w before after previous = Set.fromList [c | (c, l) ← Map.toList labels, Set.member l known]
   where
     window = windowCellsOf w
-    source = worldSource w
-    cellIn changes (x, y, z) = cellAt source changes (mustTile x y z)
-    (labels, sky) = oracleFlood window (cellIn after)
+    (labels, sky) = oracleFlood window (overlayCell w after)
     seeds =
       Set.fromList
         [ l
         | (c@(_, _, z), l) ← Map.toList labels
-        , maybe False (z >=) (sceneSky (worldScene w)) || Set.member l sky || (Set.member c previous && oracleVoidsShare (cellIn before c) (cellIn after c))
+        , z >= statedSky (fnSceneGround (worldScene w)) || Set.member l sky || (Set.member c previous && oracleVoidsShare (overlayCell w before c) (overlayCell w after c))
         ]
     known = seeds
 
@@ -515,8 +412,7 @@ faceSteps =
 oracleKnownSolid ∷ World → Changes → Set Cell3 → Set Cell3
 oracleKnownSolid w changes known = Set.fromList [c | c ← windowCellsOf w, solid (cellIn c), solidKnown c]
   where
-    source = worldSource w
-    cellIn (x, y, z) = cellAt source changes (mustTile x y z)
+    cellIn = overlayCell w changes
     solid cell = isJust (cellShapeKey cell)
     inWindow = Set.fromList (windowCellsOf w)
     solidKnown c =
@@ -554,17 +450,17 @@ regionMismatches w ret region@(RegionCoord rx ry rz) = case assembled of
 
 -- | Apply an operation to the model and the oracle.
 applyOp ∷ World → State → Op → State
-applyOp w (State ret (Track changes known)) op = case op of
+applyOp w@World {worldGround = ground} (State ret (Track changes known)) op = case op of
   Place cells →
     let entries = [entryNow w changes c final | (c, final) ← cells]
         changes' = oracleApply w changes entries
      in State (place w ret entries) (Track changes' (oracleKnown w changes changes' known))
   Remove c@(x, y, z) →
-    let changes' = either (error . show) removeResult (removeCell limitless (worldSource w) (mustTile x y z) changes)
+    let changes' = either (error . show) removeResult (answered (removeCell limitless ground (mustTile x y z) changes))
      in State (removeAt w ret c) (Track changes' (oracleKnown w changes changes' known))
-  Narrow (x, y, z) m →
+  Narrow c@(x, y, z) m →
     let tile = mustTile x y z
-        changes' = either (error . show) id (narrowCell limitless (worldSource w) tile (cellAt (worldSource w) changes tile) (mask m) changes)
+        changes' = either (error . show) id (answered (narrowCell limitless ground tile (overlayCell w changes c) (mask m) changes))
         env = worldEnv w
         ret' = case stageNarrowing env (retainedHeader ret) (retainedProvider ret) (allowance env) tile (mask m) of
           Right (NarrowStaged cand) → applied cand ret
@@ -593,11 +489,10 @@ resolvedCell w ret (x, y, z) = case observedValue (queryResolvedCell (worldEnv w
 -- the records replay to the same value, and the knowledge once finished equals the oracle's.
 checkState ∷ World → State → Expectation
 checkState w (State ret (Track changes known)) = do
-  let source = worldSource w
-      cells = windowCellsOf w
+  let cells = windowCellsOf w
       columns = Set.toList (Set.fromList [(x, y) | (x, y, _) ← cells])
   -- every cell resolves as the overlay reads it
-  let wrong = [(c, got, want) | c@(x, y, z) ← cells, let got = resolvedCell w ret c, let want = cellAt source changes (mustTile x y z), got /= want]
+  let wrong = [(c, got, want) | c ← cells, let got = resolvedCell w ret c, let want = overlayCell w changes c, got /= want]
   wrong `shouldBe` []
   -- the runs the Changes-facing readers list are the overlay's
   forM_ columns $ \(x, y) → do
@@ -634,10 +529,6 @@ history w ops = do
 
 carve ∷ [Cell3] → [Op]
 carve = map Remove
-
--- | A world of stone below level 4 over 7 x 7 columns, with open sky above.
-field ∷ World
-field = worldOf (groundScene "field" 4 (0, 7) (0, 7) 4 [])
 
 historySpecs ∷ Spec
 historySpecs = describe "a history of ordinary edits and replacements" $ do
@@ -838,7 +729,10 @@ candidateKnowledgeOf ∷ World → Retained → [(Cell3, Cell)] → Bool
 candidateKnowledgeOf w ret cells = candidateKnowledge (staged w ret [entryFrom w ret c final | (c, final) ← cells])
 
 nodeClass ∷ World → Retained → Node → Node
-nodeClass w ret node = case observedValue (queryNodeClass (worldEnv w) (retainedProvider ret) node) of
+nodeClass w = nodeClassIn (worldEnv w)
+
+nodeClassIn ∷ Env → Retained → Node → Node
+nodeClassIn env ret node = case observedValue (queryNodeClass env (retainedProvider ret) node) of
   Right root → root
   Left e → error (show e)
 
@@ -927,7 +821,7 @@ ceilingSpecs = describe "the resources of a replacement" $ do
                   , specBoundaryFaces = toInteger minimumBoundaryFaces
                   }
             )
-        tight = rigEnv (newRig smallest (worldScene w))
+        tight = worldUnder w smallest
     forM_ [20, 1000000, topEnd - 1] $ \hi → do
       let ret = withRun (fromInteger hi)
           (reads', writes') = measure ret
@@ -970,7 +864,7 @@ integritySpecs ∷ Spec
 integritySpecs = describe "obligations and the facts a replacement reads" $ do
   it "names the obligations a refused request needs, not a larger figure" $ do
     let w = field
-        one = rigEnv (newRig limitedFrontier (worldScene w))
+        one = worldUnder w limitedFrontier
         base = removeAt w fresh (1, 1, 3)
         request = [entryFrom w base (3, 3, 5) (corner "stone" 12)]
     pendingObligations (retainedHeader base) `shouldBe` 1
@@ -979,20 +873,15 @@ integritySpecs = describe "obligations and the facts a replacement reads" $ do
     -- one of two entries changes only a material, so one obligation is needed
     let placed = place w fresh [entry w (3, 3, 5) (corner "stone" 12)]
         both = [entryFrom w placed (3, 3, 5) (corner "slab" 12), entryFrom w placed (4, 3, 5) (corner "stone" 12)]
-        roomy = rigEnv (newRig limitedFrontier (worldScene w))
+        roomy = worldUnder w limitedFrontier
     stageReplacement roomy (retainedHeader placed) (retainedProvider placed) (allowanceOf limitedFrontier) both
       `shouldBe` Left (CapacityBlocked CapacityObligations 2 1)
-  it "refuses a replacement at an exhausted queue sequence before it asks for an area of a rebuilt recipe" $ do
+  it "refuses a replacement at an exhausted queue sequence" $ do
     let w = field
         env = worldEnv w
-        rebuilt = (retainedHeader fresh) {hRebuilt = True}
-        exhausted = rebuilt {hHead = maxBound, hTail = maxBound}
-        tile = mustTile 3 3 5
-        noArea = (retainedProvider fresh) {fetchArea = Unavailable . LookupArea}
+        exhausted = (retainedHeader fresh) {hHead = maxBound, hTail = maxBound}
         request = [entry w (3, 3, 5) (corner "stone" 12)]
-    stageReplacement env exhausted noArea (allowance env) request `shouldBe` Left AuthorityOverflow
-    -- with queue room the same request waits for the area
-    stageReplacement env rebuilt noArea (allowance env) request `shouldBe` Right (PlaceSuspended (LookupArea tile))
+    stageReplacement env exhausted (retainedProvider fresh) (allowance env) request `shouldBe` Left AuthorityOverflow
   it "refuses an obligation that names a cell no edit holds in a history that holds no replacement, and finishes it after one" $ do
     let w = field
         tile = mustTile 3 3 3
@@ -1023,14 +912,16 @@ integritySpecs = describe "obligations and the facts a replacement reads" $ do
         request = [entryFrom w ret c new | c ← centres]
         run provider = stageReplacementTraced (worldEnv w) (retainedHeader ret) provider (allowance (worldEnv w)) request
         facts (ReadSet rs fl _ _ _ _) = length rs + length fl
+        -- a run is a fact once, as the floor answer that found it: its record, which that answer derives, is not listed too
+        runFacts trace = [key | (key@(KeyRun _ _), _) ← readRecords trace]
     length window `shouldBe` 54
     case run (retainedProvider ret) of
       (Right (PlaceStaged c), trace) → do
         facts trace `shouldSatisfy` (<= worstPlaceReads)
         reportReads (candidateReport c) `shouldSatisfy` (<= worstPlaceReads)
-        -- both chains were walked to their roots, and every window cell is a floor answer
+        -- both chains were walked to their roots
         length [() | (KeyLink _, _) ← readRecords trace] `shouldBe` 130
-        length (readFloors trace) `shouldBe` 54
+        runFacts trace `shouldBe` []
       other → expectationFailure (show other)
     -- the second chain is withheld after 89 answered link reads
     let withheld = KeyLink (RunNode (columnAt' 6 3) 1024)
@@ -1039,11 +930,10 @@ integritySpecs = describe "obligations and the facts a replacement reads" $ do
       (Right (PlaceSuspended key), trace) → do
         key `shouldBe` LookupRecord withheld
         facts trace `shouldSatisfy` (<= worstPlaceReads)
-        -- the same trace with the run records the floor answers derive would be over the ceiling
-        facts trace + length (readFloors trace) `shouldSatisfy` (> worstPlaceReads)
+        runFacts trace `shouldBe` []
       other → expectationFailure (show other)
   it "removes a cell between two air runs of other voids within the smallest allowance, with the three longest chains walked" $ do
-    let w = field
+    let env = rigEnv (newRig defaultDiscoveryLimits recipeField)
         col = columnAt' 3 3
         -- long chains of the kind union by size builds (a root of 2^62 members is 62 hops away), which one more join lengthens by one
         chain c = [(KeyLink (RunNode c (1000 + i)), if i == 62 then RecRoot (Root (2 ^ (62 ∷ Int)) False) else RecChild (RunNode c (1001 + i))) | i ← [0 .. 62]]
@@ -1073,7 +963,7 @@ integritySpecs = describe "obligations and the facts a replacement reads" $ do
                   , specBoundaryFaces = toInteger minimumBoundaryFaces
                   }
             )
-        tight = rigEnv (newRig smallest (worldScene w))
+        tight = rigEnv (newRig smallest recipeField)
         -- the floor beyond the upper neighbour is not one the removal may need: the provider has not supplied it
         withheld = (retainedProvider ret) {fetchFloorRun = \c z → if c == col && z == 4 then Unavailable (LookupFloor c z) else fetchFloorRun (retainedProvider ret) c z}
     case stageRemovalTraced tight (retainedHeader ret) withheld (allowanceOf smallest) (mustTile 3 3 2) of
@@ -1081,7 +971,7 @@ integritySpecs = describe "obligations and the facts a replacement reads" $ do
         reportReads (candidateReport c) `shouldSatisfy` (<= worstNarrowReads)
         -- and the three voids are one class once it is applied
         let joined = applied c ret
-            classOf c' = nodeClass w joined (RunNode c' 1000)
+            classOf c' = nodeClassIn env joined (RunNode c' 1000)
         map classOf chainCols `shouldSatisfy` (\cs → all (== head' cs) cs)
       other → expectationFailure (show other)
   it "names the retained bytes a request needs on top of a nearly full base" $ do
@@ -1102,7 +992,7 @@ integritySpecs = describe "obligations and the facts a replacement reads" $ do
                   , specBoundaryFaces = 1024
                   }
             )
-        tight = rigEnv (newRig smallest (worldScene w))
+        tight = worldUnder w smallest
         records = [(KeyRun (columnAt' i 9) 0, RecRun 1) | i ← [0 .. 21]]
         header = (retainedHeader fresh) {hBytes = sum [entryBytes k r | (k, r) ← records]}
         ret = either (error . show) id (retainedFromRecords header records)
@@ -1131,7 +1021,7 @@ integritySpecs = describe "obligations and the facts a replacement reads" $ do
                   , specBoundaryFaces = 1024
                   }
             )
-        tight = rigEnv (newRig smallest (worldScene w))
+        tight = worldUnder w smallest
         -- 22 plain runs and one exact override fill the header and the retained bytes exactly
         records = [(KeyRun (columnAt' i 9) 0, RecRun 1) | i ← [0 .. 21]] <> [(KeyRun (columnAt' 4 3) 3, RecRunWith 4 (RunValue (BodyExact slabFull) Nothing))]
         header = (retainedHeader fresh) {hReplaced = True, hBytes = sum [entryBytes k r | (k, r) ← records]}
