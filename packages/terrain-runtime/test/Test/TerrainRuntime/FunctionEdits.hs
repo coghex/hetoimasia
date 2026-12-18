@@ -290,6 +290,49 @@ spec = describe "Edits of a function arena" $ do
         analysed svc `shouldReturn` [0]
         settleChecks svc
 
+  it "lines up for the hand only a request whose next step could run: an edit behind the slot keeps no read of another arena waiting" $ do
+    rig ← newRig
+    storage ← H.newProbe
+    staged ← newTVarIO Set.empty
+    let stagings = Probe $ \case
+          PointStaging r → atomically (modifyTVar' staged (Set.insert r))
+          _ → pure ()
+    withRigServicePort rig editConfig stagings (\port → port {spSeam = H.seamFor storage}) $ \svc → do
+      (_, lease) ← openGenerated svc rig "main"
+      (_, other) ← openGenerated svc rig "other"
+      -- both chunks loaded and the reveal chains done with them
+      void (readCell svc lease (tile 0 0 20))
+      known ← readKnowledge svc other knownTile
+      restIdle svc lease
+      restIdle svc other
+      -- two edits of one arena, both staged while neither host is eligible: the earlier asks for no chunk, the later for its own
+      atomically (writeTVar staged Set.empty)
+      earlier ← newHost False
+      later ← newHost False
+      earlierEdit ← okOf (removeWith svc (hostEndpoint svc Nothing earlier) lease (tile 0 0 (-3)) Nothing)
+      laterEdit ← okOf (removeWith svc (hostEndpoint svc Nothing later) lease (tile 0 0 20) Nothing)
+      void (waitFor (readTVar staged >>= check . (>= 2) . Set.size))
+      -- the earlier takes the slot and is held at its first write; then its host turns ineligible and the later's is granted, so
+      -- the later stands for the hand but, behind the slot, could not take it
+      writes ← H.addGateOnce storage (\case OpWriteAt {} → True; _ → False)
+      flip finally (H.openGate writes) $ do
+        grant earlier
+        H.awaitReached writes 1
+        atomically (writeTVar (hostEligible earlier) False)
+        grant later
+        -- a knowledge read of the other arena takes the free hand and answers while that commit is held
+        bounded (readKnowledge svc other knownTile) `shouldReturn` known
+        H.openGate writes
+        grant earlier
+        void (waitFor (readTVar (hostSettled earlier) >>= check . not . null))
+        void (waitFor (readTVar (hostSettled later) >>= check . not . null))
+        settledOf earlier `shouldReturn` [Succeeded (ARemoved (RemoveAnswer (ArenaId 0) (Revision 1) True))]
+        settledOf later `shouldReturn` [Succeeded (ARemoved (RemoveAnswer (ArenaId 0) (Revision 2) True))]
+        mapM_ (\r → atomically (takeSTM svc r) `shouldReturn` Taken) [earlierEdit, laterEdit]
+        restIdle svc lease
+        analysed svc `shouldReturn` [0]
+        settleChecks svc
+
   it "fails an edit whose analysis fails, moving no revision, and then answers a knowledge read and commits a removal elsewhere" $ do
     rig ← newRig
     withRigService rig editConfig $ \svc → do

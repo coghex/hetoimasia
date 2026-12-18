@@ -274,7 +274,7 @@ choiceChecks svc stopping host st adm = when (isNothing (earlyWork (hostOpen hos
   unless (statePhase st == Closing || isJust (stateSlot st) || pressed) (void (grantStuck host st adm storage))
   yieldToGrant <- readsYield host st adm storage
   void (editHandLost host st)
-  void (editsForHand host st)
+  void (readyForHand svc host st)
   void (pickRequestWork svc host st adm (yieldToGrant || Storage.snQueued storage >= maxQueuedJobs || pressed))
   void (grantNext svc host st adm)
 
@@ -327,10 +327,10 @@ chooseWork svc stopping host st adm = do
       -- the state with the writes above (a pressure mark cleared, a defect recorded): no host check has run since it was read
       stNow <- readSt svc
       let admNow = adm
-      -- and so are the places of the knowledge reads and the edits that wait for the hand, in admission order ('handLine')
-      edits <- editsForHand host stNow
-      let ready = map fst (sortOn snd [(rid, reqSeq req) | rid <- readsForHand svc stNow <> edits, Just req <- [Map.lookup rid (stateRequests stNow)]])
-          handChange = handLine stNow ready
+      -- and so are the places of the knowledge reads and the edits that wait for the hand, in admission order ('handLine'), by the
+      -- one rule of readiness ('readyForHand')
+      ready <- readyForHand svc host stNow
+      let handChange = handLine stNow ready
           handed = maybe stNow (\(line, next) → stNow {stateHandLine = line, stateNextPlace = next}) handChange
       forM_ handChange $ \(line, next) → modifySt svc (\s → s {stateHandLine = line, stateNextPlace = next})
       let lineChange = lineUpdate svc handed admNow holdReads
@@ -716,13 +716,28 @@ readsOfRequests svc st adm =
   , requestPreparesWith svc st (\_ _ → True) (rid, req)
   ]
 
--- | Whether the owner has a step in hand it could take, by its own predicates: a knowledge read or an edit ready for the hand and
--- without it ('readsForHand', 'editsForHand', from which the choice writes the line), or the request in hand with its next step to
--- take ('handNeed'), an edit's only while it keeps its standing ('editHandLost'). Its host callbacks are the choice's: a caller
--- under 'hostFirst' runs it among its checks first.
+-- | THE ONE RULE OF READINESS FOR THE HAND: the knowledge reads and the edits that need the hand and do not have it ('readsForHand',
+-- 'editsForHand'), each kept only while its preparation is ready by the preparation's own rule ('requestPreparesWith': not behind
+-- the slot or a growth, its phase one that prepares), in admission order. A request is in the line only if its next step could run.
+-- That rule is asked with the hand's own decision set aside, as if the hand were free and the request first in its line: the line
+-- is what it decides, and a request keeps its place while another holds the hand.
+-- The choice writes the line by it, the take decides by it again, and the quiescence reading ('handWork') counts by it. Its host
+-- callbacks are the choice's: a caller under 'hostFirst' asks it among its checks first.
+readyForHand ∷ Service → Host → St → STM [RequestId]
+readyForHand svc host st = do
+  edits ← editsForHand host st
+  pure
+    [ rid
+    | (rid, req) ← sortOn (reqSeq . snd) [(r, q) | r ← readsForHand st <> edits, Just q ← [Map.lookup r (stateRequests st)]]
+    , requestPreparesWith svc st {stateReadHand = Nothing, stateHandLine = Map.singleton rid 0} (\_ _ → True) (rid, req)
+    ]
+
+-- | Whether the owner has a step in hand it could take, by its own predicates: a request ready for the hand ('readyForHand'), or the
+-- request in hand with its next step to take ('handNeed'), an edit's only while it keeps its standing ('editHandLost'). Its host
+-- callbacks are the choice's: a caller under 'hostFirst' runs it among its checks first.
 handWork ∷ Service → Host → St → STM Bool
 handWork svc host st = do
-  edits ← editsForHand host st
+  ready ← readyForHand svc host st
   lost ← editHandLost host st
   let inHand = case stateReadHand st of
         Just hand
@@ -730,18 +745,17 @@ handWork svc host st = do
           , Just req ← Map.lookup rid (stateRequests st) →
               handNeed st rid req == HandStep && lost /= Just rid
         _ → False
-  pure (not (null (readsForHand svc st <> edits)) || inHand)
+  pure (not (null ready) || inHand)
 
--- | The knowledge reads that need the hand and do not have it, in admission order: each asks for a chunk, has its whole demand in
--- memory and has no pinned read in flight.
-readsForHand ∷ Service → St → [RequestId]
-readsForHand svc st =
+-- | The knowledge reads that need the hand and do not have it, in admission order: each asks for a chunk and has no pinned read in
+-- flight. Whether its preparation is ready is the one rule's ('readyForHand').
+readsForHand ∷ St → [RequestId]
+readsForHand st =
   [ rid
   | (rid, req) ← sortOn (reqSeq . snd) (Map.toList (stateRequests st))
   , not (null (knowledgeChunks st req))
   , fmap handRequest (stateReadHand st) /= Just rid
   , Map.notMember (GatherRequest rid) (stateGathers st)
-  , requestPreparesWith svc st (\_ _ → True) (rid, req)
   ]
 
 -- | Whether a request is prepared now: its preparation is ready and not started, its read (if it starts one) allowed by the line
@@ -1715,29 +1729,32 @@ prepareReq svc rid = do
       let ranges = commandRanges (surfaceCursor st rid (arenaRevision arena)) cmd
        in started aid ((case cmd of CSurface {} → ReadSurface; _ → ReadRuns) ranges (keepCap ranges cmd))
   where
-    -- a step in hand is taken only in a transaction that finds the service and its parent session open. AN EDIT'S EVERY STEP IN HAND
-    -- IS DECIDED AGAIN BY THE CHOICE'S OWN PREDICATES, its host's eligibility asked first: it takes the hand only while 'editsForHand'
-    -- names it, and in hand it goes on only while 'editHandLost' does not name it; one that lost its standing since the choice has its
-    -- hand ended in this transaction, and nothing of it is queued
+    -- a step in hand is taken only in a transaction that finds the service and its parent session open. EVERY STEP IN HAND IS DECIDED
+    -- AGAIN BY THE CHOICE'S OWN PREDICATES, its host's eligibility asked first: a request takes the hand only while the one rule of
+    -- readiness names it ('readyForHand'), and an edit in hand goes on only while 'editHandLost' does not name it; one that lost its
+    -- standing since the choice has its hand ended in this transaction, and nothing of it is queued
     handStep = guardedSTM svc . hostFirst svc stepChecks $ \host now _ →
       if not (hostOpen host) || statePhase now /= Running
         then pure False
-        else case editStep now of
-          Nothing → handStepSTM svc rid
-          Just True → editsForHand host now >>= \ready → if rid `elem` ready then handStepSTM svc rid else pure False
-          Just False →
+        else case stepOf now of
+          Taking → readyForHand svc host now >>= \ready → if rid `elem` ready then handStepSTM svc rid else pure False
+          EditInHand →
             editHandLost host now >>= \case
               Just lost | lost == rid → True <$ endReadHand svc rid
               _ → handStepSTM svc rid
+          ReadInHand → handStepSTM svc rid
       where
-        -- an edit's step: 'Just True' to take the hand, 'Just False' in hand; 'Nothing' for a knowledge read
-        editStep now = case Map.lookup rid (stateRequests now) of
-          Just r | isEdit r → Just (fmap handRequest (stateReadHand now) /= Just rid)
-          _ → Nothing
-        stepChecks host now _ = case editStep now of
-          Just True → void (editsForHand host now)
-          Just False → void (editHandLost host now)
-          Nothing → pure ()
+        stepOf now
+          | fmap handRequest (stateReadHand now) /= Just rid = Taking
+          | maybe False isEdit (Map.lookup rid (stateRequests now)) = EditInHand
+          | otherwise = ReadInHand
+        stepChecks host now _ = case stepOf now of
+          Taking → void (readyForHand svc host now)
+          EditInHand → void (editHandLost host now)
+          ReadInHand → pure ()
+
+-- | What a step in hand is: taking the hand, or going on in it as an edit or as a knowledge read.
+data HandTake = Taking | EditInHand | ReadInHand
 
 -- | Tell the host of a request whose command decides its outcome ('isDecided') that it is ready. A readiness callback that
 -- fails is a provider defect, as for any staged work ('stage').
