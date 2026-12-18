@@ -984,7 +984,7 @@ of connectivity plus 32 bytes per node: 18 MiB) plus one compilation's 48 MiB pe
 for four arenas, and a configuration it cannot hold is refused. A source the compiler
 accepted before can now be refused at that bound: a column of 1,024 one-level patches two
 levels apart compiles to 16,777,224 bytes and is `source_complexity`.
-The compile account and the source it compiles are frozen legacy: they gain no feature, are unsupported, and are kept so that existing content runs; their own examples still run until the slices that move fixtures onto a function source replace them.
+The compile account and the source it compiles are frozen legacy: they gain no feature, are unsupported, and are kept so that existing content runs. The account's own examples are deleted. Until the slices that move fixtures onto a function source reach them, the examples that still open a recipe arena compile it, and some check what the account holds among the service's other books.
 The service gives its model the configured chunk figure (`limitChunkBytes`, `maxPackedChunkBytes` by default), so the model's
 minimum budgets include it, and a configuration whose staging after the retained allowance and the analysed chunks' reservations (two
 of `analysedChunkBytes` for the chains and 16 MiB for the knowledge read in hand, when the chunk figure is not zero) is below that
@@ -1064,6 +1064,11 @@ first example that reads it; the rule, the time budget and the optional full-dep
 [the classification policy](../../docs/test_classification.md#the-suites-budget-and-its-parallel-group). A new example joins
 the parallel group (`Test.TerrainRuntime.Parallel`) only if it touches no file, thread, clock, runtime statistic or shared
 mutable state.
+
+No example is about what only the frozen recipe has: a sealing replacement, a closure's build, the compile's bound and
+account, or the validation of a recipe at an open. The examples that still open a recipe arena compile it, and check the
+compile account among the service's other books, until their slices of the suite's migration move them onto a function
+arena.
 
 `Test.TerrainRuntime.Hardening` includes an owner interrupted at each phase of
 its work (a load, a read's capture, staging, the commit boundary, the slot's grant, a

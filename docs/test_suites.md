@@ -129,7 +129,12 @@ cabal test hetoimasia-tests --test-show-details=direct
   borrower, descriptor reuse, two arenas, the primary and cleanup failures), `Growth`,
   `Memory` (the accounted job record measured against the live heap) and `Opacity` (a
   separately compiled client). A new deterministic storage case belongs there; capacity,
-  latency and filesystem experiments belong to the probe below, never to this suite. It is
+  latency and filesystem experiments belong to the probe below, never to this suite.
+  No example is about what only the frozen recipe has: a sealing replacement, a closure's
+  build, the compile's bound and account, or the validation of a recipe at an open. The
+  examples that still open a recipe arena compile it, and check the compile account among
+  the service's other books, until their slices of the suite's migration move them onto a
+  function arena. It is
   the CPU group `test.terrain-runtime`, mandatory and outside the floor, on the
   `haskell-engine` worker with a reusable receipt. See
   [the package's contract](../packages/terrain-runtime/README.md).
