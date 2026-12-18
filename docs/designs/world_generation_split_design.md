@@ -35,7 +35,7 @@ concrete precondition
 - [x] WGS-29. Move the resident-detail examples onto function ground — [#936]
 - [x] WGS-30. Move the discovery examples about narrowed cells onto function ground — [#938]
 - [x] WGS-31. Move the discovery examples about replaced cells onto function ground — [#940]
-- [ ] WGS-21. Move the discovery closure examples and delete the last recipe examples of the kernel's suite
+- [x] WGS-21. Move the discovery closure examples and delete the last recipe examples of the kernel's suite — [#942]
 - [x] WGS-16. Pack a generated chunk into a small, stated number of bytes — [#871]
 - [x] WGS-17. Charge held and waiting chunks in the residency model — [#872]
 - [x] WGS-23. Pack a chunk in bounded memory — [#880]
@@ -1589,6 +1589,23 @@ for the manager's ordering:
 - **Open questions:** `None`
 
 ### WGS-21. Move the discovery closure examples and delete the last recipe examples of the kernel's suite
+
+> Filed as #942. The closure module, source connectivity and its bounds
+> are deleted whole, because their subject is the recipe (D-8 as amended):
+> over a function source no replacement seals and no closure begins. One
+> closure-module example that builds no ground, about a region outside the
+> supported coordinates, moves unchanged into the regions module. The
+> example WGS-31 left on its recipe moves onto function ground with its
+> three hidden classes each one ring, both assertions carried; if it does
+> not hold with a valid fixture the work stops and it is reported. Three
+> single recipe examples and three opacity clients are deleted, and the
+> supported client keeps its lines that build no recipe; no new client is
+> written. The recipe side of the harness, the model, the fixtures and the
+> oracle goes, and the recipe driver's check that each connection is
+> inspected once goes with it. The closure's entries over a function
+> source stay covered by one kernel example and one of the service's
+> (manager sign-off, 2026-12-18). The benchmark `terrain-measure` still
+> builds recipes and is outside this slice.
 
 - **Outcome:** no example of `hetoimasia-terrain`'s suites builds a recipe.
 - **Scope:** the discovery closure module, moved or deleted under the owner's
