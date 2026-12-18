@@ -5,19 +5,24 @@
 -- never read back from a recipe.
 module Test.Terrain.DiscoveryFunction (spec) where
 
+import Control.DeepSeq (force)
 import Control.Exception (evaluate)
 import Control.Monad (forM_)
+import Data.Either (isRight)
+import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
+import Data.List (sort)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
-import Hetoimasia.Terrain.Cell (Cell (..))
+import Hetoimasia.Terrain.Cell (Cell (..), Column (..))
 import Hetoimasia.Terrain.Changes (CellReplacement (..))
 import Hetoimasia.Terrain.Connectivity (mkComponentKey)
-import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, axisValue)
 import Hetoimasia.Terrain.Discovery
 import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..))
 import Hetoimasia.Terrain.Pockets (PocketId (..))
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Shape (mkCornerMask)
+import System.IO.Unsafe (unsafePerformIO)
 import Test.Hspec
 import Test.Terrain.GeneratedFixtures
 
@@ -52,6 +57,60 @@ envsOf = envsWith limits
 -- | 'envsOf' under other limits.
 envsWith ∷ DiscoveryLimits → Gen → [Region] → Env
 envsWith lim gen regions = withSource (gSpec (forbidding regions gen)) (\g → mkFunctionEnv lim g (foldr (withChunk . groundChunk g . pack g) noGround regions))
+
+-- | 'envsOf' over 'mkFunctionEnvWithSkies' with no level given: every level comes from the chunks supplied.
+skiesOf ∷ Gen → [Region] → Env
+skiesOf gen regions = withSource (gSpec (forbidding regions gen)) (\g → mkFunctionEnvWithSkies limits g [] (foldr (withChunk . groundChunk g . pack g) noGround regions))
+
+-- | A call of a source's functions: the sky level of a column, by its x and y, or the chunk function of a region.
+type Call = Either (Integer, Integer) RegionCoord
+
+-- | 'skiesOf' over a source that records each call of its two functions in the list. The chunks are packed, the list emptied and
+-- the chunks analysed and evaluated whole, giving the calls of the analysis; then the list is emptied again and the environment
+-- made, so what it holds after is what the environment called.
+recordedSkiesOf ∷ IORef [Call] → Gen → [Region] → IO ([Call], Env)
+recordedSkiesOf calls gen regions = withSource recorded $ \g → do
+  packed ← mapM (evaluate . pack g) regions
+  writeIORef calls []
+  ground ← evaluate (force (map (groundChunk g) packed))
+  analysis ← readIORef calls
+  writeIORef calls []
+  env ← evaluate (mkFunctionEnvWithSkies limits g [] (foldr withChunk noGround ground))
+  pure (analysis, env)
+  where
+    base = gSpec (forbidding regions gen)
+    recorded =
+      base
+        { genSkyLevel = \c@(Column x y) → called (Left (toInteger (axisValue x), toInteger (axisValue y))) (genSkyLevel base c)
+        , genChunk = \r → called (Right r) (genChunk base r)
+        }
+    called ∷ Call → a → a
+    called what x = unsafePerformIO (modifyIORef' calls (what :) >> pure x)
+    {-# NOINLINE called #-}
+
+-- | The columns whose sky level an analysis of a chunk asks: its own 256 and the 64 across its four sides, each once, but for
+-- those outside the supported coordinates.
+analysisColumns ∷ Region → [(Integer, Integer)]
+analysisColumns (rx, ry, _) = filter supported (own <> sides)
+  where
+    (x0, y0) = (rx * 16, ry * 16)
+    own = [(x0 + lx, y0 + ly) | lx ← [0 .. 15], ly ← [0 .. 15]]
+    sides = concat [[(x0 + l, y0 - 1), (x0 + l, y0 + 16), (x0 - 1, y0 + l), (x0 + 16, y0 + l)] | l ← [0 .. 15]]
+    supported (x, y) = all (\v → v >= negate (2 ^ (62 ∷ Int)) && v < 2 ^ (62 ∷ Int)) [x, y]
+
+-- | The result and the reads of every batch until one leaves nothing to do or gives no candidate, the batch it gives last
+-- included.
+batches ∷ Env → Retained → [(Either Refusal Step, ReadSet)]
+batches env r = case stepDiscoveryTraced env (hdr r) (prov r) full of
+  step@(Right (Progress c _), _) → step : batches env (applied c r)
+  other → [other]
+
+-- | Rock below the sky level, which is 20 in the columns of chunk 0 and this level in every other column: it steps across each of
+-- chunk 0's four sides.
+stepped ∷ Integer → Gen
+stepped beyond = shapeGen "a sky level that steps at chunk 0's sides" 0 64 sky (carved [])
+  where
+    sky x y = if x >= 0 && x < 16 && y >= 0 && y < 16 then 20 else beyond
 
 regionAt ∷ Region → RegionCoord
 regionAt (x, y, z) = RegionCoord (fromInteger x) (fromInteger y) (fromInteger z)
@@ -419,6 +478,59 @@ spec = describe "discovery over a function source" $ do
       observedValue (queryRemoved none (prov removed) t) `shouldBe` Right True
       observedValue (queryRemoved none (prov removed) (tile 21 3 10)) `shouldBe` Right False
       observedValue (queryRemoved none (prov fresh) (tile 5 5 11)) `shouldBe` Right False
+
+  describe "sky levels from supplied ground" $ do
+    let t = tile 20 3 10
+        -- the last chunk of the supported x: the columns across its east side are outside the supported coordinates
+        edge = (2 ^ (58 ∷ Int) - 1, 0, 0)
+        supplied = [c0, c1, edge]
+    it "gives what mkFunctionEnv gives for edits, their batches, a chunk's staging and a query, and calls neither function" $ do
+      calls ← newIORef []
+      (analysis, skies) ← recordedSkiesOf calls caves supplied
+      let plain = envsOf caves supplied
+          removed = remove plain t fresh
+          sloped = [CellReplacement t stone15 (solid "stone" 6)]
+      sort analysis `shouldBe` sort (map Left (concatMap analysisColumns supplied))
+      stageRemovalTraced skies (hdr fresh) (prov fresh) full t `shouldBe` stageRemovalTraced plain (hdr fresh) (prov fresh) full t
+      stageNarrowingTraced skies (hdr fresh) (prov fresh) full t (must (mkCornerMask 6)) `shouldBe` stageNarrowingTraced plain (hdr fresh) (prov fresh) full t (must (mkCornerMask 6))
+      stageReplacementTraced skies (hdr fresh) (prov fresh) full sloped `shouldBe` stageReplacementTraced plain (hdr fresh) (prov fresh) full sloped
+      batches skies removed `shouldBe` batches plain removed
+      fst (last (batches skies removed)) `shouldBe` Right Idle
+      stageChunkTraced skies (hdr fresh) (prov fresh) full (regionAt c0) `shouldBe` stageChunkTraced plain (hdr fresh) (prov fresh) full (regionAt c0)
+      knowledge skies removed t `shouldBe` knowledge plain removed t
+      -- open sky above chunk 1, in a chunk not supplied, from the levels chunk 1 keeps
+      knowledge skies removed (tile 20 3 40) `shouldBe` knowledge plain removed (tile 20 3 40)
+      readIORef calls `shouldReturn` []
+    it "suspends naming a slope's chunk where it reads the level of open sky it lacks, and answers open sky once the chunk is supplied" $ do
+      let at = tile 28 3 20
+          sloped = place (envsOf caves [c1]) at Air (solid "stone" 6) fresh
+      classAt (skiesOf caves []) sloped at `shouldBe` Left (MissingRecord (missing c1))
+      classAt (skiesOf caves [c1]) sloped at `shouldBe` Right (Just SkyNode)
+      classAt (envsOf caves [c1]) sloped at `shouldBe` Right (Just SkyNode)
+      -- a cell its run settles asks no level: a block of another material has no void, and a slope of another material left
+      -- where a removal's air was keeps that air's node
+      let blocked = place (envsOf caves [c1]) (tile 21 3 10) stone15 (solid "dirt" 15) fresh
+          kept = place (envsOf caves [c1]) t Air (solid "dirt" 6) (remove (envsOf caves [c1]) t fresh)
+      classAt (skiesOf caves []) blocked (tile 21 3 10) `shouldBe` Right Nothing
+      classAt (skiesOf caves []) kept t `shouldBe` classAt (envsOf caves []) kept t
+      classAt (skiesOf caves []) kept t `shouldSatisfy` isRight
+    it "answers the open sky across each of a chunk's faces from the level its chunk keeps, and never names the chunk across" $ do
+      let ground = stepped 12
+      -- the top solid of a column at the east, west, south and north faces
+      forM_ [tile 15 3 19, tile 0 3 19, tile 3 15 19, tile 3 0 19] $ \at → do
+        let removal env = stageRemovalTraced env (hdr fresh) (prov fresh) full at
+            removed = remove (envsOf ground [c0]) at fresh
+        removal (skiesOf ground [c0]) `shouldBe` removal (envsOf ground [c0])
+        batches (skiesOf ground [c0]) removed `shouldBe` batches (envsOf ground [c0]) removed
+        fst (last (batches (skiesOf ground [c0]) removed)) `shouldBe` Right Idle
+    it "answers a level across a chunk's face outside the stated levels, too large for a word, as mkFunctionEnv does" $ do
+      let ground = stepped (2 ^ (70 ∷ Int))
+          at = tile 15 3 19
+          removal env = stageRemovalTraced env (hdr fresh) (prov fresh) full at
+          removed = remove (envsOf ground [c0]) at fresh
+          first env = stepDiscoveryTraced env (hdr removed) (prov removed) full
+      removal (skiesOf ground [c0]) `shouldBe` removal (envsOf ground [c0])
+      first (skiesOf ground [c0]) `shouldBe` first (envsOf ground [c0])
 
   describe "classes and whole components" $ do
     let env = envsOf caves [c0, c1]

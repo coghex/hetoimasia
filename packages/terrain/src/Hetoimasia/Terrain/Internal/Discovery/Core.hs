@@ -212,7 +212,7 @@ import Hetoimasia.Terrain.Internal.Connectivity.Index
   , isExterior
   , lookupVoid
   )
-import Hetoimasia.Terrain.Internal.Coordinate (AxisCoord (..))
+import Hetoimasia.Terrain.Internal.Coordinate (AxisCoord (..), axisMaxValue, axisMinValue)
 import Hetoimasia.Terrain.Internal.Discovery.Areas
 import Hetoimasia.Terrain.Internal.Discovery.Faces (chunkAcross, facePairs, openingFaceBits, settledPockets)
 import Hetoimasia.Terrain.Internal.Discovery.Grid
@@ -221,7 +221,7 @@ import Hetoimasia.Terrain.Internal.Discovery.Records
 import Hetoimasia.Terrain.Internal.Discovery.Volume (solidAdded, voidAdded, voidsOverlap)
 import Hetoimasia.Terrain.Internal.Discovery.Work (Piece (..), WorkFetch (..), WorkKey (..), WorkLookup (..), WorkProvider (..), WorkRecord, backingProvider, emptyBacking, workBytes, workKeyBytes)
 import Hetoimasia.Terrain.Internal.Generated (Chunks, GeneratedSource, HeldSource (..), PackedChunk, chunkRegion, generatedHighest, generatedLowest, generatedMaterialList, generatedSky, groundCellAt, heldRegions, holdChunk, noChunks, regionSupported, withColumnSkies)
-import Hetoimasia.Terrain.Internal.Pockets (CellClass (..), ChunkPockets, PocketId (..), Pocket (..), cellClass, chunkPockets, pocketList)
+import Hetoimasia.Terrain.Internal.Pockets (CellClass (..), ChunkPockets, PocketId (..), Pocket (..), cellClass, chunkPocketsOver, pocketList)
 import Hetoimasia.Terrain.Internal.Source (Source, sourceMaterialList)
 import Hetoimasia.Terrain.Geometry (FaceKind (..))
 import Hetoimasia.Terrain.Shape (Side (..))
@@ -263,7 +263,13 @@ data Env = Env
 -- ground of one source cannot be read as another's.
 data EnvGround
   = RecipeGround !Recipe
-  | ∀ s. FunctionGround !(GeneratedSource s) !(Ground s)
+  | ∀ s. FunctionGround !(GeneratedSource s) !Skies !(Ground s)
+
+-- | Where an environment over a function source takes a column's sky level from: the source's own function, or the levels its
+-- caller gave and the supplied chunks that keep them, never the function.
+data Skies
+  = SourceSkies
+  | GivenSkies ![(Column, Integer)]
 
 -- | A recipe: the validated source, the connectivity compiled from that same source, and the ordered
 -- members of every class, built once with the environment. The later owner pairs a source with its own
@@ -282,14 +288,17 @@ mkEnv limits source conn = Env (RecipeGround (Recipe source conn (memberIndex co
 -- neither of the source's functions and compiles nothing: its cost does not depend on the world's size.
 -- The caller makes a new one whenever it supplies more ground; nothing is kept between operations.
 mkFunctionEnv ∷ DiscoveryLimits → GeneratedSource s → Ground s → Env
-mkFunctionEnv limits source ground = Env (FunctionGround source ground) limits
+mkFunctionEnv limits source ground = Env (FunctionGround source SourceSkies ground) limits
 
--- | 'mkFunctionEnv' with the sky levels of named columns given, as 'Hetoimasia.Terrain.Generated.withSkyLevel' gives one to a read:
--- no operation over the environment calls the source's sky-level function. The levels are the caller's to have asked, each inside the
--- stated levels. 'queryCell' of a tile reads the levels of the tile's column and of the four beside it and of no other. An operation
--- that needs the level of a column not named suspends naming the chunk of the cell it was reading.
+-- | 'mkFunctionEnv' that takes no sky level from the source: no operation over it calls the source's sky-level function, or its
+-- chunk function. A column's level is the one given for it here, the first where several are, or else the one a supplied chunk
+-- keeps for it ('groundChunk'), as one of its own columns or one across its sides; a level a chunk marks as outside the stated
+-- levels is answered as such a level is. An operation that reads a tile between the stated levels whose column has neither
+-- suspends naming the tile's chunk, as a chunk not supplied suspends it, and once that chunk is supplied the level is there.
+-- With the levels and chunks it reads supplied, an operation answers what it answers over 'mkFunctionEnv'. 'queryCell' of a tile
+-- reads the levels of the tile's column and of the four beside it and of no other.
 mkFunctionEnvWithSkies ∷ DiscoveryLimits → GeneratedSource s → [(Column, Integer)] → Ground s → Env
-mkFunctionEnvWithSkies limits source skies = mkFunctionEnv limits (withColumnSkies skies source)
+mkFunctionEnvWithSkies limits source skies ground = Env (FunctionGround (withColumnSkies skies source) (GivenSkies skies) ground) limits
 
 -- | The recipe of a recipe environment.
 envRecipe ∷ Env → Maybe Recipe
@@ -309,22 +318,106 @@ data GroundChunk s = GroundChunk
   , gcPockets ∷ !ChunkPockets
   , gcSky ∷ !(Map PocketId Bool)
   -- ^ Whether each pocket touches open sky.
+  , gcLevels ∷ !(UArray Int Int64)
+  -- ^ The sky levels of the chunk's 256 columns and of the 64 across its sides, by 'levelSlot': a level inside the stated levels,
+  -- 'outsideLevels' for one outside them, or 'unsupportedColumn' for a column outside the supported coordinates, which has none.
+  -- An unboxed array of 320 words, whatever the function answers: the function's own number is never kept.
   }
 
 type role GroundChunk nominal
 
--- | A supplied chunk evaluated whole: its packed chunk, its pockets and their sky contact. A caller that works a chunk out away
--- from where it is used forces it there, so the work, and any exception of the sky-level function, happens there.
+-- | A supplied chunk evaluated whole: its packed chunk, its pockets and their sky contact, and the sky levels it keeps. A caller
+-- that works a chunk out away from where it is used forces it there, so the work, every call of the sky-level function and any
+-- exception of it, happens there.
 instance NFData (GroundChunk s) where
-  rnf (GroundChunk chunk pockets sky) = chunk `seq` rnf pockets `seq` rnf sky
+  rnf (GroundChunk chunk pockets sky levels) = chunk `seq` rnf pockets `seq` rnf sky `seq` levels `seq` ()
 
 -- | Analyse a packed chunk of a source ("Hetoimasia.Terrain.Pockets".'Hetoimasia.Terrain.Pockets.chunkPockets'), once, for a
--- caller to supply. It calls the sky-level function for the chunk's columns and those that border it; it never calls the chunk
--- function.
+-- caller to supply. It asks the sky level of each of the chunk's 256 columns and of each of the 64 across its four sides that is
+-- in the supported coordinates, and keeps each in a word, or a mark that it is outside the stated levels; the analysis reads the
+-- same levels. It never calls the chunk function. Its value holds every level, so evaluating it to its constructor asks them all.
 groundChunk ∷ GeneratedSource s → PackedChunk s → GroundChunk s
-groundChunk source chunk = GroundChunk chunk pockets (Map.fromList [(pocketId p, pocketTouchesSky p) | p ← pocketList pockets])
+groundChunk source chunk = GroundChunk chunk pockets (Map.fromList [(pocketId p, pocketTouchesSky p) | p ← pocketList pockets]) levels
   where
-    pockets = chunkPockets source chunk
+    region = chunkRegion chunk
+    levels = keepLevels source region
+    -- the pocket analysis reads only the columns the levels hold, so the function is not asked again
+    pockets = chunkPocketsOver source (\column → fromMaybe (generatedSky source column) (keptLevel source region levels column)) chunk
+
+-- | What an analysed chunk keeps for a level outside the stated levels: no level inside them, nor in the supported coordinates,
+-- is this word.
+outsideLevels ∷ Int64
+outsideLevels = minBound
+
+-- | What an analysed chunk keeps for a column outside the supported coordinates, whose level it never asks.
+unsupportedColumn ∷ Int64
+unsupportedColumn = maxBound
+
+-- | The slot of a column in an analysed chunk's levels, given by its x and y relative to the chunk's first column: the chunk's own
+-- 256 columns (x and y 0 to 15), then the 16 at each y of -1 and 16, then the 16 at each x of -1 and 16. A column beyond a corner,
+-- or further, has none.
+levelSlot ∷ Integer → Integer → Maybe Int
+levelSlot lx ly
+  | inside lx && inside ly = Just (fromInteger (lx * 16 + ly))
+  | inside lx && ly == -1 = Just (256 + fromInteger lx)
+  | inside lx && ly == 16 = Just (272 + fromInteger lx)
+  | inside ly && lx == -1 = Just (288 + fromInteger ly)
+  | inside ly && lx == 16 = Just (304 + fromInteger ly)
+  | otherwise = Nothing
+  where
+    inside v = v >= 0 && v <= 15
+
+-- | The column of each slot, relative to the chunk's first column: the inverse of 'levelSlot'.
+slotColumn ∷ Int → (Integer, Integer)
+slotColumn i
+  | i < 256 = (toInteger i `div` 16, toInteger i `mod` 16)
+  | i < 272 = (toInteger (i - 256), -1)
+  | i < 288 = (toInteger (i - 272), 16)
+  | i < 304 = (-1, toInteger (i - 288))
+  | otherwise = (16, toInteger (i - 304))
+
+-- | The levels an analysed chunk of this region keeps, asked of the source's function once each.
+keepLevels ∷ GeneratedSource s → RegionCoord → UArray Int Int64
+keepLevels source (RegionCoord rx ry _) = listArray (0, 319) [keep (slotColumn i) | i ← [0 .. 319]]
+  where
+    keep (lx, ly)
+      | not (supported wx && supported wy) = unsupportedColumn
+      | sky >= generatedLowest source && sky <= generatedHighest source = fromInteger sky
+      | otherwise = outsideLevels
+      where
+        wx = toInteger rx * 16 + lx
+        wy = toInteger ry * 16 + ly
+        sky = generatedSky source (Column (AxisCoord (fromInteger wx)) (AxisCoord (fromInteger wy)))
+    supported v = v >= axisMinValue && v <= axisMaxValue
+
+-- | The level an analysed chunk of this region keeps for a column, if it keeps one: its own number inside the stated levels, or
+-- for a column it marks as outside them the level just below the lowest, which every reader answers as it answers any level
+-- outside them.
+keptLevel ∷ GeneratedSource s → RegionCoord → UArray Int Int64 → Column → Maybe Integer
+keptLevel source (RegionCoord rx ry _) levels (Column (AxisCoord x) (AxisCoord y)) = do
+  slot ← levelSlot (toInteger x - toInteger rx * 16) (toInteger y - toInteger ry * 16)
+  case levels ! slot of
+    kept
+      | kept == unsupportedColumn → Nothing
+      | kept == outsideLevels → Just (generatedLowest source - 1)
+      | otherwise → Just (toInteger kept)
+
+-- | The level a supplied chunk keeps for a column, from a chunk whose own column it is, or else from one beside it.
+suppliedLevel ∷ GeneratedSource s → Ground s → Column → Maybe Integer
+suppliedLevel source (Ground _ held) column@(Column (AxisCoord x) (AxisCoord y)) =
+  listToMaybe
+    [ level
+    | (cx, cy) ← [(rx, ry), (rx - 1, ry), (rx + 1, ry), (rx, ry - 1), (rx, ry + 1)]
+    , Just (region, gc) ← [anyLevelOf cx cy]
+    , Just level ← [keptLevel source region (gcLevels gc) column]
+    ]
+  where
+    rx = x `div` 16
+    ry = y `div` 16
+    -- a supplied chunk of these region x and y, at any level: each keeps the same levels
+    anyLevelOf cx cy = case Map.lookupGE (RegionCoord cx cy minBound) held of
+      Just (region, gc) | regionX region == cx && regionY region == cy → Just (region, gc)
+      _ → Nothing
 
 -- | The pockets of a supplied chunk.
 groundChunkPockets ∷ GroundChunk s → ChunkPockets
@@ -351,7 +444,7 @@ groundRegions (Ground chunks _) = heldRegions chunks
 declaredMaterials ∷ Env → [MaterialId]
 declaredMaterials env = case envGround env of
   RecipeGround recipe → sourceMaterialList (recipeSource recipe)
-  FunctionGround source _ → generatedMaterialList source
+  FunctionGround source _ _ → generatedMaterialList source
 
 -- | Whether the environment reads a function source.
 isFunctionEnv ∷ Env → Bool
@@ -868,7 +961,7 @@ implicitRoot node = case node of
     env ← askEnv
     case envGround env of
       RecipeGround _ → corrupt (UnknownPocket pid)
-      FunctionGround _ ground → do
+      FunctionGround _ _ ground → do
         gc ← suppliedChunk ground (pocketRegion pid)
         maybe (corrupt (UnknownPocket pid)) (pure . Root 1) (Map.lookup pid (gcSky gc))
   SkyNode → pure (Root 1 True)
@@ -1064,13 +1157,15 @@ cellNow tile@(TileCoord x y z) = do
 -- stated levels and the column's sky level settle it where they can, as the kernel's reads do;
 -- otherwise it is read from the supplied chunk, and a chunk not supplied suspends the operation naming
 -- it. So does a column whose sky level is outside the stated levels, between them: no chunk of it can be
--- supplied, since packing it fails ('Hetoimasia.Terrain.Generated.packChunk').
+-- supplied, since packing it fails ('Hetoimasia.Terrain.Generated.packChunk'). So does a column whose level
+-- an environment that takes none from the source lacks ('tileSource').
 sourceCellOf ∷ TileCoord → M Cell
 sourceCellOf tile@(TileCoord x y z) = do
   env ← askEnv
   case envGround env of
     RecipeGround recipe → pure (cellAt (recipeSource recipe) emptyChanges tile)
-    FunctionGround source (Ground chunks _) →
+    FunctionGround base skies ground@(Ground chunks _) → do
+      source ← tileSource base skies ground tile
       case groundCellAt (HeldSource source chunks) emptyChanges (Column x y) (axisValue z) of
         Right cell → do
           when (readsChunk source tile) (noteChunk region)
@@ -1078,6 +1173,22 @@ sourceCellOf tile@(TileCoord x y z) = do
         Left _ → stopWith (StopMissing (LookupChunk region))
   where
     (region, _) = decomposeTile tile
+
+-- | The source as a read of one tile sees it. Over the source's own levels it is the source. Over given levels, a tile between the
+-- stated levels has its column's level given or kept by a supplied chunk ('mkFunctionEnvWithSkies'), or the operation suspends
+-- naming the tile's chunk: a lacking level is never read as one. A tile below the lowest stated level or at or above the highest
+-- asks for none, and its source answers every column outside the stated levels without calling the function.
+tileSource ∷ GeneratedSource s → Skies → Ground s → TileCoord → M (GeneratedSource s)
+tileSource source skies ground tile@(TileCoord x y z) = case skies of
+  SourceSkies → pure source
+  GivenSkies given
+    | level < generatedLowest source || level >= generatedHighest source → pure source
+    | otherwise → case lookup column given <|> suppliedLevel source ground column of
+        Just sky → pure (withColumnSkies [(column, sky)] source)
+        Nothing → stopWith (StopMissing (LookupChunk (fst (decomposeTile tile))))
+  where
+    column = Column x y
+    level = toInteger (axisValue z)
 
 -- | Whether the untouched cell of a tile is read from its chunk: it lies between the stated levels and
 -- below a sky level that is inside them.
@@ -1114,10 +1225,12 @@ noteChunk region = M (\_ _ s → Right ((), s {sChunks = Set.insert region (sChu
 
 -- | The space of the void of an untouched cell of a function source that holds one: open sky, or the
 -- pocket its chunk's analysis puts it in.
-functionSpace ∷ GeneratedSource s → Ground s → TileCoord → M Node
-functionSpace source ground tile
-  | openSkyAt source tile = pure SkyNode
-  | otherwise = do
+functionSpace ∷ GeneratedSource s → Skies → Ground s → TileCoord → M Node
+functionSpace source skies ground tile = do
+  open ← (`openSkyAt` tile) <$> tileSource source skies ground tile
+  if open
+    then pure SkyNode
+    else do
       gc ← suppliedChunk ground region
       case cellClass (gcPockets gc) (offset localX) (offset localY) (offset localZ) of
         Just (InPocket pid) → pure (PocketNode pid)
@@ -1149,8 +1262,8 @@ nodeOf tile@(TileCoord x y _) now index = case nowRun now of
   Nothing → sourceNodeOf tile index
   Just (lo, RunValue body origin) → case body of
     BodyAir → pure (single (fromMaybe (RunNode col lo) origin))
-    BodyMask _ → single . (`fromMaybe` origin) <$> impliedNode tile
-    BodyExact _ → single . (`fromMaybe` origin) <$> impliedNode tile
+    BodyMask _ → implied origin
+    BodyExact _ → implied origin
     BodySource → case origin of
       Just o | index == 0 && hasVoid → pure (Just o)
       _ → sourceNodeOf tile index
@@ -1160,6 +1273,10 @@ nodeOf tile@(TileCoord x y _) now index = case nowRun now of
     single node
       | index == 0 && hasVoid = Just node
       | otherwise = Nothing
+    -- the level's void is asked for only when the cell has one and its run names none, so a cell the run settles needs no level
+    implied origin
+      | index /= 0 || not hasVoid = pure Nothing
+      | otherwise = maybe (Just <$> impliedNode tile) (pure . Just) origin
 
 -- | The node a level's void has when its run names none: the level's own ('CellNode'), or, over a function source at a tile of
 -- open sky, open sky itself, so a void a replacement leaves in the sky stays open sky with no record naming it. Its cost: such a
@@ -1167,9 +1284,13 @@ nodeOf tile@(TileCoord x y _) now index = case nowRun now of
 impliedNode ∷ TileCoord → M Node
 impliedNode tile@(TileCoord x y z) = do
   env ← askEnv
-  pure $ case envGround env of
-    FunctionGround source _ | openSkyAt source tile → SkyNode
-    _ → CellNode (Column x y) (axisValue z)
+  case envGround env of
+    FunctionGround source skies ground → do
+      open ← (`openSkyAt` tile) <$> tileSource source skies ground tile
+      pure (if open then SkyNode else cell)
+    RecipeGround _ → pure cell
+  where
+    cell = CellNode (Column x y) (axisValue z)
 
 -- | The node a tile's void has when no run covers it. A full block has no void and is never asked
 -- for an area. Over a function source the void is open sky or its chunk's pocket.
@@ -1183,10 +1304,10 @@ sourceNodeOf tile index = do
         area ← if rebuilt then findArea tile else pure Nothing
         pure (Just (maybe (SrcNode key) areaNode area))
       _ → pure Nothing
-    FunctionGround source ground → do
+    FunctionGround source skies ground → do
       cell ← sourceCellOf tile
       if index == 0 && not (null (cellComponents (cellOpenings cell)))
-        then Just <$> functionSpace source ground tile
+        then Just <$> functionSpace source skies ground tile
         else pure Nothing
 
 -- ---------------------------------------------------------------------------
@@ -2258,7 +2379,7 @@ stageChunkTraced env hdr prov0 allow region
     chunkM =
       askEnv >>= \e → case envGround e of
         RecipeGround _ → corrupt RecipeOnly
-        FunctionGround _ ground → do
+        FunctionGround _ _ ground → do
           gc ← suppliedChunk ground region
           let opens = openingFaceBits (gcPockets gc)
           getRec (KeyProcessed region) >>= \case
@@ -2327,7 +2448,7 @@ inspectChunk hdr seqNo todo@(ChunkTodo region faces left at) = netRetained $ do
   unless (chunkTodoPlausible todo) (corrupt (MalformedRecord (KeyTodo seqNo)))
   askEnv >>= \e → case envGround e of
     RecipeGround _ → corrupt RecipeOnly
-    FunctionGround _ ground → do
+    FunctionGround _ _ ground → do
       mine ← suppliedChunk ground region
       let settlingFrom i = drop i (settledPockets faces (gcPockets mine))
           index = fromIntegral at ∷ Int
