@@ -792,10 +792,13 @@ the one knowledge read in hand holds at most four analysed chunks of its own,
 made one at a time, beside the chain's two, so knowledge reads and the chain
 never wait for each other's. 16 MiB more is reserved from staging for them at
 construction, 32 MiB in all. No bank, cap or limit moves: the default
-configuration keeps 16,799,600 bytes of staging above the model's minimum. By
-#908's measured parts the reads' worst case is about 14.2 MB; WGS-26 measures
-it and stops for the owner if it does not fit. This replaces "knowledge reads
-take turns at the two" above. Rejected: the same four at 8 MiB each (it fits
+configuration keeps 16,799,600 bytes of staging above the model's minimum.
+WGS-26 measured the reads' worst case (PR #921): about 15.4 MB, which fits.
+That is four analysed chunks (10,393,024 bytes together, measured), the
+further face openings each of the four can keep (at most about 383 KB a
+chunk, #908's bound), about 3.42 MB of working memory and one packed chunk
+(18,008). The 14.2 MB written here before the measurement counted the face
+openings once. This replaces "knowledge reads take turns at the two" above. Rejected: the same four at 8 MiB each (it fits
 default staging with 22,384 bytes above the model's minimum, which is no
 headroom; 24 MiB would leave 8,410,992); sharing the chain's two by turns (the
 kernel's query answered a neighbour at a time, and knowledge reads and the
@@ -1870,6 +1873,8 @@ for the manager's ordering:
 >
 > Filed as #919. The limits gain one figure, a second ceiling on the cells of
 > an edit that asks; no minimum, charge or default changes.
+>
+> Merged as PR #920 (`2b035131b`).
 
 - **Outcome:** a removal's and a replacement's demand may ask for the chunk of
   each region it names, admitted, kept and charged as a read's chunk demand
