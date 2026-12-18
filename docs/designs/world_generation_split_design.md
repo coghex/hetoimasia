@@ -48,7 +48,7 @@ concrete precondition
 - [x] WGS-26. Knowledge reads over a function arena — [#916]
 - [x] WGS-32. Let an edit ask for its cells' chunks in the residency model — [#919]
 - [x] WGS-33. Answer sky levels from supplied ground in the discovery model — [#925]
-- [ ] WGS-5. Remove and narrow a cell of generated ground
+- [x] WGS-5. Remove and narrow a cell of generated ground — [#927]
 - [ ] WGS-34. Replace cells of generated ground
 - [ ] WGS-10. Move the terrain service's suites onto function ground
 - [ ] WGS-6. Copy and draw generated ground
@@ -1915,6 +1915,8 @@ for the manager's ordering:
 > environment reads a level it was not given as one below the lowest stated
 > level; this slice makes a lacking level suspend the operation instead. No
 > figure moves.
+>
+> Merged as PR #926 (`e71b9fb5b`).
 
 - **Outcome:** the discovery model runs over a function source without calling
   either of its functions: sky levels come from levels its caller gives and
@@ -1953,6 +1955,12 @@ for the manager's ordering:
 > replacement that adds solid makes two reads go wrong, which nothing can
 > test before it: a knowledge read of a built cell closed in on every side,
 > and a surface read of solid placed at or above the sky level.
+>
+> Filed as #927, after WGS-33 merged. It adds one rule found while it was
+> drafted, which a removal reaches: a surface read that a commit supersedes
+> starts over with the whole demand of its first admission. It also brings the
+> service's measured figure for an analysed chunk up to what WGS-33 made it.
+> No reservation changes.
 
 - **Outcome:** removal and narrowing commit over generated ground as they do
   over a recipe.
