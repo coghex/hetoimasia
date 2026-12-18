@@ -36,7 +36,7 @@ spec = describe "Lifecycle" $ do
     started <- newEmptyMVar
     never <- newTVarIO False
     let served = withGatedService defaultConfig alwaysAdmitting (\p → case p of PointJob _ _ → True; _ → False) gate $ \svc → do
-          (creator, _) <- openMain svc "main"
+          (creator, _) <- openGround svc "main"
           other <- okOf (registerClient svc)
           attached <- okOf (attachArena svc other "main") >>= await svc >>= expectSuccess
           armGate gate
@@ -58,7 +58,7 @@ spec = describe "Lifecycle" $ do
   it "settles every other request exactly once when the owner ends unexpectedly" $ do
     gate <- newDisarmedGate
     withGatedService defaultConfig alwaysAdmitting (\p → case p of PointBeforeCommit _ → True; _ → False) gate $ \svc → do
-      (_, lease) <- openMain svc "main"
+      (_, lease) <- openGround svc "main"
       other <- okOf (registerClient svc)
       attached <- okOf (attachArena svc other "main") >>= await svc >>= expectSuccess
       bystander <- newHost False
@@ -83,7 +83,7 @@ spec = describe "Lifecycle" $ do
 
   it "keeps settling the rest when one settlement callback fails during closure" $
     withService defaultConfig $ \svc → do
-      (creator, _) <- openMain svc "main"
+      (creator, _) <- openGround svc "main"
       other <- okOf (registerClient svc)
       attached <- okOf (attachArena svc other "main") >>= await svc >>= expectSuccess
       good <- newHost False
@@ -102,7 +102,7 @@ spec = describe "Lifecycle" $ do
     withLoggingLifetime quiet $ \lifetime →
       withSupervision lifetime $ \control → do
         withStoragePort $ \port → withTerrainService (smallestStore defaultConfig) (Ports alwaysAdmitting (supervisedOwner control) quiet noProbe port) $ \svc → do
-          (_, lease) <- openMain svc "main"
+          (_, lease) <- openGround svc "main"
           answer <- readCell svc lease (tile 3 4 5)
           cellRevision answer `shouldBe` Revision 0
           checkRuntime control
@@ -113,7 +113,7 @@ spec = describe "Lifecycle" $ do
       withLoggingLifetime quiet $ \lifetime →
         withSupervision lifetime $ \control →
           withStoragePort $ \port → withTerrainService (smallestStore defaultConfig) (Ports alwaysAdmitting (supervisedOwner control) quiet noProbe port) $ \svc → do
-            (_, lease) <- openMain svc "main"
+            (_, lease) <- openGround svc "main"
             host <- newHost True
             let failing = (hostEndpoint svc Nothing host) {endpointSettle = \_ → throwSTM (ErrorCall "host defect")}
             _ <- okOf (removeWith svc failing lease (tile 1 1 1) Nothing)
@@ -134,7 +134,7 @@ spec = describe "Lifecycle" $ do
     returned <- newEmptyMVar
     let served = do
           withService defaultConfig $ \svc → do
-            (_, lease) <- openMain svc "main"
+            (_, lease) <- openGround svc "main"
             _ <- readCell svc lease (tile 3 4 5)
             putMVar boxed (svc, lease)
             bounded (readMVar holding)

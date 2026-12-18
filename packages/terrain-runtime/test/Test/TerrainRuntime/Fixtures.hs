@@ -19,6 +19,14 @@ module Test.TerrainRuntime.Fixtures
   , range
   , region
 
+    -- * The function ground
+  , Ground (..)
+  , groundSpec
+  , openGround
+  , expectedGround
+  , tightGroundConfig
+  , groundConfigWith
+
     -- * Gates
   , Gate
   , newGate
@@ -78,6 +86,7 @@ import Control.Concurrent (yield)
 import Control.Concurrent.MVar
 import Control.Exception (ErrorCall (..), finally)
 import Control.Concurrent.STM
+import Control.DeepSeq (NFData (..))
 import Hetoimasia.Foundation.Log (Logger, callbackSink, defaultLogFilter, mkLogger)
 import Hetoimasia.Foundation.Worker (withWorkerGroup)
 import Data.Maybe (fromMaybe, listToMaybe)
@@ -86,7 +95,8 @@ import Hetoimasia.Terrain.Cell (Cell (..), Column, ZRange, mkColumn, mkZRange, m
 import Hetoimasia.Terrain.Shape (cornerMaskValue)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, tileCoord)
 import Control.Monad (forM_, void, when)
-import Hetoimasia.Terrain.Residency (BusyReason (..), Limits, LimitsSpec (..), RequestId, Revision (..), mkLimits)
+import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..), maxPackedChunkBytes)
+import Hetoimasia.Terrain.Residency (Bank (..), BusyReason (..), Limits, LimitsSpec (..), RequestId, Revision (..), limitBytes, minimumBytes, mkLimits)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Settlement
 import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), SourceSpec (..))
@@ -177,6 +187,70 @@ range a b = either (error . show) id (mkZRange a b)
 
 region ∷ Integer → Integer → Integer → RegionCoord
 region x y z = RegionCoord (fromInteger x) (fromInteger y) (fromInteger z)
+
+-- ---------------------------------------------------------------------------
+-- The function ground
+
+-- | The materials of the function ground, in the order it declares them.
+data Ground = Soil | Stone
+  deriving stock (Bounded, Enum, Eq, Show)
+
+instance NFData Ground where
+  rnf material = material `seq` ()
+
+-- | The ground of 'soilOverStone', stated by a function: the same in every column, stone below level -3, soil from level -3 to
+-- level 39, air from level 40. Level -3 is the lowest stated level, and level 40 the sky level of every column and the highest
+-- stated level. So a region's chunk is stated for levels -32 to 63, the stretches below level -3 being the named material's.
+groundSpec ∷ GeneratorSpec Ground
+groundSpec =
+  GeneratorSpec
+    { genMaterialName = \case
+        Soil → "soil"
+        Stone → "stone"
+    , genBelowMaterial = Stone
+    , genLowest = -3
+    , genHighest = 40
+    , genSkyLevel = const 40
+    , genChunk = \(RegionCoord _ _ z) _ _ → case z of
+        -1 → [SolidStretch 29 Stone FullBlock, SolidStretch 3 Soil FullBlock]
+        0 → [SolidStretch 32 Soil FullBlock]
+        1 → [SolidStretch 8 Soil FullBlock]
+        _ → []
+    }
+
+-- | A client with a named function arena over 'groundSpec'.
+openGround ∷ Service → Text → IO (Client, ArenaLease)
+openGround svc name = do
+  client ← okOf (registerClient svc)
+  lease ← okOf (openGeneratedArena svc client name groundSpec) >>= await svc >>= expectSuccess
+  pure (client, lease)
+
+-- | What a cell of the function ground should hold after the removals listed, worked out from the ground's description alone:
+-- nothing here is read from 'groundSpec'.
+expectedGround ∷ [(Integer, Integer, Integer)] → (Integer, Integer, Integer) → Maybe (String, Int)
+expectedGround removed at'@(_, _, z)
+  | at' `elem` removed || z >= 40 = Nothing
+  | z < -3 = Just ("stone", 15)
+  | otherwise = Just ("soil", 15)
+
+-- | 'tightConfig' for a function arena: its limits with the chunk figure, and the smallest resident bank the minimum budgets
+-- accept with it, plus room for @spare@ one-cell regions of 'groundSpec', each with its chunk. The staging bank and the retained
+-- allowance are the default configuration's, since the analysed chunks' fixed reservations come out of the staging bank.
+tightGroundConfig ∷ (Integer, Integer, Integer) → Integer → Integer → Config
+tightGroundConfig extent spare edit = defaultConfig {configLimits = either (error . show) id (mkLimits (spec residentBank))}
+  where
+    spec bytes = tightSpec extent edit chunkFigure bytes (toInteger (limitBytes (configLimits defaultConfig) StagingBank))
+    residentBank = minimumBytes (spec 0) ResidentBank + spare * (404 + chunkCharge)
+    -- the largest chunk of 'groundSpec', two runs in each of its 256 columns
+    chunkCharge = 2648
+
+-- | 'configWith' for a function arena: the approved profile with the chunk figure, with some figures changed.
+groundConfigWith ∷ (LimitsSpec → LimitsSpec) → Config
+groundConfigWith change = configWith (\limits → change limits {specChunkBytes = chunkFigure})
+
+-- | The chunk figure a service needs to open a function arena.
+chunkFigure ∷ Integer
+chunkFigure = toInteger maxPackedChunkBytes
 
 -- ---------------------------------------------------------------------------
 -- Gates
@@ -291,31 +365,35 @@ tightConfig = tightConfigStaging 3
 
 -- | 'tightConfig' with a staging bank of the given multiple of its minimum.
 tightConfigStaging ∷ Integer → (Integer, Integer, Integer) → Integer → Integer → Config
-tightConfigStaging factor (ex, ey, ez) spare edit = defaultConfig {configLimits = limits, configRetainedBytes = fromInteger (stagingFor residentBank) + receiptTableBytes}
+tightConfigStaging factor extent spare edit = defaultConfig {configLimits = limits, configRetainedBytes = fromInteger (stagingFor residentBank) + receiptTableBytes}
   where
-    spec bytes staging =
-      LimitsSpec
-        { specResidentBytes = bytes
-        , specEditBytes = edit
-        , specStagingBytes = staging
-        , specLoadJobs = 4
-        , specQueuedCommands = 6
-        , specPinsPerView = 2
-        , specAgingQuanta = 3
-        , specQueryRegions = 4
-        , specExtentX = ex
-        , specExtentY = ey
-        , specExtentZ = ez
-        , specHoldRegions = 2
-        , specCameraRegions = 4
-        , specChunkBytes = 0
-        }
+    spec = tightSpec extent edit 0
     valid bytes staging = either (const Nothing) Just (mkLimits (spec bytes staging))
     smallest = fromMaybe (error "no resident bank satisfies the minimum budgets") (listToMaybe [r | r <- [100, 200 .. 4000000], Just _ <- [valid r 1000000]])
     stagingFor bytes = fromMaybe (error "no staging bank satisfies the minimum budgets") (listToMaybe [t | t <- [1000, 2000 .. 4000000], Just _ <- [valid bytes t]])
     residentBank = smallest + spare * 404
     -- the receipt table is charged in the retained bank, which the staging bank carries: both grow by it, so the rest is as it was
     limits = fromMaybe (error "tight limits are invalid") (valid residentBank (factor * stagingFor residentBank + toInteger receiptTableBytes))
+
+-- | The limits of a tight configuration: an extent, an edit bank, a chunk figure, a resident bank and a staging bank.
+tightSpec ∷ (Integer, Integer, Integer) → Integer → Integer → Integer → Integer → LimitsSpec
+tightSpec (ex, ey, ez) edit chunk resident staging =
+  LimitsSpec
+    { specResidentBytes = resident
+    , specEditBytes = edit
+    , specStagingBytes = staging
+    , specLoadJobs = 4
+    , specQueuedCommands = 6
+    , specPinsPerView = 2
+    , specAgingQuanta = 3
+    , specQueryRegions = 4
+    , specExtentX = ex
+    , specExtentY = ey
+    , specExtentZ = ez
+    , specHoldRegions = 2
+    , specCameraRegions = 4
+    , specChunkBytes = chunk
+    }
 
 -- | The smallest validated limits for a single-cell-wide extent of two levels, one
 -- region per query, two commands and no holds or camera: a resident bank that

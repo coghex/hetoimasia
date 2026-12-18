@@ -39,8 +39,8 @@ spec = describe "Closure and authority" $ do
   describe "names, leases and authority" $ do
     it "rejects a duplicate name, answers not_found for an absent one, and shares by name" $
       withService defaultConfig $ \svc → do
-        (creator, lease) <- openMain svc "main"
-        again <- okOf (openArena svc creator "main" soilOverStone) >>= await svc
+        (creator, lease) <- openGround svc "main"
+        again <- okOf (openGeneratedArena svc creator "main" groundSpec) >>= await svc
         again `shouldBe` Left (Failed NameInUse)
         other <- okOf (registerClient svc)
         okOf (attachArena svc other "missing") >>= await svc >>= (`shouldBe` Left (Failed NotFound))
@@ -52,12 +52,12 @@ spec = describe "Closure and authority" $ do
 
     it "refuses forged, foreign, released and closed authority before work" $
       withService defaultConfig $ \svc → do
-        (creator, lease) <- openMain svc "main"
+        (creator, lease) <- openGround svc "main"
         withService defaultConfig $ \elsewhere → do
           foreignClient <- okOf (registerClient elsewhere)
           -- Authority from another service is refused, never confused with ours.
           cellAt elsewhere lease (tile 0 0 0) >>= (\r → refusedWith r `shouldBe` Just RefusedAuthority)
-          openArena svc foreignClient "x" soilOverStone >>= (\r → refusedWith r `shouldBe` Just RefusedAuthority)
+          openGeneratedArena svc foreignClient "x" groundSpec >>= (\r → refusedWith r `shouldBe` Just RefusedAuthority)
           releaseLease elsewhere lease >>= (`shouldBe` Left RefusedAuthority)
         other <- okOf (registerClient svc)
         attached <- okOf (attachArena svc other "main") >>= await svc >>= expectSuccess
@@ -72,7 +72,7 @@ spec = describe "Closure and authority" $ do
 
     it "answers arena_closed through an attached lease after the creator ends" $
       withService defaultConfig $ \svc → do
-        (creator, _) <- openMain svc "main"
+        (creator, _) <- openGround svc "main"
         other <- okOf (registerClient svc)
         attached <- okOf (attachArena svc other "main") >>= await svc >>= expectSuccess
         endClient svc creator
@@ -80,7 +80,7 @@ spec = describe "Closure and authority" $ do
         -- the attached lease remains, and the attachment now answers arena_closed.
         okOf (cellAt svc attached (tile 0 0 0)) >>= await svc >>= (`shouldBe` Left (Failed ArenaClosed))
         -- The name is free again and a fresh incarnation opens under it.
-        lease2 <- okOf (openArena svc other "main" soilOverStone) >>= await svc >>= expectSuccess
+        lease2 <- okOf (openGeneratedArena svc other "main" groundSpec) >>= await svc >>= expectSuccess
         fresh <- readCell svc lease2 (tile 0 0 0)
         cellIncarnation fresh `shouldBe` ArenaId 1
         okOf (cellAt svc attached (tile 0 0 0)) >>= await svc >>= (`shouldBe` Left (Failed ArenaClosed))
@@ -88,8 +88,8 @@ spec = describe "Closure and authority" $ do
 
     it "closes one of two arenas without stopping the other" $
       withService defaultConfig $ \svc → do
-        (creatorA, _) <- openMain svc "a"
-        (_, leaseB) <- openMain svc "b"
+        (creatorA, _) <- openGround svc "a"
+        (_, leaseB) <- openGround svc "b"
         endClient svc creatorA
         answer <- readCell svc leaseB (tile 1 2 3)
         cellIncarnation answer `shouldBe` ArenaId 1
@@ -99,8 +99,8 @@ spec = describe "Closure and authority" $ do
     it "holds four arenas, 64 leases and eight views" $
       withService defaultConfig $ \svc → do
         client <- okOf (registerClient svc)
-        leases <- forM [1 .. 4 ∷ Int] $ \n → okOf (openArena svc client (pack ("arena" <> show n)) soilOverStone) >>= await svc >>= expectSuccess
-        fifth <- openArena svc client "fifth" soilOverStone
+        leases <- forM [1 .. 4 ∷ Int] $ \n → okOf (openGeneratedArena svc client (pack ("arena" <> show n)) groundSpec) >>= await svc >>= expectSuccess
+        fifth <- openGeneratedArena svc client "fifth" groundSpec
         refusedWith fifth `shouldBe` Just (RefusedBusy BusyArenas)
         -- 4 owner leases so far; attach up to 64.
         others <- forM [1 .. 60 ∷ Int] $ \_ → do
@@ -120,7 +120,7 @@ spec = describe "Closure and authority" $ do
     it "refuses to issue an identity that would wrap" $
       withService defaultConfig {configFirstIdentity = maxBound - 4} $ \svc → do
         client <- okOf (registerClient svc)
-        lease <- okOf (openArena svc client "main" soilOverStone) >>= await svc >>= expectSuccess
+        lease <- okOf (openGeneratedArena svc client "main" groundSpec) >>= await svc >>= expectSuccess
         -- The open took one request identity; the last identity is never issued.
         _ <- readCell svc lease (tile 0 0 0)
         _ <- readCell svc lease (tile 0 0 0)
@@ -131,7 +131,7 @@ spec = describe "Closure and authority" $ do
 
     it "refuses to issue a content revision that would wrap" $
       withService defaultConfig {configFirstRevision = maxBound - 3} $ \svc → do
-        (_, lease) <- openMain svc "main"
+        (_, lease) <- openGround svc "main"
         first' <- removeCell' svc lease (tile 0 0 1)
         removeRevision first' `shouldBe` Revision (maxBound - 2)
         second <- removeCell' svc lease (tile 0 0 2)
@@ -146,7 +146,7 @@ spec = describe "Closure and authority" $ do
     it "settles a pending load once when its arena closes, and returns every credit" $ do
       gate <- newDisarmedGate
       withGatedService defaultConfig alwaysAdmitting (\p → case p of PointJob _ _ → True; _ → False) gate $ \svc → do
-        (creator, lease) <- openMain svc "main"
+        (creator, lease) <- openGround svc "main"
         other <- okOf (registerClient svc)
         attached <- okOf (attachArena svc other "main") >>= await svc >>= expectSuccess
         armGate gate
@@ -165,7 +165,7 @@ spec = describe "Closure and authority" $ do
 
     it "settles a staged edit once when its arena closes and commits nothing" $
       withService defaultConfig $ \svc → do
-        (creator, _) <- openMain svc "main"
+        (creator, _) <- openGround svc "main"
         other <- okOf (registerClient svc)
         attached <- okOf (attachArena svc other "main") >>= await svc >>= expectSuccess
         host <- newHost False
@@ -175,15 +175,15 @@ spec = describe "Closure and authority" $ do
         endClient svc creator
         grant host
         settledOf host `shouldReturn` [Failed ArenaClosed]
-        -- A fresh incarnation under the same name starts from its recipe.
-        lease2 <- okOf (openArena svc other "main" soilOverStone) >>= await svc >>= expectSuccess
+        -- A fresh incarnation under the same name starts from its ground.
+        lease2 <- okOf (openGeneratedArena svc other "main" groundSpec) >>= await svc >>= expectSuccess
         fresh <- readCell svc lease2 (tile x y z)
         (cellIncarnation fresh, cellRevision fresh, cellIs fresh) `shouldBe` (ArenaId 1, Revision 0, False)
         settleChecks svc
 
     it "settles a staged read once when its arena closes" $
       withService defaultConfig $ \svc → do
-        (creator, _) <- openMain svc "main"
+        (creator, _) <- openGround svc "main"
         other <- okOf (registerClient svc)
         attached <- okOf (attachArena svc other "main") >>= await svc >>= expectSuccess
         host <- newHost False
@@ -199,24 +199,24 @@ spec = describe "Closure and authority" $ do
       withService defaultConfig $ \svc → do
         client <- okOf (registerClient svc)
         host <- newHost False
-        _ <- okOf (openArenaWith svc (hostEndpoint svc Nothing host) client "main" soilOverStone)
+        _ <- okOf (openGeneratedArenaWith svc (hostEndpoint svc Nothing host) client "main" groundSpec)
         waitFor (readTVar (hostReady host) >>= \n → if n == 0 then retry else pure ())
         -- A waiting open blocks a duplicate but is invisible to attach.
-        duplicate <- okOf (openArena svc client "main" soilOverStone) >>= await svc
+        duplicate <- okOf (openGeneratedArena svc client "main" groundSpec) >>= await svc
         duplicate `shouldBe` Left (Failed NameInUse)
         other <- okOf (registerClient svc)
         okOf (attachArena svc other "main") >>= await svc >>= (`shouldBe` Left (Failed NotFound))
         endClient svc client
         settledOf host `shouldReturn` [Cancelled]
         -- The name is free again.
-        lease <- okOf (openArena svc other "main" soilOverStone) >>= await svc >>= expectSuccess
+        lease <- okOf (openGeneratedArena svc other "main" groundSpec) >>= await svc >>= expectSuccess
         _ <- readCell svc lease (tile 0 0 0)
         settleChecks svc
 
     it "lets cancel, release and close proceed with the ordinary queue full" $ do
-      let config = configWith (\s → s {specQueuedCommands = 2})
+      let config = groundConfigWith (\s → s {specQueuedCommands = 2})
       withService config $ \svc → do
-        (creator, _) <- openMain svc "main"
+        (creator, _) <- openGround svc "main"
         other <- okOf (registerClient svc)
         attached <- okOf (attachArena svc other "main") >>= await svc >>= expectSuccess
         hostA <- newHost False
@@ -238,11 +238,11 @@ spec = describe "Closure and authority" $ do
     it "dominates every gate: new work is refused and a staged edit does not commit" $ do
       open <- newTVarIO True
       withServiceUsing defaultConfig (SessionAdmission (readTVar open)) noProbe $ \svc → do
-        (_, lease) <- openMain svc "main"
+        (_, lease) <- openGround svc "main"
         client2 <- okOf (registerClient svc)
         -- A waiting acquisition, a staged edit and a waiting load.
         acquisition <- newHost False
-        _ <- okOf (openArenaWith svc (hostEndpoint svc Nothing acquisition) client2 "other" soilOverStone)
+        _ <- okOf (openGeneratedArenaWith svc (hostEndpoint svc Nothing acquisition) client2 "other" groundSpec)
         editing <- newHost False
         let (x, y, z) = victim
         _ <- okOf (removeWith svc (hostEndpoint svc (Just lease) editing) lease (tile x y z) Nothing)
@@ -256,7 +256,7 @@ spec = describe "Closure and authority" $ do
         settledOf acquisition `shouldReturn` [Cancelled]
         r1 <- cellAt svc lease (tile x y z)
         refusedWith r1 `shouldBe` Just (RefusedClosed)
-        r2 <- openArena svc client2 "again" soilOverStone
+        r2 <- openGeneratedArena svc client2 "again" groundSpec
         refusedWith r2 `shouldBe` Just (RefusedClosed)
         r3 <- registerClient svc
         refusedWith r3 `shouldBe` Just (RefusedClosed)
@@ -266,7 +266,7 @@ spec = describe "Closure and authority" $ do
       open <- newTVarIO True
       gate <- newDisarmedGate
       withGatedService defaultConfig (SessionAdmission (readTVar open)) (\p → case p of PointBeforeCommit _ → True; _ → False) gate $ \svc → do
-        (_, lease) <- openMain svc "main"
+        (_, lease) <- openGround svc "main"
         host <- newHost True
         let (x, y, z) = victim
         armGate gate
@@ -284,7 +284,7 @@ spec = describe "Closure and authority" $ do
       gate' <- newDisarmedGate
       let oneRun = defaultConfig {configQueryLimits = Q.defaultQueryLimits {Q.limitReturnedRuns = 1}}
       withGatedService oneRun (SessionAdmission (readTVar open')) (\p → case p of PointCaptured {} → True; _ → False) gate' $ \svc → do
-        (_, lease) <- openMain svc "main"
+        (_, lease) <- openGround svc "main"
         host <- newHost True
         armGate gate'
         _ <- okOf (columnWith svc (hostEndpoint svc Nothing host) lease (column 0 0) (range 0 64))
@@ -316,7 +316,7 @@ spec = describe "Closure and authority" $ do
 
     it "is a precheck only: a service that closes after it still refuses the admission, atomically, and leaves nothing behind" $ do
       withService defaultConfig $ \svc → do
-        (_, lease) <- openMain svc "main"
+        (_, lease) <- openGround svc "main"
         atomically (serviceAdmitting svc) `shouldReturn` True
         -- the service closes between the precheck and the admission
         closeService svc
@@ -331,7 +331,7 @@ spec = describe "Closure and authority" $ do
     it "tells a host before the commit what the edit will do, by both queries on the same request, and nothing for any other request" $ do
       gate <- newDisarmedGate
       withGatedService defaultConfig alwaysAdmitting (\p → case p of PointBeforeCommit _ → True; _ → False) gate $ \svc → do
-        (_, lease) <- openMain svc "main"
+        (_, lease) <- openGround svc "main"
         host <- newHost True
         let (x, y, z) = victim
             ep = hostEndpoint svc Nothing host
@@ -366,7 +366,7 @@ spec = describe "Closure and authority" $ do
         -- a removal of air commits as unchanged, and says so before the commit
         gate2 <- newDisarmedGate
         withGatedService defaultConfig alwaysAdmitting (\p → case p of PointBeforeCommit _ → True; _ → False) gate2 $ \svc2 → do
-          (_, lease2) <- openMain svc2 "main"
+          (_, lease2) <- openGround svc2 "main"
           host2 <- newHost True
           let ep2 = hostEndpoint svc2 Nothing host2
           armGate gate2
@@ -380,7 +380,7 @@ spec = describe "Closure and authority" $ do
         -- a read stages an answer, never a removal
         gate3 <- newDisarmedGate
         withGatedService defaultConfig alwaysAdmitting (\p → case p of PointBeforeCommit _ → True; _ → False) gate3 $ \svc3 → do
-          (_, lease3) <- openMain svc3 "main"
+          (_, lease3) <- openGround svc3 "main"
           host3 <- newHost True
           armGate gate3
           readReq <- okOf (cellWith svc3 (hostEndpoint svc3 Nothing host3) lease3 (tile x y z))

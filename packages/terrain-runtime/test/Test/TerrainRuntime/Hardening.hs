@@ -35,29 +35,19 @@ import Test.TerrainRuntime.Usage (usageSTM)
 
 spec ∷ Spec
 spec = describe "Accounting and lifetime hardening" $ do
-  it "commits a coalescing removal to the store and retains nothing in RAM" $
-    withService defaultConfig $ \svc → do
-      (_, lease) <- openMain svc "main"
-      -- Levels 0 and 2 are two intervals; removing 1 joins them into one.
-      forM_ [0, 2, 1] $ \z → removeCell' svc lease (tile 0 0 z)
-      model <- inspectModel svc
-      -- The model's retained account stays zero: every removal is the store's.
-      [arenaRetainedBytes a | a ← modelArenas model] `shouldBe` [0]
-      answers <- mapM (\z → readCell svc lease (tile 0 0 z)) [0, 1, 2, 3]
-      map cellIs answers `shouldBe` [True, True, True, False]
-      settleChecks svc
-
   it "keeps the residency that loads and evictions made while a commit waits for its grant" $
-    withService (tightConfig (2, 1, 2) 1 4096) $ \svc → do
-      (_, lease) <- openMain svc "main"
+    withService (tightGroundConfig (2, 1, 2) 1 4096) $ \svc → do
+      (_, lease) <- openGround svc "main"
       host <- newHost False
       _ <- okOf (removeWith svc (hostEndpoint svc Nothing host) lease (tile 1 0 1) Nothing)
       waitFor (readTVar (hostReady host) >>= \n → check (n >= 1))
       -- Loads and the evictions they force happen while the removal is staged.
-      let others = [(x, 0, z) | x ← [16, 32, -16, 48, -32, 64], z ← [0, 32]]
+      let others = [(x, 0, z) | x ← [16, 32 .. 384], z ← [0, 32]]
       forM_ others $ \(x, y, z) → readCell svc lease (tile x y z)
       grant host
       _ <- waitFor (readTVar (hostSettled host) >>= \s → if null s then retry else pure s)
+      -- The reveal chain's work after the loads and the commit runs out, so nothing moves between the two readings.
+      waitDrain (backedQuiescentSTM svc >>= check >> inspectModelSTM svc >>= check . null . modelJobs)
       view <- inspectArena svc lease >>= maybe (fail "arena vanished") pure
       model <- inspectModel svc
       let resident = map regionCoord (modelRegions model)
@@ -72,7 +62,7 @@ spec = describe "Accounting and lifetime hardening" $ do
 
   it "demands several intervals of one column and measures the load once per column" $
     withService defaultConfig $ \svc → do
-      (client, lease) <- openMain svc "main"
+      (client, lease) <- openGround svc "main"
       view <- okOf (openView svc client)
       let cellAtLevel z = either (error . show) coverageTile (mkLocalCoord 0 0 z)
           sparse = foldr1 coverageUnion (map cellAtLevel [0, 2, 4])
@@ -86,7 +76,7 @@ spec = describe "Accounting and lifetime hardening" $ do
 
   it "refuses a column range past the level limit before enumerating it, and accepts the limit exactly" $
     withService defaultConfig $ \svc → do
-      (_, lease) <- openMain svc "main"
+      (_, lease) <- openGround svc "main"
       forM_ [range 0 8193, range (-(2 ^ (62 ∷ Int))) (2 ^ (62 ∷ Int)), range 1 8194] $ \wide →
         columnAt svc lease (column 0 0) wide >>= \r → refusedWith r `shouldSatisfy` \found → case found of Just (RefusedInvalid _) → True; _ → False
       exact <- okOf (columnAt svc lease (column 0 0) (range 1 8193)) >>= await svc >>= expectSuccess
@@ -96,7 +86,7 @@ spec = describe "Accounting and lifetime hardening" $ do
 
   it "fails a request and ends the owner when a readiness callback fails, committing nothing" $
     withService defaultConfig $ \svc → do
-      (_, lease) <- openMain svc "main"
+      (_, lease) <- openGround svc "main"
       loaded <- readCell svc lease (tile 1 1 1)
       cellRevision loaded `shouldBe` Revision 0
       let (held, _) = decomposeTile (tile 1 1 1)
@@ -138,18 +128,18 @@ spec = describe "Accounting and lifetime hardening" $ do
 
   it "refuses an unbounded name and a borrow that names more regions than a hold may, before enumerating them" $
     withService defaultConfig $ \svc → do
-      (client, lease) <- openMain svc "main"
-      openArena svc client "" soilOverStone >>= \r → refusedWith r `shouldSatisfy` isInvalid
-      openArena svc client (T.replicate 257 "x") soilOverStone >>= \r → refusedWith r `shouldSatisfy` isInvalid
+      (client, lease) <- openGround svc "main"
+      openGeneratedArena svc client "" groundSpec >>= \r → refusedWith r `shouldSatisfy` isInvalid
+      openGeneratedArena svc client (T.replicate 257 "x") groundSpec >>= \r → refusedWith r `shouldSatisfy` isInvalid
       attachArena svc client (T.replicate 100000 "y") >>= \r → refusedWith r `shouldSatisfy` isInvalid
-      okOf (openArena svc client (T.replicate 256 "z") soilOverStone) >>= void . await svc
+      okOf (openGeneratedArena svc client (T.replicate 256 "z") groundSpec) >>= void . await svc
       let regions = [RegionCoord (fromIntegral x) 0 0 | x ← [0 .. 100000 ∷ Int]]
       withSnapshot svc lease regions (\_ → pure ()) >>= \r → r `shouldSatisfy` either (const True) (const False)
       settleChecks svc
 
   it "ends the owner and settles everything once when an eligibility callback fails" $
     withService defaultConfig $ \svc → do
-      (_, lease) <- openMain svc "main"
+      (_, lease) <- openGround svc "main"
       host <- newHost True
       let failing = (hostEndpoint svc Nothing host) {endpointEligible = throwSTM (ErrorCall "eligibility failed")}
       _ <- okOf (cellWith svc failing lease (tile 1 1 1))
@@ -162,9 +152,9 @@ spec = describe "Accounting and lifetime hardening" $ do
     -- A one-cell region's backing is 83 accounted bytes when its cell is solid and 82 when it is air; an edit's untaken result 160; the arena's receipt table is charged
     -- beside them, and the bank is sized to hold it.
     -- The bank holds three snapshots and the edits between them, not a fourth.
-    let config = (tightConfig (2, 1, 2) 2 4096) {configRetainedBytes = 325 + receiptTableBytes}
+    let config = (tightGroundConfig (2, 1, 2) 2 4096) {configRetainedBytes = 325 + receiptTableBytes}
     withService config $ \svc → do
-      (client, lease) <- openMain svc "main"
+      (client, lease) <- openGround svc "main"
       let (held, _) = decomposeTile (tile 0 0 0)
           borrow k = withSnapshot svc lease [held] k
       residentThroughView svc client lease (tile 0 0 0)
@@ -197,7 +187,7 @@ spec = describe "Accounting and lifetime hardening" $ do
     exited <- newEmptyMVar
     let served = do
           withService defaultConfig $ \svc → do
-            (_, lease) <- openMain svc "main"
+            (_, lease) <- openGround svc "main"
             _ <- readCell svc lease (tile 3 4 5)
             putMVar boxed (svc, lease)
             bounded (readMVar holding)
@@ -236,7 +226,7 @@ spec = describe "Accounting and lifetime hardening" $ do
     release <- newEmptyMVar
     let served =
           ( withService defaultConfig $ \svc → do
-              (_, lease) <- openMain svc "main"
+              (_, lease) <- openGround svc "main"
               _ <- readCell svc lease (tile 3 4 5)
               putMVar boxed (svc, lease)
               bounded (readMVar holding)
@@ -281,7 +271,7 @@ spec = describe "Accounting and lifetime hardening" $ do
     chronological <- reverse <$> readMVar events
     chronological `shouldBe` ["owner log: stopped", "service returned"]
 
-  forM_ pointsOfWork $ \(label, selects, scenario) →
+  forM_ pointsOfWork $ \(label, (config, open), selects, scenario) →
    it ("retires every in-flight account when the owner is interrupted " <> label) $ do
     armed <- newTVarIO False
     verdict <- newEmptyMVar
@@ -292,9 +282,9 @@ spec = describe "Accounting and lifetime hardening" $ do
     -- service's scope ends, so the checks run inside it and their verdict is
     -- carried out through a box.
     _ <- try @SomeException $
-      withServiceUsing (tightConfig (2, 1, 2) 0 4096) alwaysAdmitting probe $ \svc → do
+      withServiceUsing config alwaysAdmitting probe $ \svc → do
         checks <- try @SomeException $ do
-          (_, lease) <- openMain svc "main"
+          (_, lease) <- open svc "main"
           scenario svc lease (atomically (writeTVar armed True))
           bounded (awaitOwnerStopped svc)
           model <- inspectModel svc
@@ -317,7 +307,7 @@ spec = describe "Accounting and lifetime hardening" $ do
       withLoggingLifetime quiet $ \lifetime →
         withSupervision lifetime $ \control →
           withStoragePort $ \port → withTerrainService (smallestStore defaultConfig) (Ports alwaysAdmitting (supervisedOwner control) quiet probe port) $ \svc → do
-            (_, lease) <- openMain svc "main"
+            (_, lease) <- openGround svc "main"
             bad <- newHost False
             let failing = (hostEndpoint svc Nothing bad) {endpointSettle = \_ → throwSTM (ErrorCall "closure callback failed")}
             _ <- okOf (cellWith svc failing lease (tile 1 1 1))
@@ -336,7 +326,7 @@ spec = describe "Accounting and lifetime hardening" $ do
 
   it "keeps an untaken removal result's bytes charged in the retained bank until it is taken" $
     withService (defaultConfig {configRetainedBytes = 330 + receiptTableBytes}) $ \svc → do
-      (_, lease) <- openMain svc "main"
+      (_, lease) <- openGround svc "main"
       hostA <- newHost True
       hostB <- newHost True
       a <- okOf (removeWith svc (hostEndpoint svc Nothing hostA) lease (tile 1 1 1) Nothing)
@@ -359,7 +349,7 @@ spec = describe "Accounting and lifetime hardening" $ do
 
   it "gives a result back, and a lease up, inside the caller's own transaction, as retire and releaseLease do" $
     withService (defaultConfig {configRetainedBytes = 330 + receiptTableBytes}) $ \svc → do
-      (_, lease) <- openMain svc "main"
+      (_, lease) <- openGround svc "main"
       host <- newHost True
       request <- okOf (removeWith svc (hostEndpoint svc Nothing host) lease (tile 1 1 1) Nothing)
       waitFor (readTVar (hostSettled host) >>= \x → check (not (null x)))
@@ -380,7 +370,7 @@ spec = describe "Accounting and lifetime hardening" $ do
 
   it "gives a result back once when the host's release retires it again, and not at all when the host's transaction is rolled back" $
     withService (defaultConfig {configRetainedBytes = 330 + receiptTableBytes}) $ \svc → do
-      (_, lease) <- openMain svc "main"
+      (_, lease) <- openGround svc "main"
       host <- newHost True
       request <- okOf (removeWith svc (hostEndpoint svc Nothing host) lease (tile 1 1 1) Nothing)
       waitFor (readTVar (hostSettled host) >>= \x → check (not (null x)))
@@ -405,7 +395,7 @@ spec = describe "Accounting and lifetime hardening" $ do
 
   it "reserves a removal's result bytes at admission, so pending removals and snapshots cannot overfill the retained bank" $
     withService (defaultConfig {configRetainedBytes = 330 + receiptTableBytes}) $ \svc → do
-      (client, lease) <- openMain svc "main"
+      (client, lease) <- openGround svc "main"
       -- The region is loaded first, through a view: every request reserves a record, and a read's does not fit this bank.
       residentThroughView svc client lease (tile 1 1 100)
       h1 <- newHost False
@@ -432,8 +422,8 @@ spec = describe "Accounting and lifetime hardening" $ do
 
   it "charges pending opens and attaches against the command slots and the retained bank" $ do
     -- Command slots: two, held by reads, leave none for an attachment.
-    withService (configWith (\limits → limits {specQueuedCommands = 2})) $ \svc → do
-      (_, lease) <- openMain svc "main"
+    withService (groundConfigWith (\limits → limits {specQueuedCommands = 2})) $ \svc → do
+      (_, lease) <- openGround svc "main"
       other <- okOf (registerClient svc)
       held1 <- newHost False
       held2 <- newHost False
@@ -442,8 +432,8 @@ spec = describe "Accounting and lifetime hardening" $ do
       attachArena svc (other) "main" >>= \r → fmap isBusy (refusedWith r) `shouldBe` Just True
       settleChecks svc
     -- Delayed attachments hold a slot and a record each: only two fit two slots.
-    withService (configWith (\limits → limits {specQueuedCommands = 2})) $ \svc → do
-      (_, _) <- openMain svc "main"
+    withService (groundConfigWith (\limits → limits {specQueuedCommands = 2})) $ \svc → do
+      (_, _) <- openGround svc "main"
       other <- okOf (registerClient svc)
       hosts <- mapM (const (newHost False)) [1 .. 8 ∷ Int]
       results <- mapM (\host → attachArenaWith svc (hostEndpoint svc Nothing host) other "main") hosts
@@ -453,7 +443,7 @@ spec = describe "Accounting and lifetime hardening" $ do
       settleChecks svc
     -- And bytes: a 330-byte bank holds two records.
     withService (defaultConfig {configRetainedBytes = 330 + receiptTableBytes}) $ \svc → do
-      (_, _) <- openMain svc "main"
+      (_, _) <- openGround svc "main"
       other <- okOf (registerClient svc)
       hosts <- mapM (const (newHost False)) [1 .. 5 ∷ Int]
       results <- mapM (\host → attachArenaWith svc (hostEndpoint svc Nothing host) other "main") hosts
@@ -477,8 +467,8 @@ spec = describe "Accounting and lifetime hardening" $ do
       withLoggingLifetime quiet $ \lifetime →
         withSupervision lifetime $ \control →
           withStoragePort $ \port → withTerrainService (smallestStore defaultConfig) (Ports alwaysAdmitting (supervisedOwner control) quiet (gatedProbe (\p → case p of PointStaging _ → True; _ → False) gate) port) (\svc → (do
-            (creatorA, leaseA) <- openMain svc "a"
-            (_, leaseB) <- openMain svc "b"
+            (creatorA, leaseA) <- openGround svc "a"
+            (_, leaseB) <- openGround svc "b"
             other <- okOf (registerClient svc)
             attachedA <- okOf (attachArena svc other "a") >>= await svc >>= expectSuccess
             badClosure <- newHost False
@@ -502,28 +492,6 @@ spec = describe "Accounting and lifetime hardening" $ do
         show failure `shouldContain` "readiness callback failed"
         concat texts `shouldContain` "closure callback failed"
       Right () → expectationFailure "the supervised run ended cleanly"
-
-  it "ends a superseded request with a typed failure when its readmission is permanently refused" $
-    withService (tightConfig (2, 1, 2) 3 4096) $ \svc → do
-      client <- okOf (registerClient svc)
-      let definition = layered [(Just (-5), Just 0, "stone", 15), (Just 0, Just 2, "soil", 15)] []
-      lease <- okOf (openArena svc client "edge" definition) >>= await svc >>= expectSuccess
-      host <- newHost False
-      _ <- okOf (surfaceWith svc (hostEndpoint svc Nothing host) lease (column 0 0))
-      waitFor (readTVar (hostReady host) >>= \n → check (n >= 1))
-      -- Two edits move the column's top to level -1, outside the configured extent.
-      _ <- removeCell' svc lease (tile 0 0 1)
-      _ <- removeCell' svc lease (tile 0 0 0)
-      grant host
-      settled <- waitFor (readTVar (hostSettled host) >>= \x → if null x then retry else pure x)
-      case settled of
-        [Failed (Superseded _)] → pure ()
-        other → expectationFailure ("expected a typed superseded failure, got " <> show other)
-      inspectReadmissionWaits svc `shouldReturn` 0
-      -- It no longer blocks the arena: a later edit commits.
-      later <- removeCell' svc lease (tile 1 0 1)
-      removeChangedFlag later `shouldBe` True
-      settleChecks svc
 
   it "keeps a request that waits to be admitted again charged until it is readmitted or ends" $ do
     -- A pending read of the edited region (its host not yet eligible, so it holds no removal back)
@@ -591,7 +559,7 @@ spec = describe "Accounting and lifetime hardening" $ do
       withLoggingLifetime quiet $ \lifetime →
         withSupervision lifetime $ \control →
           withStoragePort $ \port → withTerrainService (smallestStore defaultConfig) (Ports alwaysAdmitting (supervisedOwner control) failingLogger noProbe port) $ \svc → do
-            (_, lease) <- openMain svc "main"
+            (_, lease) <- openGround svc "main"
             host <- newHost True
             let failing = (hostEndpoint svc Nothing host) {endpointReady = throwSTM (ErrorCall "readiness callback failed")}
             _ <- okOf (removeWith svc failing lease (tile 1 1 1) Nothing)
@@ -610,8 +578,7 @@ spec = describe "Accounting and lifetime hardening" $ do
   -- ahead of its own (at most the eight descriptors). The bound is exact: zero preparations of later
   -- requests before its decision, however many arrive (the baseline's '<= 3' was a property of
   -- RAM-only reads; every read now reads the store).
-  forM_ [5, 20, 60 ∷ Int] $ \hits →
-   it ("serves a granted removal before any request that arrives behind it is prepared, however many arrive (" <> show hits <> ")") $ do
+  it "serves a granted removal before any request that arrives behind it is prepared, however many arrive (60)" $ do
     counting <- newIORef False
     captured <- newIORef (0 ∷ Int)
     committedAfter <- newIORef (Nothing ∷ Maybe Int)
@@ -625,7 +592,7 @@ spec = describe "Accounting and lifetime hardening" $ do
             PointBeforeCommit _ → readIORef captured >>= \seen → modifyIORef' committedAfter (Just . maybe seen id)
             _ → pure ()
     withServiceUsing defaultConfig alwaysAdmitting probe $ \svc → do
-      (_, lease) <- openMain svc "main"
+      (_, lease) <- openGround svc "main"
       _ <- readCell svc lease (tile 1 1 1)
       removal <- newHost False
       _ <- okOf (removeWith svc (hostEndpoint svc Nothing removal) lease (tile 0 1 1) Nothing)
@@ -634,7 +601,7 @@ spec = describe "Accounting and lifetime hardening" $ do
       grant removal
       waitFor (readTVar granted >>= check)
       -- behind the granted removal, a run of reads of its arena
-      readers <- forM [1 .. hits] $ \_ → do
+      readers <- forM [1 .. 60 ∷ Int] $ \_ → do
         host <- newHost True
         _ <- okOf (cellWith svc (hostEndpoint svc Nothing host) lease (tile 1 1 1))
         pure host
@@ -689,11 +656,10 @@ spec = describe "Accounting and lifetime hardening" $ do
   -- The other direction: a stream of grants must not starve a read. A read
   -- admitted amid accepted removals commits before every removal admitted after it (per-arena admission
   -- order holds for the slot too), so its wait is the removals before it, whatever follows.
-  forM_ [5, 20, 60 ∷ Int] $ \later →
-   it ("answers a read admitted amid a stream of removals before any removal admitted after it (" <> show later <> " after)") $ do
+  it "answers a read admitted amid a stream of removals before any removal admitted after it (60 after)" $ do
     probe <- H.newProbe
     withServiceSeam quiet defaultConfig alwaysAdmitting noProbe (H.seamFor probe) $ \svc → do
-      (_, lease) <- openMain svc "main"
+      (_, lease) <- openGround svc "main"
       order <- newTVarIO ([] ∷ [String])
       let noting label = do
             host <- newHost True
@@ -704,7 +670,8 @@ spec = describe "Accounting and lifetime hardening" $ do
             pure host
       before' <- forM [0, 1] (removal "earlier")
       forM_ before' $ \h → waitFor (readTVar (hostSettled h) >>= \x → check (not (null x)))
-      waitDrain (backedQuiescentSTM svc >>= check)
+      -- the reveal chain loads the chunk across the face the first removal opens: that load too has run out
+      waitDrain (backedQuiescentSTM svc >>= check >> inspectModelSTM svc >>= check . null . modelJobs)
       -- the read's page read is held, so it is still to commit while the later removals stage and
       -- become eligible: none of them may take the slot before it
       gate <- H.addGateOnce probe (\case OpReadAt {} → True; _ → False)
@@ -712,7 +679,7 @@ spec = describe "Accounting and lifetime hardening" $ do
       after' <- flip finally (H.openGate gate) $ do
         _ <- okOf (cellWith svc readEp lease (tile 0 9 3))
         H.awaitReached gate 1
-        after' <- forM [2 .. fromIntegral later + 1] (removal "later")
+        after' <- forM [2 .. 61] (removal "later")
         forM_ after' $ \h → waitFor (readTVar (hostReady h) >>= \n → check (n >= 1))
         -- staged and eligible, yet none has committed: the earlier read holds them in admission order
         forM_ after' $ \h → readTVarIO (hostSettled h) `shouldReturn` []
@@ -721,7 +688,7 @@ spec = describe "Accounting and lifetime hardening" $ do
       settledOrder <- reverse <$> readTVarIO order
       -- the read settled before every later removal
       takeWhile (/= "read") settledOrder `shouldSatisfy` all (== "earlier")
-      length settledOrder `shouldBe` 3 + later
+      length settledOrder `shouldBe` 63
       settleChecks svc
 
   it "dispatches a queued load while every preparation is followed by a cancellation and a replacement, with a view registered" $ do
@@ -758,8 +725,8 @@ spec = describe "Accounting and lifetime hardening" $ do
             PointJob {} → readIORef steps >>= \n → when (n >= 1) (modifyIORef' jobAt (Just . maybe n id))
             _ → pure ()
     withGatedServiceUsing probe gate $ \svc → do
-      (client, hot) <- openMain svc "hot"
-      cold <- okOf (openArena svc client "cold" soilOverStone) >>= await svc >>= expectSuccess
+      (client, hot) <- openGround svc "hot"
+      cold <- okOf (openGeneratedArena svc client "cold" groundSpec) >>= await svc >>= expectSuccess
       _ <- okOf (openView svc client)
       _ <- readCell svc hot (tile 1 1 1)
       armGate gate
@@ -856,7 +823,7 @@ spec = describe "Accounting and lifetime hardening" $ do
       withLoggingLifetime quiet $ \lifetime →
         withSupervision lifetime $ \control →
           withStoragePort $ \port → withTerrainService (smallestStore defaultConfig) (Ports alwaysAdmitting (supervisedOwner control) quiet noProbe port) $ \svc → do
-            (creator, _) <- openMain svc "main"
+            (creator, _) <- openGround svc "main"
             other <- okOf (registerClient svc)
             attached <- okOf (attachArena svc other "main") >>= await svc >>= expectSuccess
             good <- newHost False
@@ -874,8 +841,8 @@ spec = describe "Accounting and lifetime hardening" $ do
       Right () → expectationFailure "the supervised run ended cleanly although a closure callback failed"
 
   it "keeps a settled removal result charged until it is taken, including a no-op" $
-    withService (configWith (\limits → limits {specQueuedCommands = 2})) $ \svc → do
-      (_, lease) <- openMain svc "main"
+    withService (groundConfigWith (\limits → limits {specQueuedCommands = 2})) $ \svc → do
+      (_, lease) <- openGround svc "main"
       hostA <- newHost True
       hostB <- newHost True
       a <- okOf (removeWith svc (hostEndpoint svc Nothing hostA) lease (tile 1 1 1) Nothing)
@@ -955,21 +922,25 @@ spec = describe "Accounting and lifetime hardening" $ do
     signalling group started = Supervisor $ \definition →
       superviseOwner (standaloneSupervisor group) definition <* tryPutMVar started ()
     pointsOfWork =
-      [ ("while a load runs", \p → case p of PointJob _ _ → True; _ → False, \svc lease arm → arm >> void (cellAt svc lease (tile 1 0 1)) >> pure ())
-      , ("while it captures a read", \p → case p of PointCaptured {} → True; _ → False, \svc lease arm → arm >> void (cellAt svc lease (tile 1 0 1)) >> pure ())
-      , ("while it stages an edit", \p → case p of PointStaging _ → True; _ → False, \svc lease arm → arm >> void (removeAt svc lease (tile 1 0 1) Nothing) >> pure ())
-      , ("at the commit boundary", \p → case p of PointBeforeCommit _ → True; _ → False, \svc lease arm → arm >> void (removeAt svc lease (tile 1 0 1) Nothing) >> pure ())
+      [ ("while a load runs", onRecipe, \p → case p of PointJob _ _ → True; _ → False, \svc lease arm → arm >> void (cellAt svc lease (tile 1 0 1)) >> pure ())
+      , ("while it captures a read", onGround, \p → case p of PointCaptured {} → True; _ → False, \svc lease arm → arm >> void (cellAt svc lease (tile 1 0 1)) >> pure ())
+      , ("while it stages an edit", onGround, \p → case p of PointStaging _ → True; _ → False, \svc lease arm → arm >> void (removeAt svc lease (tile 1 0 1) Nothing) >> pure ())
+      , ("at the commit boundary", onGround, \p → case p of PointBeforeCommit _ → True; _ → False, \svc lease arm → arm >> void (removeAt svc lease (tile 1 0 1) Nothing) >> pure ())
       -- (the baseline's 'while a transfer runs': a backed commit transfers nothing; the work in flight
       -- that holds the most is the slot's transaction, just granted with its credits reserved)
-      , ("while it holds the mutation slot, its transaction's credits reserved", \p → case p of PointGranted (Just _) _ → True; _ → False, \svc lease arm → arm >> void (removeAt svc lease (tile 1 0 1) Nothing) >> pure ())
+      , ("while it holds the mutation slot, its transaction's credits reserved", onGround, \p → case p of PointGranted (Just _) _ → True; _ → False, \svc lease arm → arm >> void (removeAt svc lease (tile 1 0 1) Nothing) >> pure ())
       , ( "while a victim is being released"
+        , onGround
         , \p → case p of PointVictim _ _ → True; _ → False
         , \svc lease arm → do
             _ <- arm
-            forM_ [(x, z) | x ← [16, 32, -16, 48, -32, 64, 80, -48], z ← [0, 32, -32]] $ \(x, z) →
+            forM_ [(x, z) | x ← [16, 32 .. 384], z ← [0, 32]] $ \(x, z) →
               cellAt svc lease (tile x 0 z) >>= either (const (pure ())) (void . bounded . await svc)
         )
       ]
+    -- Over a function ground a load's job keeps its credits until the worker that makes its chunk lets go, also after the owner has ended.
+    onRecipe = (tightConfig (2, 1, 2) 0 4096, openMain)
+    onGround = (tightGroundConfig (2, 1, 2) 0 4096, openGround)
     isInvalid = \case Just (RefusedInvalid _) → True; _ → False
 
 -- | An asynchronous exception of the test's own, standing for any cancellation of

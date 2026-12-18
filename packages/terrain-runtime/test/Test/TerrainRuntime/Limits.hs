@@ -51,8 +51,8 @@ spec = describe "Service-wide limits count every state that holds the resource" 
 
   it "keeps a closed arena with a borrowed snapshot counted against the arena limit until the borrower returns it" $
     withService (defaultConfig {configMaxArenas = 2}) $ \svc → do
-      (client, first') <- openMain svc "first"
-      _ <- okOf (openArena svc client "second" soilOverStone) >>= await svc >>= expectSuccess
+      (client, first') <- openGround svc "first"
+      _ <- okOf (openGeneratedArena svc client "second" groundSpec) >>= await svc >>= expectSuccess
       _ <- readCell svc first' (tile 1 1 1)
       let (held, _) = decomposeTile (tile 1 1 1)
       counted svc `shouldReturn` (2, 2)
@@ -62,27 +62,27 @@ spec = describe "Service-wide limits count every state that holds the resource" 
         counted svc `shouldReturn` (2, 2)
         inspectInvariants svc >>= (`shouldBe` [])
         -- Four incarnations would exist if this were admitted.
-        refusedWith <$> openArena svc client "third" soilOverStone >>= (`shouldBe` Just (RefusedBusy BusyArenas))
+        refusedWith <$> openGeneratedArena svc client "third" groundSpec >>= (`shouldBe` Just (RefusedBusy BusyArenas))
         counted svc `shouldReturn` (2, 2)
       either (\r → expectationFailure (show r)) pure outcome
       -- The borrow is returned, the retirement completes, and the place is free.
       waitFor $ inspectModelSTM svc >>= \m → check (length (modelArenas m) == 1)
       counted svc `shouldReturn` (1, 2)
-      third <- okOf (openArena svc client "third" soilOverStone) >>= await svc >>= expectSuccess
+      third <- okOf (openGeneratedArena svc client "third" groundSpec) >>= await svc >>= expectSuccess
       _ <- readCell svc third (tile 1 1 1)
       inspectInvariants svc >>= (`shouldBe` [])
       settleChecks svc
 
   it "with the default limits, four closed incarnations held by snapshots refuse a fifth admission, and releasing exactly one borrow admits a replacement while three stay outstanding" $
     withService defaultConfig $ \svc → do
-      (client, first') <- openMain svc "incarnation-1"
-      rest <- mapM (\n → okOf (openArena svc client n soilOverStone) >>= await svc >>= expectSuccess) ["incarnation-2", "incarnation-3", "incarnation-4"]
+      (client, first') <- openGround svc "incarnation-1"
+      rest <- mapM (\n → okOf (openGeneratedArena svc client n groundSpec) >>= await svc >>= expectSuccess) ["incarnation-2", "incarnation-3", "incarnation-4"]
       let leases = first' : rest
           (held, _) = decomposeTile (tile 1 1 1)
       mapM_ (\l → readCell svc l (tile 1 1 1)) leases
       counted svc `shouldReturn` (4, 4)
       -- The fifth open is already refused while all four are live.
-      refusedWith <$> openArena svc client "incarnation-5" soilOverStone >>= (`shouldBe` Just (RefusedBusy BusyArenas))
+      refusedWith <$> openGeneratedArena svc client "incarnation-5" groundSpec >>= (`shouldBe` Just (RefusedBusy BusyArenas))
       let retiring = (\m → length [() | a ← modelArenas m, arenaPhase a == ArenaRetiringPhase]) <$> inspectModel svc
           borrow lease = withSnapshot svc lease [held]
           flatten = either (\r → expectationFailure (show r)) pure
@@ -93,17 +93,17 @@ spec = describe "Service-wide limits count every state that holds the resource" 
             mapM_ (releaseLease svc) leases
             retiring `shouldReturn` 4
             counted svc `shouldReturn` (4, 4)
-            refusedWith <$> openArena svc client "incarnation-5" soilOverStone >>= (`shouldBe` Just (RefusedBusy BusyArenas))
+            refusedWith <$> openGeneratedArena svc client "incarnation-5" groundSpec >>= (`shouldBe` Just (RefusedBusy BusyArenas))
             inspectInvariants svc >>= (`shouldBe` [])
           flatten inner
           -- Exactly one borrow was returned; three are outstanding.
           waitFor $ inspectModelSTM svc >>= \m → check (length (modelArenas m) == 3)
           retiring `shouldReturn` 3
           counted svc `shouldReturn` (3, 4)
-          replacement <- okOf (openArena svc client "incarnation-5" soilOverStone) >>= await svc >>= expectSuccess
+          replacement <- okOf (openGeneratedArena svc client "incarnation-5" groundSpec) >>= await svc >>= expectSuccess
           counted svc `shouldReturn` (4, 4)
           -- The replacement took the only free place: another is refused again.
-          refusedWith <$> openArena svc client "incarnation-6" soilOverStone >>= (`shouldBe` Just (RefusedBusy BusyArenas))
+          refusedWith <$> openGeneratedArena svc client "incarnation-6" groundSpec >>= (`shouldBe` Just (RefusedBusy BusyArenas))
           inspectInvariants svc >>= (`shouldBe` [])
           void (releaseLease svc replacement)
         _ → expectationFailure "four leases expected" >> fail "four leases expected"
@@ -116,9 +116,9 @@ spec = describe "Service-wide limits count every state that holds the resource" 
     withService (defaultConfig {configMaxArenas = 1}) $ \svc → do
       client <- okOf (registerClient svc)
       host <- newHost False
-      _ <- okOf (openArenaWith svc (hostEndpoint svc Nothing host) client "first" soilOverStone)
+      _ <- okOf (openGeneratedArenaWith svc (hostEndpoint svc Nothing host) client "first" groundSpec)
       counted svc `shouldReturn` (1, 1)
-      refusedWith <$> openArena svc client "second" soilOverStone >>= (`shouldBe` Just (RefusedBusy BusyArenas))
+      refusedWith <$> openGeneratedArena svc client "second" groundSpec >>= (`shouldBe` Just (RefusedBusy BusyArenas))
       inspectInvariants svc >>= (`shouldBe` [])
       grant host
       waitFor $ inspectModelSTM svc >>= \m → check (length (modelArenas m) == 1)
@@ -126,9 +126,9 @@ spec = describe "Service-wide limits count every state that holds the resource" 
 
   it "releases a cancelled open's place at once: it counts as no arena, no lease and no command slot" $
     withService defaultConfig $ \svc → do
-      (client, _) <- openMain svc "main"
+      (client, _) <- openGround svc "main"
       host <- newHost False
-      request <- okOf (openArenaWith svc (hostEndpoint svc Nothing host) client "second" soilOverStone)
+      request <- okOf (openGeneratedArenaWith svc (hostEndpoint svc Nothing host) client "second" groundSpec)
       void (cancel svc request)
       waitFor (readTVar (hostSettled host) >>= check . not . null)
       rows <- inspectLimits svc
@@ -144,7 +144,7 @@ spec = describe "Service-wide limits count every state that holds the resource" 
   it "derives every bank from the entities while a transaction's write is in flight, a removal holds its reservation and a snapshot is borrowed" $ do
     probe <- H.newProbe
     withServiceSeam quiet defaultConfig alwaysAdmitting noProbe (H.seamFor probe) $ \svc → do
-      (_, lease) <- openMain svc "main"
+      (_, lease) <- openGround svc "main"
       _ <- readCell svc lease (tile 1 1 1)
       waitDrain (backedQuiescentSTM svc >>= check)
       let (held, _) = decomposeTile (tile 1 1 1)
@@ -171,7 +171,7 @@ spec = describe "Service-wide limits count every state that holds the resource" 
   it "notices a model that dropped its records while the service still holds the resources, in every bank" $ do
     gate <- newDisarmedGate
     withGatedService defaultConfig alwaysAdmitting (\p → case p of PointStaging _ → True; _ → False) gate $ \svc → (\act → act `finally` openGate gate) $ do
-      (_, lease) <- openMain svc "main"
+      (_, lease) <- openGround svc "main"
       _ <- readCell svc lease (tile 1 1 1)
       -- A committed edit: retained changes and resident detail the service holds.
       _ <- removeCell' svc lease (tile 1 1 1)
@@ -207,7 +207,7 @@ spec = describe "Service-wide limits count every state that holds the resource" 
   -- coalesce the arena holds nothing and the model charges nothing for it.)
   it "keeps nothing of coalescing edits in RAM and charges nothing for them (remove levels 0, 2, then 1)" $
     withService defaultConfig $ \svc → do
-      (_, lease) <- openMain svc "main"
+      (_, lease) <- openGround svc "main"
       _ <- readCell svc lease (tile 1 1 0)
       forM_ [tile 1 1 0, tile 1 1 2, tile 1 1 1] $ \at → do
         _ <- removeCell' svc lease at
@@ -227,7 +227,7 @@ spec = describe "Service-wide limits count every state that holds the resource" 
     gate <- newDisarmedGate
     withGatedService defaultConfig alwaysAdmitting (\p → case p of PointJob {} → True; _ → False) gate $ \svc → (\act → act `finally` openGate gate) $ do
       client <- okOf (registerClient svc)
-      lease <- okOf (openArena svc client "main" soilOverStone) >>= await svc >>= expectSuccess
+      lease <- okOf (openGeneratedArena svc client "main" groundSpec) >>= await svc >>= expectSuccess
       armGate gate
       host <- newHost True
       _ <- okOf (cellWith svc (hostEndpoint svc Nothing host) lease (tile 1 1 1))
@@ -247,8 +247,8 @@ spec = describe "Service-wide limits count every state that holds the resource" 
   -- service retains none, and the per-arena charge it still makes is each region's resident detail.)
   it "notices resident charges swapped between two arenas" $
     withService defaultConfig $ \svc → do
-      (client, first') <- openMain svc "first"
-      second <- okOf (openArena svc client "second" soilOverStone) >>= await svc >>= expectSuccess
+      (client, first') <- openGround svc "first"
+      second <- okOf (openGeneratedArena svc client "second" groundSpec) >>= await svc >>= expectSuccess
       -- the first arena holds one region, the second three
       _ <- readCell svc first' (tile 1 1 0)
       forM_ [tile 1 1 0, tile 20 1 0, tile 40 1 0] $ \at → readCell svc second at

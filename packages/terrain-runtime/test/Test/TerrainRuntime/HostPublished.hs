@@ -15,7 +15,7 @@ spec ∷ Spec
 spec = describe "host-published arena" $ do
   it "issues the requesting client its own attachment, which reads and removes like any attachment" $
     withService defaultConfig $ \svc → do
-      (_, creator) <- openMain svc "main"
+      (_, creator) <- openGround svc "main"
       other <- okOf (registerClient svc)
       attached <- attachArenaFrom svc other creator >>= expectRight >>= await svc >>= expectSuccess
       cellIs <$> readCell svc attached (tile 3 4 5) >>= (`shouldBe` False)
@@ -27,7 +27,7 @@ spec = describe "host-published arena" $ do
 
   it "is never an owner lease, whichever client asks, so it neither closes the arena nor grows its storage" $
     withService defaultConfig $ \svc → do
-      (creatorClient, creator) <- openMain svc "main"
+      (creatorClient, creator) <- openGround svc "main"
       -- the creator's own client takes an attachment through its own lease: by name that would be an owner lease
       own <- attachArenaFrom svc creatorClient creator >>= expectRight >>= await svc >>= expectSuccess
       refusedWith <$> growArena svc own 134217728 >>= (`shouldBe` Just RefusedAuthority)
@@ -48,7 +48,7 @@ spec = describe "host-published arena" $ do
 
   it "accepts only a live owner lease of the same service" $
     withService defaultConfig $ \svc → do
-      (_, creator) <- openMain svc "main"
+      (_, creator) <- openGround svc "main"
       other <- okOf (registerClient svc)
       attached <- attachArenaFrom svc other creator >>= expectRight >>= await svc >>= expectSuccess
       -- an attachment is not authority to publish the arena
@@ -57,7 +57,7 @@ spec = describe "host-published arena" $ do
       atomically (creatorLeaseSTM svc creator) >>= (`shouldBe` Right ())
       -- a lease of another service is not authority either
       withService defaultConfig $ \foreign' → do
-        (_, theirs) <- openMain foreign' "main"
+        (_, theirs) <- openGround foreign' "main"
         client <- okOf (registerClient svc)
         refusedWith <$> attachArenaFrom svc client theirs >>= (`shouldBe` Just RefusedAuthority)
         atomically (creatorLeaseSTM svc theirs) >>= (`shouldBe` Left RefusedAuthority)
@@ -66,13 +66,13 @@ spec = describe "host-published arena" $ do
 
   it "an expired grant settles not_found at admission and holds nothing" $
     withService defaultConfig $ \svc → do
-      (creatorClient, creator) <- openMain svc "main"
+      (creatorClient, creator) <- openGround svc "main"
       other <- okOf (registerClient svc)
       releaseLease svc creator >>= (`shouldBe` Right ())
       atomically (creatorLeaseSTM svc creator) >>= (`shouldBe` Left RefusedAuthority)
       attachArenaFrom svc other creator >>= expectRight >>= await svc >>= (`shouldBe` Left (Failed NotFound))
       -- a client that ended takes the lease with it
-      (ended, endedLease) <- openMain svc "second"
+      (ended, endedLease) <- openGround svc "second"
       endClient svc ended
       attachArenaFrom svc other endedLease >>= expectRight >>= await svc >>= (`shouldBe` Left (Failed NotFound))
       endClient svc creatorClient
@@ -81,11 +81,11 @@ spec = describe "host-published arena" $ do
 
   it "a stale source cannot reach the arena that reuses its name" $
     withService defaultConfig $ \svc → do
-      (_, first) <- openMain svc "main"
+      (_, first) <- openGround svc "main"
       other <- okOf (registerClient svc)
       stale <- attachArenaFrom svc other first >>= expectRight >>= await svc >>= expectSuccess
       releaseLease svc first >>= (`shouldBe` Right ())
-      (_, second) <- openMain svc "main"
+      (_, second) <- openGround svc "main"
       attachArenaFrom svc other first >>= expectRight >>= await svc >>= (`shouldBe` Left (Failed NotFound))
       cellAt svc stale (tile 1 1 1) >>= expectRight >>= await svc >>= (`shouldBe` Left (Failed ArenaClosed))
       -- the replacement is reached only through its own creator lease
@@ -95,7 +95,7 @@ spec = describe "host-published arena" $ do
 
   it "host closure while the attachment is pending settles not_found, and the grant is held for nothing" $
     withService defaultConfig $ \svc → do
-      (creatorClient, creator) <- openMain svc "main"
+      (creatorClient, creator) <- openGround svc "main"
       other <- okOf (registerClient svc)
       host <- newHost False
       request <- attachArenaFromWith svc (hostEndpoint svc Nothing host) other creator >>= expectRight
@@ -112,7 +112,7 @@ spec = describe "host-published arena" $ do
 
   it "a cancelled attachment leaves no reservation and no lease, and cancelling again is harmless" $
     withService defaultConfig $ \svc → do
-      (_, creator) <- openMain svc "main"
+      (_, creator) <- openGround svc "main"
       other <- okOf (registerClient svc)
       host <- newHost False
       request <- attachArenaFromWith svc (hostEndpoint svc Nothing host) other creator >>= expectRight
@@ -125,7 +125,7 @@ spec = describe "host-published arena" $ do
 
   it "a full lease bank declines busy and returns the reservation" $
     withService defaultConfig {configMaxLeases = 2} $ \svc → do
-      (_, creator) <- openMain svc "main"
+      (_, creator) <- openGround svc "main"
       other <- okOf (registerClient svc)
       first <- attachArenaFrom svc other creator >>= expectRight >>= await svc >>= expectSuccess
       refusedWith <$> attachArenaFrom svc other creator >>= (`shouldBe` Just (RefusedBusy BusyLeases))

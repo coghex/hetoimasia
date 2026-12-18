@@ -30,7 +30,7 @@ spec = describe "Cancellation, staging and commit" $ do
     it "cancelled before staging commits nothing" $ do
       gate <- newGate
       withGatedService defaultConfig alwaysAdmitting (\p → case p of PointStaging _ → True; _ → False) gate $ \svc → do
-        (_, lease) <- openMain svc "main"
+        (_, lease) <- openGround svc "main"
         host <- newHost eligible
         request <- okOf (let (x, y, z) = victim in removeWith svc (hostEndpoint svc (Just lease) host) lease (tile x y z) Nothing)
         awaitReached gate
@@ -48,7 +48,7 @@ spec = describe "Cancellation, staging and commit" $ do
     it "cancelled at the commit boundary leaves the cell and the revision" $ do
       gate <- newDisarmedGate
       withGatedService defaultConfig alwaysAdmitting (\p → case p of PointBeforeCommit _ → True; _ → False) gate $ \svc → do
-        (_, lease) <- openMain svc "main"
+        (_, lease) <- openGround svc "main"
         armGate gate
         host <- newHost eligible
         request <- okOf (let (x, y, z) = victim in removeWith svc (hostEndpoint svc (Just lease) host) lease (tile x y z) Nothing)
@@ -63,7 +63,7 @@ spec = describe "Cancellation, staging and commit" $ do
 
     it "committed first answers already settled and the edit stands" $
       withService defaultConfig $ \svc → do
-        (_, lease) <- openMain svc "main"
+        (_, lease) <- openGround svc "main"
         host <- newHost eligible
         request <- okOf (let (x, y, z) = victim in removeWith svc (hostEndpoint svc (Just lease) host) lease (tile x y z) Nothing)
         grant host
@@ -81,7 +81,7 @@ spec = describe "Cancellation, staging and commit" $ do
 
   it "stages without committing, announces readiness, and commits only when granted" $
     withService defaultConfig $ \svc → do
-      (_, lease) <- openMain svc "main"
+      (_, lease) <- openGround svc "main"
       host <- newHost False
       _ <- okOf (let (x, y, z) = victim in removeWith svc (hostEndpoint svc (Just lease) host) lease (tile x y z) Nothing)
       -- Ready is distinct from eligible and from settled.
@@ -103,7 +103,7 @@ spec = describe "Cancellation, staging and commit" $ do
             if fire then throwIO (ErrorCall "injected preparation failure") else pure ()
           _ → pure ()
     withServiceUsing defaultConfig alwaysAdmitting probe $ \svc → do
-      (_, lease) <- openMain svc "main"
+      (_, lease) <- openGround svc "main"
       let (x, y, z) = victim
       outcome <- okOf (removeAt svc lease (tile x y z) Nothing) >>= await svc
       case outcome of
@@ -119,7 +119,7 @@ spec = describe "Cancellation, staging and commit" $ do
   it "abandons the whole commit when the settlement callback fails" $ do
     gate <- newDisarmedGate
     withGatedService defaultConfig alwaysAdmitting (\p → case p of PointBeforeCommit _ → True; _ → False) gate $ \svc → do
-      (_, lease) <- openMain svc "main"
+      (_, lease) <- openGround svc "main"
       let (x, y, z) = victim
           (victimRegion, _) = decomposeTile (tile x y z)
       -- Load the cell, then hold a snapshot of it so the arena's accounting
