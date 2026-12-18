@@ -51,8 +51,10 @@
 -- of a chunk not supplied suspends the operation naming it ('LookupChunk'), stages nothing, and a
 -- batch that meets one returns no candidate ('Stalled'). The chunks read are traced
 -- ('readChunks'), and they are not provider reads: no figure charges them.
--- 'mkFunctionEnvWithSkies' is the same environment with the sky levels of named columns given, so that no operation over it calls
--- the sky-level function: 'queryCell' needs those of the tile's column and the four beside it.
+-- 'mkFunctionEnvWithSkies' is the same environment taking no sky level from the source, so that no operation over it calls the
+-- sky-level function: a column's level is one given, or one a supplied chunk keeps ('groundChunk' keeps those of its own columns
+-- and of the columns across its sides), and an operation that reads a tile between the stated levels whose column has neither
+-- suspends naming the tile's chunk. 'queryCell' needs the levels of the tile's column and the four beside it.
 --
 -- The void of an untouched cell is open sky ('SkyNode') or its chunk's pocket ('PocketNode').
 -- Open sky is known, has no record and is never joined: a class that meets it is made known.

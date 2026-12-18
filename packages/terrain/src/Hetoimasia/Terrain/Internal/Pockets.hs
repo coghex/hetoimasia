@@ -28,6 +28,7 @@ module Hetoimasia.Terrain.Internal.Pockets
   , CellClass (..)
   , ChunkPockets
   , chunkPockets
+  , chunkPocketsOver
   , pocketsRegion
   , pocketList
   , cellClass
@@ -193,7 +194,13 @@ data Piece = Piece
 -- | The pockets of a packed chunk of a source. The chunk function is never called; the sky-level function is called for the
 -- chunk's columns and the columns that border it.
 chunkPockets ∷ GeneratedSource s → PackedChunk s → ChunkPockets
-chunkPockets source chunk =
+chunkPockets source = chunkPocketsOver source (generatedSky source)
+
+-- | 'chunkPockets' with the sky levels of the columns read from the function given, which answers as the source's sky-level
+-- function does: what an analysis that has asked those levels already gives it, so that each is asked once. It is asked for the
+-- chunk's columns and the columns across its four sides, never for a corner beyond them.
+chunkPocketsOver ∷ GeneratedSource s → (Column → Integer) → PackedChunk s → ChunkPockets
+chunkPocketsOver source skyOf chunk =
   ChunkPockets
     { cpRegion = region
     , cpPockets = sortOn pocketId (Map.elems pockets)
@@ -221,7 +228,7 @@ chunkPockets source chunk =
     thresholds = listArray ((-1, -1), (16, 16)) [threshold x y | x ← [-1 .. 16 ∷ Int], y ← [-1 .. 16 ∷ Int]]
     threshold lx ly
       | wx < axisMinValue || wx > axisMaxValue || wy < axisMinValue || wy > axisMaxValue = Nothing
-      | otherwise = Just (thresholdOf (generatedSky source (Column (AxisCoord (fromInteger wx)) (AxisCoord (fromInteger wy)))))
+      | otherwise = Just (thresholdOf (skyOf (Column (AxisCoord (fromInteger wx)) (AxisCoord (fromInteger wy)))))
       where
         wx = toInteger rx * 16 + toInteger lx
         wy = toInteger ry * 16 + toInteger ly
