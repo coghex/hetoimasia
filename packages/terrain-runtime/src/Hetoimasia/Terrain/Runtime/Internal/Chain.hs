@@ -333,7 +333,9 @@ chainPlanner svc st aid
             recordDefect svc (OwnerDefect (Text.pack ("the limits of one structural update were refused: " <> show why)))
             pure Nothing
           Right planLimits → do
-            let env = D.mkFunctionEnv planLimits source ground
+            -- the environment that calls no function of the game, with no level named: a plan that lacks a level names a chunk, which
+            -- the piece asks for, has analysed and plans again with, as for any chunk a plan names
+            let env = D.mkFunctionEnvWithSkies planLimits source [] ground
                 store = arenaStore arena
             pure . Just $ case pieceTarget p of
               ChainStage region → \window → planChunk env store window region

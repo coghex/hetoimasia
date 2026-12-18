@@ -391,12 +391,15 @@ decide svc credit dec = do
         _ → Nothing
     -- the slot ends with the publication, and its credits return in the same transaction
     slotDone internal = do
+      ending ← stateSlot <$> readSt svc
       forM_ credit $ \g → modifyTVar' (serviceEditBank svc) (releaseCredit g)
       modifySt svc $ \s →
         s
           { stateSlot = Nothing
           , stateExplicitRun = if internal then 0 else stateExplicitRun s + 1
           }
+      -- AN EDIT'S HAND ENDS WITH ITS PLAN'S TRANSACTION, in the publication that takes its slot away: the plan keeps no ground
+      forM_ ending (endSlotHand svc)
     -- the edit is stale on the arena as it is now, decided by the one function the staged-effect query answers by
     editIsStale req precondition arena = case reqPhase req of
       StagedPhase sg | Just effect <- editEffect (reqCmd req) (stagedWork sg) (decArena dec) arena → effect == EditStale
@@ -420,7 +423,8 @@ decide svc credit dec = do
             , case reqPhase q of Done → False; _ → True
             , case reqCmd q of CRemove {} → True; CNarrow {} → True; CReplace {} → True; CCell {} → True; CColumn {} → True; CSurface {} → True; CGeneratedSurface {} → True; CKnowledge {} → True; CGeneratedKnowledge {} → True; _ → False
             ]
-      forM_ others (readmitSTM svc)
+      -- a surface read starts over with the whole demand of its first admission ('restartSurfaceSTM')
+      forM_ others (\r → restartSurfaceSTM svc r >> readmitSTM svc r)
     regionGeneration st aid region =
       case [R.regionGeneration r | r ← R.modelRegions (stateModel st), R.regionArena r == aid, R.regionCoord r == region] of
         g : _ → Just g

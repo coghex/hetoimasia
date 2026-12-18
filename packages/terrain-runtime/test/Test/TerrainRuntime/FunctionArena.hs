@@ -477,8 +477,6 @@ notYet =
       let solid = CornerSolid (either (error . show) id (mkMaterialId "rock")) (either (error . show) id (mkCornerMask 15))
           request = either (error . show) id (mkReceiptRequest (ArenaId 0) (Revision 0) [ReceiptEntry (tile 0 0 5) solid Air])
           identity = fromMaybe (error "identity") (mkOperationId 1)
-      refusedWith <$> removeAt svc lease (tile 0 0 5) Nothing >>= (`shouldSatisfy` isInvalid)
-      refusedWith <$> narrowAt svc lease (tile 0 0 5) solid (either (error . show) id (mkCornerMask 14)) Nothing >>= (`shouldSatisfy` isInvalid)
       refusedWith <$> replaceAt svc lease identity request >>= (`shouldSatisfy` isInvalid)
       refusedWith <$> requestRegionSnapshot svc lease [region 0 0 0] >>= (`shouldSatisfy` isInvalid)
       footprint svc `shouldReturn` held0

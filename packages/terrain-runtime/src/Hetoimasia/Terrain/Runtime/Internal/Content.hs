@@ -19,6 +19,8 @@ module Hetoimasia.Terrain.Runtime.Internal.Content
   , Prepared (..)
   , prepareRemoval
   , prepareNarrowing
+  , prepareRemovalOver
+  , prepareNarrowingOver
   , rebuildCell
   , chargeEdit
 
@@ -46,6 +48,7 @@ import Hetoimasia.Terrain.Resident
 import Hetoimasia.Terrain.Segment (segmentMetadataBytes, segmentPayloadBytes)
 import Hetoimasia.Terrain.Shape (CornerMask, cornerMaskValue)
 import Hetoimasia.Terrain.Source (Source)
+import Hetoimasia.Terrain.Generated (GroundFailure, HeldSource)
 import Hetoimasia.Terrain.Runtime.Backed.LoadJob (checkPieces, columnsSegmentStats, regionLevelsInteger, runJob)
 
 -- | The demand of one cell: its region and the one-cell coverage inside it.
@@ -102,8 +105,17 @@ data Prepared = Prepared
 -- | Remove a whole cell from source plus changes. Removing air changes nothing.
 -- Total: it returns a typed refusal and builds no partial value.
 prepareRemoval ∷ ChangeLimits → Source → Changes → TileCoord → Either String Prepared
-prepareRemoval limits source changes tile = do
-  outcome ← either (Left . show) Right (removeCell limits source tile changes)
+prepareRemoval limits source changes tile = removedOf limits changes tile (removeCell limits source tile changes)
+
+-- | 'prepareRemoval' over a function source held with its chunks, read by the kernel's removal over function ground: the
+-- 'GroundFailure' a read of the tile meets, or the prepared removal.
+prepareRemovalOver ∷ ChangeLimits → HeldSource s → Changes → TileCoord → Either GroundFailure (Either String Prepared)
+prepareRemovalOver limits ground changes tile = removedOf limits changes tile <$> removeCell limits ground tile changes
+
+-- | A removal prepared from the kernel's outcome.
+removedOf ∷ ChangeLimits → Changes → TileCoord → Either ChangeError RemoveOutcome → Either String Prepared
+removedOf limits changes tile removed = do
+  outcome ← either (Left . show) Right removed
   if not (removeChanged outcome)
     then Right (Prepared False changes emptyChanges 0)
     else do
@@ -128,7 +140,16 @@ prepareRemoval limits source changes tile = do
 -- revision it finds, in admission order, as a removal of air commits unchanged. A pair that is no narrowing or a result over the
 -- run limit is a typed refusal; nothing partial is built. A success always changes the cell.
 prepareNarrowing ∷ ChangeLimits → Source → Changes → TileCoord → Cell → CornerMask → Either String Prepared
-prepareNarrowing limits source changes tile expected target = case narrowCell limits source tile expected target changes of
+prepareNarrowing limits source changes tile expected target = narrowedOf limits changes tile target (narrowCell limits source tile expected target changes)
+
+-- | 'prepareNarrowing' over a function source held with its chunks, read by the kernel's narrowing over function ground: the
+-- 'GroundFailure' a read of the tile meets, or the prepared narrowing.
+prepareNarrowingOver ∷ ChangeLimits → HeldSource s → Changes → TileCoord → Cell → CornerMask → Either GroundFailure (Either String Prepared)
+prepareNarrowingOver limits ground changes tile expected target = narrowedOf limits changes tile target <$> narrowCell limits ground tile expected target changes
+
+-- | A narrowing prepared from the kernel's outcome.
+narrowedOf ∷ ChangeLimits → Changes → TileCoord → CornerMask → Either NarrowError Changes → Either String Prepared
+narrowedOf limits changes tile target narrowed = case narrowed of
   Left StaleObservation → Right (Prepared False changes emptyChanges 0)
   Left refusal → Left (show refusal)
   Right changes' → do

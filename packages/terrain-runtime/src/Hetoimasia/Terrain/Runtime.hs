@@ -292,7 +292,7 @@ import Hetoimasia.Terrain.Changes (changesBytes)
 import Hetoimasia.Terrain.Runtime.Internal.Chain (chainSteps)
 import Hetoimasia.Terrain.Runtime.Internal.Core
 import Hetoimasia.Terrain.Shape (CornerMask)
-import Hetoimasia.Terrain.Runtime.Internal.Owner (ownerDefinition)
+import Hetoimasia.Terrain.Runtime.Internal.Owner (handWork, ownerDefinition)
 import Hetoimasia.Terrain.Runtime.Internal.Generation (generationDefinition)
 import Hetoimasia.Terrain.Runtime.Internal.Receipts (ReceiptTable, packedTiles, slotsHeld, slotsReserved)
 import Hetoimasia.Terrain.Runtime.Receipt (Acknowledgment, OperationId, ReceiptRequest, receiptTableBytes)
@@ -1004,18 +1004,21 @@ inspectInvariants svc = atomically $ do
              , region `notElem` pieceNamed p
                  || fmap (\rec → (analysisAttempt rec, analysisPhase rec)) (Map.lookup (pieceArena p, region) (stateAnalyses st)) /= Just (pieceAttempt p, AnalysisEnded AnalysisMade)
              ]
-  -- the knowledge read in hand is a live read of the table, admitted, that asks for the chunks it names, and its ground holds only
-  -- those of them whose analysis it made
+  -- the request in hand, a knowledge read or an edit, is a live request of the table, admitted, that asks for the chunks it names (or
+  -- an edit whose plan the slot still runs, whatever has become of the request: its hand ends with the slot), and its ground holds
+  -- only those of them whose analysis it made
+  let slotRunsRemoval rid = maybe False ((== SlotRemoval rid) . slotWork) (stateSlot st)
   hand <- case stateReadHand st of
     Nothing → pure []
     Just h@ReadHand {handGround = PieceGround _ _ analysedVar} → do
       analysed <- readTVar analysedVar
-      let asks = maybe [] (\req → if reqModel req then knowledgeChunks st req else []) (Map.lookup (handRequest h) (stateRequests st))
+      let asks = maybe [] (\req → if reqModel req then knowledgeChunks st req <> maybe [] pure (editChunkOf st req) else []) (Map.lookup (handRequest h) (stateRequests st))
       pure $
-        [ "the knowledge read in hand, " <> show (handRequest h) <> ", names chunks " <> show (handChunks h) <> " but its request asks for " <> show asks
-        | null asks || handChunks h /= asks
+        [ "the request in hand, " <> show (handRequest h) <> ", names chunks " <> show (handChunks h) <> " but its request asks for " <> show asks
+        | not (slotRunsRemoval (handRequest h))
+        , null asks || handChunks h /= asks
         ]
-          <> [ "the knowledge read in hand keeps an analysed chunk of " <> show region <> " that it does not ask for, or whose analysis it did not make"
+          <> [ "the request in hand keeps an analysed chunk of " <> show region <> " that it does not ask for, or whose analysis it did not make"
              | region <- Map.keys analysed
              , region `notElem` handChunks h
                  || fmap (\rec → (analysisAttempt rec, analysisPhase rec)) (Map.lookup (handArena h, region) (stateReadAnalyses st)) /= Just (handAttempt h, AnalysisEnded AnalysisMade)
@@ -1112,8 +1115,9 @@ backedAtRestSTM svc = do
 -- pages, discovery), an eligible explicit removal, a growth or a retry's probe still to be granted the slot, and a
 -- native call of that work reads or writes a page the moment it is granted. This is true only when the owner's own
 -- chooser ('contenders', the one the slot's grants are made from) offers no work, read in the same snapshot as the
--- at-rest predicate, whose meaning is unchanged; and when no arena's reveal chain has a step it would take and no analysis is
--- waiting for a worker or being made.
+-- at-rest predicate, whose meaning is unchanged; when the owner has no step in hand it would take ('handWork': a knowledge read or
+-- an edit ready for the hand, or the request in hand with a step to take); and when no arena's reveal chain has a step it would
+-- take and no analysis is waiting for a worker or being made.
 --
 -- A SNAPSHOT, NOT A BARRIER. It says nothing about work admitted afterwards: a request, a growth or a retry made by a caller,
 -- or a host whose eligibility changes (the owner reads eligibility dynamically). A caller that arms a fault or counts native
@@ -1127,16 +1131,18 @@ backedQuiescentSTM ∷ Service → STM Bool
 backedQuiescentSTM svc = (reading >>= throwSTM . QuiescenceReading) `catchSTM` \(QuiescenceReading quiescent) → pure quiescent
   where
     -- the chooser's eligibility is asked first, and the reading made on the state after it ('hostFirst'), as the owner's own
-    reading = hostFirst svc (\host st _ → void (contenders host st)) $ \host st _ → do
+    reading = hostFirst svc (\host st _ → void (contenders host st) >> void (handWork svc host st)) $ \host st _ → do
       rest <- backedAtRestSTM svc
       offered <- contenders host st
+      -- nor a step in hand the owner would take, by its own predicates
+      handing <- handWork svc host st
       -- and no reveal chain has a step to take or an analysis being made
       let stepping = not (null (chainSteps st))
       let analysing = or [True | rec <- Map.elems (stateAnalyses st) <> Map.elems (stateReadAnalyses st), not (ended (analysisPhase rec))]
           ended = \case
             AnalysisEnded _ → True
             _ → False
-      pure (rest && null offered && not stepping && not analysing)
+      pure (rest && null offered && not handing && not stepping && not analysing)
 
 -- | The reading of 'backedQuiescentSTM', thrown to roll the transaction that made it back.
 newtype QuiescenceReading = QuiescenceReading Bool
