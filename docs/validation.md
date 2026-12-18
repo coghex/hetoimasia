@@ -344,11 +344,16 @@ depend on the order of the removals, and at both ends of the supported levels;
 the packed form of an overlay against its map form; stored corner cells
 read as the geometry table's keys, in a cell and in the highest occupied cell;
 retained narrowings and exact replacements, their runs, charges and limits,
-and the refusal to merge an exact cell; and sparse resident detail that
+and the refusal to merge an exact cell; sparse resident detail that
 materializes exactly the requested cells, leaves the gap between widely
 separated demands unmaterialized, patches one resident cell, and reconstructs
 from ground plus all retained removals across discard cycles, against the
-model. The material identifier's 64-byte UTF-8 bound and its refused characters
+model; and discovery through cells narrowed to a corner mask, from a state in
+which no chunk has been processed: what is known of every cell of a window
+against an independent flood over the same edits, stacks of equal masks that
+share one run, edits in any order before earlier work drains, restored records,
+refused narrowings, the edges of the supported levels and columns, and the
+bytes of an edit. The material identifier's 64-byte UTF-8 bound and its refused characters
 have a group of their own, which builds no ground, and no group checks a
 recipe's definition. Over no ground it runs retained changes
 rebuilt from intervals and runs, the 12-bit palette and the 17-bit tagged packed
@@ -356,9 +361,8 @@ cell, and the uniform, runs and dense segment encodings at the payloads of the
 approved table and on both sides of the run/dense threshold. The growth group is
 gone, and none of its allocation comparisons remains. Coverage over a frozen
 recipe (layers and patches) stays until the slice of #841 that moves or deletes
-it: discovery over a recipe
-in the narrowing and replacement discovery modules (WGS-30 and WGS-31), and in the closure
-module, with source
+it: discovery over a recipe in the discovery module about replaced cells
+(WGS-31), and in the closure module, with source
 connectivity, its bounds and the last recipe checks (WGS-21), among them the
 opacity module's check that a recipe refuses a duplicate material and the two
 recipe-built examples of processing a chunk. It

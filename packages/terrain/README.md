@@ -2536,8 +2536,8 @@ random sequence of demands, removals and discards; and, beside the residency
 model, its reservations and charges against the bytes really stored. The
 material identifier's examples (`Test.Terrain.Material`, group "Material
 identifiers") build no ground. No group checks a recipe's definition. The
-recipe coverage that remains goes with its slice of #841: the discovery modules about narrowed and replaced cells (WGS-30 and WGS-31), and
-the rest, among them the closure discovery module and the connectivity modules
+recipe coverage that remains goes with its slice of #841: the discovery module
+about replaced cells (WGS-31), and the rest, among them the closure discovery module and the connectivity modules
 (WGS-21).
 
 The discovery examples (TRA-19, `Test.Terrain.Discovery` with the driver and explicit
@@ -2583,6 +2583,16 @@ region examples (`Test.Terrain.DiscoveryRegion`) settle six such worlds and requ
 region's compressed knowledge to equal the cell query at every one of its cells. A
 client compiled outside the package shows the discovery state unforgeable through
 `Hetoimasia.Terrain.Discovery`.
+
+The narrowing examples (`Test.Terrain.DiscoveryNarrowing`) stand on seven grounds stated as data in
+the same form, each held with every chunk its examples' reads and edits need. They process no chunk: each
+starts from the empty retained state, over ground where no cell of covered air and no edited cell has empty
+space across a chunk face from it. They judge the model against an oracle of their own, which applies the
+same edits to the tagged overlay of `Changes` over the same held ground, reads every cell of a finite
+window, joins two cells where their exact openings overlap over positive area, and floods from the stated
+sky. They cover a sealed space under a narrowed cell, stacks of equal masks and of equal banks that share
+one run, edits in any order before earlier work drains, records restored, withheld and refused, the edges of
+the supported levels and columns, refused narrowings and the bytes of an edit.
 
 The replacement examples (`Test.Terrain.DiscoveryReplacement`) judge the model against an oracle that
 applies the same edits to the tagged overlay of `Changes`, floods an explicit finite window of cells joined
