@@ -26,6 +26,7 @@
 module Hetoimasia.Terrain.Runtime.Internal.Owner
   ( ownerDefinition
   , terrainComponent
+  , handWork
   ) where
 
 import Control.Applicative ((<|>))
@@ -714,6 +715,22 @@ readsOfRequests svc st adm =
   , Just (Just aid) ← [requestReadNeed svc st adm rid req]
   , requestPreparesWith svc st (\_ _ → True) (rid, req)
   ]
+
+-- | Whether the owner has a step in hand it could take, by its own predicates: a knowledge read or an edit ready for the hand and
+-- without it ('readsForHand', 'editsForHand', from which the choice writes the line), or the request in hand with its next step to
+-- take ('handNeed'), an edit's only while it keeps its standing ('editHandLost'). Its host callbacks are the choice's: a caller
+-- under 'hostFirst' runs it among its checks first.
+handWork ∷ Service → Host → St → STM Bool
+handWork svc host st = do
+  edits ← editsForHand host st
+  lost ← editHandLost host st
+  let inHand = case stateReadHand st of
+        Just hand
+          | rid ← handRequest hand
+          , Just req ← Map.lookup rid (stateRequests st) →
+              handNeed st rid req == HandStep && lost /= Just rid
+        _ → False
+  pure (not (null (readsForHand svc st <> edits)) || inHand)
 
 -- | The knowledge reads that need the hand and do not have it, in admission order: each asks for a chunk, has its whole demand in
 -- memory and has no pinned read in flight.
