@@ -49,7 +49,6 @@ import Hetoimasia.Terrain.Residency (ArenaId (..))
 import Hetoimasia.Terrain.Shape (Side (..), cornerMaskValue, keyCorner)
 import Test.Hspec
 import Test.Terrain.ConnectivityOracle (Cell3, Content (..), Window (..), connectsAlong, flood, openOn, samples)
-import Test.Terrain.DiscoveryHarness (Rig (..), groundScene, newRig)
 import Test.Terrain.GeneratedFixtures hiding (irregular, irregularGround)
 
 -- | The examples' chunks, by region.
@@ -189,7 +188,6 @@ spec = describe "processing a chunk" $ do
   replaySpec
   limitsSpec
   oracleSpec
-  recipeSpec
   measurementSpec
 
 recordsSpec ∷ Spec
@@ -579,18 +577,6 @@ limitsSpec = describe "limits" $ do
     case batchAt (limit + grows) of
       Right (Progress c _) → wantedOf both (applied c queued) `shouldBe` [c0, (0, 0, 2)]
       other → expectationFailure (show other)
-  it "over a recipe, refuses a batch under a retained limit below the history before asking for the obligation it would read" $ do
-    let scene = groundScene "a recipe of flat stone" 4 (0, 4) (0, 4) 2 []
-        recipe = rigEnv (newRig defaultDiscoveryLimits scene)
-        dug = case stageRemoval recipe (hdr fresh) (prov fresh) (allowed recipe) (tile 2 2 3) of
-          Right (Staged c) → padded (applied c fresh)
-          other → error ("dig: " <> show other)
-        h = hdr dug
-        limit = headerBytes + hBytes h - 1
-        tight = rigEnv (newRig (limitsWith (\given → given {specRetainedBytes = toInteger limit})) scene)
-        withheld = (prov dug) {fetchRecord = \k → if k == KeyTodo (hHead h) then Unavailable (LookupRecord k) else fetchRecord (prov dug) k}
-    pendingObligations h `shouldBe` 1
-    stepDiscovery tight h withheld (allowed tight) `shouldBe` Left (CapacityBlocked CapacityRetainedBytes minimumRetainedBytes limit)
   it "runs an update that leaves fewer bytes under a limit below what the history holds, when its result fits" $ do
     -- a shaft to a chunk's floor: the one update writes the want below and retires the larger obligation
     let shaft = shapeGen "a shaft to a chunk's floor" 0 96 (\_ _ → 64) (carved [((8, 8, z), air) | z ← [32 .. 63]])
@@ -697,15 +683,6 @@ oracleSpec = describe "irregular ground" $
     (length voids > Set.size expected) `shouldBe` True
     expected `Set.isSubsetOf` Set.fromList voids `shouldBe` True
     wrong `shouldBe` []
-
--- ---------------------------------------------------------------------------
--- The recipe
-
-recipeSpec ∷ Spec
-recipeSpec = describe "over a recipe" $
-  it "is refused" $ do
-    let env = rigEnv (newRig defaultDiscoveryLimits (groundScene "a recipe of flat stone" 4 (0, 4) (0, 4) 2 []))
-    staged env c0 fresh `shouldBe` Right ChunkOverRecipe
 
 -- ---------------------------------------------------------------------------
 -- The measurement

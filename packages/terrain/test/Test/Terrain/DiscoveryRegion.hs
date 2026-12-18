@@ -1,12 +1,15 @@
 -- | The region-level knowledge query (#690) over function ground: a region's compressed knowledge, built
 -- from a plan of the cells whose 'queryCell' answers it evaluates, equals 'queryCell' at every one of the
--- region's 8,192 cells, on scenes whose knowledge the suite's independent oracle also checks; and the
--- assembly refuses answers and parts that do not fit the region.
+-- region's 8,192 cells, on scenes whose knowledge the suite's independent oracle also checks; the
+-- assembly refuses answers and parts that do not fit the region; and a region outside the supported
+-- coordinates, which needs no ground to ask about, has no plan.
 module Test.Terrain.DiscoveryRegion (spec) where
 
+import Control.Monad (forM_)
 import Data.Int (Int64)
 import Data.List (nub)
 import qualified Data.Map.Strict as Map
+import Data.Maybe (isNothing)
 import qualified Data.Set as Set
 import Hetoimasia.Terrain.Cell (Column (..), zRangeHi, zRangeLo)
 import Hetoimasia.Terrain.Changes (Replacement)
@@ -50,6 +53,11 @@ spec = describe "Discovery regions" $ do
         mkRegionKnowledge region (regionKnowledgeClasses rk) (regionKnowledgeColumns rk) `shouldBe` Just rk
         mkRegionKnowledge region [] [] `shouldBe` Nothing
         mkRegionKnowledge region [[(0, 31, CellKnowledge NoSolid VoidKnown)]] [] `shouldBe` Nothing
+
+  it "has no plan, whichever axis puts it outside" $ do
+    let far = 2 ^ (59 ∷ Int)
+    forM_ [RegionCoord far 0 0, RegionCoord 0 far 0, RegionCoord 0 0 far, RegionCoord 0 0 (negate far - 1)] $ \region' →
+      isNothing (planRegionKnowledgeCells region') `shouldBe` True
   where
     fixture (name, rig0) = it name $ do
       let rig = rig0

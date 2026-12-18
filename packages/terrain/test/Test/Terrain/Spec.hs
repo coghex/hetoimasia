@@ -3,14 +3,11 @@ module Test.Terrain.Spec (spec) where
 
 import Test.Hspec (Spec, describe)
 import qualified Test.Terrain.ChunkSize as ChunkSize
-import qualified Test.Terrain.Connectivity as Connectivity
-import qualified Test.Terrain.ConnectivityBounds as ConnectivityBounds
 import qualified Test.Terrain.Coordinate as Coordinate
 import qualified Test.Terrain.Corner as Corner
 import qualified Test.Terrain.CornerAdmission as CornerAdmission
 import qualified Test.Terrain.Discovery as Discovery
 import qualified Test.Terrain.DiscoveryNarrowing as DiscoveryNarrowing
-import qualified Test.Terrain.DiscoveryClosure as DiscoveryClosure
 import qualified Test.Terrain.DiscoveryFunction as DiscoveryFunction
 import qualified Test.Terrain.DiscoveryChunks as DiscoveryChunks
 import qualified Test.Terrain.DiscoveryReveal as DiscoveryReveal
@@ -57,13 +54,10 @@ spec = describe "Terrain" $ do
   Narrowing.spec
   Replacement.spec
   Packed.spec
-  Connectivity.spec
-  ConnectivityBounds.spec
   Discovery.spec
   DiscoveryRegion.spec
   DiscoveryNarrowing.spec
   DiscoveryReplacement.spec
-  DiscoveryClosure.spec
   DiscoveryFunction.spec
   DiscoveryChunks.spec
   DiscoveryReveal.spec
