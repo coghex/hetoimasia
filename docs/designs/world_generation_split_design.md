@@ -2143,7 +2143,8 @@ for the manager's ordering:
 >
 > Filed as #944. It deletes three modules whole (the sealing module, the
 > store's closure module with its builder, the backed compile module) and
-> seven single examples, 67 example forms in all, and moves nothing. Four
+> twelve single examples, five of them rows of two tables that generate
+> examples, and moves nothing. Four
 > assertions in the deleted modules are not about a build or a compile;
 > each is named with what covers it. Two replacement examples that hold one
 > sealing case among others stay whole for WGS-37. One deleted example is
@@ -2151,9 +2152,20 @@ for the manager's ordering:
 > for an arena, 102 MiB for four); no figure changes, and afterwards no
 > example pins them (manager sign-off, 2026-12-18; the owner is told as
 > information).
+>
+> Revised after readiness round 1 (2026-12-18): one rule for what is
+> deleted and what is left; twelve single examples, five of them rows of
+> two tables; named for later slices: two replacement examples with one
+> sealing case (WGS-37), the nine examples of the backed open's ending
+> paths that assert the compile account (WGS-38), the preparation
+> examples' wait on it (WGS-36), the backed oracle's check of it (each
+> module's slice).
 
-- **Outcome:** no example of `hetoimasia-terrain-runtime`'s suites has the
-  recipe as its subject.
+- **Outcome:** no example of `hetoimasia-terrain-runtime`'s suites has a
+  sealing replacement, a closure's build, the compile at an open or the
+  recipe's validation in every case it holds. What is left could be stated
+  over a function arena, or holds such a case among others and is named
+  for the slice that moves it.
 - **Scope:** deleted under D-8 as amended, each listed with its reason and,
   where an assertion is not about the recipe, what covers it: the examples
   of a sealing replacement and its closure's build (the `Sealing` module,
@@ -2161,18 +2173,24 @@ for the manager's ordering:
   modules, each named); the examples of the compile of a recipe's
   connectivity at an open and of its account (the backed compile module);
   the examples of the recipe's validation and limits at an open. No example
-  moves.
+  moves. An example a table generates counts by itself. An example that
+  holds such a case among others, or that checks the compile account among
+  the service's other books, stays whole and is named for its slice.
 - **Phase:** 3
 - **Depends on:** WGS-34, WGS-8
 - **Ordering:** `not on the critical path`
 - **Relevant decisions:** D-8
 - **Acceptance signals:** every example the slice deletes is listed in the
-  pull request with its reason; no other example changes what it asserts.
+  pull request with its reason; no other example changes what it asserts;
+  what is left for a later slice is named.
 - **Out of scope:** new behaviour; moving an example; changing or removing
   the recipe's code, the store's build or the compile.
-- **Open questions:** `None`. After this slice no example runs the store's
-  closure build, the backed service's builds or the compile at an open,
-  which stay reachable through a recipe arena: D-8's stated consequence.
+- **Open questions:** `None`. After this slice no example has the store's
+  closure build, the backed service's builds or the compile at an open as
+  its subject. The examples that still open a recipe arena compile it, and
+  some check the compile account among the service's books, until WGS-35
+  to WGS-40 move them. The code stays reachable through a recipe arena:
+  D-8's stated consequence.
 
 ### WGS-35. Put the terrain service's test fixture on a function arena, with its open, close, authority and budget examples
 
@@ -2201,7 +2219,8 @@ for the manager's ordering:
 - **Scope:** `Oracle`, `Interleaving`, `Offload`, `Preparation`,
   `Revalidation`, `StagedReads`, `RecordCharge`, `ColumnCharge`,
   `ReadFootprint` and `WaitingFootprint`, moved or deleted under the
-  owner's rule, on WGS-35's fixture as it is.
+  owner's rule, on WGS-35's fixture as it is. It decides what WGS-10 left
+  whole for it.
 - **Phase:** 3
 - **Depends on:** WGS-35
 - **Ordering:** `not on the critical path`
@@ -2216,7 +2235,7 @@ for the manager's ordering:
   function arena.
 - **Scope:** `Narrowing`, `Receipts`, `ReceiptFootprint`, `Edited` and
   `Replacements`, moved or deleted under the owner's rule, on WGS-35's
-  fixture as it is.
+  fixture as it is. It decides what WGS-10 left whole for it.
 - **Phase:** 3
 - **Depends on:** WGS-36
 - **Ordering:** `not on the critical path`
@@ -2230,7 +2249,7 @@ for the manager's ordering:
 - **Outcome:** the examples of the backed service stand on a function arena.
 - **Scope:** the `Backed` modules but `Outcomes`, which opens no arena, and
   `Compile`, which WGS-10 deletes; their full-depth forms; moved or deleted
-  under the owner's rule.
+  under the owner's rule. It decides what WGS-10 left whole for it.
 - **Phase:** 3
 - **Depends on:** WGS-37
 - **Ordering:** `not on the critical path`
