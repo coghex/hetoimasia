@@ -87,7 +87,13 @@ spec = describe "Replacements of a function arena" $ do
   it "gives up the hand of a replacement a commit overtakes while its analysis is on a worker and its host withholds its outcome" $ do
     rig ← newRig
     storage ← H.newProbe
-    withRigServicePort rig editConfig noProbe (\port → port {spSeam = H.seamFor storage}) $ \svc → do
+    -- the replacement's host is not yet eligible, so a later removal asking for no chunk takes the slot; once granted, it withholds
+    -- the replacement's outcome from the publication of the removal's commit on, which overtakes it, before any outcome is announced
+    first ← newHost False
+    let withholds = Probe $ \case
+          PointCommitted {} → atomically (writeTVar (hostEligible first) False)
+          _ → pure ()
+    withRigServicePort rig editConfig withholds (\port → port {spSeam = H.seamFor storage}) $ \svc → do
       (_, lease) ← openGenerated svc rig "main"
       (_, other) ← openGenerated svc rig "other"
       -- the replacement's chunk and the other arena's loaded first and their reveal chains done, so that only requests in hand
@@ -96,9 +102,8 @@ spec = describe "Replacements of a function arena" $ do
       void (readKnowledge svc other knownTile)
       restIdle svc lease
       restIdle svc other
-      -- the replacement's host is not yet eligible, so a later removal asking for no chunk takes the slot, held at its first write
-      first ← newHost False
       void (okOf (replaceWith svc (hostEndpoint svc Nothing first) lease (op 1) (asking 0 [((0, 0, 20), block "dirt", block "rock")])))
+      -- the removal held at its first write
       writes ← H.addGateOnce storage (\case OpWriteAt {} → True; _ → False)
       flip finally (H.openGate writes >> releaseSky rig (column 0 0)) $ do
         later ← newHost True
@@ -109,8 +114,7 @@ spec = describe "Replacements of a function arena" $ do
         grant first
         awaitSkyHeld rig (column 0 0)
         analysed svc `shouldReturn` [1]
-        -- its host withholds its outcome; the removal commits and overtakes it
-        atomically (writeTVar (hostEligible first) False)
+        -- the removal commits and overtakes it
         H.openGate writes
         void (waitFor (readTVar (hostSettled later) >>= check . not . null))
         settledOf later `shouldReturn` [Succeeded (ARemoved (RemoveAnswer (ArenaId 0) (Revision 1) True))]
