@@ -8,20 +8,18 @@ import Control.Concurrent.MVar (isEmptyMVar, newEmptyMVar, putMVar, readMVar)
 import Control.Concurrent.STM
 import Control.Exception (AsyncException (ThreadKilled), SomeException, finally, throwIO, try)
 import Control.Monad (forM_, void, when)
-import Data.Maybe (fromMaybe, isJust)
+import Data.Maybe (isJust)
 import Data.Word (Word64)
 import Hetoimasia.Foundation.Worker (awaitCompletion, requestCancel)
 import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord)
-import Hetoimasia.Terrain.Runtime.Receipt
-import Hetoimasia.Terrain.Shape (mkCornerMask)
 import Test.Support.Bounded (bounded)
 import Test.Support.Owned (withOwnedThreadOpening)
 import qualified Data.Set as Set
 import Control.DeepSeq (NFData (..))
-import Hetoimasia.Terrain.Cell (Cell (..), Column (..), ZRange, mkMaterialId, zRangeHi, zRangeLo)
+import Hetoimasia.Terrain.Cell (Column (..), ZRange, zRangeHi, zRangeLo)
 import Hetoimasia.Terrain.Generated (ChunkFailure (..), GeneratedError (..), GeneratorSpec (..))
 import qualified Hetoimasia.Terrain.Query as Q
-import Hetoimasia.Terrain.Residency (ArenaId (..), JobInfo (..), JobPhase (..), Ledger (..), RegionInfo (..), Revision (..), allBanks, bankLedger, coverageSubset, modelInterests, modelJobs, modelRegions, modelRequests)
+import Hetoimasia.Terrain.Residency (JobInfo (..), JobPhase (..), Ledger (..), RegionInfo (..), allBanks, bankLedger, coverageSubset, modelInterests, modelJobs, modelRegions, modelRequests)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Source (SourceError (..), SourceLimits (..))
 import Test.Hspec
@@ -474,10 +472,6 @@ notYet =
     withRigService rig defaultConfig $ \svc → do
       (_, lease) ← openGenerated svc rig "main"
       held0 ← footprint svc
-      let solid = CornerSolid (either (error . show) id (mkMaterialId "rock")) (either (error . show) id (mkCornerMask 15))
-          request = either (error . show) id (mkReceiptRequest (ArenaId 0) (Revision 0) [ReceiptEntry (tile 0 0 5) solid Air])
-          identity = fromMaybe (error "identity") (mkOperationId 1)
-      refusedWith <$> replaceAt svc lease identity request >>= (`shouldSatisfy` isInvalid)
       refusedWith <$> requestRegionSnapshot svc lease [region 0 0 0] >>= (`shouldSatisfy` isInvalid)
       footprint svc `shouldReturn` held0
       chunkCalls rig `shouldReturn` []

@@ -60,7 +60,7 @@ import Hetoimasia.Terrain.Resident (Resident, emptyResident)
 import Hetoimasia.Terrain.Runtime.Backed.Backend (Handling (..))
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Done (..), runDraining, runTicket)
 import qualified Hetoimasia.Terrain.Runtime.Backed.Txn as Txn
-import Hetoimasia.Terrain.Runtime.Backed.Gather (PackedRuns, gatherDraining, packedRunCount)
+import Hetoimasia.Terrain.Runtime.Backed.Gather (PackedRuns, gatherDraining, packedRunCount, packedRunList)
 import Hetoimasia.Terrain.Runtime.Backed.Surface (columnRunsGathered, surfaceCursorAt, surfaceHighest, surfaceProbe, surfaceProbeTop, surfaceStepDown)
 import Hetoimasia.Terrain.Runtime.Backed.Query (queryDraining)
 import Hetoimasia.Terrain.Runtime.Backed.Probe (probeDraining)
@@ -1634,10 +1634,11 @@ stageFromRuns svc rid runs revision readAt = do
           found
             | probing = Right Nothing
             | otherwise = surfaceStep source held changes column sky from to
+          -- every run counts, one that only names a void included: the levels above the end of the last one are the ground's air
           next
-            | probing = case [zRangeHi range | (range, _) <- columnRunsGathered runs] of
+            | probing = case [end | (_, _, end, _) <- packedRunList runs] of
                 [] → Nothing
-                ends → Just (fromInteger (maximum ends))
+                ends → Just (maximum ends)
             | otherwise = surfaceStepDown Nothing from runs
       running svc rid (atomically (modifySt svc (\s → s {stateSurfaceWindow = Map.delete rid (stateSurfaceWindow s)})) >> probe svc (PointCaptured rid aid revision) >> evaluate found) >>= \case
         Nothing → pure ()
