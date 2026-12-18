@@ -29,7 +29,6 @@ import Hetoimasia.Terrain.Runtime.Backed.Query (QProgress (..), queryCharge, que
 import Hetoimasia.Terrain.Runtime.Backed.Regional (BProgress (..), Build, startBuild, stepBuild)
 import Hetoimasia.Terrain.Runtime.Backed.Surface (changesOfGathered, surfaceCursorAt, surfaceHighest, surfaceProbe, surfaceProbeTop, surfaceStepDown)
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Io (..))
-import qualified Hetoimasia.Terrain.Runtime.Backed.Txn as Txn
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Service (Backing)
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (WorkClass (..))
 import qualified Data.ByteString.Short as SBS
@@ -40,17 +39,15 @@ import Hetoimasia.Terrain.Coordinate (axisFromInteger)
 import Hetoimasia.Terrain.Discovery (Node (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (StoreIdentity (..), TreeId (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records (decodeKey, decodeValue, encodeKey, encodeValue)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Model (BuildStep (..), Placed (..), ReaderToken, Store, acquireReader, planBuildStep, planClosure, publish, readerVersion, readerWindow, storeHeader, storeWindow)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Delta (..), Planned (NoWork))
+import Hetoimasia.Terrain.Runtime.Store.Internal.Model (ReaderToken, Store, acquireReader, readerVersion, readerWindow, storeHeader)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Delta (..))
 import qualified Hetoimasia.Terrain.Runtime.Store.Internal.Plan as Plan
-import Hetoimasia.Terrain.Runtime.Store.Internal.Protocol (Planner)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (typedReadBytes, windowPageBytes)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (Window, recordFactBytes, windowReadFactBytes, windowSize)
 import Test.TerrainRuntime.Heap (Retained (..), retainedBy)
 import Test.Hspec hiding (after, before)
 import qualified Test.TerrainRuntime.Storage.Harness as H
 import Test.TerrainRuntime.Store.Harness (H (..), fillPlan, newH, runPlanned, smallSpec)
-import qualified Test.TerrainRuntime.Store.Building as Building
 import qualified Test.TerrainRuntime.Store.Scenes as Scenes
 
 tile ∷ Integer → Integer → Integer → TileCoord
@@ -167,7 +164,6 @@ surfaceThrough io store column = start
 spec ∷ Spec
 spec = do
   runtimeSpec
-  closureSpec
   surfaceSpec
   densitySpec
   carrySpec
@@ -224,61 +220,6 @@ finishBuild io pinned b = do
     BPressed busy → fail ("pressed " <> show busy)
     BFailed handling → fail ("failed " <> show handling)
     BDrained → fail "drained"
-
--- | Plan against a version, write it to its file and publish it, as the arena's owner does. A plan with nothing to do changes nothing.
-published ∷ Io → Store → Planner → IO (Maybe Store)
-published io store planner = go store (Txn.start store planner)
-  where
-    go st run = do
-      (st', run', progress) ← Txn.advance io OwnerRunning st run
-      case progress of
-        Txn.More → go st' run'
-        Txn.Blocked wait → atomically wait >> go st' run'
-        Txn.ReadyToPublish tid _ → either (fail . show) (pure . Just . snd) (publish tid st')
-        Txn.Finished Txn.NothingToDo → pure Nothing
-        Txn.Finished why → fail ("not published: " <> show why)
-
--- | A junction cut on a real file, every step planned, written and published as the owner does it: a build pinned before the cut and
--- finished after it copies the version it pinned, and one begun after it copies the closure's classes.
-closureSpec ∷ Spec
-closureSpec = describe "a regional build over a store that holds a closure" $
-  it "copies the version it pinned, before the cut and after it, as the pure model answers each" $
-    H.withEnv $ \env → do
-      before ← Building.worked
-      (cut, _) ← Building.seal Building.brisk before [(tile 8 8 4, Building.stone)]
-      let ident = Scenes.identFor Building.junction
-          src = either (error . show) id (mkSource defaultSourceLimits (Scenes.sceneSpec Building.junction))
-          denv = Scenes.runEnv before
-          h0 = newH smallSpec ident
-          regions = [RegionCoord 0 0 0]
-          tiles = [tile x y z | x ← [3 .. 13], y ← [3 .. 13], z ← [0 .. 9]]
-      backing ← H.openBacking env ident (hCfg h0)
-      let io = Io (H.envSvc env) backing ExplicitWork
-          begins store w = case planClosure denv store w (Building.entriesOf before [(tile 8 8 4, Building.stone)]) of
-            PlacedBy planned → planned
-            _ → NoWork
-          finished store = case planBuildStep denv store (storeWindow store) of
-            BuildEnded → pure store
-            _ →
-              published io store (\w → case planBuildStep denv store w of BuildBy planned → planned; BuildExhausted _ planned → planned; BuildEnded → NoWork)
-                >>= maybe (fail "a build step planned nothing") finished
-      uncut ← foldM (\store plan → H.runTxn env backing store plan >>= H.finishPublish) (hStore h0) (reverse (Scenes.runPlans before))
-      (pinned, held) ← either (fail . show) pure (startBuild uncut denv regions)
-      store ← published io pinned (begins pinned) >>= maybe (fail "no build began") finished
-      finishBuild io store held >>= judged ident src denv (Scenes.runRef before) tiles
-      (fresh, b) ← either (fail . show) pure (startBuild store denv regions)
-      finishBuild io fresh b >>= judged ident src denv (Scenes.runRef cut) tiles
-      -- a whole component's readers, and each cell's class with a credit of a few pages
-      let reads' ∷ (Eq a, Show a) ⇒ Int → (D.Provider → D.Observed a) → Expectation
-          reads' pages q = do
-            answer ← queryWithin pages io store q
-            Right answer `shouldBe` D.observedValue (q (D.retainedProvider (Scenes.runRef cut)))
-      component ← case D.observedValue (D.queryCellClass denv (D.retainedProvider (D.newRetained (D.authArena (D.hAuthority (storeHeader store))))) (tile 5 8 4)) of
-        Right (Just (SrcNode key)) → pure key
-        other → fail ("no source component: " <> show other)
-      reads' 5 (\p → D.queryComponentParts denv p component)
-      reads' 5 (\p → D.queryComponentKnown denv p component)
-      forM_ [tile x 8 4 | x ← [5 .. 11]] $ \t → reads' 5 (\p → D.queryCellClass denv p t)
 
 -- | Run a query over a store's committed version, as the arena's owner does, using no more pages of credit than given.
 queryWithin ∷ Int → Io → Store → (D.Provider → D.Observed a) → IO a

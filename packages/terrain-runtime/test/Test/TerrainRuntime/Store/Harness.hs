@@ -42,7 +42,6 @@ module Test.TerrainRuntime.Store.Harness
   , reclaimAllWithin
   , checkH
   , marksH
-  , candidateMarksH
   , markedAt
 
     -- * Records
@@ -288,14 +287,6 @@ sameMarks what h h' = case marksH h of
 -- | The regions the committed version marks, walked over the disk's pages by the reference parser.
 marksH ∷ H → Either String (Set.Set (Integer, Integer, Integer))
 marksH h = markedRegionsAt a (siSource (hIdent h)) (diskRead (hDisk h)) (committedRoot (hStore h) TreeLinks)
-  where
-    ArenaId a = siArena (hIdent h)
-
--- | The regions a live build's private candidate marks, or 'Nothing' when no build is live.
-candidateMarksH ∷ H → Maybe (Either String (Set.Set (Integer, Integer, Integer)))
-candidateMarksH h = case rPrivate (storeRoots (hStore h)) of
-  Building _ next _ → Just (markedRegionsAt a (siSource (hIdent h)) (diskRead (hDisk h)) (pinRootOf TreeLinks next))
-  _ → Nothing
   where
     ArenaId a = siArena (hIdent h)
 

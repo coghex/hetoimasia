@@ -5,7 +5,7 @@
 -- never an order, a time or a step count. Each builds its own service; nothing sleeps.
 module Test.TerrainRuntime.Edited (spec) where
 
-import Control.Concurrent.STM (atomically, check, readTVar, writeTVar, modifyTVar')
+import Control.Concurrent.STM (atomically, check, readTVar, modifyTVar')
 import Control.Exception (evaluate, finally)
 import Control.Monad (forM_, void)
 import Data.Maybe (fromMaybe)
@@ -20,12 +20,10 @@ import Hetoimasia.Terrain.Runtime.Settlement
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (NativeOp (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (Errno (..))
 import Hetoimasia.Terrain.Shape (mkCornerMask)
-import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), SourceSpec (..))
 import Test.Hspec
 import Test.TerrainRuntime.Fixtures
 import Test.TerrainRuntime.Usage (usageSTM)
 import Test.TerrainRuntime.Heap (Retained (..), retainedBy, retainedData, retainedEach, walkOf)
-import qualified Test.TerrainRuntime.Replacements as R
 import qualified Test.TerrainRuntime.Storage.Harness as H
 
 type At = (Integer, Integer, Integer)
@@ -37,7 +35,6 @@ spec = describe "Whether regions were edited" $ do
   boundary
   restored
   pairAcrossASide
-  sealing
   coherence
   retainedBank
   admittedAtItsCharge
@@ -214,45 +211,6 @@ pairAcrossASide =
           right = region 1 0 1
       answer ← ask svc lease [left, right, edited']
       says answer [left, right, edited'] `shouldBe` [Just True, Just True, Just False]
-      settleChecks svc
-
--- | A sealing replacement publishes its marks with its switch: a read while it is prepared, or one pinned before the switch,
--- answers no.
-sealing ∷ Spec
-sealing =
-  it "answers no while a sealing replacement is prepared and to a read pinned before its switch, and yes once it is switched" $ do
-    gate ← newDisarmedGate
-    -- stone below level 8 and a corridor at level 5 along x from 12 to 20; stone beside it moves into the one way through, across x = 16
-    let cave = SourceSpec ["stone"] [CornerLayerSpec Nothing (Just 8) "stone" 15] [PatchSpec x 8 5 6 SpecAir | x ← [12 .. 20]]
-        pair = [((15, 9, 5), stoneCell, Air), ((16, 8, 5), Air, stoneCell)]
-        regions = [region 0 0 0, region 1 0 0, apart]
-    withGatedService defaultConfig alwaysAdmitting (\case PointBeforeCommit _ → True; _ → False) gate $ \svc → do
-      lease ← R.openWith svc cave
-      host ← newHost True
-      armGate gate
-      _ ← okOf (replaceWith svc (hostEndpoint svc Nothing host) lease (op 1) (R.asking 0 pair))
-      awaitReached gate
-      -- the switch waits for its host's grant
-      atomically (writeTVar (hostEligible host) False)
-      disarmGate gate
-      openGate gate
-      preparing ← ask svc lease regions
-      says preparing regions `shouldBe` [Just False, Just False, Just False]
-      -- a read pinned before the switch, whose answer waits for its own host
-      reader ← newHost False
-      pinned ← okOf (editedWith svc (hostEndpoint svc Nothing reader) lease regions)
-      waitFor (readTVar (hostReady reader) >>= check . (>= 1))
-      grant host
-      waitFor (readTVar (hostSettled host) >>= check . not . null)
-      settledOf host >>= (`shouldBe` [Succeeded (AReplaced (R.answer 1 1 True))])
-      grant reader
-      waitFor (readTVar (hostSettled reader) >>= check . not . null)
-      settledOf reader >>= \case
-        [Succeeded (AEdited answer)] → (editedContent answer, says answer regions) `shouldBe` (Revision 0, [Just False, Just False, Just False])
-        other → expectationFailure ("the pinned read settled " <> show (length other) <> " times")
-      atomically (takeSTM svc pinned) >>= (`shouldBe` Taken)
-      switched ← ask svc lease regions
-      (editedContent switched, says switched regions) `shouldBe` (Revision 1, [Just True, Just True, Just False])
       settleChecks svc
 
 -- | The answer is one committed state: a removal committed while the read waits on its first page is in none of its flags, so

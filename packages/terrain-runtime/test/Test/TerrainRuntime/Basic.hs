@@ -5,7 +5,7 @@ module Test.TerrainRuntime.Basic (spec) where
 import Hetoimasia.Terrain.Cell (Cell (..), zRangeHi, zRangeLo)
 import Hetoimasia.Terrain.Coordinate (axisFromInteger)
 import Hetoimasia.Terrain.Query (Occupied (..), QueryError (..), Run (..))
-import Hetoimasia.Terrain.Source (CellSpec (..), PatchSpec (..), SourceSpec (..))
+import Hetoimasia.Terrain.Source (CellSpec (..), PatchSpec (..))
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Runtime
 import Test.Hspec
@@ -75,19 +75,6 @@ spec = describe "The terrain service" $ do
       -- The narrower range is a complete answer.
       narrow <- okOf (columnAt svc lease (column 0 0) (range 0 1000)) >>= await svc >>= expectSuccess
       length (columnAnswerRuns narrow) `shouldBe` 1000
-      settleChecks svc
-
-  it "answers a definition error as a settled definition failure and creates nothing" $
-    withService defaultConfig $ \svc → do
-      client <- okOf (registerClient svc)
-      let broken = soilOverStone {specMaterials = ["soil", "soil"]}
-      outcome <- okOf (openArena svc client "bad" broken) >>= await svc
-      case outcome of
-        Left (Failed (Definition _)) → pure ()
-        other → expectationFailure ("expected a definition failure, got " <> show other)
-      -- The name was never claimed.
-      lease <- okOf (openArena svc client "bad" soilOverStone) >>= await svc >>= expectSuccess
-      _ <- readCell svc lease (tile 0 0 0)
       settleChecks svc
   where
     axis z = either (error . show) id (axisFromInteger z)

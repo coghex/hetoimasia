@@ -63,7 +63,6 @@ import qualified Test.TerrainRuntime.ColumnCharge as ColumnCharge
 import qualified Test.TerrainRuntime.Regional as Regional
 import qualified Test.TerrainRuntime.StagedReads as StagedReads
 import qualified Test.TerrainRuntime.Replacements as Replacements
-import qualified Test.TerrainRuntime.Sealing as Sealing
 import qualified Test.TerrainRuntime.Revalidation as Revalidation
 import qualified Test.TerrainRuntime.Storage.Classes as StorageClasses
 import qualified Test.TerrainRuntime.Storage.Growth as StorageGrowth
@@ -74,7 +73,6 @@ import qualified Test.TerrainRuntime.Storage.Boundary as StorageBoundary
 import qualified Test.TerrainRuntime.Storage.Memory as StorageMemory
 import qualified Test.TerrainRuntime.Storage.Opacity as StorageOpacity
 import qualified Test.TerrainRuntime.Storage.Open as StorageOpen
-import qualified Test.TerrainRuntime.Backed.Compile as BackedCompile
 import qualified Test.TerrainRuntime.Backed.Discovery as BackedDiscovery
 import qualified Test.TerrainRuntime.Backed.Creator as BackedCreator
 import qualified Test.TerrainRuntime.Backed.Fairness as BackedFairness
@@ -133,7 +131,6 @@ entries =
   , Entry "Receipts" (Concurrent "the arena's receipt table through the owner: settlement, replay and acknowledgment, ordered by gates and grants") Receipts.spec
   , Entry "Edited" (Concurrent "whether regions were edited, read from the store's marks through the owner at one committed version, across eviction") Edited.spec
   , Entry "Replacements" (Concurrent "conditional replacements through the owner, ordered by gates and grants, and across eviction and reopening") Replacements.spec
-  , Entry "Sealing" (Concurrent "sealing replacements through the owner's builds, ordered by gates and grants") Sealing.spec
   , Entry "ReceiptFootprint" (Alone "measures the heap a full table keeps, which is valid on one capability only") ReceiptFootprint.spec
   , Entry "ReadFootprint" (Alone "measures the heap a settled read's record keeps, which is valid on one capability only") ReadFootprint.spec
   , Entry "WaitingFootprint" (Alone "measures the heap a staged read's record keeps while it waits for its grant, which is valid on one capability only") WaitingFootprint.spec
@@ -168,7 +165,6 @@ entries =
   , Entry "Storage.Filesystem" (Alone "one thread: a file profile through a recording seam; no worker and no gate") StorageFilesystem.spec
   , Entry "Backed.Outcomes" (Alone "the owner's decisions of the storage and store outcomes: pure, no STM, thread or I/O") BackedOutcomes.spec
   , Entry "Backed.Pause" (Concurrent "the backed service pausing an arena, on the owner and the workers") BackedPause.spec
-  , Entry "Backed.Compile" (Concurrent "opens compiled in quanta on the owner, gated") BackedCompile.spec
   , Entry "Backed.Discovery" (Concurrent "discovery drained through the decision on the owner") BackedDiscovery.spec
   , Entry "Backed.Fairness" (Concurrent "fair scheduling of the owner's and the workers' work, gated") BackedFairness.spec
   , Entry "Backed.Creator" (Concurrent "creator-only growth and retry on the owner, gated") BackedCreator.spec

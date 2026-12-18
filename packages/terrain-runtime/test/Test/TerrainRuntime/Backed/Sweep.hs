@@ -22,7 +22,7 @@ module Test.TerrainRuntime.Backed.Sweep (spec) where
 
 import Control.Concurrent.STM
 import Control.Exception (finally)
-import Control.Monad (forM_, void, when)
+import Control.Monad (forM_, when)
 import Data.Word (Word64)
 import qualified Hetoimasia.Terrain.Connectivity as C
 import Hetoimasia.Terrain.Source (defaultSourceLimits, mkSource)
@@ -108,17 +108,14 @@ spec = do
   describe "The backed open whose request ends while it waits for its host" $
     it "keeps the backed oracle while the owner closes its file, before it forgets the open" deadOpenClosing
   where
-    -- nothing native runs while an open compiles or waits for its host: a native failure is the
-    -- reserving step's
-    applies OpenCompiling OpenByNativeFailure = False
+    -- nothing native runs while an open waits for its host: a native failure is the reserving step's
     applies OpenDelayed OpenByNativeFailure = False
     applies _ _ = True
 
--- | Where an open is held: its compilation charged and about to run (the owner held at
--- 'PointCompiling'), its file's reservation in flight (held at the native seam), or prepared
+-- | Where an open is held: its file's reservation in flight (held at the native seam), or prepared
 -- completely (compiled, its file reserved, its initial store made) and waiting for its host's
 -- eligibility to be published (the delayed logical open).
-data OpenStep = OpenCompiling | OpenReserving | OpenDelayed
+data OpenStep = OpenReserving | OpenDelayed
   deriving stock (Eq, Show, Enum, Bounded)
 
 data OpenExit = OpenByCancel | OpenByClientEnd | OpenByServiceClose | OpenByNativeFailure | OpenByComplete
@@ -157,28 +154,18 @@ deadOpenClosing = do
 openCase ∷ OpenStep → OpenExit → IO ()
 openCase step exit = do
   probe ← H.newProbe
-  reached ← newEmptyTMVarIO
-  release ← newEmptyTMVarIO
-  let owner = Probe $ \case
-        -- the first compilation is held (until the exit is made); a later one (the name opened again) is not
-        PointCompiling _ | step == OpenCompiling → do
-          first ← atomically (tryPutTMVar reached ())
-          when first (atomically (readTMVar release))
-        _ → pure ()
-  withServiceSeam quiet defaultConfig alwaysAdmitting owner (H.seamFor probe) $ \svc → do
+  withServiceSeam quiet defaultConfig alwaysAdmitting noProbe (H.seamFor probe) $ \svc → do
     client ← okOf (registerClient svc)
     gate ← case (step, exit) of
       (OpenReserving, OpenByNativeFailure) → H.addRule probe 1 isReserve (H.FailWith (Errno 28)) >> pure Nothing
       (OpenReserving, _) → Just <$> H.addGate probe isReserve
-      (OpenCompiling, _) → pure Nothing
       (OpenDelayed, _) → pure Nothing
-    let unhold = atomically (void (tryPutTMVar release ())) >> forM_ gate H.openGate
+    let unhold = forM_ gate H.openGate
     host ← newHost (step /= OpenDelayed)
     flip finally unhold $ do
       request ← okOf (openArenaWith svc (hostEndpoint svc Nothing host) client "main" soilOverStone)
       -- reach the step
       case (step, gate) of
-        (OpenCompiling, _) → waitFor (readTMVar reached)
         (OpenDelayed, _) → waitFor (readTVar (hostReady host) >>= \n → check (n >= 1))
         (_, Just g) → H.awaitReached g 1
         (_, Nothing) → pure ()

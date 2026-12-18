@@ -60,7 +60,7 @@ families =
   , Family "Store.Bounds (pure part)" "a pure search over a Fixture store; no file, thread, clock or statistic; its measurements (spec) are sequential" StoreBounds.pureSpec
   , Family "Store.Cycles" "pure seeded update, abort, publish, read and reclaim cycles; no file, thread, clock or statistic" StoreCycles.spec
   , Family "Store.Tagged" "pure plans of tagged replacements over in-memory stores; one thread, no file, clock or statistic" StoreTagged.spec
-  , Family "Store.Closure" "pure closure builds over in-memory stores; one thread, no file, clock or statistic; its only mutable state is one example's own record of the lookups its provider answered" StoreClosure.spec
+  , Family "Store.Closure" "pure edits, maintenance and closure builds over in-memory stores; one thread, no file, clock or statistic" StoreClosure.spec
   , Family "Store.Faults" "pure staged, aborted and cancelled transactions over in-memory stores; no file, thread, clock or statistic" StoreFaults.spec
   , Family "Store.Readers" "pure pins, retirement and reclamation over in-memory stores; no file, thread, clock or statistic" StoreReaders.spec
   , Family "Store.Ownership" "pure reads of forged records over in-memory stores; no file, thread, clock or statistic" StoreOwnership.spec
