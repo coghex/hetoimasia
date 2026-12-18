@@ -50,8 +50,15 @@ concrete precondition
 - [x] WGS-33. Answer sky levels from supplied ground in the discovery model — [#925]
 - [x] WGS-5. Remove and narrow a cell of generated ground — [#927]
 - [x] WGS-34. Replace cells of generated ground — [#929]
-- [ ] WGS-10. Move the terrain service's suites onto function ground
+- [ ] WGS-10. Delete the terrain service's examples whose subject is the recipe
+- [ ] WGS-35. Put the terrain service's test fixture on a function arena, with its open, close, authority and budget examples
+- [ ] WGS-36. Move the terrain service's read examples onto a function arena
+- [ ] WGS-37. Move the terrain service's edit and receipt examples onto a function arena
+- [ ] WGS-38. Move the backed service's examples onto a function arena
+- [ ] WGS-39. Move the store's scene examples onto function ground
 - [ ] WGS-6. Copy and draw generated ground
+- [ ] WGS-40. Move the regional snapshot examples onto a function arena
+- [ ] WGS-41. Delete the recipe side of the terrain service's fixtures and the last recipe examples of its suites
 - [ ] WGS-7. Read and edit a host-opened generated arena from Lua
 - [ ] WGS-11. Move the Lua terrain suites onto a host-opened function arena
 
@@ -1005,9 +1012,12 @@ WGS-17, WGS-23, WGS-4, WGS-22 and WGS-18 need neither WGS-14 nor WGS-15 and
 can run beside them, WGS-23 can run beside WGS-17, WGS-22 can run beside
 WGS-4, and WGS-25 can run beside WGS-24. WGS-32 needs WGS-17 and WGS-25 only
 and can run beside WGS-26 and WGS-33; WGS-5 waits for it. Each suite
-migration (WGS-9, WGS-19 to WGS-21 and WGS-28 to WGS-31, WGS-10, WGS-11)
+migration (WGS-9, WGS-19 to WGS-21 and WGS-28 to WGS-31, WGS-10 and WGS-35
+to WGS-41, WGS-11)
 follows the slices that give its package function support; WGS-19, WGS-20,
-WGS-28 to WGS-31 and WGS-21 follow WGS-9 in that order. WGS-27 needs WGS-2
+WGS-28 to WGS-31 and WGS-21 follow WGS-9 in that order, and WGS-35 to WGS-39
+follow WGS-10 in that order; WGS-40 waits for WGS-6, because a function arena
+refuses a regional snapshot until then, and WGS-41 is last. WGS-27 needs WGS-2
 only and can run beside the critical path; WGS-5 and WGS-20 wait for it. WGS-6 and WGS-7 follow WGS-34 and are
 independent of each other. Every intermediate state is coherent: until WGS-13
 no load reveals covered air, which stays unknown, until WGS-26 a knowledge
@@ -1019,7 +1029,8 @@ split of WGS-3, WGS-15 by the split of WGS-14, WGS-16, WGS-17 and WGS-18
 by the splits of WGS-4, WGS-19, WGS-20 and WGS-21 by the split of WGS-9, and
 WGS-22 by D-22, WGS-23 by the first review of WGS-4, WGS-24 and WGS-25 by
 the split of WGS-13, and WGS-26 by the first review of WGS-13, and WGS-27 to WGS-31 by the split
-of WGS-20, and WGS-32, WGS-33 and WGS-34 by the splits of WGS-5, and all sit in
+of WGS-20, and WGS-32, WGS-33 and WGS-34 by the splits of WGS-5, and WGS-35 to
+WGS-41 by the split of WGS-10, and all sit in
 work order, not numeric order.
 
 Interaction with the shape retirement in flight (#837, then #838, then #836),
@@ -2108,25 +2119,123 @@ for the manager's ordering:
   inherits this path when it lands; moving existing suites (WGS-10).
 - **Open questions:** `None`
 
-### WGS-10. Move the terrain service's suites onto function ground
+### WGS-10. Delete the terrain service's examples whose subject is the recipe
 
-- **Outcome:** every example of `hetoimasia-terrain-runtime`'s suites stands
-  on a function arena.
-- **Scope:** the service, store, storage and test-seam examples that opened a
-  recipe arena as their ground move onto a function arena; the examples whose
-  subject is the recipe (its validation and limits at the open, the compile
-  of its connectivity) are deleted (D-8 as amended).
+> Processing found the service's suites too large for one reviewable pull
+> request (40,962 lines in 118 files, about 1,010 example forms in three
+> suites) and split them (manager sign-off, 2026-12-18). This slice deletes
+> and moves nothing, as WGS-9 does by the owner's decision of 2026-12-11.
+> WGS-35 to WGS-39 take the moves by fixture, WGS-40 the regional
+> snapshots after WGS-6, and WGS-41 the recipe side of the fixtures and the
+> acceptance of the whole. The storage modules, the store modules that
+> build their records by hand and the harness's own examples stand on no
+> ground and are in no slice. One rule holds in every slice: a test
+> configuration is a fixture and may be restated; no default, limit,
+> charge, reservation or measured threshold of the product moves; an
+> example that needs one moved stops the work and goes to the manager for
+> the owner. Suite time is reported, never a pass condition.
+
+- **Outcome:** no example of `hetoimasia-terrain-runtime`'s suites has the
+  recipe as its subject.
+- **Scope:** deleted under D-8 as amended, each listed with its reason and,
+  where an assertion is not about the recipe, what covers it: the examples
+  of a sealing replacement and its closure's build (the `Sealing` module,
+  the store's closure module with its builder, and those that sit in other
+  modules, each named); the examples of the compile of a recipe's
+  connectivity at an open and of its account (the backed compile module);
+  the examples of the recipe's validation and limits at an open. No example
+  moves.
 - **Phase:** 3
 - **Depends on:** WGS-34, WGS-8
 - **Ordering:** `not on the critical path`
 - **Relevant decisions:** D-8
-- **Acceptance signals:** no example of the package opens a recipe arena;
-  every example present before the slice is moved onto a function arena or
-  deleted under the owner's rule (D-8 as amended), and listed in the pull
-  request with what became of it.
-- **Out of scope:** new behaviour; changing or removing the recipe's code.
-- **Open questions:** `None`. If the suite is too large for one reviewable
-  pull request, processing splits this slice by suite before filing.
+- **Acceptance signals:** every example the slice deletes is listed in the
+  pull request with its reason; no other example changes what it asserts.
+- **Out of scope:** new behaviour; moving an example; changing or removing
+  the recipe's code, the store's build or the compile.
+- **Open questions:** `None`. After this slice no example runs the store's
+  closure build, the backed service's builds or the compile at an open,
+  which stay reachable through a recipe arena: D-8's stated consequence.
+
+### WGS-35. Put the terrain service's test fixture on a function arena, with its open, close, authority and budget examples
+
+- **Outcome:** the service's shared test fixture opens a function arena over
+  ground stated once, and the examples of open, close, authority and
+  budgets stand on it.
+- **Scope:** the fixture's function side, in the form the next slices use as
+  it is; the modules `Basic`, `Lifecycle`, `Races`, `Closure`,
+  `HostPublished`, `Hardening`, `Limits`, `Credits`, `Budgets` and
+  `ViewChunks`, each example moved or deleted under the owner's rule (D-8
+  as amended). An example that needs a regional snapshot is left in place
+  for WGS-40 and named.
+- **Phase:** 3
+- **Depends on:** WGS-10
+- **Ordering:** `not on the critical path`
+- **Relevant decisions:** D-8
+- **Acceptance signals:** as WGS-19's, for these modules.
+- **Out of scope:** new behaviour; the modules of WGS-36 to WGS-41.
+- **Open questions:** `None`. The module lists of WGS-35 to WGS-40 are from
+  imports and names; each is settled example by example at processing.
+
+### WGS-36. Move the terrain service's read examples onto a function arena
+
+- **Outcome:** the service's examples of reads and their charges stand on a
+  function arena.
+- **Scope:** `Oracle`, `Interleaving`, `Offload`, `Preparation`,
+  `Revalidation`, `StagedReads`, `RecordCharge`, `ColumnCharge`,
+  `ReadFootprint` and `WaitingFootprint`, moved or deleted under the
+  owner's rule, on WGS-35's fixture as it is.
+- **Phase:** 3
+- **Depends on:** WGS-35
+- **Ordering:** `not on the critical path`
+- **Relevant decisions:** D-8
+- **Acceptance signals:** as WGS-19's, for these modules.
+- **Out of scope:** new behaviour; the modules of the other slices.
+- **Open questions:** `None`
+
+### WGS-37. Move the terrain service's edit and receipt examples onto a function arena
+
+- **Outcome:** the service's examples of edits and receipts stand on a
+  function arena.
+- **Scope:** `Narrowing`, `Receipts`, `ReceiptFootprint`, `Edited` and
+  `Replacements`, moved or deleted under the owner's rule, on WGS-35's
+  fixture as it is.
+- **Phase:** 3
+- **Depends on:** WGS-36
+- **Ordering:** `not on the critical path`
+- **Relevant decisions:** D-8
+- **Acceptance signals:** as WGS-19's, for these modules.
+- **Out of scope:** new behaviour; the modules of the other slices.
+- **Open questions:** `None`
+
+### WGS-38. Move the backed service's examples onto a function arena
+
+- **Outcome:** the examples of the backed service stand on a function arena.
+- **Scope:** the `Backed` modules but `Outcomes`, which opens no arena, and
+  `Compile`, which WGS-10 deletes; their full-depth forms; moved or deleted
+  under the owner's rule.
+- **Phase:** 3
+- **Depends on:** WGS-37
+- **Ordering:** `not on the critical path`
+- **Relevant decisions:** D-8
+- **Acceptance signals:** as WGS-19's, for these modules.
+- **Out of scope:** new behaviour; the modules of the other slices.
+- **Open questions:** `None`
+
+### WGS-39. Move the store's scene examples onto function ground
+
+- **Outcome:** the store's examples that replay discovery scenes stand on
+  function ground.
+- **Scope:** the store's scenes and the modules that use them (`Bounds`,
+  `Evidence`, `Placement`, `Protocol`, `Regions`, `Replay`, `Tagged`) with
+  their full-depth forms, moved or deleted under the owner's rule.
+- **Phase:** 3
+- **Depends on:** WGS-38
+- **Ordering:** `not on the critical path`
+- **Relevant decisions:** D-8
+- **Acceptance signals:** as WGS-19's, for these modules.
+- **Out of scope:** new behaviour; the modules of the other slices.
+- **Open questions:** `None`
 
 ### WGS-6. Copy and draw generated ground
 
@@ -2149,6 +2258,40 @@ for the manager's ordering:
 - **Open questions:** `None`; D-18 carries a stop rule: the measured figures
   go to the owner before this slice is filed. The size of a chunk's generated
   ground is WGS-16's figure and its measured report.
+
+### WGS-40. Move the regional snapshot examples onto a function arena
+
+- **Outcome:** the examples of regional snapshots stand on a function arena.
+- **Scope:** `Regional` with its full-depth form, `ExactRegional`,
+  `OverlayMemory`, and the regional examples WGS-35 to WGS-37 leave in
+  place, moved or deleted under the owner's rule.
+- **Phase:** 4
+- **Depends on:** WGS-6, WGS-39
+- **Ordering:** `not on the critical path`
+- **Relevant decisions:** D-8
+- **Acceptance signals:** as WGS-19's, for these modules.
+- **Out of scope:** new behaviour; the modules of the other slices.
+- **Open questions:** `None`. Until WGS-6 a function arena refuses a regional
+  snapshot, so this slice cannot come before it.
+
+### WGS-41. Delete the recipe side of the terrain service's fixtures and the last recipe examples of its suites
+
+- **Outcome:** every example of `hetoimasia-terrain-runtime`'s suites stands
+  on a function arena or on no ground.
+- **Scope:** the recipe side of the service's fixture and of the store's
+  scenes; the recipe lines of the compiled clients; any example WGS-35 to
+  WGS-40 leave on a recipe, moved or deleted the same way. It updates the
+  suites' descriptions, and after it they name no recipe coverage.
+- **Phase:** 4
+- **Depends on:** WGS-40
+- **Ordering:** `not on the critical path`
+- **Relevant decisions:** D-8
+- **Acceptance signals:** no example of the package opens a recipe arena or
+  builds a recipe; every example present before WGS-10 was moved or
+  deleted under the owner's rule and listed in a pull request with what
+  became of it.
+- **Out of scope:** new behaviour; changing or removing the recipe's code.
+- **Open questions:** `None`
 
 ### WGS-7. Read and edit a host-opened generated arena from Lua
 
