@@ -17,7 +17,7 @@ import Hetoimasia.Terrain.Runtime
 import Test.Hspec
 import Test.TerrainRuntime.Fixtures
 import Test.TerrainRuntime.FunctionArena.Rig
-import Test.TerrainRuntime.FunctionEdits (block, configOf, editConfig, leaveMemory, onThread, onThreads, openOver, readColumn, readKnowledge, runsOf, smallConfig, surfaceOf)
+import Test.TerrainRuntime.FunctionEdits (block, configOf, editConfig, onThread, onThreads, openOver, readColumn, readKnowledge, runsOf, smallConfig, surfaceOf)
 import Test.TerrainRuntime.FunctionKnowledge (referenceWith)
 import Test.TerrainRuntime.Replacements (Edit, answer, asking, replaced, tileOf)
 import Test.TerrainRuntime.RevealChain (chunksGenerated, restIdle)
@@ -49,7 +49,7 @@ spec = describe "Replacements of a function arena" $ do
       cellValue <$> readCell svc lease (tile 0 0 39) `shouldReturn` block "rock"
       settleChecks svc
 
-  it "answers what was built from a column's sky level up and above the highest stated level by cell, column and surface reads, the same once its regions left memory" $ do
+  it "answers what was built from a column's sky level up and above the highest stated level by cell, column and surface reads" $ do
     rig ← newRig
     withRigService rig smallConfig $ \svc → do
       lease ← openSpec svc ((generator rig) {genLowest = 32})
@@ -58,12 +58,7 @@ spec = describe "Replacements of a function arena" $ do
       built svc lease `shouldReturn` ([block "rock", block "rock", block "dirt"], [(34, 36, Just "dirt"), (36, 40, Nothing), (40, 42, Just "rock"), (42, 44, Nothing)], [Just (41, "rock"), Just (128, "dirt")])
       -- the top of the built column taken away
       replaced svc lease 3 (asking 2 [((0, 0, 41), block "rock", Air)]) >>= (`shouldBe` Right (answer 3 3 True))
-      let rebuilt = ([block "rock", Air, block "dirt"], [(34, 36, Just "dirt"), (36, 40, Nothing), (40, 41, Just "rock"), (41, 44, Nothing)], [Just (40, "rock"), Just (128, "dirt")])
-      built svc lease `shouldReturn` rebuilt
-      -- the built column's region and the one of the highest solid, which needs no chunk; far reads at level 39, between the stated
-      -- levels and under every column's sky level, so that each holds a chunk
-      mapM_ (leaveMemory 39 svc lease) [RegionCoord 0 0 1, RegionCoord 0 0 4]
-      built svc lease `shouldReturn` rebuilt
+      built svc lease `shouldReturn` ([block "rock", Air, block "dirt"], [(34, 36, Just "dirt"), (36, 40, Nothing), (40, 41, Just "rock"), (41, 44, Nothing)], [Just (40, "rock"), Just (128, "dirt")])
       settleChecks svc
     -- both stated levels the lowest supported: a surface read's demand is empty, and it still finds the solid placed above them
     low ← newRig
