@@ -1455,12 +1455,14 @@ for the manager's ordering:
 
 ### WGS-28. Move the retained-change examples onto function ground
 
-> Filed as #934. The issue decides each of the 45 examples itself, as
-> WGS-20's did: 37 move by changing their ground only, on six grounds each
-> stated once, and 8 are deleted with their cover named. Every recipe of
-> these modules has air below level 0, so each ground is stated with nothing
-> below it; one random example of surface reads cannot stand on held ground
-> for that reason and is among the deleted.
+> Filed as #934, revised after readiness round 1. The issue decides each of
+> the 45 examples itself, as WGS-20's did: 38 move onto six grounds each
+> stated once, and 7 are deleted because every assertion they make is
+> guarded elsewhere; two of the deleted hand assertions to a moved example.
+> Every recipe of these modules has air below level 0, so each ground is
+> stated with nothing below it; the one random example of surface reads
+> gains a fixed removal under its drawn runs, so that a read which finds no
+> solid ends at the lowest supported level.
 
 - **Outcome:** the examples of tagged replacements and of exact replacement
   cells that guard behaviour nothing else covers stand on a function source.
