@@ -2536,9 +2536,10 @@ random sequence of demands, removals and discards; and, beside the residency
 model, its reservations and charges against the bytes really stored. The
 material identifier's examples (`Test.Terrain.Material`, group "Material
 identifiers") build no ground. No group checks a recipe's definition. The
-recipe coverage that remains goes with its slice of #841: the discovery module
-about replaced cells (WGS-31), and the rest, among them the closure discovery module and the connectivity modules
-(WGS-21).
+recipe coverage that remains goes with its slice of #841 (WGS-21): the closure
+discovery module, which alone still reaches the detour test, one example of the
+discovery module about replaced cells, the connectivity modules and the last
+recipe checks.
 
 The discovery examples (TRA-19, `Test.Terrain.Discovery` with the driver and explicit
 oracle `Test.Terrain.DiscoveryHarness`) run ordered traces of removals, discovery
@@ -2594,13 +2595,19 @@ sky. They cover a sealed space under a narrowed cell, stacks of equal masks and 
 one run, edits in any order before earlier work drains, records restored, withheld and refused, the edges of
 the supported levels and columns, refused narrowings and the bytes of an edit.
 
-The replacement examples (`Test.Terrain.DiscoveryReplacement`) judge the model against an oracle that
-applies the same edits to the tagged overlay of `Changes`, floods an explicit finite window of cells joined
-where their exact openings overlap over positive area, and decides volume by sampling the surface heights of
-a 32 × 32 grid of footprint points, where the model decides it exactly. Every request is compared in both
-orders, and after every operation of a history each cell, each run the `Changes`-facing readers list, the
-replay of the records and, once the obligations are finished, the void and the solid known are compared with
-the overlay and the oracle.
+The replacement examples (`Test.Terrain.DiscoveryReplacement`) stand on four grounds stated as data in the
+same form, each held with every chunk its examples' edits and queries need. They process no chunk: each
+starts from the empty retained state, or from records it builds by hand, over ground where no untouched
+pocket of covered air connects across a chunk face. They judge the model against an oracle that applies the
+same edits to the tagged overlay of `Changes` over the same held ground, floods an explicit finite window of
+cells from the stated sky, joined where their exact openings overlap over positive area, and decides volume
+by sampling the surface heights of a 32 × 32 grid of footprint points, where the model decides it exactly.
+After every operation of a history each cell, each run the `Changes`-facing readers list, the replay of the
+records and, once the obligations are finished, the void and the solid known are compared with the overlay
+and the oracle. Other examples cover the outcome of a request, the volume two cells share, and the reads,
+writes, obligations and retained bytes of a replacement. None is about the detour test, which no request over
+a function source is put to. One example is still on a recipe, until WGS-21 of #841: the removal that walks
+the three longest chains, whose hand-built records name no ring, as a function source's must.
 
 ## Consumers
 
