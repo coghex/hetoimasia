@@ -5,7 +5,7 @@
 -- order, timing or step counts.
 module Test.TerrainRuntime.FunctionEdits (spec) where
 
-import Control.Concurrent (ThreadId, forkIO, myThreadId)
+import Control.Concurrent (ThreadId, myThreadId)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar, takeMVar, tryPutMVar)
 import Control.Concurrent.STM
 import Control.Exception (ErrorCall (..), SomeException, finally, throwIO, try)
@@ -27,6 +27,7 @@ import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (NativeOp (..))
 import Hetoimasia.Terrain.Shape (CornerMask, mkCornerMask)
 import Test.Hspec
 import Test.Support.Bounded (bounded)
+import Test.Support.Owned (withOwnedThread)
 import Test.TerrainRuntime.Fixtures
 import Test.TerrainRuntime.FunctionArena.Rig
 import Test.TerrainRuntime.RevealChain (caveWorld, restIdle)
@@ -450,15 +451,12 @@ openOver svc rig name world = do
   client ← okOf (registerClient svc)
   okOf (openGeneratedArena svc client name (generatorOver rig world)) >>= await svc >>= expectSuccess
 
--- | Run an action on a thread of its own: its result and the thread.
+-- | Run an action on a thread of its own, owned by this scope: its result and the thread.
 onThread ∷ IO a → IO (a, ThreadId)
 onThread action = do
   done ← newEmptyMVar
-  void . forkIO $ do
-    tid ← myThreadId
-    result ← try action
-    putMVar done (result, tid)
-  (result, tid) ← bounded (takeMVar done)
+  (result, tid) ← withOwnedThread (myThreadId >>= \tid → try action >>= \result → putMVar done (result, tid)) $ \_ _ →
+    bounded (takeMVar done)
   either (\e → fail ("the editor's thread failed: " <> show (e ∷ SomeException))) (\r → pure (r, tid)) result
 
 -- | The calls of either function that ran on one of the given threads.
