@@ -1527,6 +1527,9 @@ for the manager's ordering:
 > by the recipe's compiled component is named as its pocket, and one
 > assertion that two known cells are one class is not carried, because open
 > sky is joined to nothing over a function source.
+>
+> Merged as PR #939 (`fcfa7f870`): 27 moved, 2 deleted, none left on a
+> recipe. Every expected value predicted by reading held.
 
 - **Outcome:** the discovery examples about narrowed cells that guard
   behaviour nothing else covers stand on a function source.
