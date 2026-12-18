@@ -30,7 +30,7 @@ import qualified Test.TerrainRuntime.Storage.Harness as H
 
 spec ∷ Spec
 spec = describe "Replacements of a function arena" $ do
-  it "replaces a solid into open sky and a cell of the ground in two regions, replays it from its receipt, settles a stale view with no revision, and calls no function on the owner or the submitter's thread" $ do
+  it "replaces a solid into open sky and a cell of the ground in two regions, replays it from its receipt, settles a stale view with no revision, answers one that leaves the ground as it is unchanged, moving no revision, and calls no function on the owner or the submitter's thread" $ do
     rig ← newRig
     withRigService rig editConfig $ \svc → do
       (_, lease) ← openGenerated svc rig "main"
@@ -39,9 +39,11 @@ spec = describe "Replacements of a function arena" $ do
         first ← replaced svc lease 1 (asking 0 exchange)
         again ← replaced svc lease 1 (asking 0 exchange)
         stale ← replaced svc lease 2 (asking 1 [((16, 0, 20), block "dirt", Air)])
-        pure [first, again, stale]
-      answers `shouldBe` [Right (answer 1 1 True), Right (answer 1 1 True), Left (Failed StaleView)]
-      map cellValue <$> mapM (readCell svc lease) [tile 0 0 45, tile 16 0 20] `shouldReturn` [block "rock", block "rock"]
+        -- an untouched cell of the ground replaced by what it holds: judged from its chunk, unchanged
+        unchanged ← replaced svc lease 3 (asking 1 [((0, 0, 20), block "dirt", block "dirt")])
+        pure [first, again, stale, unchanged]
+      answers `shouldBe` [Right (answer 1 1 True), Right (answer 1 1 True), Left (Failed StaleView), Right (answer 3 1 False)]
+      map cellValue <$> mapM (readCell svc lease) [tile 0 0 45, tile 16 0 20, tile 0 0 20] `shouldReturn` [block "rock", block "rock", block "dirt"]
       statusContentRevision <$> atomically (heldStatusSTM svc lease) `shouldReturn` Revision 1
       owner ← ownerThreads rig
       onThreads rig (Set.insert submitter owner) `shouldReturn` []
