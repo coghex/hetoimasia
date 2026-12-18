@@ -1262,8 +1262,8 @@ nodeOf tile@(TileCoord x y _) now index = case nowRun now of
   Nothing → sourceNodeOf tile index
   Just (lo, RunValue body origin) → case body of
     BodyAir → pure (single (fromMaybe (RunNode col lo) origin))
-    BodyMask _ → single . (`fromMaybe` origin) <$> impliedNode tile
-    BodyExact _ → single . (`fromMaybe` origin) <$> impliedNode tile
+    BodyMask _ → implied origin
+    BodyExact _ → implied origin
     BodySource → case origin of
       Just o | index == 0 && hasVoid → pure (Just o)
       _ → sourceNodeOf tile index
@@ -1273,6 +1273,10 @@ nodeOf tile@(TileCoord x y _) now index = case nowRun now of
     single node
       | index == 0 && hasVoid = Just node
       | otherwise = Nothing
+    -- the level's void is asked for only when the cell has one and its run names none, so a cell the run settles needs no level
+    implied origin
+      | index /= 0 || not hasVoid = pure Nothing
+      | otherwise = maybe (Just <$> impliedNode tile) (pure . Just) origin
 
 -- | The node a level's void has when its run names none: the level's own ('CellNode'), or, over a function source at a tile of
 -- open sky, open sky itself, so a void a replacement leaves in the sky stays open sky with no record naming it. Its cost: such a
