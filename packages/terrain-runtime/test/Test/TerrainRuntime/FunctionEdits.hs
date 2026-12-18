@@ -1,0 +1,260 @@
+-- | Edits of a function arena: removal and narrowing over generated ground. An edit asks for its cell's chunk between the stated
+-- levels, is staged from the held chunk, plans in hand over that chunk analysed, and commits as over a recipe arena; the reads
+-- that follow, discovery after an edit, and the hand the edit shares with the knowledge reads. Over the labelled generator of
+-- "Test.TerrainRuntime.FunctionArena.Rig" and the worlds the examples state; they assert outcomes against stated values, never
+-- order, timing or step counts.
+module Test.TerrainRuntime.FunctionEdits (spec) where
+
+import Control.Concurrent (ThreadId, forkIO, myThreadId)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
+import Control.Concurrent.STM
+import Control.Exception (SomeException, try)
+import Control.Monad (void)
+import qualified Data.Set as Set
+import Data.Text (Text)
+import Hetoimasia.Terrain.Cell (Cell (..), Column, ZRange, materialIdString, mkMaterialId, zRangeHi, zRangeLo)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, axisValue)
+import qualified Hetoimasia.Terrain.Discovery as D
+import Hetoimasia.Terrain.Generated (GeneratedShape (..), Stretch (..))
+import qualified Hetoimasia.Terrain.Query as Q
+import Data.Either (isRight)
+import Hetoimasia.Terrain.Residency (ArenaId (..), LimitsSpec (..), RegionInfo (..), RequestInfo (..), Revision (..), mkLimits, modelRegions, modelRequests)
+import Hetoimasia.Terrain.Runtime
+import Hetoimasia.Terrain.Runtime.Settlement
+import Hetoimasia.Terrain.Shape (CornerMask, mkCornerMask)
+import Test.Hspec
+import Test.Support.Bounded (bounded)
+import Test.TerrainRuntime.Fixtures
+import Test.TerrainRuntime.FunctionArena.Rig
+import Test.TerrainRuntime.RevealChain (caveWorld, restIdle)
+
+spec ∷ Spec
+spec = describe "Edits of a function arena" $ do
+  it "removes and narrows cells between the stated levels and removes one below the lowest, answering and advancing the revision, with no function on the owner or the editor's thread" $ do
+    rig ← newRig
+    withRigService rig editConfig $ \svc → do
+      (_, lease) ← openGenerated svc rig "main"
+      (answers, editor) ← onThread $ do
+        removed ← okOf (removeAt svc lease (tile 0 0 5) Nothing) >>= await svc
+        narrowed ← okOf (narrowAt svc lease (tile 1 0 20) (block "dirt") (mask 14) Nothing) >>= await svc
+        under ← okOf (removeAt svc lease (tile 0 0 (-3)) Nothing) >>= await svc
+        pure [removed, narrowed, under]
+      answers `shouldBe` [Right (RemoveAnswer (ArenaId 0) (Revision n) True) | n ← [1, 2, 3]]
+      map (materialOf . cellValue) <$> mapM (readCell svc lease) [tile 0 0 5, tile 1 0 20, tile 0 0 (-3)] `shouldReturn` [Nothing, Just "dirt?", Nothing]
+      runsOf <$> readColumn svc lease (column 0 0) (range (-4) 8) `shouldReturn` [(-4, -3, Just "rock"), (-3, -2, Nothing), (-2, 5, Just "rock"), (5, 6, Nothing), (6, 8, Just "rock")]
+      owner ← ownerThreads rig
+      onThreads rig (Set.insert editor owner) `shouldReturn` []
+      chunkCallsOf rig (RegionCoord 0 0 (-1)) `shouldReturn` 0
+      settleChecks svc
+
+  it "makes a pocket of covered air known once the cell between it and known air is removed" $ do
+    rig ← newRig
+    withRigService rig editConfig $ \svc → do
+      lease ← openOver svc rig "main" pocketWorld
+      D.cellVoid <$> readKnowledge svc lease pocket `shouldReturn` D.VoidUnknown
+      okOf (removeAt svc lease between Nothing) >>= await svc >>= (`shouldBe` Right (RemoveAnswer (ArenaId 0) (Revision 1) True))
+      restIdle svc lease
+      D.cellVoid <$> readKnowledge svc lease pocket `shouldReturn` D.VoidKnown
+      settleChecks svc
+
+  it "keeps one request in hand: a knowledge read waits while an edit's analysis is held, and a read of another arena answers" $ do
+    rig ← newRig
+    withRigService rig editConfig {configGenerationWorkers = 3} $ \svc → do
+      (_, first) ← openGenerated svc rig "first"
+      (_, second) ← openGenerated svc rig "second"
+      (_, third) ← openGenerated svc rig "third"
+      void (readKnowledge svc second knownTile)
+      since ← length <$> skyCalls rig
+      holdSky rig (column 16 0)
+      edit ← okOf (removeAt svc first (tile 0 0 20) Nothing)
+      awaitSkyHeld rig (column 16 0)
+      host ← newHost True
+      waiting ← okOf (knowledgeWith svc (hostEndpoint svc Nothing host) second knownTile)
+      materialOf . cellValue <$> readCell svc third (tile 128 0 20) `shouldReturn` Just "dirt"
+      settledOf host `shouldReturn` []
+      analysed svc `shouldReturn` [1]
+      workers ← workerThreads rig
+      later ← drop since . reverse <$> skyCalls rig
+      [c | (c, t) ← later, t `Set.member` workers, inChunk (RegionCoord 4 0 0) c] `shouldBe` []
+      releaseSky rig (column 16 0)
+      await svc edit >>= (`shouldBe` Right (RemoveAnswer (ArenaId 0) (Revision 1) True))
+      void (waitFor (readTVar (hostSettled host) >>= check . not . null))
+      settledOf host >>= \case
+        [Succeeded (AKnowledge _)] → pure ()
+        other → expectationFailure ("the knowledge read settled as " <> show other)
+      atomically (takeSTM svc waiting) `shouldReturn` Taken
+      settleChecks svc
+
+  it "fails an edit whose analysis fails, moving no revision, and then answers a knowledge read and commits a removal elsewhere" $ do
+    rig ← newRig
+    withRigService rig editConfig $ \svc → do
+      (_, lease) ← openGenerated svc rig "main"
+      setSkyFault rig (column 16 0) (Just SkyThrows)
+      okOf (removeAt svc lease (tile 0 0 20) Nothing) >>= await svc >>= (`shouldBe` Left (Failed (Generator (ChunkThrew (RegionCoord 0 0 0)))))
+      statusContentRevision <$> atomically (heldStatusSTM svc lease) `shouldReturn` Revision 0
+      void (readKnowledge svc lease knownTile)
+      okOf (removeAt svc lease (tile 128 0 20) Nothing) >>= await svc >>= (`shouldBe` Right (RemoveAnswer (ArenaId 0) (Revision 1) True))
+      settleChecks svc
+
+  it "answers a surface read whose walk found the cell a removal then removed with the highest solid cell at its answer's revision" $ do
+    rig ← newRig
+    withRigService rig editConfig $ \svc → do
+      (_, lease) ← openGenerated svc rig "main"
+      holdSky rig (column 16 0)
+      edit ← okOf (removeAt svc lease (tile 0 0 35) Nothing)
+      awaitSkyHeld rig (column 16 0)
+      surface ← okOf (surfaceAt svc lease (column 0 0))
+      -- found, the walk asks for the one region of the cell it found
+      waitFor (inspectModelSTM svc >>= \m → check (any (\r → not (requestRemoval r) && requestRegions r == [RegionCoord 0 0 1]) (modelRequests m)))
+      releaseSky rig (column 16 0)
+      await svc edit >>= (`shouldBe` Right (RemoveAnswer (ArenaId 0) (Revision 1) True))
+      answer ← await svc surface >>= expectSuccess
+      (surfaceRevision answer, summary (surfaceTop answer)) `shouldBe` (Revision 1, Just (34, "dirt"))
+      settleChecks svc
+
+  it "answers a surface read under ground removed below the lowest stated level with the named material under it" $ do
+    rig ← newRig
+    withRigService rig editConfig $ \svc → do
+      lease ← openOver svc rig "main" lowWorld
+      okOf (removeAt svc lease (tile 32 0 (-1)) Nothing) >>= await svc >>= (`shouldBe` Right (RemoveAnswer (ArenaId 0) (Revision 1) True))
+      surfaceOf svc lease (column 32 0) `shouldReturn` Just (-2, "rock")
+      okOf (removeAt svc lease (tile 32 0 (-2)) Nothing) >>= await svc >>= (`shouldBe` Right (RemoveAnswer (ArenaId 0) (Revision 2) True))
+      surfaceOf svc lease (column 32 0) `shouldReturn` Just (-3, "rock")
+      settleChecks svc
+
+  it "reads the edited cells the same once their region left memory, and names only the edited region as edited" $ do
+    rig ← newRig
+    withRigService rig smallConfig $ \svc → do
+      lease ← openOver svc rig "main" caveWorld
+      okOf (removeAt svc lease (tile 0 0 5) Nothing) >>= await svc >>= (`shouldBe` Right (RemoveAnswer (ArenaId 0) (Revision 1) True))
+      okOf (narrowAt svc lease (tile 1 0 20) (block "rock") (mask 14) Nothing) >>= await svc >>= (`shouldBe` Right (RemoveAnswer (ArenaId 0) (Revision 2) True))
+      materialOf . cellValue <$> readCell svc lease (tile 16 0 5) `shouldReturn` Just "rock"
+      leaveMemory svc lease (RegionCoord 0 0 0)
+      map (materialOf . cellValue) <$> mapM (readCell svc lease) [tile 0 0 5, tile 1 0 20] `shouldReturn` [Nothing, Just "rock?"]
+      answer ← okOf (editedIn svc lease [RegionCoord 0 0 0, RegionCoord 1 0 0]) >>= await svc >>= expectSuccess
+      map (regionEdited answer) [RegionCoord 0 0 0, RegionCoord 1 0 0] `shouldBe` [Just True, Just False]
+      settleChecks svc
+
+-- ---------------------------------------------------------------------------
+-- Worlds
+
+-- | A column whose sky is at level 33 over rock to level 32, with a pocket of covered air at level 31 under it: the pocket is in
+-- the chunk of levels 0 to 31, the cell between it and the open sky in the chunk above. Rock up to level 40 elsewhere, under a sky
+-- at level 40.
+pocketWorld ∷ World
+pocketWorld = World (\c → if c == column 0 0 then 33 else 40) $ \(RegionCoord x y z) lx ly → case z of
+  0 | (x, y, lx, ly) == (0, 0, 0, 0) → [SolidStretch 31 Rock FullBlock, AirStretch 1]
+  0 → [SolidStretch 32 Rock FullBlock]
+  1 | (x, y, lx, ly) == (0, 0, 0, 0) → [SolidStretch 1 Rock FullBlock]
+  1 → [SolidStretch 8 Rock FullBlock]
+  _ → []
+
+pocket, between ∷ TileCoord
+pocket = tile 0 0 31
+between = tile 0 0 32
+
+-- | The rig's world, but for the column @(32, 0)@, whose sky is at the lowest stated level, 0, over no ground between the stated
+-- levels: under level 0 it is the named material, rock.
+lowWorld ∷ World
+lowWorld = World (\c → if c == column 32 0 then 0 else skyAt c) $ \r lx ly →
+  if (regionX r, regionY r, lx, ly) == (2, 0, 0, 0) then [] else worldChunk uniformWorld r lx ly
+
+-- | A dirt cell of the chunk of levels 0 to 31 of region @(4, 0)@: a knowledge read of it asks for that chunk.
+knownTile ∷ TileCoord
+knownTile = tile 64 0 20
+
+-- | Whether a column is one of a chunk's.
+inChunk ∷ RegionCoord → Column → Bool
+inChunk (RegionCoord x y _) c = Set.member c (Set.fromList [column (16 * toInteger x + i) (16 * toInteger y + j) | i ← [0 .. 15], j ← [0 .. 15]])
+
+-- ---------------------------------------------------------------------------
+-- Limits
+
+-- | The rig's limits ('generatedSpec') for queries of up to four regions, as a knowledge read's and a surface read's demands are,
+-- over a resident bank that holds every chunk the examples load.
+editConfig ∷ Config
+editConfig = configOf ((generatedSpec 2 0) {specQueryRegions = 4}) (16 * 1024 * 1024)
+
+-- | The rig's limits with an extent of whole regions, as a read of which regions were edited asks, over a resident bank of the
+-- smallest accepted and four chunks, which far chunks can fill.
+smallConfig ∷ Config
+smallConfig = configOf whole (smallestOf whole + 4 * chunkFigure)
+  where
+    whole = (generatedSpec 2 0) {specExtentX = 16, specExtentY = 16}
+
+configOf ∷ LimitsSpec → Integer → Config
+configOf given resident = defaultConfig {configLimits = either (error . show) id (mkLimits given {specResidentBytes = resident})}
+
+-- | The smallest resident bank, to the hundred bytes, the model accepts with the given limits.
+smallestOf ∷ LimitsSpec → Integer
+smallestOf given = case [r | r ← [1000, 1100 ..], isRight (mkLimits given {specResidentBytes = r})] of
+  r : _ → r
+  [] → error "no resident bank is accepted"
+
+-- ---------------------------------------------------------------------------
+-- Readings
+
+-- | An arena over the rig's generator answering a world.
+openOver ∷ Service → Rig → Text → World → IO ArenaLease
+openOver svc rig name world = do
+  client ← okOf (registerClient svc)
+  okOf (openGeneratedArena svc client name (generatorOver rig world)) >>= await svc >>= expectSuccess
+
+-- | Run an action on a thread of its own: its result and the thread.
+onThread ∷ IO a → IO (a, ThreadId)
+onThread action = do
+  done ← newEmptyMVar
+  void . forkIO $ do
+    tid ← myThreadId
+    result ← try action
+    putMVar done (result, tid)
+  (result, tid) ← bounded (takeMVar done)
+  either (\e → fail ("the editor's thread failed: " <> show (e ∷ SomeException))) (\r → pure (r, tid)) result
+
+-- | The calls of either function that ran on one of the given threads.
+onThreads ∷ Rig → Set.Set ThreadId → IO [Call]
+onThreads rig threads = filter ((`Set.member` threads) . callThread) <$> readTVarIO (rigCalls rig)
+
+callThread ∷ Call → ThreadId
+callThread = \case
+  ChunkCall _ t → t
+  SkyCall _ t → t
+
+readColumn ∷ Service → ArenaLease → Column → ZRange → IO ColumnAnswer
+readColumn svc lease c r = okOf (columnAt svc lease c r) >>= await svc >>= expectSuccess
+
+readKnowledge ∷ Service → ArenaLease → TileCoord → IO D.CellKnowledge
+readKnowledge svc lease at = knowledgeValue <$> (okOf (knowledgeAt svc lease at) >>= await svc >>= expectSuccess)
+
+surfaceOf ∷ Service → ArenaLease → Column → IO (Maybe (Integer, String))
+surfaceOf svc lease c = summary . surfaceTop <$> (okOf (surfaceAt svc lease c) >>= await svc >>= expectSuccess)
+
+summary ∷ Maybe Q.Occupied → Maybe (Integer, String)
+summary = fmap (\o → (toInteger (axisValue (Q.occupiedLevel o)), materialIdString (Q.occupiedMaterial o)))
+
+runsOf ∷ ColumnAnswer → [(Integer, Integer, Maybe String)]
+runsOf answer = [(zRangeLo (Q.runRange r), zRangeHi (Q.runRange r), materialOf (Q.runCell r)) | r ← columnAnswerRuns answer]
+
+-- | The analysed chunks counted in hand.
+analysed ∷ Service → IO [Integer]
+analysed svc = (\rows → [toInteger (limitRowCounted r) | r ← rows, limitRowName r == "knowledge reads' analysed chunks"]) <$> inspectLimits svc
+
+-- | Read cells of the cave world's far chunks, one chunk after another and each once the owner is at rest, until a region has
+-- left the model: its detail and its chunk. Under an extent of whole regions the reads' share of the bank holds some 140 of them.
+leaveMemory ∷ Service → ArenaLease → RegionCoord → IO ()
+leaveMemory svc lease target = go (0 ∷ Integer)
+  where
+    go i
+      | i >= 512 = expectationFailure "the region did not leave memory"
+      | otherwise = do
+          present ← any ((== target) . regionCoord) . modelRegions <$> inspectModel svc
+          if not present
+            then pure ()
+            else readCell svc lease (tile (16 * (20 + i)) 320 4) >> restIdle svc lease >> go (i + 1)
+
+-- | A full block of a material.
+block ∷ String → Cell
+block name = CornerSolid (either (error . show) id (mkMaterialId name)) (mask 15)
+
+mask ∷ Int → CornerMask
+mask = either (error . show) id . mkCornerMask

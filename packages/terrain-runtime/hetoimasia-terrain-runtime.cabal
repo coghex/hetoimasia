@@ -233,6 +233,7 @@ test-suite terrain-runtime-tests
         Test.TerrainRuntime.ViewChunks
         Test.TerrainRuntime.FunctionArena
         Test.TerrainRuntime.FunctionArena.Rig
+        Test.TerrainRuntime.FunctionEdits
         Test.TerrainRuntime.FunctionGround
         Test.TerrainRuntime.FunctionKnowledge
         Test.TerrainRuntime.RevealChain
