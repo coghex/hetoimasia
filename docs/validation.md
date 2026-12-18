@@ -348,12 +348,18 @@ and the refusal to merge an exact cell; sparse resident detail that
 materializes exactly the requested cells, leaves the gap between widely
 separated demands unmaterialized, patches one resident cell, and reconstructs
 from ground plus all retained removals across discard cycles, against the
-model; and discovery through cells narrowed to a corner mask, from a state in
+model; discovery through cells narrowed to a corner mask, from a state in
 which no chunk has been processed: what is known of every cell of a window
 against an independent flood over the same edits, stacks of equal masks that
 share one run, edits in any order before earlier work drains, restored records,
 refused narrowings, the edges of the supported levels and columns, and the
-bytes of an edit. The material identifier's 64-byte UTF-8 bound and its refused characters
+bytes of an edit; and discovery through replaced cells, from such a state and
+with no example of the detour test: the outcome of a request, histories of
+removals, narrowings and replacements whose every state is compared with the
+overlay and an independent flood and replayed from its records, the identity and
+knowledge of the voids a replacement keeps or opens, the volume two cells share,
+and the reads, writes, obligations and retained bytes of a replacement at their
+limits. The material identifier's 64-byte UTF-8 bound and its refused characters
 have a group of their own, which builds no ground, and no group checks a
 recipe's definition. Over no ground it runs retained changes
 rebuilt from intervals and runs, the 12-bit palette and the 17-bit tagged packed
@@ -361,9 +367,10 @@ cell, and the uniform, runs and dense segment encodings at the payloads of the
 approved table and on both sides of the run/dense threshold. The growth group is
 gone, and none of its allocation comparisons remains. Coverage over a frozen
 recipe (layers and patches) stays until the slice of #841 that moves or deletes
-it: discovery over a recipe in the discovery module about replaced cells
-(WGS-31), and in the closure module, with source
-connectivity, its bounds and the last recipe checks (WGS-21), among them the
+it: discovery over a recipe in the closure module, which alone still reaches the
+detour test, and in one example of the discovery module about replaced cells (a
+removal that walks the three longest chains), with source connectivity, its
+bounds and the last recipe checks (WGS-21), among them the
 opacity module's check that a recipe refuses a duplicate material and the two
 recipe-built examples of processing a chunk. It
 also runs the pure residency and admission model (TRA-3) with controlled events
