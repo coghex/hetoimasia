@@ -48,7 +48,8 @@ concrete precondition
 - [x] WGS-26. Knowledge reads over a function arena — [#916]
 - [x] WGS-32. Let an edit ask for its cells' chunks in the residency model — [#919]
 - [x] WGS-33. Answer sky levels from supplied ground in the discovery model — [#925]
-- [ ] WGS-5. Edit generated ground
+- [ ] WGS-5. Remove and narrow a cell of generated ground
+- [ ] WGS-34. Replace cells of generated ground
 - [ ] WGS-10. Move the terrain service's suites onto function ground
 - [ ] WGS-6. Copy and draw generated ground
 - [ ] WGS-7. Read and edit a host-opened generated arena from Lua
@@ -999,7 +1000,7 @@ Arc-level signals; issue acceptance is written during processing.
 
 Order: WGS-1 can land at any time, and WGS-8 as soon as #836 has merged (see
 below). WGS-2, WGS-12, WGS-3, WGS-14, WGS-15, WGS-16, WGS-17, WGS-23, WGS-4,
-WGS-22, WGS-18, WGS-24, WGS-25, WGS-13, WGS-26, WGS-33 and WGS-5 are the critical path, in order; WGS-16,
+WGS-22, WGS-18, WGS-24, WGS-25, WGS-13, WGS-26, WGS-33, WGS-5 and WGS-34 are the critical path, in order; WGS-16,
 WGS-17, WGS-23, WGS-4, WGS-22 and WGS-18 need neither WGS-14 nor WGS-15 and
 can run beside them, WGS-23 can run beside WGS-17, WGS-22 can run beside
 WGS-4, and WGS-25 can run beside WGS-24. WGS-32 needs WGS-17 and WGS-25 only
@@ -1007,17 +1008,18 @@ and can run beside WGS-26 and WGS-33; WGS-5 waits for it. Each suite
 migration (WGS-9, WGS-19 to WGS-21 and WGS-28 to WGS-31, WGS-10, WGS-11)
 follows the slices that give its package function support; WGS-19, WGS-20,
 WGS-28 to WGS-31 and WGS-21 follow WGS-9 in that order. WGS-27 needs WGS-2
-only and can run beside the critical path; WGS-5 and WGS-20 wait for it. WGS-6 and WGS-7 follow WGS-5 and are
+only and can run beside the critical path; WGS-5 and WGS-20 wait for it. WGS-6 and WGS-7 follow WGS-34 and are
 independent of each other. Every intermediate state is coherent: until WGS-13
 no load reveals covered air, which stays unknown, until WGS-26 a knowledge
-read of a function arena is refused, and until WGS-5 an edit of a
-function arena is refused with a typed error. Slice identifiers are stable;
+read of a function arena is refused, until WGS-5 a removal or a narrowing
+of a function arena is refused with a typed error, and until WGS-34 a
+replacement. Slice identifiers are stable;
 WGS-8 to WGS-11 were added by D-8, WGS-12 and WGS-13 by D-13, WGS-14 by the
 split of WGS-3, WGS-15 by the split of WGS-14, WGS-16, WGS-17 and WGS-18
 by the splits of WGS-4, WGS-19, WGS-20 and WGS-21 by the split of WGS-9, and
 WGS-22 by D-22, WGS-23 by the first review of WGS-4, WGS-24 and WGS-25 by
 the split of WGS-13, and WGS-26 by the first review of WGS-13, and WGS-27 to WGS-31 by the split
-of WGS-20, and WGS-32 and WGS-33 by the split of WGS-5, and all sit in
+of WGS-20, and WGS-32, WGS-33 and WGS-34 by the splits of WGS-5, and all sit in
 work order, not numeric order.
 
 Interaction with the shape retirement in flight (#837, then #838, then #836),
@@ -1938,7 +1940,7 @@ for the manager's ordering:
 - **Out of scope:** the service (WGS-5); how pockets are found.
 - **Open questions:** `None`
 
-### WGS-5. Edit generated ground
+### WGS-5. Remove and narrow a cell of generated ground
 
 > Split on 2026-12-17 (manager sign-off): the residency model's part is
 > WGS-32 and the discovery model's is WGS-33. This slice is the service. An
@@ -1946,29 +1948,63 @@ for the manager's ordering:
 > works out its chunks' pockets once, in hand, before it takes the slot, in
 > the hand and the reservation WGS-26 gives the knowledge read: one knowledge
 > read or edit has ground in hand at a time, and no figure moves.
+>
+> Split again on 2026-12-18 (manager sign-off): replacement is WGS-34. A
+> replacement that adds solid makes two reads go wrong, which nothing can
+> test before it: a knowledge read of a built cell closed in on every side,
+> and a surface read of solid placed at or above the sky level.
 
-- **Outcome:** removal, narrowing and replacement commit over generated ground
-  as they do over a recipe.
-- **Scope:** the three edits admitted over a function arena, each asking for
-  the chunk of every cell it names that lies between the stated levels
-  (WGS-32); staging from the held chunk; the edit in hand: its one or two
-  chunks analysed before it takes the slot, in the hand and the reservation
+- **Outcome:** removal and narrowing commit over generated ground as they do
+  over a recipe.
+- **Scope:** removal and narrowing admitted over a function arena, each asking
+  for the chunk of its cell when that lies between the stated levels
+  (WGS-32); staging from the held chunk; the edit in hand: its chunk
+  analysed before it takes the slot, in the hand and the reservation
   WGS-26 gives the knowledge read (D-23 as amended); its plan, and the
-  chain's batches, over the environment that calls no function (WGS-33);
-  receipts; discovery after an edit, the chain included; reload of edited
-  chunks.
+  chain's plans, over the environment that calls no function (WGS-33);
+  discovery after an edit, the chain included; reload of edited chunks.
 - **Phase:** 3
 - **Depends on:** WGS-4, WGS-13, WGS-26, WGS-27, WGS-32, WGS-33
 - **Ordering:** `critical path`
 - **Relevant decisions:** D-1, D-13, D-23
-- **Acceptance signals:** over a function arena, a removal, a narrowing and a
-  replacement give the answers, receipts, revisions and knowledge the test
-  states; a flat arena shaped by hand through edits reads as built; an edited
-  chunk evicted and reloaded reads equal; a cell restored to its generated
-  value leaves no stored run; no untouched ground is written to the edit file.
+- **Acceptance signals:** over a function arena, a removal and a narrowing
+  give the answers, revisions and knowledge the test states; an edited
+  chunk evicted and reloaded reads equal; no untouched ground is written to
+  the edit file.
+- **Out of scope:** replacement (WGS-34); moving existing suites (WGS-10).
+- **Open questions:** `None`
+
+### WGS-34. Replace cells of generated ground
+
+> Split out of WGS-5 on 2026-12-18 (manager sign-off). Manager decision of
+> the same day, a technical fork the owner delegates: a knowledge read asks
+> for the chunk of every cell across its six faces that is read from its
+> chunk, whatever the tile itself is. It is still at most four regions and
+> four chunks, so D-23 stands and no figure moves.
+
+- **Outcome:** a replacement commits over generated ground as it does over a
+  recipe, and every read answers what was built.
+- **Scope:** the replacement admitted over a function arena, its one or two
+  cells asking for their chunks, in the hand as WGS-5's edits are; receipts,
+  replay and conflict as over a recipe; the knowledge read's demand by the
+  rule above, with its sky levels asked where its cell, the one above or the
+  one below meets the stated levels; a surface read that finds solid placed
+  at or above the sky level.
+- **Phase:** 3
+- **Depends on:** WGS-5
+- **Ordering:** `critical path`
+- **Relevant decisions:** D-1, D-13, D-23
+- **Acceptance signals:** over a function arena a replacement gives the
+  answers, receipts, revisions and knowledge the test states; a flat arena
+  shaped by hand through edits reads as built; a knowledge read of a built
+  cell closed in on every side answers; a surface read of a column built
+  above its sky level answers the built top; a cell restored to its
+  generated value leaves no stored run.
 - **Out of scope:** the group replacement of the falling-groups design, which
   inherits this path when it lands; moving existing suites (WGS-10).
-- **Open questions:** `None`
+- **Open questions:** what a surface read's demand is above the sky level.
+  Processing designs the rule and brings options if a limit or a gameplay
+  question comes up.
 
 ### WGS-10. Move the terrain service's suites onto function ground
 
@@ -1979,7 +2015,7 @@ for the manager's ordering:
   subject is the recipe (its validation and limits at the open, the compile
   of its connectivity) are deleted (D-8 as amended).
 - **Phase:** 3
-- **Depends on:** WGS-5, WGS-8
+- **Depends on:** WGS-34, WGS-8
 - **Ordering:** `not on the critical path`
 - **Relevant decisions:** D-8
 - **Acceptance signals:** no example of the package opens a recipe arena;
@@ -1999,7 +2035,7 @@ for the manager's ordering:
   planned by runs over generated ground (moved from WGS-3, whose cell-by-cell
   plan answers until then).
 - **Phase:** 4
-- **Depends on:** WGS-5
+- **Depends on:** WGS-34
 - **Ordering:** `independent`
 - **Relevant decisions:** D-1
 - **Acceptance signals:** a regional copy of generated ground, edited and not,
@@ -2019,7 +2055,7 @@ for the manager's ordering:
 - **Scope:** the Lua terrain adapter over a host-published function arena;
   `api.terrain.open` is untouched.
 - **Phase:** 4
-- **Depends on:** WGS-5
+- **Depends on:** WGS-34
 - **Ordering:** `not on the critical path`
 - **Relevant decisions:** D-6, D-8
 - **Acceptance signals:** new read, edit and region examples pass over a
