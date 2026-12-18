@@ -2222,7 +2222,9 @@ asking edit is `Invalid (ChunksDisabled ...)`, and one of more cells than `limit
 `Invalid (EditTooLarge ...)`. Its interest keeps the chunk, as a query's does, until the edit commits or is withdrawn, or a
 failed job drops the interest; the request and its reservations then stay until its owner withdraws it. The commit is accepted
 only when every cell the edit names is resident and every chunk it asked for at submission is held, whether or not its
-interest is still there; otherwise it is `ContractFailure (EditBeforeResident ...)`. The terrain service asks for no chunk yet.
+interest is still there; otherwise it is `ContractFailure (EditBeforeResident ...)`. The terrain service's removals and
+narrowings over a function arena ask for their cell's chunk when the cell lies between the stated levels
+([edits of a function arena](../terrain-runtime/README.md#edits-of-a-function-arena)); its replacements ask for none yet.
 
 **The reveal chain's asks.** An arena incarnation's reveal chain is a third owner of
 interests (`OwnerChain`), beside a request and a view: it asks for chunks nobody else asked
