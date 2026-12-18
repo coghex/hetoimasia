@@ -60,8 +60,9 @@ spec = describe "Replacements of a function arena" $ do
       replaced svc lease 3 (asking 2 [((0, 0, 41), block "rock", Air)]) >>= (`shouldBe` Right (answer 3 3 True))
       let rebuilt = ([block "rock", Air, block "dirt"], [(34, 36, Just "dirt"), (36, 40, Nothing), (40, 41, Just "rock"), (41, 44, Nothing)], [Just (40, "rock"), Just (128, "dirt")])
       built svc lease `shouldReturn` rebuilt
-      -- the built column's region and the one of the highest solid, which needs no chunk
-      mapM_ (leaveMemory svc lease) [RegionCoord 0 0 1, RegionCoord 0 0 4]
+      -- the built column's region and the one of the highest solid, which needs no chunk; far reads at level 39, between the stated
+      -- levels and under every column's sky level, so that each holds a chunk
+      mapM_ (leaveMemory 39 svc lease) [RegionCoord 0 0 1, RegionCoord 0 0 4]
       built svc lease `shouldReturn` rebuilt
       settleChecks svc
     -- both stated levels the lowest supported: a surface read's demand is empty, and it still finds the solid placed above them

@@ -396,7 +396,7 @@ spec = describe "Edits of a function arena" $ do
       let edited = [Air, solid "rock" 14]
       map cellValue <$> mapM (readCell svc lease) [tile 0 0 5, tile 1 0 20] `shouldReturn` edited
       materialOf . cellValue <$> readCell svc lease (tile 16 0 5) `shouldReturn` Just "rock"
-      leaveMemory svc lease (RegionCoord 0 0 0)
+      leaveMemory 4 svc lease (RegionCoord 0 0 0)
       map cellValue <$> mapM (readCell svc lease) [tile 0 0 5, tile 1 0 20] `shouldReturn` edited
       answer ← okOf (editedIn svc lease [RegionCoord 0 0 0, RegionCoord 1 0 0]) >>= await svc >>= expectSuccess
       map (regionEdited answer) [RegionCoord 0 0 0, RegionCoord 1 0 0] `shouldBe` [Just True, Just False]
@@ -503,10 +503,11 @@ runsOf answer = [(zRangeLo (Q.runRange r), zRangeHi (Q.runRange r), materialOf (
 analysed ∷ Service → IO [Integer]
 analysed svc = (\rows → [toInteger (limitRowCounted r) | r ← rows, limitRowName r == "knowledge reads' analysed chunks"]) <$> inspectLimits svc
 
--- | Read cells of the cave world's far chunks, one chunk after another and each once the owner is at rest, until a region has
--- left the model: its detail and its chunk. Under an extent of whole regions the reads' share of the bank holds some 140 of them.
-leaveMemory ∷ Service → ArenaLease → RegionCoord → IO ()
-leaveMemory svc lease target = go (0 ∷ Integer)
+-- | Read cells at the given level of far chunks, one chunk after another and each once the owner is at rest, until a region has
+-- left the model: its detail and its chunk. The level is one whose cell is read from its chunk, so that each far read holds one.
+-- Under an extent of whole regions the reads' share of the bank holds some 140 of them.
+leaveMemory ∷ Integer → Service → ArenaLease → RegionCoord → IO ()
+leaveMemory level svc lease target = go (0 ∷ Integer)
   where
     go i
       | i >= 512 = expectationFailure "the region did not leave memory"
@@ -514,7 +515,7 @@ leaveMemory svc lease target = go (0 ∷ Integer)
           present ← any ((== target) . regionCoord) . modelRegions <$> inspectModel svc
           if not present
             then pure ()
-            else readCell svc lease (tile (16 * (20 + i)) 320 4) >> restIdle svc lease >> go (i + 1)
+            else readCell svc lease (tile (16 * (20 + i)) 320 level) >> restIdle svc lease >> go (i + 1)
 
 -- | A full block of a material.
 block ∷ String → Cell
