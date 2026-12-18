@@ -912,6 +912,8 @@ integritySpecs = describe "obligations and the facts a replacement reads" $ do
         request = [entryFrom w ret c new | c ← centres]
         run provider = stageReplacementTraced (worldEnv w) (retainedHeader ret) provider (allowance (worldEnv w)) request
         facts (ReadSet rs fl _ _ _ _) = length rs + length fl
+        -- a run is a fact once, as the floor answer that found it: its record, which that answer derives, is not listed too
+        runFacts trace = [key | (key@(KeyRun _ _), _) ← readRecords trace]
     length window `shouldBe` 54
     case run (retainedProvider ret) of
       (Right (PlaceStaged c), trace) → do
@@ -919,6 +921,7 @@ integritySpecs = describe "obligations and the facts a replacement reads" $ do
         reportReads (candidateReport c) `shouldSatisfy` (<= worstPlaceReads)
         -- both chains were walked to their roots
         length [() | (KeyLink _, _) ← readRecords trace] `shouldBe` 130
+        runFacts trace `shouldBe` []
       other → expectationFailure (show other)
     -- the second chain is withheld after 89 answered link reads
     let withheld = KeyLink (RunNode (columnAt' 6 3) 1024)
@@ -927,6 +930,7 @@ integritySpecs = describe "obligations and the facts a replacement reads" $ do
       (Right (PlaceSuspended key), trace) → do
         key `shouldBe` LookupRecord withheld
         facts trace `shouldSatisfy` (<= worstPlaceReads)
+        runFacts trace `shouldBe` []
       other → expectationFailure (show other)
   it "removes a cell between two air runs of other voids within the smallest allowance, with the three longest chains walked" $ do
     let env = rigEnv (newRig defaultDiscoveryLimits recipeField)
