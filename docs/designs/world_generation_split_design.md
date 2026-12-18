@@ -31,7 +31,7 @@ concrete precondition
 - [x] WGS-19. Move the discovery harness and the first discovery examples onto function ground — [#890]
 - [x] WGS-27. Remove, narrow and replace a cell over function ground — [#909]
 - [x] WGS-20. Move the read examples onto function ground — [#912]
-- [ ] WGS-28. Move the retained-change examples onto function ground
+- [x] WGS-28. Move the retained-change examples onto function ground — [#934]
 - [ ] WGS-29. Move the resident-detail examples onto function ground
 - [ ] WGS-30. Move the discovery examples about narrowed cells onto function ground
 - [ ] WGS-31. Move the discovery examples about replaced cells onto function ground
@@ -1454,6 +1454,13 @@ for the manager's ordering:
 - **Open questions:** `None`
 
 ### WGS-28. Move the retained-change examples onto function ground
+
+> Filed as #934. The issue decides each of the 45 examples itself, as
+> WGS-20's did: 37 move by changing their ground only, on six grounds each
+> stated once, and 8 are deleted with their cover named. Every recipe of
+> these modules has air below level 0, so each ground is stated with nothing
+> below it; one random example of surface reads cannot stand on held ground
+> for that reason and is among the deleted.
 
 - **Outcome:** the examples of tagged replacements and of exact replacement
   cells that guard behaviour nothing else covers stand on a function source.
