@@ -1463,6 +1463,14 @@ for the manager's ordering:
 > stated with nothing below it; the one random example of surface reads
 > gains a fixed removal under its drawn runs, so that a read which finds no
 > solid ends at the lowest supported level.
+>
+> Merged as PR #935 (`40c3a3757`): 38 moved, 7 deleted, none left on a
+> recipe. A third assertion was carried, by a manager amendment on the pull
+> request (2026-12-18): the narrowing of one cell from 15 to 14 and then
+> from 14 to 2, read on every read, in the moved example of conditional
+> narrowing. The issue had rested that case on the random comparison, whose
+> model takes the narrowed cell from the library's own function and so could
+> not catch a wrong mask.
 
 - **Outcome:** the examples of tagged replacements and of exact replacement
   cells that guard behaviour nothing else covers stand on a function source.
