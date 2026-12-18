@@ -49,7 +49,7 @@ import Hetoimasia.Foundation.Worker (StopToken, WorkerDefinition, stopRequested,
 import Hetoimasia.Terrain.Cell (Cell (..), Column, zRangeHi, zRangeLo)
 import Hetoimasia.Terrain.Changes (CellReplacement (..), Changes, narrowedCell)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), axisMinValue, axisValue, decomposeTile, regionLevels)
-import Hetoimasia.Terrain.Generated (Chunks, GeneratedSource, chunkGround, generatedLowest, holdChunk, holding, packedChunkBytes, withSkyLevel)
+import Hetoimasia.Terrain.Generated (Chunks, GeneratedSource, GroundFailure, chunkGround, generatedLowest, holdChunk, holding, packedChunkBytes, withSkyLevel)
 import Hetoimasia.Terrain.Runtime.Backed.LoadJob (runGeneratedJob)
 import qualified Hetoimasia.Terrain.Query as Q
 import qualified Hetoimasia.Terrain.Discovery as D
@@ -60,8 +60,8 @@ import Hetoimasia.Terrain.Resident (Resident, emptyResident)
 import Hetoimasia.Terrain.Runtime.Backed.Backend (Handling (..))
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Done (..), runDraining, runTicket)
 import qualified Hetoimasia.Terrain.Runtime.Backed.Txn as Txn
-import Hetoimasia.Terrain.Runtime.Backed.Gather (PackedRuns, gatherDraining, packedRunCount)
-import Hetoimasia.Terrain.Runtime.Backed.Surface (columnRunsGathered, surfaceCursorAt, surfaceHighest, surfaceProbeTop, surfaceStepDown)
+import Hetoimasia.Terrain.Runtime.Backed.Gather (PackedRuns, gatherDraining, packedRunCount, packedRunList)
+import Hetoimasia.Terrain.Runtime.Backed.Surface (columnRunsGathered, surfaceCursorAt, surfaceHighest, surfaceProbe, surfaceProbeTop, surfaceStepDown)
 import Hetoimasia.Terrain.Runtime.Backed.Query (queryDraining)
 import Hetoimasia.Terrain.Runtime.Backed.Probe (probeDraining)
 import Hetoimasia.Terrain.Runtime.Backed.Growth (growthDraining)
@@ -773,8 +773,8 @@ requestPrepares svc st adm holdReads = requestPreparesWith svc st notStarted
 -- (a read, a removal's gather, a retry's probe).
 requestReadNeed ∷ Service → St → A.Admission → RequestId → Req → Maybe (Maybe ArenaId)
 requestReadNeed _ st _ rid req = case reqCmd req of
-  -- an outcome already fixed, a surface with no demand's included, needs no pin, gather or storage read
-  cmd | isDecided cmd || demandlessCmd cmd → Just Nothing
+  -- an outcome already fixed, and a surface with no demand that has looked above its sky level, need no pin, gather or storage read
+  cmd | isDecided cmd || (demandlessCmd cmd && not (looksAbove st rid req)) → Just Nothing
   COpen {} → if Map.member rid (stateOpens st) then Nothing else Just Nothing
   CAttach {} → Just Nothing
   CAttachFrom {} → Just Nothing
@@ -797,10 +797,10 @@ requestReadNeed _ st _ rid req = case reqCmd req of
     | editHandStep st rid req → Just Nothing
     | otherwise → Just <$> reqArena req
 
--- | Whether an edit's next step is a step in hand ('handStepSTM'): to take the hand, to have its chunk analysed, or to settle a failed
--- analysis.
+-- | Whether an edit's next step is a step in hand ('handStepSTM'): to take the hand, to have one of its chunks analysed, or to settle
+-- a failed analysis.
 editHandStep ∷ St → RequestId → Req → Bool
-editHandStep st rid req = isJust (editChunkOf st req) && handNeed st rid req == HandStep
+editHandStep st rid req = not (null (editChunksOf st req)) && handNeed st rid req == HandStep
 
 -- | Whether a request's preparation is ready, @started@ saying whether it has not started yet.
 requestPreparesWith ∷ Service → St → (RequestId → Req → Bool) → (RequestId, Req) → Bool
@@ -840,8 +840,10 @@ requestPreparesWith _ st notStarted = needsPrepare
       CEdited {} → True
       -- A SURFACE'S WALK over a function arena takes its next step when that step's region's part of its demand is resident (and its
       -- chunk held, where the demand asks for it), whatever the regions below it hold; one with no demand settles in its turn
-      -- below its demand's levels it reads the stored changes alone, and waits for nothing of the model
+      -- below its demand's levels it reads the stored changes alone, and waits for nothing of the model; nor does its look at and above
+      -- its sky level, once it is admitted
       CGeneratedSurface _ lo hi _
+        | looksAbove st rid req → lo >= hi || reqModel req
         | lo >= hi → True
         | otherwise → case reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st) of
             Just (aid, arena) →
@@ -1411,11 +1413,16 @@ stageFromRuns svc rid runs revision readAt = do
          case changesOfRuns config (editing (reqCmd req)) runs of
            Left why → atomically (terminate svc rid (Failed (HostFailure ("the runs a read gathered are not valid changes: " <> why))))
            Right changes → case reqCmd req of
-             CGeneratedSurface column lo hi sky → walkStep st aid source held changes column lo hi sky
-             -- AN EDIT is staged from the stored changes it read and the chunk the arena holds, by the kernel's edit over function
+             CGeneratedSurface column lo hi sky → case surfaceStand st rid req of
+               Just (LooksAbove window) → lookAbove aid source held changes column lo hi sky window
+               _ → walkStep st aid source held changes column lo hi sky
+             -- AN EDIT is staged from the stored changes it read and the chunks the arena holds, by the kernel's edit over function
              -- ground read with the stated levels alone ('chunkGround'), by a recipe arena's rules of staging
-             CRemove tile _ → stageEdit aid (prepareRemovalOver (changeLimitsOf config) (chunkGround (holding source held)) changes tile)
-             CNarrow tile expected target _ → stageEdit aid (prepareNarrowingOver (changeLimitsOf config) (chunkGround (holding source held)) changes tile expected target)
+             CRemove tile _ → stageEdit aid StagedEdit (prepareRemovalOver (changeLimitsOf config) (chunkGround (holding source held)) changes tile)
+             CNarrow tile expected target _ → stageEdit aid StagedEdit (prepareNarrowingOver (changeLimitsOf config) (chunkGround (holding source held)) changes tile expected target)
+             -- a replacement is judged stale, unchanged or advancing, never sealing, and only the verdict is kept, as over a recipe
+             CReplace request →
+               stageEdit aid (`StagedReplacement` readAt) ((\verdict → verdict `seq` Right verdict) <$> judgeReplacementOver (chunkGround (holding source held)) changes (packedReplacements (arenaPalette arena) request))
              cmd → answer req aid (generatedAnswer config aid revision source held changes cmd)
       RecipeSource source → do
        let
@@ -1507,20 +1514,21 @@ stageFromRuns svc rid runs revision readAt = do
       CNarrow {} → True
       CReplace {} → True
       _ → False
-    -- an edit over a function arena, prepared under the request's credits: a read that lacks the chunk the edit's interest keeps is
+    -- an edit over a function arena, prepared under the request's credits: a read that lacks a chunk the edit's interest keeps is
     -- the service's defect, the edit settling with it
     -- the preparation itself is forced under the credits too, as deep as a recipe's ('prepareRemoval'): the read's result and the
     -- kernel's decision on it
-    stageEdit aid work =
+    stageEdit ∷ ArenaId → (a → StagedWork) → Either GroundFailure (Either String a) → IO ()
+    stageEdit aid staged work =
       running svc rid (tryNonAsync (probe svc (PointStaging rid) >> evaluate work >>= traverse evaluate)) >>= \case
         Nothing → pure ()
         Just (Left failure) → atomically (terminate svc rid (Failed (HostFailure (Text.pack ("preparation failed: " <> show failure)))))
         Just (Right (Left lacking)) → do
-          let why = Text.pack ("an edit's staging lacked the chunk its interest keeps: " <> show lacking)
+          let why = Text.pack ("an edit's staging lacked a chunk its interest keeps: " <> show lacking)
           atomically (terminate svc rid (Failed (HostFailure why)))
           failWith svc (OwnerDefect why) [("request", Text.pack (show rid))]
         Just (Right (Right (Left why))) → atomically (terminate svc rid (Failed (HostFailure (Text.pack ("preparation refused: " <> why)))))
-        Just (Right (Right (Right prepared))) → void $ stage svc rid (Just aid) revision (StagedEdit prepared)
+        Just (Right (Right (Right prepared))) → void $ stage svc rid (Just aid) revision (staged prepared)
     -- publish a read's answer, computed under the request's credits (the surface window it kept is dropped with it)
     answer req aid work =
       running svc rid (atomically (modifySt svc (\s → s {stateSurfaceWindow = Map.delete rid (stateSurfaceWindow s)})) >> probe svc (PointCaptured rid aid revision) >> evaluate work) >>= \case
@@ -1554,16 +1562,18 @@ stageFromRuns svc rid runs revision readAt = do
         Nothing → pure ()
         Just (Left failure) → atomically (terminate svc rid (Failed failure))
         Just (Right (Just found))
-          | level < lo → answerBelow found
+          | level < lo → answerOutside aid column lo sky found
           | (lo, hi) == (level, level + 1) → void $ stage svc rid (Just aid) revision (StagedAnswer (ASurface (SurfaceAnswer aid revision (Just found))))
           | otherwise → atomically $ do
               cur <- readSt svc
               case Map.lookup rid (stateRequests cur) of
                 Just q | Done <- reqPhase q → pure ()
                 Just q → do
+                  -- the walk goes on over that one tile, with no look above its sky level again at this revision
                   modifySt svc $ \s →
                     s
                       { stateRequests = Map.insert rid q {reqCmd = CGeneratedSurface column level (level + 1) sky} (stateRequests s)
+                      , stateSurfaceWindow = Map.insert rid (revision, (level, level + 1)) (stateSurfaceWindow s)
                       }
                   readmitSTM svc rid
                 Nothing → pure ()
@@ -1575,13 +1585,7 @@ stageFromRuns svc rid runs revision readAt = do
           | otherwise → void $ stage svc rid (Just aid) revision (StagedAnswer (ASurface (SurfaceAnswer aid revision Nothing)))
       where
         -- the walk goes on with the levels under @next@, those of its range or, below it, every level down to the lowest supported
-        goOn next = atomically $ modifySt svc $ \s → case Map.lookup rid (stateRequests s) of
-          Just q | (case reqPhase q of Done → False; _ → True) →
-            s
-              { stateSurfaceWindow = Map.insert rid (revision, (if next > lo then lo else lowestI, next)) (stateSurfaceWindow s)
-              , stateRequests = Map.adjust (\q' → q' {reqPhase = Waiting}) rid (stateRequests s)
-              }
-          _ → s
+        goOn next = windowAt (if next > lo then lo else lowestI, next)
         lowestI = fromInteger axisMinValue
         -- where the walk reads on from, having found no solid cell from its range's top down to @floorAt@: the range's bottom, where
         -- that is the level under the stated lowest; below it, the bottom of the change that leaves @floorAt@ empty. Never below
@@ -1593,20 +1597,60 @@ stageFromRuns svc rid runs revision readAt = do
           | otherwise = case [toInteger (zRangeLo range) | (range, _) <- columnRunsGathered runs, zRangeLo range <= toInteger floorAt, toInteger floorAt < zRangeHi range] of
               start : _ | start > toInteger lowestI → Just (fromInteger start)
               _ → Nothing
-        -- the answer below the demand's levels: the demand given up and the command left with none, in one transaction at the
-        -- revision the step read, and then staged; one a commit has passed meanwhile is admitted again by that commit
-        answerBelow found = do
-          gaveUp <- atomically $ do
-            cur <- readSt svc
-            case (Map.lookup rid (stateRequests cur), Map.lookup aid (stateArenas cur)) of
-              (Just q, Just arena)
-                | (case reqPhase q of Done → False; _ → True)
-                , arenaRevision arena == revision → do
-                    when (reqModel q) (withdrawRecord svc rid q)
-                    modifySt svc (\s → s {stateRequests = Map.insert rid q {reqCmd = CGeneratedSurface column lo lo sky, reqModel = False, reqDemand = []} (stateRequests s)})
-                    pure True
-              _ → pure False
-          when gaveUp . void $ stage svc rid (Just aid) revision (StagedAnswer (ASurface (SurfaceAnswer aid revision (Just found))))
+    -- THE ANSWER OUTSIDE A SURFACE'S DEMAND, below its levels or at or above its sky level: the demand given up and the command
+    -- left with none, in one transaction at the revision the step read, and then staged; one a commit has passed meanwhile is
+    -- admitted again by that commit
+    answerOutside aid column lo sky found = do
+      gaveUp <- atomically $ do
+        cur <- readSt svc
+        case (Map.lookup rid (stateRequests cur), Map.lookup aid (stateArenas cur)) of
+          (Just q, Just arena)
+            | (case reqPhase q of Done → False; _ → True)
+            , arenaRevision arena == revision → do
+                when (reqModel q) (withdrawRecord svc rid q)
+                modifySt svc (\s → s {stateRequests = Map.insert rid q {reqCmd = CGeneratedSurface column lo lo sky, reqModel = False, reqDemand = []} (stateRequests s)})
+                pure True
+          _ → pure False
+      when gaveUp . void $ stage svc rid (Just aid) revision (StagedAnswer (ASurface (SurfaceAnswer aid revision (Just found))))
+    -- a surface read goes on with this window at the revision it read, for a request still live
+    windowAt window = atomically $ modifySt svc $ \s → case Map.lookup rid (stateRequests s) of
+      Just q | (case reqPhase q of Done → False; _ → True) →
+        s
+          { stateSurfaceWindow = Map.insert rid (revision, window) (stateSurfaceWindow s)
+          , stateRequests = Map.adjust (\q' → q' {reqPhase = Waiting}) rid (stateRequests s)
+          }
+      _ → s
+    -- A SURFACE READ'S LOOK AT AND ABOVE ITS COLUMN'S SKY LEVEL, before its walk, over a function arena: there the ground is air, so
+    -- a solid cell is a stored change, read with no region, chunk, job or room asked of the model, under the request's own charge.
+    -- Its first read finds the column's last run ('surfaceProbe'); while that ends above the sky level, it reads the levels under
+    -- that end, at most a region's height and none under the sky level, from the top down, each read stepping over a gap no run
+    -- covers to the nearest run below it ('surfaceStepDown'). The highest solid cell found is the answer, however high it was placed,
+    -- and the read gives up its demand in one transaction ('answerOutside'); with none, its walk goes on from the top of its demand.
+    lookAbove ∷ ArenaId → GeneratedSource s → Chunks s → Changes → Column → Int64 → Int64 → ReadSky → Maybe (Int64, Int64) → IO ()
+    lookAbove aid source held changes column lo hi sky window = do
+      let skyTop = snd (surfaceLevels source sky)
+          -- the first read is the one with no window, whatever levels a later window names
+          probing = isNothing window
+          from = fst (fromMaybe surfaceProbe window)
+          to = snd (fromMaybe surfaceProbe window)
+          -- the levels read are at or above the sky level, where the ground asks for no chunk
+          found
+            | probing = Right Nothing
+            | otherwise = surfaceStep source held changes column sky from to
+          -- every run counts, one that only names a void included: the levels above the end of the last one are the ground's air
+          next
+            | probing = case [end | (_, _, end, _) <- packedRunList runs] of
+                [] → Nothing
+                ends → Just (maximum ends)
+            | otherwise = surfaceStepDown Nothing from runs
+      running svc rid (atomically (modifySt svc (\s → s {stateSurfaceWindow = Map.delete rid (stateSurfaceWindow s)})) >> probe svc (PointCaptured rid aid revision) >> evaluate found) >>= \case
+        Nothing → pure ()
+        Just (Left failure) → atomically (terminate svc rid (Failed failure))
+        Just (Right (Just occupied)) → answerOutside aid column lo sky occupied
+        Just (Right Nothing) → case next of
+          Just top | top > skyTop → windowAt (max skyTop (top - regionLevelsI), top)
+          -- nothing at or above the sky level: the walk, from the top of its levels
+          _ → windowAt (lo, hi)
     -- the levels a surface read reads now: [lo, hi)
     surfaceWindow s column = case commandRanges (surfaceCursor s rid revision) (CSurface column) of
       [(_, lo, hi)] → Just (lo, hi)
@@ -1617,6 +1661,28 @@ stageFromRuns svc rid runs revision readAt = do
 -- left at this revision, or its whole range @[lo, hi)@.
 surfaceWalk ∷ St → RequestId → Revision → Int64 → Int64 → (Int64, Int64)
 surfaceWalk st rid revision lo hi = fromMaybe (lo, hi) (surfaceCursor st rid revision)
+
+-- | WHERE A SURFACE READ OVER A FUNCTION ARENA STANDS at its arena's revision: looking at and above its column's sky level, with the
+-- levels @[from, to)@ it reads next, or walking its demand's levels. With no window at this revision it looks above first, from
+-- the column's last run ('surfaceProbe'), and that first read is told apart by having no window, never by the levels it reads; a
+-- window above the sky level is a look; any other is the walk's. 'Nothing' for any other request.
+data SurfaceStand = LooksAbove !(Maybe (Int64, Int64)) | Walks
+
+surfaceStand ∷ St → RequestId → Req → Maybe SurfaceStand
+surfaceStand st rid req = case (reqCmd req, reqArena req >>= \aid → Map.lookup aid (stateArenas st)) of
+  (CGeneratedSurface _ _ _ sky, Just arena)
+    | Just (GenSource source _ _) ← arenaGenerator arena →
+        Just $ case surfaceCursor st rid (arenaRevision arena) of
+          Nothing → LooksAbove Nothing
+          Just window@(_, to) | to > snd (surfaceLevels source sky) → LooksAbove (Just window)
+          Just _ → Walks
+  _ → Nothing
+
+-- | Whether a surface read over a function arena looks at and above its sky level next.
+looksAbove ∷ St → RequestId → Req → Bool
+looksAbove st rid req = case surfaceStand st rid req of
+  Just (LooksAbove _) → True
+  _ → False
 
 -- | The floor of a walk's step whose levels end at @top@, over a demand whose levels start at @lo@: the floor of the region holding
 -- the level under @top@, not below @lo@; below @lo@, where it reads on under the stated lowest, the one level under @top@.
@@ -1717,14 +1783,18 @@ prepareReq svc rid = do
     CEdited units regions →
       let prepares = isJust (endpointPrepare (reqEndpoint req))
        in maybe (pure False) (\aid → started aid (ReadEdited prepares (units - fromEnum prepares) regions)) (reqArena req)
-    -- a surface over a function reads the stored changes of its walk's next step, one region's levels, and below its demand's levels
-    -- one level at a time; one with no demand is answered with no cell, as the kernel answers it, and reads nothing
+    -- a surface over a function first looks at and above its sky level, reading the stored changes there, each read finding the
+    -- nearest run below its levels too ('lookAbove'); then it reads the stored changes of its walk's next step, one region's levels,
+    -- and below its demand's levels one level at a time; one with no demand is then answered with no cell, as the kernel answers
+    -- it, and reads nothing more
     cmd@(CGeneratedSurface column lo hi _) → withArena req $ \(aid, arena) →
       let (_, top) = surfaceWalk st rid (arenaRevision arena) lo hi
           ranges = [(column, surfaceStepFloor lo top, top)]
-       in if lo >= hi
-            then stage svc rid (Just aid) (arenaRevision arena) (StagedAnswer (ASurface (SurfaceAnswer aid (arenaRevision arena) Nothing)))
-            else started aid (ReadRuns ranges (keepCap ranges cmd))
+       in case surfaceStand st rid req of
+            Just (LooksAbove look) → let (from, to) = fromMaybe surfaceProbe look; window = [(column, from, to)] in started aid (ReadSurface window (keepCap window (CSurface column)))
+            _
+              | lo >= hi → stage svc rid (Just aid) (arenaRevision arena) (StagedAnswer (ASurface (SurfaceAnswer aid (arenaRevision arena) Nothing)))
+              | otherwise → started aid (ReadRuns ranges (keepCap ranges cmd))
     cmd → withArena req $ \(aid, arena) →
       let ranges = commandRanges (surfaceCursor st rid (arenaRevision arena)) cmd
        in started aid ((case cmd of CSurface {} → ReadSurface; _ → ReadRuns) ranges (keepCap ranges cmd))

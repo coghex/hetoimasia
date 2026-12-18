@@ -1012,7 +1012,7 @@ inspectInvariants svc = atomically $ do
     Nothing → pure []
     Just h@ReadHand {handGround = PieceGround _ _ analysedVar} → do
       analysed <- readTVar analysedVar
-      let asks = maybe [] (\req → if reqModel req then knowledgeChunks st req <> maybe [] pure (editChunkOf st req) else []) (Map.lookup (handRequest h) (stateRequests st))
+      let asks = maybe [] (\req → if reqModel req then knowledgeChunks st req <> editChunksOf st req else []) (Map.lookup (handRequest h) (stateRequests st))
       pure $
         [ "the request in hand, " <> show (handRequest h) <> ", names chunks " <> show (handChunks h) <> " but its request asks for " <> show asks
         | not (slotRunsRemoval (handRequest h))

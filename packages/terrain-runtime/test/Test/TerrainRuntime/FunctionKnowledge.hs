@@ -3,13 +3,19 @@
 -- generator was asked for. A cell's first read may load chunks, and loads reveal, so the compared answers are those of a second
 -- read, submitted once the arena's discovery is idle. The examples assert outcomes, never order, timing, step counts or how often
 -- a function was called.
-module Test.TerrainRuntime.FunctionKnowledge (spec) where
+module Test.TerrainRuntime.FunctionKnowledge
+  ( spec
+
+    -- * Shared with the replacements of a function arena
+  , referenceWith
+  ) where
 
 import Control.Concurrent.STM
 import Control.Monad (forM_, void)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Hetoimasia.Terrain.Cell (Column (..))
+import Hetoimasia.Terrain.Changes (CellReplacement)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, axisValue)
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Generated (GeneratedShape (..), Stretch (..), packChunk, withGenerated)
@@ -233,7 +239,11 @@ reference ∷ Set RegionCoord → [TileCoord] → IO [D.CellKnowledge]
 reference = referenceOf caveWorld
 
 referenceOf ∷ World → Set RegionCoord → [TileCoord] → IO [D.CellKnowledge]
-referenceOf world chunks cells = do
+referenceOf world = referenceWith world []
+
+-- | 'referenceOf' over a store whose replacements, each staged and its obligations worked to the end, come before the chunks.
+referenceWith ∷ World → [[CellReplacement]] → Set RegionCoord → [TileCoord] → IO [D.CellKnowledge]
+referenceWith world placed chunks cells = do
   rig ← newRig
   withGenerated (generatorOver rig world) (fail . show) $ \source → do
     packed ← mapM (either (fail . show) pure . packChunk source) (Set.toList chunks)
@@ -248,5 +258,8 @@ referenceOf world chunks cells = do
           Right (D.ChunkStaged candidate) → work (applied candidate store)
           Right D.ChunkUnchanged → store
           other → error ("the reference's chunk " <> show chunk <> ": " <> show other)
-        built = foldl' stage (D.newRetained (ArenaId 0)) (Set.toList chunks)
+        place store entries = case D.stageReplacement env (D.retainedHeader store) (D.retainedProvider store) allowance entries of
+          Right (D.PlaceStaged candidate) → work (applied candidate store)
+          other → error ("the reference's replacement " <> show entries <> ": " <> show other)
+        built = foldl' stage (foldl' place (D.newRetained (ArenaId 0)) placed) (Set.toList chunks)
     mapM (either (fail . show) pure . D.observedValue . D.queryCell env (D.retainedProvider built)) cells

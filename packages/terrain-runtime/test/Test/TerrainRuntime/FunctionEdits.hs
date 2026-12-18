@@ -3,7 +3,24 @@
 -- that follow, discovery after an edit, and the hand the edit shares with the knowledge reads. Over the labelled generator of
 -- "Test.TerrainRuntime.FunctionArena.Rig" and the worlds the examples state; they assert outcomes against stated values, never
 -- order, timing or step counts.
-module Test.TerrainRuntime.FunctionEdits (spec) where
+module Test.TerrainRuntime.FunctionEdits
+  ( spec
+
+    -- * Shared with the replacements of a function arena
+  , onThread
+  , onThreads
+  , openOver
+  , editConfig
+  , smallConfig
+  , configOf
+  , readColumn
+  , readKnowledge
+  , surfaceOf
+  , runsOf
+  , block
+  , knownTile
+  , analysed
+  ) where
 
 import Control.Concurrent (ThreadId, myThreadId)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar, takeMVar, tryPutMVar)

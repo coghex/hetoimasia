@@ -65,7 +65,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , knowledgeSkies
   , namedSkies
   , knowledgeChunks
-  , editChunkOf
+  , editChunksOf
   , editAsksChunk
   , restartSurfaceSTM
   , replacementRefusalSTM
@@ -193,7 +193,7 @@ import qualified Data.Text as Text
 import Data.Word (Word64)
 import Hetoimasia.Foundation.Failure (catchSTMRestarting)
 import Hetoimasia.Terrain.Cell
-import Hetoimasia.Terrain.Changes (CellReplacement (..), ChangeRun, Changes, changeColumnBytes, emptyChanges, narrowedCell, replacementRunBytes, replacementRunsMeetingLevels, resolveReplacements)
+import Hetoimasia.Terrain.Changes (CellReplacement (..), ChangeRun, Changes, changeColumnBytes, emptyChanges, narrowedCell, replacementRunBytes, replacementRunsMeetingLevels, resolveReplacements, resolveReplacementsOver)
 import Hetoimasia.Terrain.Palette (Palette)
 import Hetoimasia.Terrain.Shape (CornerMask)
 import Hetoimasia.Terrain.Coordinate
@@ -219,7 +219,7 @@ import Hetoimasia.Terrain.Runtime.Backed.Regional (buildProbing)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Condition (..), GrowthDecision (..), buildLive, conditions, proposeGrowth, storeVersion)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (StoreConfig)
 import Hetoimasia.Terrain.Source (Source)
-import Hetoimasia.Terrain.Generated (Chunks, GeneratedSource, askedChunks, dropChunk, generatedHighest, generatedLowest, holding, readsSky, withSkyLevel)
+import Hetoimasia.Terrain.Generated (Chunks, GeneratedSource, askedChunks, dropChunk, generatedHighest, generatedLowest, generatedMaterials, holding, readsSky, withSkyLevel)
 
 -- ---------------------------------------------------------------------------
 -- State access
@@ -756,6 +756,7 @@ functionDemands source = \case
   -- an edit's: its cell, and its region's chunk where it asks for it
   CRemove tile _ → Right [editDemand (editAsksOver source tile) tile]
   CNarrow tile _ _ _ → Right [editDemand (editAsksOver source tile) tile]
+  CReplace request → Right (cellDemands [(tile, editAsksOver source tile) | tile ← packedTiles request])
   _ → Left "not a read over a function"
   where
     asked ∷ ReadSky → Column → Int64 → Int64 → Set.Set RegionCoord
@@ -764,29 +765,26 @@ functionDemands source = \case
     withChunks chunks demands = Right [d {R.demandChunk = Set.member (R.demandRegion d) chunks} | d ← demands]
 
 -- | THE WHOLE DEMAND OF A KNOWLEDGE READ over a function source, fixed by the tile and the sky levels its caller asked: the tile's
--- region with the tile's cell, and its chunk where the untouched cell is read from it; and, unless the stated levels and its column's
--- level say the tile is open sky, for each cell across its six faces that is read from its chunk, by its own column's level, that
--- region's chunk and no cell. Demands of one region are one: at most four. The extent bounds the tile alone.
+-- region with the tile's cell, and its chunk where the untouched cell is read from it; and for each cell across its six faces that
+-- is read from its chunk, by its own column's level, that region's chunk and no cell, whatever the read's own tile is: a solid built
+-- in open sky looks across its faces, and the cell below it can be generated ground. Demands of one region are one: at most four.
+-- The extent bounds the tile alone.
 knowledgeDemands ∷ GeneratedSource s → TileCoord → KnowledgeSkies → [RegionDemand]
-knowledgeDemands source tile@(TileCoord _ _ z) skies =
+knowledgeDemands source tile skies =
   [R.RegionDemand region cover asks | (region, (cover, asks)) ← Map.toAscList (Map.fromListWith joined (own : ours <> across))]
   where
     levels = namedSkies tile skies
-    level = toInteger (axisValue z)
     cell = tileDemand tile
     own = (R.demandRegion cell, (R.demandCoverage cell, False))
     chunkOnly region = (region, (R.coverageDifference (R.demandCoverage cell) (R.demandCoverage cell), True))
     joined (c, a) (c', a') = (R.coverageUnion c c', a || a')
     ours = map chunkOnly (asked tile)
-    across
-      | openSky = []
-      | otherwise =
-          [ chunkOnly region
-          | (dx, dy, dz) ← [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]
-          , Right beside ← [translateTile dx dy dz tile]
-          , region ← asked beside
-          ]
-    openSky = level >= generatedLowest source && (level >= generatedHighest source || maybe False (level >=) (skyAt tile))
+    across =
+      [ chunkOnly region
+      | (dx, dy, dz) ← [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]
+      , Right beside ← [translateTile dx dy dz tile]
+      , region ← asked beside
+      ]
     skyAt (TileCoord x y _) = lookup (Column x y) levels
     asked at@(TileCoord x y az) = maybe [] (\sky → askedChunks source (Column x y) sky (toInteger (axisValue az)) (toInteger (axisValue az) + 1)) (skyAt at)
 
@@ -817,16 +815,18 @@ editAsksOver source (TileCoord _ _ z) = level >= generatedLowest source && level
 editDemand ∷ Bool → TileCoord → RegionDemand
 editDemand asks tile = (tileDemand tile) {R.demandChunk = asks}
 
--- | The chunk an edit of a function arena asks for, if it asks for one: its cell's region's. 'Nothing' for any other request.
-editChunkOf ∷ St → Req → Maybe RegionCoord
-editChunkOf st req = case (editTile (reqCmd req), reqArena req >>= \aid → Map.lookup aid (stateArenas st)) of
-  (Just tile, Just arena) | editAsksChunk arena tile → Just (fst (decomposeTile tile))
-  _ → Nothing
+-- | The chunks an edit of a function arena asks for, in region order: its cells' regions', of each cell that asks ('editAsksChunk'),
+-- one for two cells of one region. A removal or a narrowing asks for one at most, a replacement for two. None for any other request.
+editChunksOf ∷ St → Req → [RegionCoord]
+editChunksOf st req = case reqArena req >>= \aid → Map.lookup aid (stateArenas st) of
+  Just arena → Set.toAscList (Set.fromList [fst (decomposeTile tile) | tile ← editTiles (reqCmd req), editAsksChunk arena tile])
+  Nothing → []
   where
-    editTile = \case
-      CRemove tile _ → Just tile
-      CNarrow tile _ _ _ → Just tile
-      _ → Nothing
+    editTiles = \case
+      CRemove tile _ → [tile]
+      CNarrow tile _ _ _ → [tile]
+      CReplace request → packedTiles request
+      _ → []
 
 -- | A SURFACE READ THAT A COMMIT SUPERSEDES STARTS OVER, before it is admitted again ('readmitSTM'): over a function arena its
 -- command names again the whole of the levels of its first admission ('surfaceLevels'), whatever one tile an earlier walk found,
@@ -971,16 +971,24 @@ commandRanges surfaceWindow = \case
   CReplayed {} → []
   CConflicted → []
 
--- | The demand of the cells an edit writes: one for each region, covering the cells it writes there.
+-- | The demand of the cells an edit writes, none asking for a chunk: one for each region, covering the cells it writes there.
 editDemands ∷ [TileCoord] → [RegionDemand]
-editDemands tiles =
-  [ R.RegionDemand region cover False
-  | (region, cover) ← Map.toAscList (Map.fromListWith R.coverageUnion [(R.demandRegion d, R.demandCoverage d) | d ← map tileDemand tiles])
-  ]
+editDemands tiles = cellDemands [(tile, False) | tile ← tiles]
 
--- | An edit's cells as the model takes them, none asking for its region's generated chunk.
-noAsk ∷ [TileCoord] → [(TileCoord, Bool)]
-noAsk = map (\tile → (tile, False))
+-- | The demand of the cells an edit writes, as the model takes them ('R.SubmitReplacement'): one for each region, covering the
+-- cells it writes there, and asking for the region's chunk when any of them asks for it. Two cells of one region ask for one chunk.
+cellDemands ∷ [(TileCoord, Bool)] → [RegionDemand]
+cellDemands tiles =
+  [ R.RegionDemand region cover asks
+  | (region, (cover, asks)) ← Map.toAscList (Map.fromListWith joined [(R.demandRegion d, (R.demandCoverage d, ask)) | (tile, ask) ← tiles, let d = tileDemand tile])
+  ]
+  where
+    joined (c, a) (c', a') = (R.coverageUnion c c', a || a')
+
+-- | A replacement's cells as the model takes them: each asking for its region's chunk where it lies between the stated levels of
+-- a function arena ('editAsksChunk'), whatever its column's sky level; none over a recipe.
+replacementAsks ∷ Arena → [TileCoord] → [(TileCoord, Bool)]
+replacementAsks arena tiles = [(tile, editAsksChunk arena tile) | tile ← tiles]
 
 -- | What a replacement reads: the 3 x 3 columns around each entry, the levels the detour test looks over (the entry's
 -- and the two beside it, which hold the cells themselves too). A column two entries share at different levels is read
@@ -1445,11 +1453,13 @@ requestReads st rid = maybe False wants (Map.lookup rid (stateRequests st))
     wants req = not (isOvertaken (reqCmd req)) && (null (knowledgeChunks st req) || fmap handRequest (stateReadHand st) == Just rid)
 
 -- | THE ONE TRANSITION INTO OVERTAKEN: a content commit has passed a pending replacement's precondition. Its model record, with every
--- reservation, its demand, entries and operation identity are given up (the receipt slot stays reserved under the request), and it
+-- reservation, its demand, entries, operation identity and hand are given up (the receipt slot stays reserved under the request), and it
 -- waits for the owner to tell its host the stale outcome is ready ('Announced'). Its gather, if one is running, is cancelled
 -- because 'requestReads' no longer holds.
 overtakeSTM ∷ Service → RequestId → Req → STM ()
 overtakeSTM svc rid req = do
+  -- its hand ends with its demand: it plans nothing more ('endReadHand' keeps it while the slot's plan still holds its planner)
+  endReadHand svc rid
   when (reqModel req) (withdrawRecord svc rid req)
   modifySt svc $ \s → s {stateRequests = Map.insert rid req {reqCmd = COvertaken, reqModel = False, reqDemand = [], reqReceipt = Nothing, reqPhase = Waiting} (stateRequests s)}
 
@@ -1732,15 +1742,16 @@ decide editStep svc st rid = \case
   -- a committed receipt, an identity conflict) is an ordinary request with a fixed outcome, settled in the owner's arbitration.
   SubReplace lease op asked → case liveArena lease of
     Left short → pure (Left short)
-    Right (_, _, _, arena) | functionArena arena → pure notYet
     -- THE HELD IDENTITY IS CHECKED FIRST, before anything that inspects the request's cells: a held identity answers by its own rules
     -- whatever this request could do, and a request that cannot be packed (a material the arena does not hold, a cell with no packed
-    -- form) is a different request than any held one, so it conflicts rather than being refused as invalid.
-    Right (lid, ls, aid, arena) | Just source ← arenaRecipe arena →
-      let resolved =
-            resolveReplacements
-              source
-              [CellReplacement (entryTile e) (entryObserved e) (entryFinal e) | e ← requestEntries asked]
+    -- form) is a different request than any held one, so it conflicts rather than being refused as invalid. OVER A FUNCTION ARENA
+    -- the same, the final materials checked against those the generator declares, and its demand asking for the chunk of each cell
+    -- between the stated levels ('replacementAsks'): the model refuses an ask its limits cannot hold as invalid, creating nothing.
+    Right (lid, ls, aid, arena) →
+      let entries = [CellReplacement (entryTile e) (entryObserved e) (entryFinal e) | e ← requestEntries asked]
+          resolved = case arenaGround arena of
+            RecipeSource source → resolveReplacements source entries
+            FunctionSource (GenSource source _ _) → resolveReplacementsOver (generatedMaterials source) entries
           invalid = Left (ShortRefused (RefusedInvalid "a replacement names a solid with no corner or a material the arena does not hold"))
           full = Left (ShortRefused (RefusedBusy BusyReceipts))
           packed = packRequest (arenaPalette arena) asked
@@ -1764,10 +1775,9 @@ decide editStep svc st rid = \case
                   | otherwise → case fresh of
                       Full → pure full
                       _ →
-                        let tiles = packedTiles request
-                         in admitEdit lease (Just (replacePrecondition request)) (CReplace request) (editDemands tiles) (\here revision → R.SubmitReplacement rid here revision (noAsk tiles))
+                        let asks = replacementAsks arena (packedTiles request)
+                         in admitEdit lease (Just (replacePrecondition request)) (CReplace request) (cellDemands asks) (\here revision → R.SubmitReplacement rid here revision asks)
                 _ → pure invalid
-    Right _ → pure notYet
   -- A NARROWING is refused before admission when the pair is no narrowing (air, a corner solid of
   -- mask 0, a target that equals or adds to the observed corners): no request, credit or reservation. A well-formed pair is
   -- admitted like a removal, and whether the cell is still the observed one is decided where the content is read.
@@ -1778,8 +1788,8 @@ decide editStep svc st rid = \case
       | otherwise → editCommand lease tile precondition (CNarrow tile expected target precondition)
   where
     config = serviceConfig svc
-    -- WHAT IS NOT YET SERVED OVER A FUNCTION ARENA is refused before admission and creates nothing: a replacement and a regional
-    -- snapshot, until their slices
+    -- WHAT IS NOT YET SERVED OVER A FUNCTION ARENA is refused before admission and creates nothing: a regional snapshot, until its
+    -- slice
     notYet = Left (ShortRefused (RefusedInvalid "not yet served over an arena whose ground is a function"))
     -- Whether a region set can never be a snapshot: decided before any region is enumerated beyond the
     -- hold's cap, from the request and the configuration alone.
@@ -1867,7 +1877,7 @@ decide editStep svc st rid = \case
                 decided → decided
         _ → dataCommand lease (command SkyNotNeeded)
     -- A KNOWLEDGE READ over a recipe is decided as ever. Over a function arena its demand follows from five sky levels
-    -- ('knowledgeDemands'), which it needs where its cell, or the one above it, lies between the stated levels. Submitted with none
+    -- ('knowledgeDemands'), which it needs where its cell, the one above it or the one below it lies between the stated levels. Submitted with none
     -- asked, it is decided as a cell read is, on its one cell with the model's step not kept: a refusal or an outcome settled at once
     -- applies here, and a read admission would take is 'ShortNeedsSky'. With its levels its whole demand is admitted or refused at once.
     knowledgeCommand lease tile@(TileCoord _ _ z) asked = case liveArena lease of
@@ -1876,7 +1886,7 @@ decide editStep svc st rid = \case
         (_, Nothing) → dataCommand lease (CKnowledge tile)
         (SkiesAsked skies, Just (GenSource source _ _)) → dataCommand lease (generatedKnowledge source tile skies)
         (SkiesNotAsked, Just generator@(GenSource source _ _))
-          | readsSky source (toInteger (axisValue z)) (toInteger (axisValue z) + 2) →
+          | readsSky source (toInteger (axisValue z) - 1) (toInteger (axisValue z) + 2) →
               dataCommandWith preview lease (generatedKnowledge source tile noSkies) <&> \case
                 Right _ → Left (ShortNeedsSky generator)
                 decided → decided
@@ -1988,7 +1998,7 @@ releaseReq svc rid req = do
           _ → stateNames st
       }
   endReadHand svc rid
-  when (reqModel req) (withdrawRecord svc rid req)
+  withdrawRecord svc rid req
   case reqCmd req of
     CRegions _ hid → regionalRequestEnded svc rid hid
     CEdited {} → editedRequestEnded svc rid req
@@ -2098,15 +2108,17 @@ isRegionalReq req = case reqCmd req of CRegions {} → True; CEdited {} → True
 
 -- | THE ONLY PLACE a request's model record, and every credit it owns, is given back
 -- (R1). While the owner is running that request's preparation, which computes with
--- values captured under those credits, the release waits: the request leaves the
--- table (its outcome is already decided) but stays a ghost holding everything, and
--- 'safePointSTM' gives it back once the preparation has ended.
+-- values captured under what it holds, the release waits: the request leaves the
+-- table (its outcome is already decided) but stays a ghost holding everything (its
+-- command slot and record charge, and its model record where it holds one), and
+-- 'safePointSTM' gives it back once the preparation has ended. A request that holds
+-- no model record withdraws none.
 withdrawRecord ∷ Service → RequestId → Req → STM ()
 withdrawRecord svc rid req = do
   st <- readSt svc
   case stateRunning st of
     Just (running, _) | running == rid → modifySt svc (\s → s {stateGhosts = Map.insert rid req (stateGhosts s)})
-    _ → void (applyEvent svc (R.Withdraw rid))
+    _ → when (reqModel req) (void (applyEvent svc (R.Withdraw rid)))
 
 -- | Retire an arena in the model, which gives back every credit its requests and
 -- views hold. Deferred while a preparation of that arena is running (R1).
@@ -2201,7 +2213,7 @@ safePointSTM ∷ Service → STM ()
 safePointSTM svc = do
   st <- readSt svc
   modifySt svc (\s → s {stateRunning = Nothing, stateGhosts = Map.empty, stateDeferredRetire = Set.empty, stateWork = (stateWork s) {rwPreparation = Nothing}})
-  forM_ (Map.keys (stateGhosts st)) $ \rid → applyEvent svc (R.Withdraw rid)
+  forM_ [rid | (rid, ghost) ← Map.toList (stateGhosts st), reqModel ghost] $ \rid → applyEvent svc (R.Withdraw rid)
   forM_ (Set.toList (stateDeferredRetire st)) (applyEvent svc . R.RetireArena)
   markFreed svc
 
@@ -2635,6 +2647,7 @@ invariants config st =
        ]
     <> [ "the request " <> show rid <> " is being prepared but the model no longer holds its credits"
        | Just (rid, _) <- [stateRunning st]
+       , maybe True reqModel (Map.lookup rid (stateRequests st) <|> Map.lookup rid (stateGhosts st))
        , rid `notElem` modelIds
        ]
     <> [ "a ghost or a deferred retirement exists while no preparation is running"
@@ -2869,7 +2882,7 @@ readmitSTM svc rid = do
                 event = case reqCmd req of
                   CRemove tile _ → R.SubmitRemoval rid aid (arenaRevision arena) tile (editAsksChunk arena tile)
                   CNarrow tile _ _ _ → R.SubmitRemoval rid aid (arenaRevision arena) tile (editAsksChunk arena tile)
-                  CReplace request → R.SubmitReplacement rid aid (arenaRevision arena) (noAsk (packedTiles request))
+                  CReplace request → R.SubmitReplacement rid aid (arenaRevision arena) (replacementAsks arena (packedTiles request))
                   _ → R.SubmitQuery rid aid (arenaRevision arena) demands'
             outcome <- applyEvent svc event
             either (const (pure ())) (noteJobSkies svc (reqCmd req)) outcome
