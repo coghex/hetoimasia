@@ -1149,8 +1149,8 @@ contenders host st = do
       (_, StagedPhase _, Just (aid, arena))
         | Just (target, effect) ← stagedOffer st rid req
         , editStandsBut st firstPending rid req aid arena
-        -- an edit that asked for its chunk is offered only in hand, its chunk analysed ('editEnv' plans over it)
-        , isNothing (editChunkOf st req) || handNeed st rid req == HandRead → do
+        -- an edit that asked for chunks is offered only in hand, every one analysed ('editEnv' plans over them)
+        , null (editChunksOf st req) || handNeed st rid req == HandRead → do
             eligible ← hostEligible host rid req
             let offered
                   | effect /= EditSeals = [ContendRemoval rid aid target]
@@ -1257,18 +1257,18 @@ editStandsBut st firstPending rid req aid arena =
     && null (conditions (arenaStore arena))
     && not (Set.member aid (stateNeedsMaintenance st))
 
--- | THE EDITS THAT NEED THE HAND and do not have it, in admission order (D-23 as amended): each asked for its chunk, which is held,
--- and is the edit its arena would offer for the slot but for its ground ('stagedOffer', 'editStandsBut', its host eligible). An
--- edit that will settle stale or unchanged never needs it.
+-- | THE EDITS THAT NEED THE HAND and do not have it, in admission order (D-23 as amended): each asked for chunks, every one of which
+-- is held, and is the edit its arena would offer for the slot but for its ground ('stagedOffer', 'editStandsBut', its host
+-- eligible). An edit that will settle stale or unchanged never needs it.
 editsForHand ∷ Host → St → STM [RequestId]
 editsForHand host st = do
   firstPending ← firstPendingOf host st
-  fmap concat . forM (sortOn (reqSeq . snd) (Map.toList (stateRequests st))) $ \(rid, req) → case (editChunkOf st req, reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st)) of
-    (Just region, Just (aid, arena))
+  fmap concat . forM (sortOn (reqSeq . snd) (Map.toList (stateRequests st))) $ \(rid, req) → case (editChunksOf st req, reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st)) of
+    (regions@(_ : _), Just (aid, arena))
       | fmap handRequest (stateReadHand st) /= Just rid
       , isJust (stagedOffer st rid req)
       , editStandsBut st firstPending rid req aid arena
-      , chunkHeld st aid region → do
+      , all (chunkHeld st aid) regions → do
           eligible ← hostEligible host rid req
           pure [rid | eligible]
     _ → pure []
@@ -1281,7 +1281,7 @@ editHandLost host st = case stateReadHand st of
   Just hand
     | rid ← handRequest hand
     , Just req ← Map.lookup rid (stateRequests st)
-    , isJust (editChunkOf st req)
+    , not (null (editChunksOf st req))
     , not (planned rid) → case reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st) of
         Nothing → pure (Just rid)
         Just (aid, arena) → do
@@ -1339,14 +1339,14 @@ grantSlot svc host st adm contender = if not (hostOpen host) then pure False els
       refusal ← case target of
         TargetBuild → serviceBuildRefusal svc
         _ → pure Nothing
-      -- an edit's plan over a function arena runs over the environment that calls no function of the game, with its analysed chunk
-      -- ('editEnv'); one with no analysed chunk in hand is not granted. Over a recipe it is the arena's own.
+      -- an edit's plan over a function arena runs over the environment that calls no function of the game, with its analysed chunks
+      -- ('editEnv'); one without every chunk it asked for analysed in hand is not granted. Over a recipe it is the arena's own.
       editEnv st rid arena >>= \case
         Nothing → pure False
         Just env → txn aid arena (SlotRemoval rid) $ case target of
           TargetRemove tile → removalPlanner env (arenaStore arena) tile
           TargetNarrow tile mask → narrowingPlanner env (arenaStore arena) tile mask
-          TargetReplace entries → replacementPlanner (arenaEnv arena) (arenaStore arena) entries
+          TargetReplace entries → replacementPlanner env (arenaStore arena) entries
           TargetClose entries → closurePlanner (arenaEnv arena) (arenaStore arena) entries
           TargetBuild → buildPlanner (maybe id (\why _ → BuildExhausted why NoWork) refusal) (arenaEnv arena) (arenaStore arena)
     ContendAbandon aid → live aid $ \arena → txn aid arena SlotAbandon (abandonPlanner (arenaStore arena))

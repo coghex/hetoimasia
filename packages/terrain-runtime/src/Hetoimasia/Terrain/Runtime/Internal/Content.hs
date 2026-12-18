@@ -27,6 +27,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Content
     -- * Replacement
   , ReplaceVerdict (..)
   , judgeReplacement
+  , judgeReplacementOver
 
     -- * Snapshots
   , restrictResident
@@ -35,7 +36,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Content
   , regionLevelsInteger
   ) where
 
-import Data.List (sort)
+import Data.List (sort, sortOn)
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Changes
@@ -192,6 +193,20 @@ judgeReplacement source changes entries
   | otherwise = ReplaceAdvances
   where
     cellOf = Q.cellAt source changes
+
+-- | 'judgeReplacement' over a function source held with its chunks, read with the stated levels alone ('chunkGround'), as the
+-- kernel's replacement over function ground decides it: stale, unchanged or advancing. It never seals: over function ground no
+-- replacement is put to the detour test. The cells are read in tile order, as the kernel reads them, so a read that fails names the
+-- same chunk whatever order the request gives them in: the 'GroundFailure' it meets, or the verdict.
+judgeReplacementOver ∷ HeldSource s → Changes → [CellReplacement] → Either GroundFailure ReplaceVerdict
+judgeReplacementOver ground changes entries = Q.readingGround ground $ \cellOf → do
+  verdict <$> traverse (cellOf changes . replaceTile) ordered
+  where
+    ordered = sortOn replaceTile entries
+    verdict currents
+      | or (zipWith (observationStaleOver (Q.groundMaterials ground)) ordered currents) = ReplaceStale
+      | and (zipWith (\e current → replaceFinal e == current) ordered currents) = ReplaceUnchanged
+      | otherwise = ReplaceAdvances
 
 -- | THE RESIDENT DETAIL OF AN EDITED CELL IS PATCHED, NEVER RE-DERIVED: the segment holding the cell
 -- keeps every other cell as it was and the cell becomes the one the edit left (air for a removal, the
