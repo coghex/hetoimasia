@@ -176,7 +176,7 @@ spec = describe "Residency over the real data layer" $ do
                 Revision n = revisionOf w
                 next = Revision (n + 1)
             -- Reserve and load: the removal's cell becomes resident.
-            w1 ← submit w (SubmitRemoval (RequestId (fromInteger rid)) a1 (revisionOf w) tile) >>= drain
+            w1 ← submit w (SubmitRemoval (RequestId (fromInteger rid)) a1 (revisionOf w) tile False) >>= drain
             -- The real removal and its measured retained growth.
             let retainedBefore' = changesBytes (wChanges w1)
             outcome ← either (fail . show) pure (removeCell changeLimits source tile (wChanges w1))
@@ -258,15 +258,15 @@ spec = describe "Residency over the real data layer" $ do
     map segmentLength (residentSegments (wResident w1) (mustColumn 0 0)) `shouldBe` [32]
     let tile = mustTile 0 0 (-50)
         (region, cover) = regionOf 0 0 (-50)
-    (w2, accepted) ← submitAdmission w1 (SubmitRemoval (RequestId 2) a1 rev0 tile)
+    (w2, accepted) ← submitAdmission w1 (SubmitRemoval (RequestId 2) a1 rev0 tile False)
     -- The cell is resident: no job, and the growth is reserved from the free 66.
     admissionJobs accepted `shouldBe` []
     ledgersOf (wModel w2) `shouldBe` Ledgers (3051, 66) (0, 72) (2016, 576)
     -- A second removal takes the other 66; a third finds the bank full: busy,
     -- since nothing may be evicted (every other region is pinned).
-    (w2b, _) ← submitAdmission w2 (SubmitRemoval (RequestId 3) a1 rev0 (mustTile 0 0 (-51)))
+    (w2b, _) ← submitAdmission w2 (SubmitRemoval (RequestId 3) a1 rev0 (mustTile 0 0 (-51)) False)
     ledgersOf (wModel w2b) `shouldBe` Ledgers (3051, 132) (0, 144) (2240, 1152)
-    refusal ← stepRefused (wModel w2b) (SubmitRemoval (RequestId 5) a1 rev0 (mustTile 0 0 (-52)))
+    refusal ← stepRefused (wModel w2b) (SubmitRemoval (RequestId 5) a1 rev0 (mustTile 0 0 (-52)) False)
     case refusal of
       Busy (NoEligibleEviction 66 0 _) → pure ()
       other → expectationFailure ("expected a busy refusal for the growth, got " <> show other)
@@ -284,7 +284,7 @@ spec = describe "Residency over the real data layer" $ do
     ledgersOf m4 `shouldBe` Ledgers (3060, 0) (64, 0) (1792, 0)
     assertCharged w3 {wModel = m4}
     -- The segment now occupies 348 bytes: another removal's 66 still fits (123 free).
-    (w4, again) ← submitAdmission w3 {wModel = m4, wChanges = changes'} (SubmitRemoval (RequestId 4) a1 (Revision 1) (mustTile 0 0 (-51)))
+    (w4, again) ← submitAdmission w3 {wModel = m4, wChanges = changes'} (SubmitRemoval (RequestId 4) a1 (Revision 1) (mustTile 0 0 (-51)) False)
     admissionJobs again `shouldBe` []
     ledgersOf (wModel w4) `shouldBe` Ledgers (3060, 66) (64, 72) (2016, 576)
   it "keeps a region's accumulated charge within the configured stored maximum as separate jobs fill it" $ do

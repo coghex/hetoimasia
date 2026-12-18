@@ -164,7 +164,7 @@ loadAll m = case [j | j ← modelJobs m, jobPhase j == JobRunningPhase] of
 -- and revision.
 removeCellAt ∷ Model → ArenaId → Revision → Integer → TileCoord → IO (Model, Revision)
 removeCellAt m a rev rid tile = do
-  (m1, accepted) ← stepOk m (SubmitRemoval (RequestId (fromInteger rid)) a rev tile)
+  (m1, accepted) ← stepOk m (SubmitRemoval (RequestId (fromInteger rid)) a rev tile False)
   case jobsOf accepted of
     [j] → do
       m1d ← stepsOk m1 [Dispatch]
@@ -296,7 +296,7 @@ limitSpec = describe "validated limits" $ do
       case reportDecision clipped of
         CameraSet _ _ _ _ _ excluded _ → excluded `shouldBe` [reg 2 0 0]
         other → expectationFailure (show other)
-    stepRefused m0 (SubmitRemoval (RequestId 1) a1 rev0 (tileAt 1 0 0)) `shouldReturn` Invalid (OutsideExtent (reg 0 0 0))
+    stepRefused m0 (SubmitRemoval (RequestId 1) a1 rev0 (tileAt 1 0 0) False) `shouldReturn` Invalid (OutsideExtent (reg 0 0 0))
     stepRefused m0 (SubmitQuery (RequestId 1) a1 rev0 []) `shouldReturn` Invalid EmptyDemand
     stepRefused m0 (SubmitQuery (RequestId 1) a1 rev0 [demand (reg 0 0 0) (cell 0 0 0), demand (reg 0 0 0) (cell 0 0 0)])
       `shouldReturn` Invalid (DuplicateRegion (reg 0 0 0))
@@ -416,16 +416,16 @@ fullBankSpec = describe "each bank and slot full independently" $ do
   it "edit bank: outstanding reservations are busy, committed bytes are exhaustion" $ do
     let limits = limitsWith $ \s → s {specEditBytes = 144, specStagingBytes = 4096, specLoadJobs = 3, specResidentBytes = 4000}
     m0 ← opened limits
-    (m1, _) ← stepOk m0 (SubmitRemoval (RequestId 1) a1 rev0 (tileAt 0 0 0))
-    (m2, _) ← stepOk m1 (SubmitRemoval (RequestId 2) a1 rev0 (tileAt 16 0 0))
+    (m1, _) ← stepOk m0 (SubmitRemoval (RequestId 1) a1 rev0 (tileAt 0 0 0) False)
+    (m2, _) ← stepOk m1 (SubmitRemoval (RequestId 2) a1 rev0 (tileAt 16 0 0) False)
     -- Each removal reserves its job (404) and its rebuilt segment's growth (66).
     ledgersOf m2 `shouldBe` Ledgers (0, 2 * (404 + 66)) (0, 144) (2 * (160 + 64), 2 * (332 + 576))
     -- Nothing is committed, so the third removal fits the bank once the others
     -- settle: it is busy, not exhausted.
-    r ← stepRefused m2 (SubmitRemoval (RequestId 3) a1 rev0 (tileAt 32 0 0))
+    r ← stepRefused m2 (SubmitRemoval (RequestId 3) a1 rev0 (tileAt 32 0 0) False)
     r `shouldBe` Busy (BankFull EditBank 144 144 72)
     m3 ← withdraw m2 1
-    _ ← stepOk m3 (SubmitRemoval (RequestId 3) a1 rev0 (tileAt 32 0 0))
+    _ ← stepOk m3 (SubmitRemoval (RequestId 3) a1 rev0 (tileAt 32 0 0) False)
     pure ()
   it "never funds a request by evicting a region it names" $ do
     -- Extent one cell by two levels, 1,100 resident bytes. A is resident and unused (338);
@@ -964,7 +964,7 @@ cameraSpec = describe "camera demand is latest-value state" $ do
     m0 ← opened roomy2
     -- A camera load is running when a removal commits in its region.
     m1 ← stepsOk m0 [SetCameraDemand (ViewId 1) a1 [demand (reg 0 0 0) (cell 0 0 0)], Dispatch]
-    (m2, _) ← stepOk m1 (SubmitRemoval (RequestId 1) a1 rev0 (tileAt 0 0 1))
+    (m2, _) ← stepOk m1 (SubmitRemoval (RequestId 1) a1 rev0 (tileAt 0 0 1) False)
     m3 ← stepsOk m2 [Dispatch, JobCompleted (JobId 1) oneCellCost 0]
     (m4, committed) ← stepOk m3 (RemovalCommitted (RequestId 1) (Revision 1) 72 0)
     reportDecision committed `shouldBe` Committed (Revision 1) 0 [OwnerView (ViewId 1)] [] [JobId 0]
@@ -986,7 +986,7 @@ cameraSpec = describe "camera demand is latest-value state" $ do
   it "accepts the owner's cancellation acknowledgement of work a commit superseded" $ do
     m0 ← opened roomy2
     m1 ← stepsOk m0 [SetCameraDemand (ViewId 1) a1 [demand (reg 0 0 0) (cell 0 0 0)], Dispatch]
-    (m2, _) ← stepOk m1 (SubmitRemoval (RequestId 1) a1 rev0 (tileAt 0 0 1))
+    (m2, _) ← stepOk m1 (SubmitRemoval (RequestId 1) a1 rev0 (tileAt 0 0 1) False)
     m3 ← stepsOk m2 [Dispatch, JobCompleted (JobId 1) oneCellCost 0]
     (m4, committed) ← stepOk m3 (RemovalCommitted (RequestId 1) (Revision 1) 72 0)
     -- The commit reports the running job; it is cancelling, still holding its slot,
@@ -1206,7 +1206,7 @@ cameraSpec = describe "camera demand is latest-value state" $ do
       other → expectationFailure (show other)
     ledgersOf m1 `shouldBe` Ledgers (0, 404) (0, 0) (256 + 64, 332)
     -- The largest explicit request here (a removal, 1,132 bytes of staging) is admitted.
-    (_, removal) ← stepOk m1 (SubmitRemoval (RequestId 1) a1 rev0 (tileAt 16 0 0))
+    (_, removal) ← stepOk m1 (SubmitRemoval (RequestId 1) a1 rev0 (tileAt 16 0 0) False)
     length (admissionJobs (admission removal)) `shouldBe` 1
   it "withdraws the interest in the coverage a busy replacement replaced" $ do
     -- Extent 1 x 1 x 2, 1,572 resident bytes: explicit work needs 1,044 and a camera job
@@ -1664,7 +1664,7 @@ editSpec ∷ Spec
 editSpec = describe "retained edits" $ do
   it "reserves the worst-case growth and staging before a removal and settles them at commit" $ do
     m0 ← opened tiny
-    (m1, accepted) ← stepOk m0 (SubmitRemoval (RequestId 1) a1 rev0 (tileAt 0 0 0))
+    (m1, accepted) ← stepOk m0 (SubmitRemoval (RequestId 1) a1 rev0 (tileAt 0 0 0) False)
     admissionJobs (admission accepted) `shouldBe` [(JobId 0, reg 0 0 0)]
     -- 64 edit bytes reserved; resident reserves the job (404) and the rebuilt
     -- segment's growth (66); staging reserves scratch 324 and the staged overlay
@@ -1680,7 +1680,7 @@ editSpec = describe "retained edits" $ do
   it "returns the unused part of a reservation, down to nothing for an adjacent removal" $ do
     m0 ← opened (limitsWith $ \s → s {specExtentZ = 2, specResidentBytes = 1100})
     (m1, _) ← removeCellAt m0 a1 rev0 1 (tileAt 0 0 0)
-    (m2, accepted) ← stepOk m1 (SubmitRemoval (RequestId 2) a1 (Revision 1) (tileAt 0 0 1))
+    (m2, accepted) ← stepOk m1 (SubmitRemoval (RequestId 2) a1 (Revision 1) (tileAt 0 0 1) False)
     admissionJobs (admission accepted) `shouldBe` [(JobId 1, reg 0 0 0)]
     -- The region is resident, so the job needs no metadata: a column entry (48),
     -- a segment (32) and the payload bound (68), plus the growth (66).
@@ -1695,7 +1695,7 @@ editSpec = describe "retained edits" $ do
     [arenaRetainedBytes a | a ← modelArenas m4] `shouldBe` [72]
   it "returns every reservation when a removal is abandoned before commit" $ do
     m0 ← opened tiny
-    m1 ← fst <$> stepOk m0 (SubmitRemoval (RequestId 1) a1 rev0 (tileAt 0 0 0))
+    m1 ← fst <$> stepOk m0 (SubmitRemoval (RequestId 1) a1 rev0 (tileAt 0 0 0) False)
     m2 ← stepsOk m1 [Dispatch, JobCompleted (JobId 0) oneCellCost 0]
     m3 ← withdraw m2 1
     ledgersOf m3 `shouldBe` Ledgers (338, 0) (0, 0) (0, 0)
@@ -1706,7 +1706,7 @@ editSpec = describe "retained edits" $ do
     ledgersOf m4 `shouldBe` Ledgers (676, 0) (72, 0) (0, 0)
   it "refuses a commit before the cell is resident, over its reservation or not past the revision" $ do
     m0 ← opened tiny
-    m1 ← fst <$> stepOk m0 (SubmitRemoval (RequestId 1) a1 rev0 (tileAt 0 0 0))
+    m1 ← fst <$> stepOk m0 (SubmitRemoval (RequestId 1) a1 rev0 (tileAt 0 0 0) False)
     stepRefused m1 (RemovalCommitted (RequestId 1) (Revision 1) 72 0) `shouldReturn` ContractFailure (EditBeforeResident (RequestId 1))
     m2 ← stepsOk m1 [Dispatch, JobCompleted (JobId 0) oneCellCost 0]
     stepRefused m2 (RemovalCommitted (RequestId 1) (Revision 1) 73 0) `shouldReturn` ContractFailure (CommitExceedsReservation 72 73)
@@ -1715,7 +1715,7 @@ editSpec = describe "retained edits" $ do
     m3 ← fst <$> stepOk m2 (q 2 (reg 0 0 0) (cell 0 0 0))
     stepRefused m3 (RemovalCommitted (RequestId 2) (Revision 1) 0 0) `shouldReturn` ContractFailure (NotAnEdit (RequestId 2))
     -- Two removals planned against revision 0: the second commit is stale.
-    (m4, _) ← stepOk m3 (SubmitRemoval (RequestId 3) a1 rev0 (tileAt 16 0 0))
+    (m4, _) ← stepOk m3 (SubmitRemoval (RequestId 3) a1 rev0 (tileAt 16 0 0) False)
     m5 ← stepsOk m4 [Dispatch, JobCompleted (JobId 1) oneCellCost 0]
     m6 ← fst <$> stepOk m5 (RemovalCommitted (RequestId 1) (Revision 1) 72 0)
     stepRefused m6 (RemovalCommitted (RequestId 3) (Revision 2) 72 0) `shouldReturn` Stale (RevisionMismatch (Revision 1) rev0)
@@ -1723,7 +1723,7 @@ editSpec = describe "retained edits" $ do
     -- Two levels per column: a region stores at most 374 bytes, 36 more than the 338 a
     -- one-cell region holds.
     mz ← opened (limitsWith $ \x → x {specExtentZ = 2, specResidentBytes = 1100})
-    m1z ← fst <$> stepOk mz (SubmitRemoval (RequestId 1) a1 rev0 (tileAt 0 0 0))
+    m1z ← fst <$> stepOk mz (SubmitRemoval (RequestId 1) a1 rev0 (tileAt 0 0 0) False)
     m2z ← stepsOk m1z [Dispatch, JobCompleted (JobId 0) oneCellCost 0]
     -- 66 bytes were reserved for the rebuilt segment.
     stepRefused m2z (RemovalCommitted (RequestId 1) (Revision 1) 72 67) `shouldReturn` ContractFailure (ResidentGrowthExceedsReservation 66 67)
@@ -1739,7 +1739,7 @@ editSpec = describe "retained edits" $ do
     -- 676 stored of 1,000 leave 324; the job (404) takes it and the growth (66) waits.
     m4 ← loadCell m0 1 (reg 5 0 0) (cell 0 0 0) >>= \m → withdraw m 1
     m5 ← loadCell m4 2 (reg 6 0 0) (cell 0 0 0) >>= \m → withdraw m 2
-    (m6, waiting) ← stepOk m5 (SubmitRemoval (RequestId 3) a1 rev0 (tileAt 0 0 0))
+    (m6, waiting) ← stepOk m5 (SubmitRemoval (RequestId 3) a1 rev0 (tileAt 0 0 0) False)
     map requestRemovalCell (modelRequests m6) `shouldBe` [Just (cell 0 0 0)]
     admissionDeferred (admission waiting) `shouldBe` 80 + 66
     ledgersOf m6 `shouldBe` Ledgers (676, 324) (0, 72) (224, 332 + 576)
@@ -1748,7 +1748,7 @@ editSpec = describe "retained edits" $ do
     stepRefused m6 (RemovalCommitted (RequestId 3) (Revision 1) 72 0) `shouldReturn` ContractFailure (EditNotFunded (RequestId 3))
   it "admits a replacement across two regions as one request and commits both at one revision" $ do
     m0 ← opened defaultLimits
-    (m1, accepted) ← stepOk m0 (SubmitReplacement (RequestId 1) a1 rev0 [tileAt 15 0 0, tileAt 16 0 0])
+    (m1, accepted) ← stepOk m0 (SubmitReplacement (RequestId 1) a1 rev0 [(tileAt 15 0 0, False), (tileAt 16 0 0, False)])
     sort (map snd (admissionJobs (admission accepted))) `shouldBe` [reg 0 0 0, reg 1 0 0]
     [sort (requestRegions r) | r ← modelRequests m1] `shouldBe` [[reg 0 0 0, reg 1 0 0]]
     [sort (map fst (requestEditCells r)) | r ← modelRequests m1] `shouldBe` [[reg 0 0 0, reg 1 0 0]]
@@ -1773,7 +1773,7 @@ editSpec = describe "retained edits" $ do
     modelRequests m3 `shouldBe` []
   it "names an owner once whose work a replacement's commit drops in both its regions, with both jobs" $ do
     m0 ← opened defaultLimits
-    (m1, _) ← stepOk m0 (SubmitReplacement (RequestId 1) a1 rev0 [tileAt 15 0 0, tileAt 16 0 0])
+    (m1, _) ← stepOk m0 (SubmitReplacement (RequestId 1) a1 rev0 [(tileAt 15 0 0, False), (tileAt 16 0 0, False)])
     m2 ← loadAll m1
     (m3, waiting) ← stepOk m2 (SubmitQuery (RequestId 2) a1 rev0 [demand (reg 0 0 0) (cell 0 0 1), demand (reg 1 0 0) (cell 0 0 1)])
     let queued = sort (map fst (admissionJobs (admission waiting)))
@@ -1786,20 +1786,20 @@ editSpec = describe "retained edits" $ do
     -- the edit bank holds one two-cell edit and not a second
     let limits = either (error . show) id (mkLimits baseSpec {specExtentX = 16, specExtentY = 16, specExtentZ = 32, specEditBytes = 216, specStagingBytes = 4194304, specResidentBytes = 4194304, specLoadJobs = 8, specQueuedCommands = 8})
     m0 ← opened limits
-    (m1, _) ← stepOk m0 (SubmitReplacement (RequestId 1) a1 rev0 [tileAt 0 0 0, tileAt 16 0 0])
-    refusal ← stepRefused m1 (SubmitReplacement (RequestId 2) a1 rev0 [tileAt 32 0 0, tileAt 48 0 0])
+    (m1, _) ← stepOk m0 (SubmitReplacement (RequestId 1) a1 rev0 [(tileAt 0 0 0, False), (tileAt 16 0 0, False)])
+    refusal ← stepRefused m1 (SubmitReplacement (RequestId 2) a1 rev0 [(tileAt 32 0 0, False), (tileAt 48 0 0, False)])
     refusal `shouldSatisfy` \case
       Busy (BankFull EditBank _ _ _) → True
       _ → False
     m2 ← withdraw m1 1
     modelRequests m2 `shouldBe` []
-    (_, again) ← stepOk m2 (SubmitReplacement (RequestId 2) a1 rev0 [tileAt 32 0 0, tileAt 48 0 0])
+    (_, again) ← stepOk m2 (SubmitReplacement (RequestId 2) a1 rev0 [(tileAt 32 0 0, False), (tileAt 48 0 0, False)])
     length (jobsOf again) `shouldBe` 2
   it "admits one-cell edits only under limits whose explicit reserve does not hold two cells" $ do
     m0 ← opened tiny
-    stepRefused m0 (SubmitReplacement (RequestId 1) a1 rev0 [tileAt 0 0 0, tileAt 16 0 0])
+    stepRefused m0 (SubmitReplacement (RequestId 1) a1 rev0 [(tileAt 0 0 0, False), (tileAt 16 0 0, False)])
       `shouldReturn` Invalid (EditTooLarge 2 1)
-    _ ← stepOk m0 (SubmitReplacement (RequestId 1) a1 rev0 [tileAt 0 0 0])
+    _ ← stepOk m0 (SubmitReplacement (RequestId 1) a1 rev0 [(tileAt 0 0 0, False)])
     pure ()
   it "counts a removal's growth in the minimum resident budget: 552 refuses the configuration, 553 admits" $ do
     -- With one region per request the removal is the largest resident request: the
@@ -1809,7 +1809,7 @@ editSpec = describe "retained edits" $ do
     mkLimits one {specResidentBytes = 552} `shouldBe` Left (BankBelowMinimum ResidentBank 553 552)
     m0 ← opened (limitsWith $ const one {specResidentBytes = 553})
     -- Removing the cell of an empty region reserves its 404-byte job and the 66 bytes.
-    (m1, ok) ← stepOk m0 (SubmitRemoval (RequestId 1) a1 rev0 (tileAt 0 0 0))
+    (m1, ok) ← stepOk m0 (SubmitRemoval (RequestId 1) a1 rev0 (tileAt 0 0 0) False)
     admissionJobs (admission ok) `shouldBe` [(JobId 0, reg 0 0 0)]
     ledgersOf m1 `shouldBe` Ledgers (0, 470) (0, 72) (224, 332 + 576)
   it "refuses new edits at the retained bound while reads and navigation continue" $ do
@@ -1817,13 +1817,13 @@ editSpec = describe "retained edits" $ do
     (m3, _) ← foldM (\(m, rv) i → removeCellAt m a1 rv i (tileAt (16 * i) 0 0)) (m0, rev0) [1, 2, 3]
     ledgersOf m3 `shouldBe` Ledgers (3 * 338, 0) (216, 0) (0, 0)
     -- Neither busy nor invalid: exhausted, with the bank's figures.
-    stepRefused m3 (SubmitRemoval (RequestId 9) a1 (Revision 3) (tileAt 64 0 0)) `shouldReturn` RetainedEditsExhausted EditBank 216 216 72
+    stepRefused m3 (SubmitRemoval (RequestId 9) a1 (Revision 3) (tileAt 64 0 0) False) `shouldReturn` RetainedEditsExhausted EditBank 216 216 72
     -- Reading, navigating and demanding new terrain still work.
     (m4, read') ← stepOk m3 (qAt (Revision 3) 10 (reg 1 0 0) (cell 0 0 0))
     admissionShared (admission read') `shouldBe` [reg 1 0 0]
     _ ← stepOk m4 (SetCameraDemand (ViewId 1) a1 [demand (reg 7 0 0) (cell 0 0 0)])
     -- Even a removal that would be a no-op is refused before it can be judged.
-    stepRefused m4 (SubmitRemoval (RequestId 11) a1 (Revision 3) (tileAt 0 0 0)) `shouldReturn` RetainedEditsExhausted EditBank 216 216 72
+    stepRefused m4 (SubmitRemoval (RequestId 11) a1 (Revision 3) (tileAt 0 0 0) False) `shouldReturn` RetainedEditsExhausted EditBank 216 216 72
     -- Nothing was erased to make room.
     [arenaRetainedBytes a | a ← modelArenas m4] `shouldBe` [216]
   it "does not evict changed regions to relieve pressure" $ do
@@ -1908,7 +1908,7 @@ retirementSpec = describe "arena retirement" $ do
     m2 ← fst <$> stepOk m1 (OpenArena a2 rev0)
     (m3, _) ← removeCellAt m2 a2 rev0 3 (tileAt 0 0 0)
     ledgersOf m3 `shouldBe` Ledgers (3 * 338, 0) (216, 0) (0, 0)
-    stepRefused m3 (SubmitRemoval (RequestId 9) a2 (Revision 1) (tileAt 16 0 0)) `shouldReturn` RetainedEditsExhausted EditBank 216 216 72
+    stepRefused m3 (SubmitRemoval (RequestId 9) a2 (Revision 1) (tileAt 16 0 0) False) `shouldReturn` RetainedEditsExhausted EditBank 216 216 72
     let untouched = [(regionCoord r, regionBytes r) | r ← modelRegions m3, regionArena r == a2]
     (m4, retired) ← stepOk m3 (RetireArena a1)
     reportSettled retired `shouldBe` [a1]
@@ -1920,7 +1920,7 @@ retirementSpec = describe "arena retirement" $ do
     m5 ← fst <$> stepOk m4 (OpenArena a3 rev0)
     (m6, _) ← removeCellAt m5 a3 rev0 4 (tileAt 0 0 0)
     ledgersOf m6 `shouldBe` Ledgers (2 * 338, 0) (144, 0) (0, 0)
-    _ ← stepOk m6 (SubmitRemoval (RequestId 10) a2 (Revision 1) (tileAt 16 0 0))
+    _ ← stepOk m6 (SubmitRemoval (RequestId 10) a2 (Revision 1) (tileAt 16 0 0) False)
     pure ()
   it "releases only after in-flight work, borrowers and pins acknowledge" $ do
     m0 ← opened roomy
@@ -2015,7 +2015,7 @@ contractSpec = describe "checked arithmetic and identity boundaries" $ do
     stepRefused m1 (JobFailed (JobId 0)) `shouldReturn` ContractFailure (JobNotRunning (JobId 0))
   it "never wraps a revision" $ do
     m0 ← fst <$> stepOk (newModel tiny) (OpenArena a1 (Revision maxBound))
-    (m1, _) ← stepOk m0 (SubmitRemoval (RequestId 1) a1 (Revision maxBound) (tileAt 0 0 0))
+    (m1, _) ← stepOk m0 (SubmitRemoval (RequestId 1) a1 (Revision maxBound) (tileAt 0 0 0) False)
     m2 ← stepsOk m1 [Dispatch, JobCompleted (JobId 0) oneCellCost 0]
     stepRefused m2 (RemovalCommitted (RequestId 1) (Revision maxBound) 72 0) `shouldReturn` ContractFailure (RevisionNotAdvancing (Revision maxBound) (Revision maxBound))
   it "refuses duplicate identities and unknown arenas" $ do

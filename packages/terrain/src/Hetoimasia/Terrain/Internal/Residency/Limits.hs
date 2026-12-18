@@ -28,6 +28,7 @@ module Hetoimasia.Terrain.Internal.Residency.Limits
   , limitExtent
   , limitExplicitStagingBytes
   , limitEditCells
+  , limitEditChunkCells
   , limitCameraRegionStagingBytes
   , limitExplicitResidentBytes
   , limitHoldRegions
@@ -172,6 +173,8 @@ data Limits = Limits
   , lCamera ∷ !Word64
   , -- | The most cells one edit may write under these limits: two when the explicit reserve holds a two-cell edit.
     lEditCells ∷ !Word64
+  , -- | The most cells an edit that asks for a chunk may write: none under a chunk figure of zero.
+    lEditChunkCells ∷ !Word64
   , lChunk ∷ !Word64
   }
   deriving stock (Eq, Show)
@@ -203,9 +206,9 @@ mkLimits spec = do
   camera ← checkNonNegative FieldCameraRegions limitCeiling (specCameraRegions spec)
   chunk ← checkNonNegative FieldChunkBytes limitCeiling (specChunkBytes spec)
   mapM_ (atLeast spec) allBanks
-  -- The edit cap is decided from the reserves worked out with no chunk: an edit asks for no chunk and can take the
-  -- unkept chunks of its own regions, so it never has to make room beside one.
-  pure (Limits resident edit staging jobs commands pins aging query (fromInteger ex, fromInteger ey, fromInteger ez) (fromInteger (explicitMinimumBytes spec StagingBank)) (fromInteger (explicitMinimumBytes spec ResidentBank)) hold camera (if holdsTwoCells spec {specChunkBytes = 0} edit then 2 else 1) chunk)
+  -- The cap of an edit that asks for no chunk is decided from the reserves worked out with no chunk: it can take the
+  -- unkept chunks of its own regions, so it never has to make room beside one. An edit that asks meets a second cap.
+  pure (Limits resident edit staging jobs commands pins aging query (fromInteger ex, fromInteger ey, fromInteger ez) (fromInteger (explicitMinimumBytes spec StagingBank)) (fromInteger (explicitMinimumBytes spec ResidentBank)) hold camera (if holdsCells spec {specChunkBytes = 0} edit 2 then 2 else 1) (editChunkCells spec edit) chunk)
   where
     check field top n
       | n <= 0 = Left (LimitNotPositive field n)
@@ -352,6 +355,7 @@ defaultLimits =
     , lHold = 256
     , lCamera = 16384
     , lEditCells = 2
+    , lEditChunkCells = 2
     , lChunk = fromIntegral maxPackedChunkBytes
     }
   where
@@ -379,25 +383,40 @@ defaultSpec =
   where
     mib = 1024 * 1024
 
--- | Whether limits of this specification admit an edit of two cells in two regions: the edit bank holds the retained
--- growth of both, and the explicit reserve ('explicitMinimumBytes', which camera work and holds never touch) holds each
--- region with its cell's growth, and the command record with each cell's staging, interest and load. The minimum budgets
--- themselves are those of one cell: smaller limits stay valid and admit one-cell edits only.
-holdsTwoCells ∷ LimitsSpec → Word64 → Bool
-holdsTwoCells spec edit =
-  toInteger edit >= 2 * toInteger removalRetainedBytes
-    && explicitMinimumBytes spec ResidentBank >= 2 * (regionStoredBytes x y z + toInteger (regionColumnReserveBytes + regionSegmentReserveBytes) + toInteger removalResidentGrowthBytes)
+-- | Whether limits of this specification hold an edit of this many cells, each in a region of its own and asking for its
+-- chunk at the specification's chunk figure (zero for an edit that asks for none): the edit bank holds the retained
+-- growth of them all, and the explicit reserve ('explicitMinimumBytes', which camera work and holds never touch) holds
+-- each region with its cell's growth and its chunk, and the command record with each cell's staging, interest, load and
+-- chunk. The minimum budgets themselves are those of one cell and no chunk: smaller limits stay valid.
+holdsCells ∷ LimitsSpec → Word64 → Word64 → Bool
+holdsCells spec edit cells =
+  toInteger edit >= n * toInteger removalRetainedBytes
+    && explicitMinimumBytes spec ResidentBank >= n * (regionStoredBytes x y z + toInteger (regionColumnReserveBytes + regionSegmentReserveBytes) + toInteger removalResidentGrowthBytes + chunk)
     && explicitMinimumBytes spec StagingBank
-      >= toInteger (commandRecordBytes 2)
-        + 2 * (toInteger removalStagingBytes + toInteger interestRecordBytes + 256 + toInteger (cellsScratchBytes (fromInteger (min z (toInteger maxSegmentLevels)))) + toInteger (loadRunsBytes (fromInteger z) 1))
+      >= toInteger (commandRecordBytes cells)
+        + n * (toInteger removalStagingBytes + toInteger interestRecordBytes + 256 + toInteger (cellsScratchBytes (fromInteger (min z (toInteger maxSegmentLevels)))) + toInteger (loadRunsBytes (fromInteger z) 1) + chunk)
   where
+    n = toInteger cells
+    chunk = specChunkBytes spec
     x = specExtentX spec
     y = specExtentY spec
     z = specExtentZ spec
 
--- | The most cells one edit may write ('holdsTwoCells').
+-- | The most cells an edit that asks for a chunk may write under this specification: none when no arena holds chunks,
+-- otherwise the most, of two, that the limits hold with their chunks ('holdsCells').
+editChunkCells ∷ LimitsSpec → Word64 → Word64
+editChunkCells spec edit
+  | specChunkBytes spec == 0 = 0
+  | otherwise = fromIntegral (length (takeWhile (holdsCells spec edit) [1, 2]))
+
+-- | The most cells one edit may write: one or two, reckoned without the chunk figure.
 limitEditCells ∷ Limits → Word64
 limitEditCells = lEditCells
+
+-- | A second ceiling, beside 'limitEditCells', on the cells of an edit that asks for a chunk: 0, 1 or 2, reckoned with
+-- the chunk figure, and 0 when that is zero. Either may be the smaller, and such an edit may write the smaller of the two.
+limitEditChunkCells ∷ Limits → Word64
+limitEditChunkCells = lEditChunkCells
 
 limitBytes ∷ Limits → Bank → Word64
 limitBytes l ResidentBank = lResident l

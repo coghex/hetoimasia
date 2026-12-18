@@ -135,11 +135,13 @@ data Event
   | -- | Accept an explicit query for regions at a revision, atomically.
     SubmitQuery !RequestId !ArenaId !Revision [RegionDemand]
   | -- | Accept a whole-cell removal: its cell's demand and its worst-case
-    -- reservations, atomically.
-    SubmitRemoval !RequestId !ArenaId !Revision !TileCoord
+    -- reservations, atomically. The flag says whether it asks for the generated chunk of the cell's region: the edit's
+    -- interest then keeps the chunk, and the commit needs it held.
+    SubmitRemoval !RequestId !ArenaId !Revision !TileCoord !Bool
   | -- | Accept a replacement of one or two distinct cells: the demand of every region they lie in and, for each
-    -- cell, a removal's worst-case reservations, all or nothing.
-    SubmitReplacement !RequestId !ArenaId !Revision ![TileCoord]
+    -- cell, a removal's worst-case reservations, all or nothing. Each cell says whether it asks for its region's
+    -- chunk; a region's demand asks when any of its cells does.
+    SubmitReplacement !RequestId !ArenaId !Revision ![(TileCoord, Bool)]
   | -- | Replace a view's latest-value camera demand.
     SetCameraDemand !ViewId !ArenaId [RegionDemand]
   | -- | Withdraw a view's camera demand.
@@ -243,7 +245,8 @@ data InvalidReason
   = EmptyDemand
   | -- | Regions named, and the most the request kind allows.
     DemandTooLarge !Int !Word64
-  | -- | An edit writes more cells than the limits hold: the cells and the most they admit.
+  | -- | An edit writes more cells than the limits hold: the cells and the most they admit ('limitEditCells', or
+    -- 'limitEditChunkCells' for an edit that asks for a chunk).
     EditTooLarge !Int !Word64
   | -- | A region naming a cell outside the configured extent.
     OutsideExtent !RegionCoord
@@ -493,8 +496,9 @@ noJobSky ∷ Int64
 noJobSky = minBound
 
 data EditReservation = EditReservation
-  { -- | The regions the edit changes, each with the cells it writes there.
-    erParts ∷ ![(RegionCoord, Coverage)]
+  { -- | The demand the edit was submitted with: the regions it changes, each with the cells it writes there and whether
+    -- it asked for the chunk. The commit goes by this, not by the interests, which a failure may have dropped.
+    erParts ∷ ![RegionDemand]
   , erRevision ∷ !Revision
   , erRetained ∷ !Word64
   , erStaging ∷ !Word64
@@ -782,10 +786,10 @@ data RequestInfo = RequestInfo
   deriving stock (Eq, Show)
 
 modelRequests ∷ Model → [RequestInfo]
-modelRequests m = [RequestInfo r (rqArena x) (rqRegions x) (isJust (rqEdit x)) (rqActive x) (rqDeferred x) (removalCell x) (maybe [] erParts (rqEdit x)) | (r, x) ← Map.toAscList (mRequests m)]
+modelRequests m = [RequestInfo r (rqArena x) (rqRegions x) (isJust (rqEdit x)) (rqActive x) (rqDeferred x) (removalCell x) (maybe [] (map (\d → (demandRegion d, demandCoverage d)) . erParts) (rqEdit x)) | (r, x) ← Map.toAscList (mRequests m)]
   where
     removalCell x = case rqEdit x of
-      Just EditReservation {erRemoval = True, erParts = [(_, cover)]} → Just cover
+      Just EditReservation {erRemoval = True, erParts = [d]} → Just (demandCoverage d)
       _ → Nothing
 
 modelHolds ∷ Model → [(HoldId, ArenaId, HoldKind, [RegionCoord])]
@@ -861,15 +865,15 @@ run m = \case
                 }
             (m2, gone, cancelling) = pruneJobs (foldl' (flip withdrawOwner) m1 owners)
         Right (m2, ArenaRetirement gone cancelling)
-  SubmitQuery rid a rev demands → submit m rid a rev demands [] False
-  SubmitRemoval rid a rev tile → submit m rid a rev (cellDemands [tile]) [tile] True
+  SubmitQuery rid a rev demands → submit m rid a rev demands 0 False
+  SubmitRemoval rid a rev tile asks → submit m rid a rev (cellDemands [(tile, asks)]) 1 True
   SubmitReplacement rid a rev tiles
-    | wellShaped → submit m rid a rev (cellDemands tiles) tiles False
+    | wellShaped → submit m rid a rev (cellDemands tiles) (length tiles) False
     | otherwise → Left (Invalid EmptyDemand)
     where
       wellShaped = case tiles of
         [_] → True
-        [x, y] → x /= y
+        [(x, _), (y, _)] → x /= y
         _ → False
   SetCameraDemand v a demands → setCamera m v a demands
   ClearCameraDemand v → case Map.lookup v (mViews m) of
@@ -1415,28 +1419,32 @@ applyPlan m arena owner (Plan units funding victims) =
       deferredTotal = sum [d | (_, d, _) ← funding]
    in (m5, Admission created shared [k | (k, True) ← victims] deferredTotal [k | (k, False) ← victims] gone cancelling, requestFunding)
 
--- | The demand of the cells an edit writes: one per region, covering the cells it writes there.
-cellDemands ∷ [TileCoord] → [RegionDemand]
+-- | The demand of the cells an edit writes: one per region, covering the cells it writes there, and asking for the
+-- region's chunk when any of them does.
+cellDemands ∷ [(TileCoord, Bool)] → [RegionDemand]
 cellDemands tiles =
-  [ RegionDemand region cover False
-  | (region, cover) ← Map.toAscList (Map.fromListWith coverageUnion [(r, coverageTile l) | tile ← tiles, let (r, l) = decomposeTile tile])
+  [ RegionDemand region cover asks
+  | (region, (cover, asks)) ← Map.toAscList (Map.fromListWith merge [(r, (coverageTile l, ask)) | (tile, ask) ← tiles, let (r, l) = decomposeTile tile])
   ]
+  where
+    merge (c, x) (c', x') = (coverageUnion c c', x || x')
 
--- | Accept a request for these demands; the tiles are the cells an edit writes, none for a query. An edit
+-- | Accept a request for these demands, of an edit that writes this many cells (none for a query). An edit
 -- reserves a removal's figures for each cell, and is marked when it was submitted as a removal.
-submit ∷ Model → RequestId → ArenaId → Revision → [RegionDemand] → [TileCoord] → Bool → Run
-submit m rid a rev demands tiles removal = do
+submit ∷ Model → RequestId → ArenaId → Revision → [RegionDemand] → Int → Bool → Run
+submit m rid a rev demands written removal = do
   if Map.member rid (mRequests m) then Left (Invalid (DuplicateRequest rid)) else Right ()
   -- asking for a chunk under limits without chunks is invalid whatever the arena's state, so before its checks
   case [demandRegion d | d ← demands, demandChunk d] of
     r : _ | limitChunkBytes (mLimits m) == 0 → Left (Invalid (ChunksDisabled r))
+    -- so is an edit that asks and writes more cells than the limits hold with their chunks
+    _ : _ | cells > limitEditChunkCells (mLimits m) → Left (Invalid (EditTooLarge written (limitEditChunkCells (mLimits m))))
     _ → Right ()
   arena ← liveArena m a
   if arRevision arena /= rev then Left (Stale (RevisionMismatch (arRevision arena) rev)) else Right ()
   -- an edit of two cells is admitted only under limits whose explicit reserve holds it ('limitEditCells'), and may then
   -- name its two regions whatever the query cap; limits too small for it refuse it from every state
-  let cells = fromIntegral (length tiles) ∷ Word64
-  if cells > max 1 (limitEditCells (mLimits m)) then Left (Invalid (EditTooLarge (length tiles) (limitEditCells (mLimits m)))) else Right ()
+  if cells > max 1 (limitEditCells (mLimits m)) then Left (Invalid (EditTooLarge written (limitEditCells (mLimits m)))) else Right ()
   checkDemand m (Just (max cells (limitQueryRegions (mLimits m)))) demands
   let count = fromIntegral (length demands)
       recordBytes = commandRecordBytes count
@@ -1444,11 +1452,13 @@ submit m rid a rev demands tiles removal = do
   plan ← planAdmission m a (OwnerRequest rid) demands extras
   let (m1, admission, funding) = applyPlan m a (OwnerRequest rid) plan
       reservation
-        | null tiles = Nothing
-        | otherwise = Just (EditReservation [(demandRegion d, demandCoverage d) | d ← demands] rev (cells * removalRetainedBytes) (cells * removalStagingBytes) removal)
+        | written == 0 = Nothing
+        | otherwise = Just (EditReservation demands rev (cells * removalRetainedBytes) (cells * removalStagingBytes) removal)
       (active, deferred, awaiting) = fromMaybe (0, 0, Map.empty) funding
       request = Request a (map demandRegion demands) recordBytes reservation active deferred awaiting
   Right (m1 {mRequests = Map.insert rid request (mRequests m1)}, Accepted admission)
+  where
+    cells = fromIntegral written ∷ Word64
 
 -- | The request-only checks: a nonempty demand of distinct, supported regions
 -- within the cap for its kind (an explicit request has one; camera demand is best
@@ -1786,9 +1796,9 @@ commitEdit m rid newRev actual reported = do
       a = rqArena request
   growths ← case reported of
     RemovalGrowth growth
-      | [(region, _)] ← parts → Right (Map.singleton region growth)
+      | [d] ← parts → Right (Map.singleton (demandRegion d) growth)
     RegionGrowth given
-      | sort (map fst given) == sort (map fst parts) → Right (Map.fromList given)
+      | sort (map fst given) == sort (map demandRegion parts) → Right (Map.fromList given)
     _ → Left (ContractFailure (EditRegionsMismatch rid))
   -- summed exactly: the reports are the caller's, and a wrapped total would pass the reservation check below
   let growth = sum (map toInteger (Map.elems growths))
@@ -1799,11 +1809,12 @@ commitEdit m rid newRev actual reported = do
   -- The rebuilt segments' growth must have been funded, not merely promised.
   if rqDeferred request > 0 then Left (ContractFailure (EditNotFunded rid)) else Right ()
   if growth > toInteger (rqActive request) then Left (ContractFailure (ResidentGrowthExceedsReservation (rqActive request) (fromInteger (min growth (toInteger (maxBound ∷ Word64)))))) else Right ()
-  targets ← forM parts $ \(region, cover) → case Map.lookup (a, region) (mTargets m) of
+  -- Every cell it names must be resident, and every chunk it asked for held and not leaving.
+  targets ← forM parts $ \(RegionDemand region cover asks) → case Map.lookup (a, region) (mTargets m) of
     Just t@Target {tgResident = Just r}
-      | not (rsEvicting r) && coverageSubset cover (rsCoverage r) → Right (region, t)
+      | not (rsEvicting r) && coverageSubset cover (rsCoverage r) && (not asks || maybe False (not . chEvicting) (tgChunk t)) → Right (region, t)
     _ → Left (ContractFailure (EditBeforeResident rid))
-  let edited = Set.fromList (map fst parts)
+  let edited = Set.fromList (map demandRegion parts)
       m1 = withdrawOwner (OwnerRequest rid) m {mRequests = Map.delete rid (mRequests m)}
       -- Re-read each target after dropping this request's interest.
       after = [(region, fromMaybe t (Map.lookup (a, region) (mTargets m1))) | (region, t) ← targets]
