@@ -1617,6 +1617,12 @@ for the manager's ordering:
 > source stay covered by one kernel example and one of the service's
 > (manager sign-off, 2026-12-18). The benchmark `terrain-measure` still
 > builds recipes and is outside this slice.
+>
+> Merged as PR #943 (`5470e6d3d`): 236 deleted, 2 moved, one client
+> trimmed; the suite's listing goes from 1,363 examples to 1,127. The
+> example WGS-31 left holds on function ground with one ring for each
+> class, both assertions kept and no limit moved. No example of the
+> kernel's suite builds a recipe.
 
 - **Outcome:** no example of `hetoimasia-terrain`'s suites builds a recipe.
 - **Scope:** the discovery closure module, moved or deleted under the owner's
