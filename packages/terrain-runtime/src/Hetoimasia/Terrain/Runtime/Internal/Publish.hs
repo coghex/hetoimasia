@@ -324,6 +324,8 @@ decide svc credit dec = do
                               modifySt svc (\s → s {stateRequests = Map.insert rid (settledEdit req) (stateRequests s)})
                               readmitSuperseded aid rid
                               slotDone False
+                              -- AN EDIT'S HAND ENDS WITH ITS PLAN'S TRANSACTION: the plan is published and keeps no analysed ground
+                              endReadHand svc rid
                               markFreed svc
                               endpointSettle (reqEndpoint req) (Succeeded answer)
                               pure (Committed (decAuthority dec))

@@ -8,7 +8,7 @@ module Test.TerrainRuntime.FunctionEdits (spec) where
 import Control.Concurrent (ThreadId, forkIO, myThreadId)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import Control.Concurrent.STM
-import Control.Exception (SomeException, try)
+import Control.Exception (SomeException, finally, try)
 import Control.Monad (void)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -40,7 +40,7 @@ spec = describe "Edits of a function arena" $ do
         under ← okOf (removeAt svc lease (tile 0 0 (-3)) Nothing) >>= await svc
         pure [removed, narrowed, under]
       answers `shouldBe` [Right (RemoveAnswer (ArenaId 0) (Revision n) True) | n ← [1, 2, 3]]
-      map (materialOf . cellValue) <$> mapM (readCell svc lease) [tile 0 0 5, tile 1 0 20, tile 0 0 (-3)] `shouldReturn` [Nothing, Just "dirt?", Nothing]
+      map cellValue <$> mapM (readCell svc lease) [tile 0 0 5, tile 1 0 20, tile 0 0 (-3)] `shouldReturn` [Air, solid "dirt" 14, Air]
       runsOf <$> readColumn svc lease (column 0 0) (range (-4) 8) `shouldReturn` [(-4, -3, Just "rock"), (-3, -2, Nothing), (-2, 5, Just "rock"), (5, 6, Nothing), (6, 8, Just "rock")]
       owner ← ownerThreads rig
       onThreads rig (Set.insert editor owner) `shouldReturn` []
@@ -66,7 +66,9 @@ spec = describe "Edits of a function arena" $ do
       void (readKnowledge svc second knownTile)
       since ← length <$> skyCalls rig
       holdSky rig (column 16 0)
-      edit ← okOf (removeAt svc first (tile 0 0 20) Nothing)
+      -- the edit's settlement is left untaken: its commit alone ends its hand
+      editHost ← newHost True
+      edit ← okOf (removeWith svc (hostEndpoint svc Nothing editHost) first (tile 0 0 20) Nothing)
       awaitSkyHeld rig (column 16 0)
       host ← newHost True
       waiting ← okOf (knowledgeWith svc (hostEndpoint svc Nothing host) second knownTile)
@@ -77,12 +79,33 @@ spec = describe "Edits of a function arena" $ do
       later ← drop since . reverse <$> skyCalls rig
       [c | (c, t) ← later, t `Set.member` workers, inChunk (RegionCoord 4 0 0) c] `shouldBe` []
       releaseSky rig (column 16 0)
-      await svc edit >>= (`shouldBe` Right (RemoveAnswer (ArenaId 0) (Revision 1) True))
       void (waitFor (readTVar (hostSettled host) >>= check . not . null))
+      settledOf editHost `shouldReturn` [Succeeded (ARemoved (RemoveAnswer (ArenaId 0) (Revision 1) True))]
       settledOf host >>= \case
         [Succeeded (AKnowledge _)] → pure ()
         other → expectationFailure ("the knowledge read settled as " <> show other)
       atomically (takeSTM svc waiting) `shouldReturn` Taken
+      atomically (takeSTM svc edit) `shouldReturn` Taken
+      settleChecks svc
+
+  it "keeps a cancelled edit's hand until the plan the slot runs for it lets go of its chunk, and then answers the knowledge read that waited" $ do
+    rig ← newRig
+    gate ← newGate
+    withRigServiceUsing rig editConfig (gatedProbe (\case PointGranted (Just _) _ → True; _ → False) gate) $ \svc → (`finally` openGate gate) $ do
+      (_, first) ← openGenerated svc rig "first"
+      (_, second) ← openGenerated svc rig "second"
+      edit ← okOf (removeAt svc first (tile 0 0 20) Nothing)
+      awaitReached gate
+      disarmGate gate
+      cancel svc (pendingRequest edit) `shouldReturn` CancelWon
+      analysed svc `shouldReturn` [1]
+      inspectInvariants svc `shouldReturn` []
+      waiting ← okOf (knowledgeAt svc second knownTile)
+      openGate gate
+      void (await svc waiting >>= expectSuccess)
+      restIdle svc first
+      analysed svc `shouldReturn` [0]
+      statusContentRevision <$> atomically (heldStatusSTM svc first) `shouldReturn` Revision 0
       settleChecks svc
 
   it "fails an edit whose analysis fails, moving no revision, and then answers a knowledge read and commits a removal elsewhere" $ do
@@ -128,9 +151,11 @@ spec = describe "Edits of a function arena" $ do
       lease ← openOver svc rig "main" caveWorld
       okOf (removeAt svc lease (tile 0 0 5) Nothing) >>= await svc >>= (`shouldBe` Right (RemoveAnswer (ArenaId 0) (Revision 1) True))
       okOf (narrowAt svc lease (tile 1 0 20) (block "rock") (mask 14) Nothing) >>= await svc >>= (`shouldBe` Right (RemoveAnswer (ArenaId 0) (Revision 2) True))
+      let edited = [Air, solid "rock" 14]
+      map cellValue <$> mapM (readCell svc lease) [tile 0 0 5, tile 1 0 20] `shouldReturn` edited
       materialOf . cellValue <$> readCell svc lease (tile 16 0 5) `shouldReturn` Just "rock"
       leaveMemory svc lease (RegionCoord 0 0 0)
-      map (materialOf . cellValue) <$> mapM (readCell svc lease) [tile 0 0 5, tile 1 0 20] `shouldReturn` [Nothing, Just "rock?"]
+      map cellValue <$> mapM (readCell svc lease) [tile 0 0 5, tile 1 0 20] `shouldReturn` edited
       answer ← okOf (editedIn svc lease [RegionCoord 0 0 0, RegionCoord 1 0 0]) >>= await svc >>= expectSuccess
       map (regionEdited answer) [RegionCoord 0 0 0, RegionCoord 1 0 0] `shouldBe` [Just True, Just False]
       settleChecks svc
@@ -254,7 +279,11 @@ leaveMemory svc lease target = go (0 ∷ Integer)
 
 -- | A full block of a material.
 block ∷ String → Cell
-block name = CornerSolid (either (error . show) id (mkMaterialId name)) (mask 15)
+block name = solid name 15
+
+-- | A solid of a material with the given corner mask.
+solid ∷ String → Int → Cell
+solid name = CornerSolid (either (error . show) id (mkMaterialId name)) . mask
 
 mask ∷ Int → CornerMask
 mask = either (error . show) id . mkCornerMask

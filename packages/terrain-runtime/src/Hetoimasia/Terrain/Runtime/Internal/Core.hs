@@ -29,6 +29,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , endChainOf
   , leaveLine
   , slotHoldsGround
+  , slotHoldsHand
   , dropOrphanAnalyses
   , readAnalysedChunkLimit
   , readAnalysisReservation
@@ -401,6 +402,17 @@ slotHoldsGround st aid = case stateSlot st of
         Txn.runHoldsPlanner run
   _ → False
 
+-- | Whether the slot runs this edit's plan and it still holds its planner, and with it the analysed chunk it was given from the
+-- edit's hand.
+slotHoldsHand ∷ St → RequestId → Bool
+slotHoldsHand st rid = case stateSlot st of
+  Just task
+    | SlotRemoval srid ← slotWork task
+    , srid == rid
+    , SlotTxn run ← slotRun task →
+        Txn.runHoldsPlanner run
+  _ → False
+
 -- | The analyses no piece in hand owns, which no plan the slot runs holds and no worker has claimed: dropped by
 -- 'dropOrphanAnalyses'.
 orphanAnalyses ∷ St → [R.RegionKey]
@@ -423,14 +435,19 @@ dropOrphanReadAnalyses svc = modifySt svc $ \st →
   let owned rec = maybe False ((== analysisAttempt rec) . handAttempt) (stateReadHand st)
    in st {stateReadAnalyses = Map.filter (\rec → analysisClaimed rec || owned rec) (stateReadAnalyses st)}
 
--- | THE END OF A KNOWLEDGE READ'S HAND, in one step, whatever ends it: its answer's staging, its end ('releaseReq') or its admission
--- again ('readmitSTM'). Every analysed chunk it holds is released; an analysis a worker has claimed stays counted until that worker
--- reports, and its result is dropped. A read that waits for the hand gives up its place. Nothing for any other request.
+-- | THE END OF A REQUEST'S HAND, in one step, whatever ends it: a knowledge read's answer's staging, a request's end ('releaseReq'),
+-- a read's admission again ('readmitSTM'), the end of an edit's plan's transaction, published or not, or an edit no longer offered.
+-- Every analysed chunk it holds is released; an analysis a worker has claimed stays counted until that worker reports, and its
+-- result is dropped. A request that waits for the hand gives up its place. Nothing for any other request.
+--
+-- WHILE THE SLOT RUNS THE EDIT'S PLAN AND THAT PLAN STILL HOLDS ITS PLANNER ('slotHoldsHand'), the hand is kept, its request's end
+-- notwithstanding: the planner holds the analysed chunk it was given, so the chunk stays counted and no other request takes the hand
+-- until the transaction ends, cancelled or not, and the slot's end ends the hand ('slotOver', or the publication's).
 endReadHand ∷ Service → RequestId → STM ()
 endReadHand svc rid = do
   st ← readSt svc
   when (Map.member rid (stateHandLine st)) $ modifySt svc (\cur → cur {stateHandLine = Map.delete rid (stateHandLine cur)})
-  forM_ (stateReadHand st) $ \hand → when (handRequest hand == rid) $ do
+  forM_ (stateReadHand st) $ \hand → when (handRequest hand == rid && not (slotHoldsHand st rid)) $ do
     emptyGround (handGround hand)
     modifySt svc (\cur → cur {stateReadHand = Nothing})
     dropOrphanReadAnalyses svc
