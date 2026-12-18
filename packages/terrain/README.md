@@ -2504,27 +2504,33 @@ runtime's own allocation read with `GHC.Stats` (measured allocation, not admissi
 bytes and not RSS).
 
 The read, removal and packed-overlay examples (`Test.Terrain.Query`,
-`Test.Terrain.Packed`) and the stored-cell examples of
-`Test.Terrain.CornerAdmission` read function ground. Each states its ground as
-data (`Test.Terrain.Model`'s stated ground: materials, a sky level, bands of
-material and the cells that differ from them), and `Test.Terrain.StatedSource`,
-the one builder, turns it into a function source held with every chunk the
-example's reads and edits need; a read that answers `Left` fails the example.
-They compare the library with literals and with the model's naive reading of
-the same data (a cell, the runs of a column range and the highest solid cell,
-with removals applied), which scans every band, cell and removal for every level
-and shares no code with the library or the builder: column ranges at their
-limits, the highest occupied cell under removals, removals and their retained
-intervals, charges and merging, random stated ground with random removals made
-in either order, both ends of the supported levels, the packed form of an
-overlay against its map form, and each corner mask's key in a cell and in the
-highest occupied cell. The material identifier's examples
-(`Test.Terrain.Material`, group "Material identifiers") build no ground. No
-group checks a recipe's definition. The recipe coverage that remains goes with
-its slice of #841: retained narrowings and replacements (WGS-28), sparse
-resident detail (WGS-29), the discovery modules about narrowed and replaced
-cells (WGS-30 and WGS-31), and the rest, among them the closure discovery
-module and the connectivity modules (WGS-21).
+`Test.Terrain.Packed`), the stored-cell examples of
+`Test.Terrain.CornerAdmission`, and the narrowing and exact-replacement
+examples (`Test.Terrain.Narrowing`, `Test.Terrain.Replacement`) read function
+ground. Each states its ground as data (`Test.Terrain.Model`'s stated ground:
+materials, a sky level, bands of material and the cells that differ from them),
+and `Test.Terrain.StatedSource`, the one builder, turns it into a function
+source held with every chunk the example's reads and edits need; a read that
+answers `Left` fails the example. The first three modules compare the library
+with literals and with the model's naive reading of the same data (a cell, the
+runs of a column range and the highest solid cell, with removals applied),
+which scans every band, cell and removal for every level and shares no code
+with the library or the builder: column ranges at their limits, the highest
+occupied cell under removals, removals and their retained intervals, charges
+and merging, random stated ground with random removals made in either order,
+both ends of the supported levels, the packed form of an overlay against its
+map form, and each corner mask's key in a cell and in the highest occupied
+cell. The narrowing and replacement examples compare with literals and with
+their own statement of one column, level by level: retained narrowings and
+exact replacements, their runs, charges and limits, the refusal to merge an
+exact cell, the highest occupied cell from a list of runs against the overlay
+those runs make, and random edits against a per-level model. The material
+identifier's examples (`Test.Terrain.Material`, group "Material identifiers")
+build no ground. No group checks a recipe's definition. The recipe coverage
+that remains goes with its slice of #841: sparse resident detail (WGS-29), the
+discovery modules about narrowed and replaced cells (WGS-30 and WGS-31), and
+the rest, among them the closure discovery module and the connectivity modules
+(WGS-21).
 
 The discovery examples (TRA-19, `Test.Terrain.Discovery` with the driver and explicit
 oracle `Test.Terrain.DiscoveryHarness`) run ordered traces of removals, discovery

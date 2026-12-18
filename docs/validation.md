@@ -341,18 +341,17 @@ removals, their intervals, charges and merging, and a read at the extreme
 columns; a comparison with an independent naive model's reading of the same
 stated ground over random ground and random removals, whose changes do not
 depend on the order of the removals, and at both ends of the supported levels;
-the packed form of an overlay against its map form; and stored corner cells
-read as the geometry table's keys, in a cell and in the highest occupied cell.
-The material identifier's 64-byte UTF-8 bound and its refused characters have a
-group of their own, which builds no ground, and no group checks a recipe's
-definition. Over a frozen recipe (layers and patches), until the slice of #841
-that moves them onto function ground: retained narrowings and exact
-replacements, their runs, charges and limits, and the refusal to merge an exact
-cell (WGS-28); and sparse resident detail that materializes exactly the
-requested cells, leaves the gap between widely separated demands
-unmaterialized, patches one resident cell, and reconstructs from ground plus
-all retained removals across discard cycles, against the model (WGS-29). Over
-no ground it runs retained changes
+the packed form of an overlay against its map form; stored corner cells
+read as the geometry table's keys, in a cell and in the highest occupied cell;
+and retained narrowings and exact replacements, their runs, charges and limits,
+and the refusal to merge an exact cell. The material identifier's 64-byte UTF-8
+bound and its refused characters have a group of their own, which builds no
+ground, and no group checks a recipe's definition. Over a frozen recipe (layers
+and patches), until the slice of #841 that moves it onto function ground:
+sparse resident detail that materializes exactly the requested cells, leaves
+the gap between widely separated demands unmaterialized, patches one resident
+cell, and reconstructs from ground plus all retained removals across discard
+cycles, against the model (WGS-29). Over no ground it runs retained changes
 rebuilt from intervals and runs, the 12-bit palette and the 17-bit tagged packed
 cell, and the uniform, runs and dense segment encodings at the payloads of the
 approved table and on both sides of the run/dense threshold. The growth group is
