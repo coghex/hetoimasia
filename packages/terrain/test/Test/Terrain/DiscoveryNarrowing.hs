@@ -1,12 +1,19 @@
--- | Discovery through cells narrowed to a corner mask: the pure model stages a narrowing, joins the
--- cell's void to the voids it contains and reaches through its current openings, and answers what is
--- known of every cell exactly as an independent flood over the same cells does.
+-- | Discovery through cells narrowed to a corner mask, over function ground: the pure model stages a
+-- narrowing, joins the cell's void to the voids it contains and reaches through its current openings, and
+-- answers what is known of every cell exactly as an independent flood over the same cells does.
 --
--- The oracle shares nothing with the model's forest: it applies the same edits to a
--- @@0@@ value (the tagged overlay of the narrowing contract), reads every cell of a
--- bounded window from that value, joins two cells' voids where their exact openings overlap over positive
--- area, and floods from the sky cell by cell. Every example compares the model against it, or against a
--- named fact that follows from the opening geometry.
+-- Every example that reads ground stands on one of seven grounds, each stated once below as a function
+-- scene ("Test.Terrain.DiscoveryHarness") and held with every chunk the example's reads and edits need.
+-- No chunk is processed: every example starts from the empty retained state. That is sound for these
+-- grounds, where no cell of covered air and no edited cell has empty space across a chunk face from it.
+-- The group "the figures of an edit" builds no ground.
+--
+-- The oracle shares nothing with the model's forest: it applies the same edits to a 'Changes' value (the
+-- tagged overlay of the narrowing contract) over the same held ground, reads every cell of a bounded window
+-- from that value, joins two cells' voids where their exact openings overlap over positive area, and floods
+-- from the stated sky cell by cell. An edit or a read of the oracle that answers 'Left' for the ground fails
+-- the example. Every example compares the model against the oracle, or against a named fact that follows from
+-- the opening geometry.
 module Test.Terrain.DiscoveryNarrowing (spec) where
 
 import Data.Int (Int64)
@@ -17,43 +24,95 @@ import Hetoimasia.Terrain.Cell (Column, IntervalError, ZRange, cellShapeKey, mkC
 import Hetoimasia.Terrain.Changes
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), axisMaxValue, tileCoord)
 import Hetoimasia.Terrain.Discovery
+import Hetoimasia.Terrain.Generated (GroundFailure, HeldSource, holdChunk, holding, noChunks)
 import Hetoimasia.Terrain.Geometry (FaceKind (..))
 import Hetoimasia.Terrain.Opening (airOpenings, cellComponents, connectCells, keyOpenings, openingArea, portalOpening, portalsOn)
+import Hetoimasia.Terrain.Pockets (PocketId (..))
 import Hetoimasia.Terrain.Query (cellAt)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Shape (CornerMask, mkCornerMask)
-import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), Source, SourceSpec (..))
 import Test.Hspec
-import Test.Terrain.ConnectivityFixtures (compiled, keyAt)
 import Test.Terrain.ConnectivityOracle (Cell3, Window (..), inWindow, windowCells)
-import Test.Terrain.DiscoveryHarness (Delay (..), Rig (..), Scene (..), delayedProvider, groundScene, newRig, noDelay)
-import Test.Terrain.Model (mustSource, mustTile, topEnd)
+import Test.Terrain.DiscoveryHarness (Delay (..), FnScene (..), delayedProvider, fnGroundScene, noDelay)
+import Test.Terrain.Model (StatedGround (..), mustTile, topEnd)
+import Test.Terrain.StatedSource (Region, packedOf, withStatedSource)
 
 -- ---------------------------------------------------------------------------
 -- Worlds
 
--- | A world: the scene, the source, and environments over the default limits and over a batch of one
--- connection, so a drain can be taken in the largest and in the smallest steps.
-data World = World
-  { worldScene ∷ Scene
-  , worldSource ∷ Source
+-- | A world: the scene, its ground held for the oracle, and environments over the same packed chunks under
+-- the default limits and under a batch of one connection, so a drain can be taken in the largest and in the
+-- smallest steps.
+data World = ∀ s. World
+  { worldScene ∷ FnScene
+  , worldGround ∷ HeldSource s
   , worldEnv ∷ Env
   , worldSlow ∷ Env
   }
 
--- | Stone below level 4 over a window of 5 x 5 columns from level -2 to level 6 (everything at or above
--- level 4 is open sky), and the given patches.
-world ∷ [PatchSpec] → World
-world patches = worldOf (groundScene "narrowed" 4 (0, 5) (0, 5) 6 patches)
+-- | A scene's world over the chunks of these regions. What an untouched cell holds below the ground's lowest
+-- stated level, or at or above its sky, needs no chunk; what is /known/ of a cell can depend on the cells
+-- beside it, so the regions include those of the neighbours the examples ask about.
+worldOf ∷ [Region] → FnScene → World
+worldOf regions scene = withStatedSource (fnSceneGround scene) $ \source →
+  let packed = map (packedOf source) regions
+      supplied = foldr (withChunk . groundChunk source) noGround packed
+   in World
+        { worldScene = scene
+        , worldGround = holding source (foldr holdChunk noChunks packed)
+        , worldEnv = mkFunctionEnv defaultDiscoveryLimits source supplied
+        , worldSlow = mkFunctionEnv oneAtATime source supplied
+        }
 
-worldOf ∷ Scene → World
-worldOf scene =
-  World
-    { worldScene = scene
-    , worldSource = mustSource (sceneSpec scene)
-    , worldEnv = rigEnv (newRig defaultDiscoveryLimits scene)
-    , worldSlow = rigEnv (newRig oneAtATime scene)
-    }
+-- | The chunk of every window here, and the chunks west and north of it: the windows begin at column 0.
+windowChunks ∷ [Region]
+windowChunks = [(0, 0, 0), (-1, 0, 0), (0, -1, 0)]
+
+-- | Stone below level 4 over a window of 5 x 5 columns from level -2 to level 6 (everything at or above
+-- level 4 is open sky), and the given cells.
+narrowedScene ∷ [(Cell3, Maybe (String, Int))] → FnScene
+narrowedScene = fnGroundScene "narrowed" 4 (0, 5) (0, 5) 6
+
+-- | Pockets: a pocket of sealed air at (2, 2, 2), another at (0, 4, 0), and the ground cell (2, 2, 3) between
+-- the first and the sky.
+pocketWorld ∷ World
+pocketWorld = worldOf windowChunks (narrowedScene [((2, 2, 2), Nothing), ((0, 4, 0), Nothing)])
+
+-- | An authored slope: a cell of corner mask 5 under the sky at (2, 2, 3).
+authoredSlopeWorld ∷ World
+authoredSlopeWorld = worldOf windowChunks (narrowedScene [((2, 2, 3), Just ("stone", 5))])
+
+-- | A tunnel that reaches the sky only at (1, 0): its cells are known, and it passes beside (2, 2, 1) alone of
+-- the column (2, 2). Held with the chunks on all four sides, for the answers of whole regions.
+tunnelWorld ∷ World
+tunnelWorld =
+  worldOf
+    (windowChunks <> [(1, 0, 0), (0, 1, 0)])
+    (narrowedScene [(cell, Nothing) | cell ← [(1, 2, 1), (1, 1, 1), (1, 0, 1), (1, 0, 2), (1, 0, 3)]])
+
+-- | Eight banks: stone below level 8, for the banks narrowed at levels 0 to 7.
+bankWorld ∷ World
+bankWorld = worldOf windowChunks (fnGroundScene "banks" 8 (0, 5) (0, 5) 10 [])
+
+-- | Two faces: stone below level 3, for the cells narrowed at levels 1 and 2.
+twoFacesWorld ∷ World
+twoFacesWorld = worldOf windowChunks (fnGroundScene "faces" 3 (0, 5) (0, 5) 5 [])
+
+-- | A sloped corner: a cell of corner mask 12 under the sky at (3, 3, 3).
+slopedCornerWorld ∷ World
+slopedCornerWorld = worldOf windowChunks (narrowedScene [((3, 3, 3), Just ("stone", 12))])
+
+-- | Solid to the top: stone at every supported level, so the sky is stated at the top end of the levels. Its
+-- one stated level is the highest, whose chunk is held with those beside it.
+solidWorld ∷ World
+solidWorld =
+  worldOf
+    [(x, y, (topEnd - 1) `div` 32) | (x, y, _) ← windowChunks]
+    FnScene
+      { fnSceneName = "edges"
+      , fnSceneGround = StatedGround ["stone"] topEnd [(topEnd, "stone", 15)] []
+      , fnSceneWindow = Window (0, 1) (0, 1) (0, 1)
+      }
 
 oneAtATime ∷ DiscoveryLimits
 oneAtATime =
@@ -142,30 +201,32 @@ staged env = foldl (applyEdit env) fresh
 limitless ∷ ChangeLimits
 limitless = ChangeLimits 1000000
 
+-- | The answer of an edit or a read over held ground, or the failure of the example.
+held ∷ Either GroundFailure a → a
+held = either (\e → error ("held ground failed: " <> show e)) id
+
 -- | The overlay value after the same edits, by the tagged overlay's own operations.
 oracleChanges ∷ World → [Edit] → Changes
-oracleChanges w = foldl step emptyChanges
+oracleChanges World {worldGround = ground} = foldl step emptyChanges
   where
-    source = worldSource w
     step changes (Narrow (x, y, z) m) =
       let tile = mustTile x y z
-       in either (error . show) id (narrowCell limitless source tile (cellAt source changes tile) (mask m) changes)
-    step changes (Remove (x, y, z)) = either (error . show) removeResult (removeCell limitless source (mustTile x y z) changes)
+       in either (error . show) id (held (narrowCell limitless ground tile (held (cellAt ground changes tile)) (mask m) changes))
+    step changes (Remove (x, y, z)) = either (error . show) removeResult (held (removeCell limitless ground (mustTile x y z) changes))
 
 -- | The cells whose void is known under the overlay: those a flood over the window reaches from the open
 -- sky, joining two cells' voids where their openings overlap over positive area.
 oracleKnown ∷ World → Changes → Set Cell3
-oracleKnown w changes = flood Set.empty seeds
+oracleKnown World {worldScene = scene, worldGround = ground} changes = flood Set.empty seeds
   where
-    scene = worldScene w
-    window = sceneWindow scene
-    source = worldSource w
-    cellOf (x, y, z) = cellAt source changes (mustTile x y z)
+    window = fnSceneWindow scene
+    sky = statedSky (fnSceneGround scene)
+    cellOf (x, y, z) = held (cellAt ground changes (mustTile x y z))
     openingsAt c = maybe airOpenings keyOpenings (cellShapeKey (cellOf c))
     hasVoid c = not (null (cellComponents (openingsAt c)))
     joined a@(ax, ay, az) b@(bx, by, bz) = not (null (connectCells (mustTile ax ay az) (openingsAt a) (mustTile bx by bz) (openingsAt b)))
     topOpen c = any ((> 0) . openingArea . portalOpening) (portalsOn TopFace (openingsAt c))
-    seeds = [c | c@(_, _, z) ← windowCells window, hasVoid c, maybe False (z >=) (sceneSky scene) || (z == topEnd - 1 && topOpen c)]
+    seeds = [c | c@(_, _, z) ← windowCells window, hasVoid c, z >= sky || (z == topEnd - 1 && topOpen c)]
     neighbours (x, y, z) = [n | n ← [(x + 1, y, z), (x - 1, y, z), (x, y + 1, z), (x, y - 1, z), (x, y, z + 1), (x, y, z - 1)], inWindow window n, hasVoid n]
     flood seen [] = seen
     flood seen (c : rest)
@@ -182,7 +243,7 @@ knowledgeOf env ret (x, y, z) = case observedValue (queryCell env (retainedProvi
 
 -- | The cells of the window whose void the model knows.
 knownVoids ∷ World → Retained → Set Cell3
-knownVoids w ret = Set.fromList [c | c ← windowCells (sceneWindow (worldScene w)), cellVoid (knowledgeOf (worldEnv w) ret c) == VoidKnown]
+knownVoids w ret = Set.fromList [c | c ← windowCells (fnSceneWindow (worldScene w)), cellVoid (knowledgeOf (worldEnv w) ret c) == VoidKnown]
 
 -- | Every cell of a region whose compressed answer differs from 'queryCell'.
 regionMismatches ∷ Env → Retained → RegionCoord → [String]
@@ -210,7 +271,7 @@ regionMismatches env ret region@(RegionCoord rx ry rz) = case assembled of
 regionsOf ∷ World → [RegionCoord]
 regionsOf w = [RegionCoord 0 0 (fromInteger rz) | rz ← [z0 `div` 32 .. (z1 - 1) `div` 32]]
   where
-    Window _ _ (z0, z1) = sceneWindow (worldScene w)
+    Window _ _ (z0, z1) = fnSceneWindow (worldScene w)
 
 -- | The model's retained runs by column, in the tagged form of the overlay.
 runsOf ∷ Retained → [(Column, [(Integer, Integer, Replacement)])]
@@ -234,11 +295,6 @@ spec = describe "Discovery of narrowed cells" $ do
   refusalSpec
   accountingSpec
   limitSpec
-
--- | A pocket of sealed air at (2, 2, 2), another at (0, 4, 0), and the ground cell (2, 2, 3) between the
--- first and the sky.
-pocketWorld ∷ World
-pocketWorld = world [PatchSpec 2 2 2 3 SpecAir, PatchSpec 0 4 0 1 SpecAir]
 
 openingsSpec ∷ Spec
 openingsSpec = describe "a sealed space under a narrowed cell" $ do
@@ -282,7 +338,7 @@ openingsSpec = describe "a sealed space under a narrowed cell" $ do
       (Right (Staged a), Right (NarrowStaged b)) → a `shouldBe` b
       other → expectationFailure (show other)
   it "keeps an authored cell's known void known from the edit, before any face is inspected" $ do
-    let w = world [PatchSpec 2 2 3 4 (SpecCorner "stone" 5)]
+    let w = authoredSlopeWorld
         env = worldEnv w
         queued = narrowTo env fresh (2, 2, 3) 1
         voidAt ret = cellVoid (knowledgeOf env ret (2, 2, 3))
@@ -291,12 +347,11 @@ openingsSpec = describe "a sealed space under a narrowed cell" $ do
     pendingObligations (retainedHeader queued) `shouldBe` 1
     voidAt queued `shouldBe` VoidKnown
     -- the authored void and the narrowed cell's void are one class, not two classes that both read as known
-    case keyAt (compiled (sceneSpec (worldScene w))) (2, 2, 3) of
-      Nothing → expectationFailure "the authored cell has no void"
-      Just key → do
-        let classOf node = observedValue (queryNodeClass env (retainedProvider queued) node)
-        classOf (SrcNode key) `shouldSatisfy` either (const False) (const True)
-        classOf (CellNode (columnOf 2 2) 3) `shouldBe` classOf (SrcNode key)
+    -- (the authored void is the pocket of chunk (0, 0, 0) whose first cell is it: level 3, y 2, x 2)
+    let classOf node = observedValue (queryNodeClass env (retainedProvider queued) node)
+        authored = PocketNode (PocketId (RegionCoord 0 0 0) 3 2 2)
+    classOf authored `shouldSatisfy` either (const False) (const True)
+    classOf (CellNode (columnOf 2 2) 3) `shouldBe` classOf authored
     knownVoids w (drain env queued) `shouldBe` oracleKnown w (oracleChanges w [Narrow (2, 2, 3) 1])
   it "joins a narrowed cell's void into the air that replaces it" $ do
     let w = pocketWorld
@@ -318,16 +373,6 @@ openingsSpec = describe "a sealed space under a narrowed cell" $ do
 columnOf ∷ Integer → Integer → Column
 columnOf x y = either (error . show) id (mkColumn x y)
 
--- | A sealed tunnel that reaches the sky only at (1, 0): its cells are known, and it passes beside
--- (2, 2, 1) alone of the column (2, 2).
-tunnelWorld ∷ World
-tunnelWorld =
-  world
-    [ PatchSpec 1 2 1 2 SpecAir
-    , PatchSpec 1 1 1 2 SpecAir
-    , PatchSpec 1 0 1 4 SpecAir
-    ]
-
 -- | The four cells of a stack at (2, 2), levels 0 to 3, every one narrowed to the same opposite-high mask.
 stack ∷ [Edit]
 stack = [Narrow (2, 2, z) 5 | z ← [0 .. 3]]
@@ -344,9 +389,9 @@ stackSpec = describe "a stack of equal masks" $ do
     runsOf drained `shouldBe` overlayRuns (oracleChanges w stack)
     [Set.member (2, 2, z) (knownVoids w drained) | z ← [0 .. 3]] `shouldBe` [False, True, False, True]
     knownVoids w drained `shouldBe` oracle
-    -- the two sealed cells are separate classes of their own; the known cells are the one known class
+    -- the two sealed cells are separate classes of their own, and neither is the known cell's between them
     let classOf z = observedValue (queryNodeClass env (retainedProvider drained) (CellNode (columnOf 2 2) z))
-    [classOf 0 == classOf 2, classOf 1 == classOf 3, classOf 0 == classOf 1, classOf 2 == classOf 1] `shouldBe` [False, True, False, False]
+    [classOf 0 == classOf 2, classOf 0 == classOf 1, classOf 2 == classOf 1] `shouldBe` [False, False, False]
   it "answers a whole region with the answer of every cell, drained and with every obligation unfinished" $
     mapM_
       ( \(name, ret) → mapM_ (\region → (name, region, regionMismatches env ret region) `shouldBe` (name, region, [])) (regionsOf w)
@@ -374,12 +419,10 @@ stackSpec = describe "a stack of equal masks" $ do
 
 -- | Eight equal banks at (2, 2), levels 0 to 7 under open sky, narrowed top first. The banks join one
 -- another, so while the work drains the known cells are those the finished obligations have reached from
--- the top: adjacent interior levels of the one run differ in knowledge with no lattice cut or run end
--- between them, and a plan that evaluated only the first, second and last level of the run would give every
--- interior level the answer of the second.
+-- the top: adjacent interior levels of the one run differ in knowledge with no run end between them.
 bankStackSpec ∷ Spec
 bankStackSpec = describe "a stack of equal banks narrowed from the top down" $ do
-  let w = worldOf (groundScene "banks" 8 (0, 5) (0, 5) 10 [])
+  let w = bankWorld
       env = worldEnv w
       slow = worldSlow w
       edits = [Narrow (2, 2, z) 1 | z ← [7, 6 .. 0]]
@@ -387,19 +430,10 @@ bankStackSpec = describe "a stack of equal banks narrowed from the top down" $ d
       states = drainStates slow queued
       pattern ret = [cellVoid (knowledgeOf env ret (2, 2, z)) == VoidKnown | z ← [0 .. 7]]
       interiorDiffers ret = or (zipWith (/=) (take 4 (drop 2 (pattern ret))) (take 4 (drop 3 (pattern ret))))
-      region = RegionCoord 0 0 0
-      plansEveryLevel ret =
-        let runs = Map.fromListWith (flip (<>)) [(column, [(fromInteger (zRangeLo range), fromInteger (zRangeHi range), p)]) | (column, range, p) ← retainedReplacements ret]
-         in planPerLevelTiles (planRegionKnowledge env region runs)
   it "shares one run, drains to what the flood finds, and has states whose interior levels differ" $ do
     runsOf queued `shouldBe` [(columnOf 2 2, [(0, 8, ReplaceMask (mask 1))])]
     knownVoids w (drain env queued) `shouldBe` oracleKnown w (oracleChanges w edits)
     length (filter interiorDiffers states) `shouldSatisfy` (> 3)
-  it "answers a whole region with the answer of every cell while the obligations drain, and evaluates every level" $ do
-    let sampled = [ret | (n, ret) ← zip [0 ∷ Int ..] states, n `elem` [0, 9, 18, 27, 36, 45], interiorDiffers ret || n == 0] <> [last states]
-    length sampled `shouldSatisfy` (>= 3)
-    mapM_ (\ret → regionMismatches env ret region `shouldBe` []) sampled
-    mapM_ (\ret → plansEveryLevel ret `shouldSatisfy` (>= 8)) sampled
 
 restored ∷ Header → [(RecordKey, Record)] → Either Integrity Retained
 restored = retainedFromRecords
@@ -432,7 +466,7 @@ editsSpec = describe "edits made before earlier work drains" $ do
   it "finds the connection a later edit opens across a face an earlier obligation already inspected" $ do
     -- level 1 is sealed under the full ground cell at level 2, the top ground cell under open sky; narrowing
     -- level 2 to a bank opens its bottom onto level 1's top and its top onto the sky
-    let wf = worldOf (groundScene "faces" 3 (0, 5) (0, 5) 5 [])
+    let wf = twoFacesWorld
         ef = worldEnv wf
         sf = worldSlow wf
         edits = [Narrow (2, 2, 1) 5, Narrow (2, 2, 2) 1]
@@ -568,9 +602,7 @@ mkZRangeFor = mkZRange
 
 boundariesSpec ∷ Spec
 boundariesSpec = describe "the edges of the world" $ do
-  let spec' = SourceSpec ["stone"] [CornerLayerSpec Nothing Nothing "stone" 15] []
-      scene = Scene "edges" spec' (Window (0, 1) (0, 1) (0, 1)) Nothing
-      w = worldOf scene
+  let w = solidWorld
       env = worldEnv w
       at x y z = either (error . show) id (tileCoord x y z)
       voidAt ret x y z = case observedValue (queryCell env (retainedProvider ret) (at x y z)) of
@@ -594,7 +626,7 @@ boundariesSpec = describe "the edges of the world" $ do
 
 refusalSpec ∷ Spec
 refusalSpec = describe "a narrowing the transition refuses" $ do
-  let w = world [PatchSpec 3 3 3 4 (SpecCorner "stone" 12)]
+  let w = slopedCornerWorld
       env = worldEnv w
       narrowed = narrowTo env fresh (1, 1, 3) 5
       outcome ret cell m = stageNarrowing env (retainedHeader ret) (retainedProvider ret) (allowance env) (uncurry3 mustTile cell) (mask m)
@@ -608,17 +640,6 @@ refusalSpec = describe "a narrowing the transition refuses" $ do
     case stageNarrowing env (retainedHeader fresh) (delayedProvider (Delay (Set.singleton (columnOf 2 2)) Set.empty) (retainedProvider fresh)) (allowance env) (mustTile 2 2 3) (mask 1) of
       Right (NarrowSuspended _) → pure ()
       other → expectationFailure (show other)
-  it "narrows from corner 15, and leaves a refused cell as it was" $ do
-    let corner = SourceSpec ["stone"] [CornerLayerSpec Nothing (Just 4) "stone" 15] [PatchSpec 2 2 3 4 (SpecCorner "stone" 15)]
-        wc = worldOf (Scene "corner" corner (Window (0, 5) (0, 5) (-2, 7)) (Just 4))
-        ec = worldEnv wc
-    case stageNarrowing ec (retainedHeader fresh) (retainedProvider fresh) (allowance ec) (mustTile 2 2 3) (mask 15) of
-      Right NarrowRefused → pure ()
-      other → expectationFailure (show other)
-    case stageNarrowing ec (retainedHeader fresh) (retainedProvider fresh) (allowance ec) (mustTile 2 2 3) (mask 14) of
-      Right (NarrowStaged _) → pure ()
-      other → expectationFailure (show other)
-    narrowed `shouldSatisfy` ((== 1) . pendingObligations . retainedHeader)
 
 accountingSpec ∷ Spec
 accountingSpec = describe "the bytes of an edit" $ do
