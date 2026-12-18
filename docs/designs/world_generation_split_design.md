@@ -50,7 +50,7 @@ concrete precondition
 - [x] WGS-33. Answer sky levels from supplied ground in the discovery model — [#925]
 - [x] WGS-5. Remove and narrow a cell of generated ground — [#927]
 - [x] WGS-34. Replace cells of generated ground — [#929]
-- [ ] WGS-10. Delete the terrain service's examples whose subject is the recipe
+- [x] WGS-10. Delete the terrain service's examples whose subject is the recipe — [#944]
 - [ ] WGS-35. Put the terrain service's test fixture on a function arena, with its open, close, authority and budget examples
 - [ ] WGS-36. Move the terrain service's read examples onto a function arena
 - [ ] WGS-37. Move the terrain service's edit and receipt examples onto a function arena
@@ -2140,6 +2140,17 @@ for the manager's ordering:
 > charge, reservation or measured threshold of the product moves; an
 > example that needs one moved stops the work and goes to the manager for
 > the owner. Suite time is reported, never a pass condition.
+>
+> Filed as #944. It deletes three modules whole (the sealing module, the
+> store's closure module with its builder, the backed compile module) and
+> seven single examples, 67 example forms in all, and moves nothing. Four
+> assertions in the deleted modules are not about a build or a compile;
+> each is named with what covers it. Two replacement examples that hold one
+> sealing case among others stay whole for WGS-37. One deleted example is
+> the only one that pins the compile account's approved defaults (18 MiB
+> for an arena, 102 MiB for four); no figure changes, and afterwards no
+> example pins them (manager sign-off, 2026-12-18; the owner is told as
+> information).
 
 - **Outcome:** no example of `hetoimasia-terrain-runtime`'s suites has the
   recipe as its subject.
