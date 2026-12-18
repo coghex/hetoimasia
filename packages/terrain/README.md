@@ -1080,10 +1080,22 @@ and it shares no bytes with the store (`envSharedBytes` is 0).
 | a cell an air run or an exact run covers | no chunk |
 | any other cell, or the pockets of a chunk | that chunk |
 
-`mkFunctionEnvWithSkies limits source skies ground` is the same environment with the sky levels of the columns named in `skies`
-given, so that no operation over it calls the source's sky-level function. The caller asked each level, and each is inside the stated
-levels. `queryCell` of a tile needs the levels of the tile's column and of the four beside it, and of no other. An operation that
-needs the level of a column not named suspends naming the chunk of the cell it was reading.
+An analysed chunk keeps sky levels. `groundChunk` asks the sky level of each of the chunk's 256 columns and of each of the 64
+columns across its four sides that lies in the supported coordinates, once each, and the pocket analysis reads those same levels. For
+each it keeps the level, when it is inside the stated levels, or a mark that it is outside them, in one word: 320 words in an unboxed
+array, whatever the function answers, and never the function's own number. Evaluating the chunk whole (`NFData`) asks every level, so
+every call of the sky-level function, and any exception of it, happens where the caller evaluates the chunk. A bordering column no face
+of the chunk needs is asked too, and a function that throws for it fails the analysis.
+
+`mkFunctionEnvWithSkies limits source skies ground` is the same environment taking no sky level from the source: no operation over it
+calls the source's sky-level function or its chunk function. A column's level is the one given in `skies` (the first, where a column
+is named twice), or else the one a supplied chunk keeps for it, as one of its own columns or one across its sides. A column a chunk
+marks as outside the stated levels answers as such a column does over `mkFunctionEnv`. An operation that reads a tile between the
+stated levels whose column has neither suspends naming the tile's chunk (`LookupChunk`) and stages nothing, as a chunk not supplied
+suspends it; once that chunk is supplied the level is there. A lacking level is never read as a level, so a tile is never taken as
+covered for lack of one. A tile below the lowest stated level or at or above the highest asks for none. With the levels and chunks
+it reads supplied, every operation answers what it answers over `mkFunctionEnv`, its read set included. `queryCell` of a tile needs
+the levels of the tile's column and of the four beside it, and of no other.
 
 A read of a chunk that was not supplied suspends the operation naming it (`LookupChunk`), and
 nothing is staged: `EditSuspended`, `NarrowSuspended`, `PlaceSuspended` and `MissingRecord`.
