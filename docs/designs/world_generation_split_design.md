@@ -33,7 +33,7 @@ concrete precondition
 - [x] WGS-20. Move the read examples onto function ground — [#912]
 - [x] WGS-28. Move the retained-change examples onto function ground — [#934]
 - [x] WGS-29. Move the resident-detail examples onto function ground — [#936]
-- [ ] WGS-30. Move the discovery examples about narrowed cells onto function ground
+- [x] WGS-30. Move the discovery examples about narrowed cells onto function ground — [#938]
 - [ ] WGS-31. Move the discovery examples about replaced cells onto function ground
 - [ ] WGS-21. Move the discovery closure examples and delete the last recipe examples of the kernel's suite
 - [x] WGS-16. Pack a generated chunk into a small, stated number of bytes — [#871]
@@ -1516,6 +1516,17 @@ for the manager's ordering:
 - **Open questions:** `None`
 
 ### WGS-30. Move the discovery examples about narrowed cells onto function ground
+
+> Filed as #938, in the form of #934 and #936. Of the module's 31 examples
+> 29 build a recipe: 27 move onto seven grounds each stated once and 2 are
+> deleted, and the two that build no ground are left as they are. The
+> examples use the harness's function scenes and builder, not its rig: they
+> start from the empty retained state and process no chunk (manager
+> decision of 2026-12-18), since in these grounds nothing has empty space
+> across a chunk face. Two assertions change with the ground: a void named
+> by the recipe's compiled component is named as its pocket, and one
+> assertion that two known cells are one class is not carried, because open
+> sky is joined to nothing over a function source.
 
 - **Outcome:** the discovery examples about narrowed cells that guard
   behaviour nothing else covers stand on a function source.
