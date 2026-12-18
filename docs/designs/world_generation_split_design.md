@@ -1565,6 +1565,13 @@ for the manager's ordering:
 > deleted example is carried into a moved one; four assertions about the
 > detour test or a closure are not carried. The examples start from the
 > empty retained state and process no chunk, as in #938.
+>
+> Merged as PR #941 (`ab6fbe2ca`): 33 moved, 9 deleted, 1 left on its
+> recipe for WGS-21. The one left, the removal that walks the three longest
+> chains, builds its chains by hand with no ring, which a function source
+> refuses; it is its fixture, not the library. By a manager amendment in
+> review, the example about the facts a trace lists also asserts that the
+> trace lists no derived run record.
 
 - **Outcome:** the discovery examples about replaced cells that guard
   behaviour nothing else covers stand on a function source.
