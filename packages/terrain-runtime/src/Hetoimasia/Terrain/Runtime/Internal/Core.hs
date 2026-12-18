@@ -1998,7 +1998,7 @@ releaseReq svc rid req = do
           _ → stateNames st
       }
   endReadHand svc rid
-  when (reqModel req) (withdrawRecord svc rid req)
+  withdrawRecord svc rid req
   case reqCmd req of
     CRegions _ hid → regionalRequestEnded svc rid hid
     CEdited {} → editedRequestEnded svc rid req
@@ -2108,15 +2108,17 @@ isRegionalReq req = case reqCmd req of CRegions {} → True; CEdited {} → True
 
 -- | THE ONLY PLACE a request's model record, and every credit it owns, is given back
 -- (R1). While the owner is running that request's preparation, which computes with
--- values captured under those credits, the release waits: the request leaves the
--- table (its outcome is already decided) but stays a ghost holding everything, and
--- 'safePointSTM' gives it back once the preparation has ended.
+-- values captured under what it holds, the release waits: the request leaves the
+-- table (its outcome is already decided) but stays a ghost holding everything (its
+-- command slot and record charge, and its model record where it holds one), and
+-- 'safePointSTM' gives it back once the preparation has ended. A request that holds
+-- no model record withdraws none.
 withdrawRecord ∷ Service → RequestId → Req → STM ()
 withdrawRecord svc rid req = do
   st <- readSt svc
   case stateRunning st of
     Just (running, _) | running == rid → modifySt svc (\s → s {stateGhosts = Map.insert rid req (stateGhosts s)})
-    _ → void (applyEvent svc (R.Withdraw rid))
+    _ → when (reqModel req) (void (applyEvent svc (R.Withdraw rid)))
 
 -- | Retire an arena in the model, which gives back every credit its requests and
 -- views hold. Deferred while a preparation of that arena is running (R1).
@@ -2211,7 +2213,7 @@ safePointSTM ∷ Service → STM ()
 safePointSTM svc = do
   st <- readSt svc
   modifySt svc (\s → s {stateRunning = Nothing, stateGhosts = Map.empty, stateDeferredRetire = Set.empty, stateWork = (stateWork s) {rwPreparation = Nothing}})
-  forM_ (Map.keys (stateGhosts st)) $ \rid → applyEvent svc (R.Withdraw rid)
+  forM_ [rid | (rid, ghost) ← Map.toList (stateGhosts st), reqModel ghost] $ \rid → applyEvent svc (R.Withdraw rid)
   forM_ (Set.toList (stateDeferredRetire st)) (applyEvent svc . R.RetireArena)
   markFreed svc
 
@@ -2645,6 +2647,7 @@ invariants config st =
        ]
     <> [ "the request " <> show rid <> " is being prepared but the model no longer holds its credits"
        | Just (rid, _) <- [stateRunning st]
+       , maybe True reqModel (Map.lookup rid (stateRequests st) <|> Map.lookup rid (stateGhosts st))
        , rid `notElem` modelIds
        ]
     <> [ "a ghost or a deferred retirement exists while no preparation is running"

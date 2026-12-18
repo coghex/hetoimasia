@@ -86,6 +86,34 @@ spec = describe "Replacements of a function arena" $ do
       readTVarIO (rigCalls high) `shouldReturn` []
       settleChecks svc
 
+  it "keeps what a surface read with no demand holds, cancelled while it looks above its sky level, until its preparation ends" $ do
+    rig ← newRig
+    gate ← newDisarmedGate
+    withRigServiceUsing rig smallConfig (gatedProbe (\case PointCaptured {} → True; _ → False) gate) $ \svc → (`finally` openGate gate) $ do
+      -- both stated levels the lowest supported: the read's demand is empty, so it holds no model record, only its command slot and
+      -- record charge
+      lease ← openSpec svc ((generator rig) {genLowest = axisMinValue, genHighest = axisMinValue})
+      replaced svc lease 1 (asking 0 [((0, 0, 5), Air, block "rock")]) >>= (`shouldBe` Right (answer 1 1 True))
+      restIdle svc lease
+      let held = (\rows → [(limitRowName r, limitRowCounted r) | r ← rows, limitRowName r `elem` ["command slots", "retained bank"]]) <$> inspectLimits svc
+      idle ← held
+      armGate gate
+      surface ← okOf (surfaceAt svc lease (column 0 0))
+      -- held in its look's preparation
+      awaitReached gate
+      disarmGate gate
+      inspectInvariants svc `shouldReturn` []
+      reading ← held
+      reading `shouldNotBe` idle
+      cancel svc (pendingRequest surface) `shouldReturn` CancelWon
+      inspectInvariants svc `shouldReturn` []
+      held `shouldReturn` reading
+      -- its preparation ends: what it held goes at the owner's safe point
+      openGate gate
+      restIdle svc lease
+      held `shouldReturn` idle
+      settleChecks svc
+
   it "gives up the hand of a replacement a commit overtakes while its analysis is on a worker and its host withholds its outcome" $ do
     rig ← newRig
     storage ← H.newProbe
