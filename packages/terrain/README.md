@@ -2466,11 +2466,11 @@ exercise all six directions, edge-only and point-only contact, and diagonal path
 their sealed controls through every orientation at placements across chunk,
 vertical-region and negative seams and at both ends of the range (a missing tile is
 unavailable, never air), and tie portals back to point and ray results. The
-storage examples and those still on a recipe compare the library with an
+storage examples compare the library with an
 independent naive model (`Test.Terrain.Model`) that scans every record for every
 level and shares no code with the library, and with literals; the encoding
 examples assert the approved payload table. The suite is built with `-with-rtsopts=-T` for the allocation
-checks of the connectivity bounds and discovery examples, which read the
+checks of the discovery examples, which read the
 runtime's statistics; an example that finds them disabled fails. No example's
 expected value is produced by the code it checks. `Test.Support.ExternalClient`
 compiles a client outside the package: three must link and run, and every attempt
@@ -2481,28 +2481,7 @@ with controlled events (no thread, sleep or deadline), recompute every ledger fr
 the model's records after each step, run the model beside real resident detail and
 retained changes, over function ground stated as data, across repeated edit, handoff,
 evict and reconstruct cycles (`Test.Terrain.ResidencyCycle`), and
-check the structural invariants over randomized event sequences. The connectivity
-examples (TRA-18) compare the compiler with an independent flood model
-(`Test.Terrain.ConnectivityOracle`) that shares no code with it: it re-derives each
-shape's top from the stated height rule, decides whether two cells connect by exact
-rational sampling of the shared face, and floods a finite window cell by cell. The
-generated comparisons (`Test.Terrain.ConnectivityFixtures`, SplitMix64 seeds named in
-each example) cover sealed rooms of every default kind (air and all 15 masks,
-hence all four rotations of each orientable shape) with random air, block and shape
-patches, covered open worlds whose window reproduces the unbounded plane around
-them, open-top worlds whose air reaches the real upper limit, and rooms at the
-coordinate extremes; each compares void against no-void, the partition into
-components as a bijection with the keys, exterior, range membership, portal relations
-(sound, and with each box's interior connections complete) and every boundary face.
-Hand-stated fixtures check the flat source, wholly air terrain, covered and shafted
-slabs, uniform ramp families in two rotations, patch splits and joins and negative
-seams at spans of `2^20` and `2^60`. Negative controls (a family merged into one
-component, a level dropped from a family, a side limit called exterior) must be
-rejected by the same comparison. `Test.Terrain.ConnectivityBounds` tests every
-configured bound at its exact boundary and one below it, quanta of 1, 17 and 1,024,
-refusals, scale-independence of the structure counts and accounted bytes, and the
-runtime's own allocation read with `GHC.Stats` (measured allocation, not admission
-bytes and not RSS).
+check the structural invariants over randomized event sequences.
 
 The read, removal and packed-overlay examples (`Test.Terrain.Query`,
 `Test.Terrain.Packed`), the stored-cell examples of
@@ -2535,11 +2514,10 @@ discards and trims, reconstruction from ground plus retained removals, and a
 random sequence of demands, removals and discards; and, beside the residency
 model, its reservations and charges against the bytes really stored. The
 material identifier's examples (`Test.Terrain.Material`, group "Material
-identifiers") build no ground. No group checks a recipe's definition. The
-recipe coverage that remains goes with its slice of #841 (WGS-21): the closure
-discovery module, which alone still reaches the detour test, one example of the
-discovery module about replaced cells, the connectivity modules and the last
-recipe checks.
+identifiers") build no ground.
+
+No example of the suite builds a recipe. The recipe stays in the library frozen and
+unsupported, and nothing verifies it (D-8 of #841).
 
 The discovery examples (TRA-19, `Test.Terrain.Discovery` with the driver and explicit
 oracle `Test.Terrain.DiscoveryHarness`) run ordered traces of removals, discovery
@@ -2553,15 +2531,14 @@ like any other. After every event and after every batch of a drain the retained 
 checked for legitimacy (it rebuilds from its own records, its removed runs are exactly
 the removals applied, every report is within its limit), and production knowledge is
 compared with an independent explicit model that shares no code with the overlay. The
-model decides which neighbours connect by exact rational sampling of the shared face
-(reusing `Test.Terrain.ConnectivityOracle`), floods the window cell by cell and derives
+model takes each shape's top from the stated height rule, decides which neighbours
+connect by exact rational sampling of the shared face
+(`Test.Terrain.ConnectivityOracle`), floods the window cell by cell and derives
 known voids and known solids from first principles. Production knowledge must lie
 between the oracle after the removals whose obligations are finished and the oracle
 after every removal, and equal the latter when the obligations are drained. A finished
 removal is one whose own queue position the queue has passed; the positions the
-prepared state's work took are never counted as removals. Only the recipe driver, which
-no example of these modules uses any more, also checks that each connection was
-inspected exactly once. The cases cover every interleaving of two openings with batches
+prepared state's work took are never counted as removals. The cases cover every interleaving of two openings with batches
 of 1, 2, 3 and 64 updates, raw buried and long coalesced removals, known solid against
 unknown void, edge-only and point-only controls, 48 generated traces (air and masks 1-5, 8-10, 14 and 15, four
 origins across negative region seams), a ramp family `2^60` levels up, a bounded
@@ -2606,8 +2583,7 @@ After every operation of a history each cell, each run the `Changes`-facing read
 records and, once the obligations are finished, the void and the solid known are compared with the overlay
 and the oracle. Other examples cover the outcome of a request, the volume two cells share, and the reads,
 writes, obligations and retained bytes of a replacement. None is about the detour test, which no request over
-a function source is put to. One example is still on a recipe, until WGS-21 of #841: the removal that walks
-the three longest chains, whose hand-built records name no ring, as a function source's must.
+a function source is put to.
 
 ## Consumers
 

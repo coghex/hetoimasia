@@ -360,19 +360,13 @@ overlay and an independent flood and replayed from its records, the identity and
 knowledge of the voids a replacement keeps or opens, the volume two cells share,
 and the reads, writes, obligations and retained bytes of a replacement at their
 limits. The material identifier's 64-byte UTF-8 bound and its refused characters
-have a group of their own, which builds no ground, and no group checks a
-recipe's definition. Over no ground it runs retained changes
+have a group of their own, which builds no ground. Over no ground it runs retained changes
 rebuilt from intervals and runs, the 12-bit palette and the 17-bit tagged packed
 cell, and the uniform, runs and dense segment encodings at the payloads of the
 approved table and on both sides of the run/dense threshold. The growth group is
-gone, and none of its allocation comparisons remains. Coverage over a frozen
-recipe (layers and patches) stays until the slice of #841 that moves or deletes
-it: discovery over a recipe in the closure module, which alone still reaches the
-detour test, and in one example of the discovery module about replaced cells (a
-removal that walks the three longest chains), with source connectivity, its
-bounds and the last recipe checks (WGS-21), among them the
-opacity module's check that a recipe refuses a duplicate material and the two
-recipe-built examples of processing a chunk. It
+gone, and none of its allocation comparisons remains. No example builds a
+recipe (layers and patches), which stays in the library frozen and unverified
+(D-8 of #841). It
 also runs the pure residency and admission model (TRA-3) with controlled events
 and no thread, sleep or deadline, recomputing every ledger from the model's
 records after each step: validated limits (the approved defaults; zero, negative
