@@ -2143,10 +2143,9 @@ for the manager's ordering:
 >
 > Filed as #944. It deletes two modules whole (the sealing module and the
 > backed compile module), all but two examples of the store's closure
-> module, and
-> twelve single examples, five of them rows of two tables that generate
-> examples, and moves nothing. Four
-> assertions in the deleted modules are not about a build or a compile;
+> module, and twelve single examples, five of them rows of two tables that
+> generate examples, and moves nothing. Seven assertions in the deleted
+> examples are not about a build or a compile;
 > each is named with what covers it. Two replacement examples that hold one
 > sealing case among others stay whole for WGS-37. One deleted example is
 > the only one that pins the compile account's approved defaults (18 MiB
