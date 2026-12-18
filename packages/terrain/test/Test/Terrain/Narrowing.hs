@@ -161,6 +161,8 @@ narrowingSpec = describe "conditional narrowing" $ do
       -- a stale observation is refused though the target is still a valid narrowing of the cell there
       let firstEdit = must (narrowAt ground emptyChanges 1 (corner "a" 15) 14)
       narrowAt ground firstEdit 1 (corner "a" 15) 12 `shouldBe` Left StaleObservation
+      -- several corners at once from a narrowed cell
+      readsAgree ground (must (narrowAt ground firstEdit 1 (corner "a" 14) 2)) [(1, corner "a" 2)]
   it "refuses an invalid pair as invalid, whatever the cell holds" $
     onHeld twoMaterialsAndRamp $ \ground → do
       narrowAt ground emptyChanges 7 Air 0 `shouldBe` Left InvalidNarrowing
