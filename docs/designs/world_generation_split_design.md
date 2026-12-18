@@ -34,7 +34,7 @@ concrete precondition
 - [x] WGS-28. Move the retained-change examples onto function ground — [#934]
 - [x] WGS-29. Move the resident-detail examples onto function ground — [#936]
 - [x] WGS-30. Move the discovery examples about narrowed cells onto function ground — [#938]
-- [ ] WGS-31. Move the discovery examples about replaced cells onto function ground
+- [x] WGS-31. Move the discovery examples about replaced cells onto function ground — [#940]
 - [ ] WGS-21. Move the discovery closure examples and delete the last recipe examples of the kernel's suite
 - [x] WGS-16. Pack a generated chunk into a small, stated number of bytes — [#871]
 - [x] WGS-17. Charge held and waiting chunks in the residency model — [#872]
@@ -1550,6 +1550,21 @@ for the manager's ordering:
 - **Open questions:** `None`
 
 ### WGS-31. Move the discovery examples about replaced cells onto function ground
+
+> Filed as #940, in the form of #938. Of the module's 44 examples 43 build
+> a recipe: 34 move onto four grounds each stated once and 9 are deleted,
+> and the one that builds no ground is left as it is. The judgement this
+> entry left to processing (manager sign-off, 2026-12-18): over a function
+> source no replacement is put to the detour test, so an example whose
+> expected outcome is `MaySeal`, or agreement with the oracle's detour
+> rule, holds only over a recipe and is deleted under D-8 as amended; 9 of
+> that group's 12 go. The test's code stays, frozen with the recipe, and
+> after WGS-21 no example of the kernel's suite runs it, which is D-8's
+> stated consequence. One group and two examples are renamed, because their
+> names speak of the detour test or of a rebuilt recipe; one assertion of a
+> deleted example is carried into a moved one; four assertions about the
+> detour test or a closure are not carried. The examples start from the
+> empty retained state and process no chunk, as in #938.
 
 - **Outcome:** the discovery examples about replaced cells that guard
   behaviour nothing else covers stand on a function source.
