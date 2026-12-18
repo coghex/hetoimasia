@@ -181,6 +181,69 @@ spec = describe "Edits of a function arena" $ do
       atomically (takeSTM svc edit) `shouldReturn` Taken
       settleChecks svc
 
+  it "ends the hand of an edit that lost its standing before its own analysis was queued, queueing none" $ do
+    rig ← newRig
+    (takeArrived, takeRelease, stepArrived, stepRelease) ← (,,,) <$> newEmptyMVar <*> newEmptyMVar <*> newEmptyMVar <*> newEmptyMVar
+    armed ← newTVarIO False
+    edit ← newTVarIO Nothing
+    seen ← newTVarIO (0 ∷ Int)
+    -- once armed, the first request prepared is the edit; its preparations are its staging, the step that takes the hand while an
+    -- ended read's analysis is still on its worker, and the step that would queue its own analysis once that one has reported: the
+    -- last two held
+    let held = Probe $ \case
+          PointPreparing rid → do
+            on ← readTVarIO armed
+            when on $ do
+              n ← atomically $ do
+                watched ← readTVar edit
+                case watched of
+                  Nothing → writeTVar edit (Just rid) >> modifyTVar' seen (+ 1)
+                  Just w | w == rid → modifyTVar' seen (+ 1)
+                  _ → pure ()
+                (\w → if w == Just rid then id else const 0) <$> readTVar edit <*> readTVar seen
+              when (n == 2) (putMVar takeArrived () >> readMVar takeRelease)
+              when (n == 3) (putMVar stepArrived () >> readMVar stepRelease)
+          _ → pure ()
+    withRigServiceUsing rig editConfig held $ \svc → (`finally` (mapM_ (`tryPutMVar` ()) [takeRelease, stepRelease] >> releaseSky rig (column 80 0))) $ do
+      (_, lease) ← openGenerated svc rig "main"
+      (_, other) ← openGenerated svc rig "other"
+      -- both chunks loaded and the reveal chains done with them, so that only requests in hand analyse them again
+      void (readCell svc lease (tile 0 0 20))
+      void (readKnowledge svc other knownTile)
+      restIdle svc lease
+      restIdle svc other
+      -- a knowledge read's analysis held on its worker at a column across its chunk's side, and the read cancelled
+      holdSky rig (column 80 0)
+      readHost ← newHost True
+      reading ← okOf (knowledgeWith svc (hostEndpoint svc Nothing readHost) other knownTile)
+      awaitSkyHeld rig (column 80 0)
+      cancel svc reading `shouldReturn` CancelWon
+      host ← newHost True
+      atomically (writeTVar armed True)
+      submitted ← okOf (removeWith svc (hostEndpoint svc Nothing host) lease (tile 0 0 20) Nothing)
+      -- the edit takes the hand, its own analysis waiting for the ended read's; a read of another arena answered after shows it
+      bounded (takeMVar takeArrived)
+      void (tryPutMVar takeRelease ())
+      materialOf . cellValue <$> readCell svc other (tile 128 0 20) `shouldReturn` Just "dirt"
+      analysed svc `shouldReturn` [1]
+      -- the ended read's analysis reports; at the edit's next step its host is no longer eligible
+      releaseSky rig (column 80 0)
+      bounded (takeMVar stepArrived)
+      atomically (writeTVar (hostEligible host) False)
+      since ← length <$> skyCalls rig
+      void (tryPutMVar stepRelease ())
+      materialOf . cellValue <$> readCell svc other (tile 144 0 20) `shouldReturn` Just "dirt"
+      workers ← workerThreads rig
+      later ← drop since . reverse <$> skyCalls rig
+      [c | (c, t) ← later, t `Set.member` workers, inChunk (RegionCoord 0 0 0) c] `shouldBe` []
+      analysed svc `shouldReturn` [0]
+      settledOf host `shouldReturn` []
+      grant host
+      void (waitFor (readTVar (hostSettled host) >>= check . not . null))
+      settledOf host `shouldReturn` [Succeeded (ARemoved (RemoveAnswer (ArenaId 0) (Revision 1) True))]
+      atomically (takeSTM svc submitted) `shouldReturn` Taken
+      settleChecks svc
+
   it "fails an edit whose analysis fails, moving no revision, and then answers a knowledge read and commits a removal elsewhere" $ do
     rig ← newRig
     withRigService rig editConfig $ \svc → do

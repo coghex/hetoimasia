@@ -1698,18 +1698,29 @@ prepareReq svc rid = do
       let ranges = commandRanges (surfaceCursor st rid (arenaRevision arena)) cmd
        in started aid ((case cmd of CSurface {} → ReadSurface; _ → ReadRuns) ranges (keepCap ranges cmd))
   where
-    -- a step in hand is taken only in a transaction that finds the service and its parent session open; AN EDIT TAKES THE HAND ONLY
-    -- WHILE IT IS READY, decided again in the take by the one predicate the choice wrote the line by ('editsForHand'), its host's
-    -- eligibility asked first: one whose host or standing changed since the choice takes nothing, and the next choice drops its place
-    handStep = guardedSTM svc . hostFirst svc takeChecks $ \host now _ →
+    -- a step in hand is taken only in a transaction that finds the service and its parent session open. AN EDIT'S EVERY STEP IN HAND
+    -- IS DECIDED AGAIN BY THE CHOICE'S OWN PREDICATES, its host's eligibility asked first: it takes the hand only while 'editsForHand'
+    -- names it, and in hand it goes on only while 'editHandLost' does not name it; one that lost its standing since the choice has its
+    -- hand ended in this transaction, and nothing of it is queued
+    handStep = guardedSTM svc . hostFirst svc stepChecks $ \host now _ →
       if not (hostOpen host) || statePhase now /= Running
         then pure False
-        else do
-          ready ← if taking now then elem rid <$> editsForHand host now else pure True
-          if ready then handStepSTM svc rid else pure False
+        else case editStep now of
+          Nothing → handStepSTM svc rid
+          Just True → editsForHand host now >>= \ready → if rid `elem` ready then handStepSTM svc rid else pure False
+          Just False →
+            editHandLost host now >>= \case
+              Just lost | lost == rid → True <$ endReadHand svc rid
+              _ → handStepSTM svc rid
       where
-        taking now = maybe False isEdit (Map.lookup rid (stateRequests now)) && fmap handRequest (stateReadHand now) /= Just rid
-        takeChecks host now _ = when (taking now) (void (editsForHand host now))
+        -- an edit's step: 'Just True' to take the hand, 'Just False' in hand; 'Nothing' for a knowledge read
+        editStep now = case Map.lookup rid (stateRequests now) of
+          Just r | isEdit r → Just (fmap handRequest (stateReadHand now) /= Just rid)
+          _ → Nothing
+        stepChecks host now _ = case editStep now of
+          Just True → void (editsForHand host now)
+          Just False → void (editHandLost host now)
+          Nothing → pure ()
 
 -- | Tell the host of a request whose command decides its outcome ('isDecided') that it is ready. A readiness callback that
 -- fails is a provider defect, as for any staged work ('stage').
