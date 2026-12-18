@@ -1998,6 +1998,11 @@ for the manager's ordering:
 > is its answer. With such an answer it gives up its demand and holds none,
 > as WGS-5 has it for an answer below the lowest stated level. It never
 > seeks more capacity.
+>
+> Merged as PR #930 (`bf305cc1d`). The reload of a replaced cell after its
+> region left memory has no example of its own (owner decision of
+> 2026-12-18, on the pull request): the rig's bank holds more far regions
+> than the test's reads, and the edited regions were shown not to be pinned.
 
 - **Outcome:** a replacement commits over generated ground as it does over a
   recipe, and every read answers what was built.
