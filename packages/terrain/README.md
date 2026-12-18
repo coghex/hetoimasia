@@ -2478,8 +2478,9 @@ to name a private constructor, forge a value from one, rewrite a validated limit
 the model's state with record update, or import a private module must be refused for
 the specific diagnostic that names the cause. The residency examples drive the model
 with controlled events (no thread, sleep or deadline), recompute every ledger from
-the model's records after each step, run the model beside the real source, changes
-and resident detail across repeated edit, handoff, evict and reconstruct cycles, and
+the model's records after each step, run the model beside real resident detail and
+retained changes, over function ground stated as data, across repeated edit, handoff,
+evict and reconstruct cycles (`Test.Terrain.ResidencyCycle`), and
 check the structural invariants over randomized event sequences. The connectivity
 examples (TRA-18) compare the compiler with an independent flood model
 (`Test.Terrain.ConnectivityOracle`) that shares no code with it: it re-derives each
@@ -2505,9 +2506,11 @@ bytes and not RSS).
 
 The read, removal and packed-overlay examples (`Test.Terrain.Query`,
 `Test.Terrain.Packed`), the stored-cell examples of
-`Test.Terrain.CornerAdmission`, and the narrowing and exact-replacement
-examples (`Test.Terrain.Narrowing`, `Test.Terrain.Replacement`) read function
-ground. Each states its ground as data (`Test.Terrain.Model`'s stated ground:
+`Test.Terrain.CornerAdmission`, the narrowing and exact-replacement
+examples (`Test.Terrain.Narrowing`, `Test.Terrain.Replacement`) and the
+resident-detail examples (`Test.Terrain.Resident`,
+`Test.Terrain.ResidencyCycle`) read function ground. Each states its ground as
+data (`Test.Terrain.Model`'s stated ground:
 materials, a sky level, bands of material and the cells that differ from them),
 and `Test.Terrain.StatedSource`, the one builder, turns it into a function
 source held with every chunk the example's reads and edits need; a read that
@@ -2524,11 +2527,16 @@ cell. The narrowing and replacement examples compare with literals and with
 their own statement of one column, level by level: retained narrowings and
 exact replacements, their runs, charges and limits, the refusal to merge an
 exact cell, the highest occupied cell from a list of runs against the overlay
-those runs make, and random edits against a per-level model. The material
-identifier's examples (`Test.Terrain.Material`, group "Material identifiers")
-build no ground. No group checks a recipe's definition. The recipe coverage
-that remains goes with its slice of #841: sparse resident detail (WGS-29), the
-discovery modules about narrowed and replaced cells (WGS-30 and WGS-31), and
+those runs make, and random edits against a per-level model. The
+resident-detail examples compare with literals and with the model's naive
+reading of the stated ground: exactly the requested cells known, segments that
+join, stay apart and never cross a region boundary, refusals and accounting,
+discards and trims, reconstruction from ground plus retained removals, and a
+random sequence of demands, removals and discards; and, beside the residency
+model, its reservations and charges against the bytes really stored. The
+material identifier's examples (`Test.Terrain.Material`, group "Material
+identifiers") build no ground. No group checks a recipe's definition. The
+recipe coverage that remains goes with its slice of #841: the discovery modules about narrowed and replaced cells (WGS-30 and WGS-31), and
 the rest, among them the closure discovery module and the connectivity modules
 (WGS-21).
 

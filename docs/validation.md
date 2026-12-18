@@ -343,20 +343,20 @@ stated ground over random ground and random removals, whose changes do not
 depend on the order of the removals, and at both ends of the supported levels;
 the packed form of an overlay against its map form; stored corner cells
 read as the geometry table's keys, in a cell and in the highest occupied cell;
-and retained narrowings and exact replacements, their runs, charges and limits,
-and the refusal to merge an exact cell. The material identifier's 64-byte UTF-8
-bound and its refused characters have a group of their own, which builds no
-ground, and no group checks a recipe's definition. Over a frozen recipe (layers
-and patches), until the slice of #841 that moves it onto function ground:
-sparse resident detail that materializes exactly the requested cells, leaves
-the gap between widely separated demands unmaterialized, patches one resident
-cell, and reconstructs from ground plus all retained removals across discard
-cycles, against the model (WGS-29). Over no ground it runs retained changes
+retained narrowings and exact replacements, their runs, charges and limits,
+and the refusal to merge an exact cell; and sparse resident detail that
+materializes exactly the requested cells, leaves the gap between widely
+separated demands unmaterialized, patches one resident cell, and reconstructs
+from ground plus all retained removals across discard cycles, against the
+model. The material identifier's 64-byte UTF-8 bound and its refused characters
+have a group of their own, which builds no ground, and no group checks a
+recipe's definition. Over no ground it runs retained changes
 rebuilt from intervals and runs, the 12-bit palette and the 17-bit tagged packed
 cell, and the uniform, runs and dense segment encodings at the payloads of the
 approved table and on both sides of the run/dense threshold. The growth group is
-gone, and none of its allocation comparisons remains. Other recipe coverage
-stays until the slice of #841 that moves or deletes it: discovery over a recipe
+gone, and none of its allocation comparisons remains. Coverage over a frozen
+recipe (layers and patches) stays until the slice of #841 that moves or deletes
+it: discovery over a recipe
 in the narrowing and replacement discovery modules (WGS-30 and WGS-31), and in the closure
 module, with source
 connectivity, its bounds and the last recipe checks (WGS-21), among them the
@@ -382,8 +382,8 @@ protection by change generation and failure, retained-edit exhaustion that still
 allows reads, and arena retirement; unsupported region keys at the boundary of
 each axis; checked
 arithmetic and identity boundaries; repeated edit, handoff, evict and reconstruct
-cycles over real resident detail and retained changes, over a recipe's ground
-until WGS-29 of #841; and a randomized event property of the structural
+cycles over real resident detail and retained changes, over function ground
+stated as data; and a randomized event property of the structural
 invariants. A client compiled outside the package shows its checked
 constructors, validated limits, model state and private modules unreachable,
 including through record update. It is mandatory but outside the floor, like `test.math`, and
