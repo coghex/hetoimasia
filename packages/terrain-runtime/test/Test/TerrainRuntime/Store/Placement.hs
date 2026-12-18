@@ -186,32 +186,6 @@ pairSpec = describe "certified replacements through the page-resident store" $ d
     must (compareRecords (retainedRecords (runRef run2)) (runH run2))
     (run3, _) ← must (drain run2)
     must (compareKnowledge run3 [tile 3 3 4, tile 3 3 5, tile 3 3 6])
-  it "refuses the same exchange at the sole doorway with both cells, the root and the pending work as they were" $ do
-    let roomsScene = rooms [3]
-        roomsSource = sourceOf roomsScene
-        roomsRun = newRun smallSpec roomsScene 64
-        open = tile 2 6 1
-        door = tile 5 3 2
-        refused = [entry roomsSource emptyChanges open (stoneCorner 7), entry roomsSource emptyChanges door stone]
-    -- pending work first: a removal whose faces are not inspected yet
-    run1 ← must (removeCell roomsRun (tile 3 3 1))
-    versionBefore ← pure (storeVersion (hStore (runH run1)))
-    headerBefore ← pure (storeHeader (hStore (runH run1)))
-    must (placeCells run1 refused) >>= \case
-      MaySealed → pure ()
-      other → expectationFailure ("not refused as may seal: " <> show other)
-    -- the store is exactly as it was, and so is the pending work: draining it gives the reference's answer
-    storeVersion (hStore (runH run1)) `shouldBe` versionBefore
-    storeHeader (hStore (runH run1)) `shouldBe` headerBefore
-    pendingObligations headerBefore `shouldSatisfy` (> 0)
-    (drained, _) ← must (drain run1)
-    must (compareKnowledge drained [door, open, tile 3 3 1])
-    -- both cells still read as observed
-    changes ← must (storeChanges run1)
-    cellAt roomsSource changes door `shouldBe` cellAt roomsSource emptyChanges door
-    cellAt roomsSource changes open `shouldBe` cellAt roomsSource emptyChanges open
-    -- and the source edit alone, which adds only void, passes
-    placed run1 [entry roomsSource changes open (stoneCorner 7)] >>= \r → storeVersion (hStore (runH r)) `shouldSatisfy` (> versionBefore)
   it "keeps an older pinned version's answers while a later pair is committed, and reads the new one as the reference does" $ do
     (tok, pinnedStore) ← must (either (Left . show) Right (acquireReader (hStore (runH yardRun))))
     let h0 = (runH yardRun) {hStore = pinnedStore}

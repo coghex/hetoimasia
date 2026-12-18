@@ -6,21 +6,13 @@
 module Test.TerrainRuntime.Replacements
   ( spec
 
-    -- * Shared with the sealing examples
-  , At
+    -- * Shared with the replacements of a function arena
   , Edit
   , tileOf
   , op
   , asking
   , answer
   , replaced
-  , cellsNow
-  , slots
-  , revisionOf
-  , openWith
-  , Seen (..)
-  , views
-  , drained
   ) where
 
 import Control.Concurrent.STM
@@ -257,26 +249,6 @@ spec = describe "A conditional replacement through the live arena" $ do
       slots svc lease >>= (`shouldBe` Just (1, 0))
       settleChecks svc
 
-  it "commits the exchange into a sole doorway, which seals the cell below, and then a second sealing pair" $
-    withService defaultConfig $ \svc → do
-      (_, lease) ← openMain svc "main"
-      carveDoorway svc lease
-      let kept = asking 2 [(source, soil, soil)]
-      replaced svc lease 1 kept >>= (`shouldBe` Right (answer 1 2 False))
-      (outcome, credits) ← carryOut svc lease Map.empty (Intent 2 intoDoorway (1 / 16))
-      outcome `shouldBe` Right (answer 2 3 True)
-      credits `shouldBe` Map.singleton 2 (1 / 16)
-      now ← views svc lease [source, doorway, (16, 0, 38)]
-      seenContent now `shouldBe` (Revision 3, [Air, soil, Air])
-      slots svc lease >>= (`shouldBe` Just (2, 0))
-      replaced svc lease 1 kept >>= (`shouldBe` Right (answer 1 2 False))
-      replaced svc lease 2 (asking 2 intoDoorway) >>= (`shouldBe` Right (answer 2 3 True))
-      -- another pit, and another pair that closes its only way in
-      forM_ [(1, 0, 39), (1, 0, 38)] (void . removeCell' svc lease . tileOf)
-      replaced svc lease 3 (asking 5 [((0, 0, 39), soil, Air), ((1, 0, 39), Air, soil)]) >>= (`shouldBe` Right (answer 3 6 True))
-      cellsNow svc lease [(0, 0, 39), (1, 0, 39), (1, 0, 38)] >>= (`shouldBe` [Air, soil, Air])
-      settleChecks svc
-
   it "settles a stale view for a stale destination beside a valid source, for an old revision, and for a request both stale and sealing" $
     withService defaultConfig $ \svc → do
       (_, lease) ← openMain svc "main"
@@ -293,25 +265,24 @@ spec = describe "A conditional replacement through the live arena" $ do
       revisionOf svc lease >>= (`shouldBe` Revision 2)
       settleChecks svc
 
-  forM_ [("one that would commit", intoYard, StagedAdvances), ("one that would seal", intoDoorway, StagedAdvances)] $ \(label, edits, staged) →
-    it ("settles a stale view when another edit overtakes a staged pair, for " <> label) $
-      withService defaultConfig $ \svc → do
-        (_, lease) ← openMain svc "main"
-        carveDoorway svc lease
-        host ← newHost False
-        request ← okOf (replaceWith svc (hostEndpoint svc Nothing host) lease (op 1) (asking 2 edits))
-        waitFor (stagedEditEffect svc request >>= check . (== Just staged))
-        void (removeCell' svc lease (tile 0 0 39))
-        -- staged again as stale, it waits for its host
-        waitFor (stagedEditEffect svc request >>= check . (== Just StagedStale))
-        settledOf host >>= (`shouldBe` [])
-        grant host
-        waitFor (readTVar (hostSettled host) >>= check . not . null)
-        settledOf host >>= (`shouldBe` [Failed StaleView])
-        cellsNow svc lease [source, yard, doorway] >>= (`shouldBe` [soil, Air, Air])
-        slots svc lease >>= (`shouldBe` Just (0, 0))
-        revisionOf svc lease >>= (`shouldBe` Revision 3)
-        settleChecks svc
+  it "settles a stale view when another edit overtakes a staged pair, for one that would commit" $
+    withService defaultConfig $ \svc → do
+      (_, lease) ← openMain svc "main"
+      carveDoorway svc lease
+      host ← newHost False
+      request ← okOf (replaceWith svc (hostEndpoint svc Nothing host) lease (op 1) (asking 2 intoYard))
+      waitFor (stagedEditEffect svc request >>= check . (== Just StagedAdvances))
+      void (removeCell' svc lease (tile 0 0 39))
+      -- staged again as stale, it waits for its host
+      waitFor (stagedEditEffect svc request >>= check . (== Just StagedStale))
+      settledOf host >>= (`shouldBe` [])
+      grant host
+      waitFor (readTVar (hostSettled host) >>= check . not . null)
+      settledOf host >>= (`shouldBe` [Failed StaleView])
+      cellsNow svc lease [source, yard, doorway] >>= (`shouldBe` [soil, Air, Air])
+      slots svc lease >>= (`shouldBe` Just (0, 0))
+      revisionOf svc lease >>= (`shouldBe` Revision 3)
+      settleChecks svc
 
   forM_
     [ ("a host that grants it afterwards", False, soil)

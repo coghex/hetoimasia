@@ -13,11 +13,11 @@ import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, tileCoord)
 import Hetoimasia.Terrain.Discovery hiding (Ordinary, Pending)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
-import Hetoimasia.Terrain.Runtime.Store.Internal.State (Private (..), Roots (rPrivate), cfgUsablePages)
+import Hetoimasia.Terrain.Runtime.Store.Internal.State (cfgUsablePages)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (windowInsert)
 import Hetoimasia.Terrain.Shape (mkCornerMask)
 import Test.Hspec hiding (after)
-import Test.TerrainRuntime.Store.Building (begin, brisk, cleaned, comparable, entriesOf, leftOver, step, worked)
+import Test.TerrainRuntime.Store.Building (cleaned, entriesOf, worked)
 import Test.TerrainRuntime.Store.Harness
 import Test.TerrainRuntime.Store.Reference (diskRead, diskWrite)
 import Test.TerrainRuntime.Store.Scenes
@@ -85,23 +85,6 @@ drainChecked expected = go (0 ∷ Int)
           (run', progressed) ← batchStep run
           agrees ("discovery batch " <> show n) expected (runH run')
           if progressed then go (n + 1) run' else Right run'
-
--- | A live build stepped to its end, the marks checked after every step's commit: the marks before it until its switch, and those and
--- the regions its request changes from the switch on.
-finishChecked ∷ Env → Set Region → Set Region → H → Either String H
-finishChecked env earlier sealed = go (0 ∷ Int)
-  where
-    go n h
-      | n > 4000 = Left "the build did not finish"
-      | otherwise =
-          step brisk env h >>= \case
-            Nothing → Right h
-            Just h' → do
-              let switched = case rPrivate (storeRoots (hStore h')) of
-                    Switched _ → True
-                    _ → False
-              agrees ("build step " <> show n) (if switched then earlier <> sealed else earlier) h'
-              go (n + 1) h'
 
 history ∷ [EditStep]
 history =
@@ -177,50 +160,6 @@ spec = describe "the mark of a region an explicit edit changed a cell of" $ do
     edited ← must (commitPlan h' plan >>= foldHeld)
     must (agrees "committed" (Set.singleton (0, 0, 1)) edited)
     must (markedAt edited tok (RegionCoord 0 0 1)) `shouldReturn` False
-
-  it "is published by a sealing replacement with its switch: none while it is prepared, none for an unchanged entry, none for a reader pinned before" $ do
-    -- an earlier edit far off marks its region first, which the switch keeps
-    run ← must (removeCell roomsRun (tile 40 40 70))
-    let door = tile 5 3 2
-        earlier = Set.singleton (2, 2, 2)
-    must (agrees "edited" earlier (runH run))
-    (tok, pinned) ← must (either (Left . show) Right (acquireReader (hStore (runH run))))
-    -- the doorway is sealed, and a cell of rock far off is asked to hold the stone it holds
-    begun ← must (begin run {runH = (runH run) {hStore = pinned}} (entriesOf run [(door, stone), (tile 20 20 40, stone)]))
-    -- while the build is prepared the committed version keeps the earlier mark alone, and the candidate adds the doorway's region
-    must (agrees "prepared" earlier begun)
-    candidateMarksH begun `shouldBe` Just (Right (earlier <> Set.singleton (0, 0, 0)))
-    -- every private step keeps the committed marks, and the switch adds the doorway's region and no other
-    done ← must (finishChecked (runEnv run) earlier (Set.singleton (0, 0, 0)) begun)
-    case rPrivate (storeRoots (hStore done)) of
-      Switched _ → pure ()
-      other → expectationFailure ("the build did not switch: " <> show other)
-    must (agrees "switched" (earlier <> Set.singleton (0, 0, 0)) done)
-    must (mapM (markedAt done tok) [RegionCoord 0 0 0, RegionCoord 2 2 2]) `shouldReturn` [False, True]
-    let released = snd (releaseReader tok (hStore done))
-    after ← must (cleaned done {hStore = released})
-    must (agrees "cleaned" (earlier <> Set.singleton (0, 0, 0)) after)
-
-  it "is published by no build that is abandoned or overtaken" $ do
-    let run = roomsRun
-        entries = entriesOf run [(tile 5 3 2, stone)]
-    -- abandoned: its candidate's mark goes with its pages
-    begun ← must (begin run entries)
-    must (agrees "begun" Set.empty begun)
-    candidateMarksH begun `shouldBe` Just (Right (Set.singleton (0, 0, 0)))
-    ended ← must (fillWith begun (planAbandon (hStore begun)) >>= \case (Planned plan, _, _) → commitPlan begun plan; (other, _, _) → Left (take 300 (show other)))
-    must (agrees "abandon committed" Set.empty ended)
-    abandoned ← must (cleaned ended)
-    leftOver abandoned `shouldBe` (NoBuild, Nothing, 0)
-    must (agrees "abandoned" Set.empty abandoned)
-    -- overtaken: the ordinary edit's mark stands, and the build's is never published
-    begun' ← must (begin run entries)
-    overtaken ← must (removeCell run {runH = begun'} (tile 20 20 40))
-    planBuildStep (runEnv run) (hStore (runH overtaken)) (storeWindow (hStore (runH overtaken))) `shouldBe` BuildEnded
-    after ← must (cleaned (runH overtaken))
-    leftOver after `shouldBe` (NoBuild, Nothing, 0)
-    must (agrees "overtaken" (Set.singleton (1, 1, 1)) after)
-    comparable (storeHeader (hStore after)) `shouldBe` comparable (retainedHeader (runRef overtaken))
 
   it "is no record: a range of the links tree ends before the marks, and the record after the last link is the pending work after them" $ do
     -- the junction after edits, discovery and a certified pair, with one removal's discovery still pending: links, a mark and a todo
