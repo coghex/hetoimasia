@@ -2,14 +2,12 @@
 -- retained runs, the identity and knowledge of the voids a replacement keeps or opens, and the replay of a
 -- history. Over a function source no request is put to the local detour test, and no example here is about it.
 --
--- Every example that reads ground, but for one, stands on one of four grounds, each stated once below as a function scene
+-- Every example that reads ground stands on one of four grounds, each stated once below as a function scene
 -- ("Test.Terrain.DiscoveryHarness") and held with every chunk the examples' edits and queries need. No chunk
 -- is processed: every example starts from the empty retained state, or from records it builds by hand. That
 -- is sound for these grounds, where no untouched pocket of covered air connects across a chunk face, and an
 -- edit's own connections are found by its obligation. One example, about a void born by an edit that has not
--- happened, builds no ground. The one still on a recipe is "removes a cell between two air runs of other voids
--- within the smallest allowance, with the three longest chains walked": the chains it builds by hand name no
--- ring, which a function source requires of every stored record of an unknown void. It goes with WGS-21 of #841.
+-- happened, builds no ground.
 --
 -- The oracle shares nothing with the model's forest. It applies the same edits to the tagged overlay of
 -- "Hetoimasia.Terrain.Changes" ('replaceCells', 'removeCell', 'narrowCell') over the same held ground, reads
@@ -41,7 +39,7 @@ import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Shape (CornerMask, ShapeKey, Side (..), allShapeKeys, mkCornerMask)
 import Test.Hspec hiding (after, before)
 import Test.Terrain.ConnectivityOracle (Cell3, Window (..))
-import Test.Terrain.DiscoveryHarness (FnScene (..), Rig (..), Scene, fnGroundScene, groundScene, newRig)
+import Test.Terrain.DiscoveryHarness (FnScene (..), fnGroundScene)
 import Test.Terrain.Model (StatedGround (..), cellOf, mustTile, topEnd)
 import Test.Terrain.StatedSource (Region, packedOf, withStatedSource)
 
@@ -99,10 +97,6 @@ yard =
 -- the answers of a whole region.
 field ∷ World
 field = worldOf [(0, 0, 0), (-1, 0, 0), (1, 0, 0), (0, -1, 0), (0, 1, 0)] (fnGroundScene "field" 4 (0, 7) (0, 7) 4 [])
-
--- | The field as a recipe, for the one example still on one.
-recipeField ∷ Scene
-recipeField = groundScene "field" 4 (0, 7) (0, 7) 4 []
 
 -- | Two ramps: stone below level 4 with open sky above, a column of air at (4, 3), and at (3, 3): a ramp at level 0, air
 -- at level 1, stone at level 2 and a ramp at level 3, all of one known source space through the column beside it.
@@ -933,10 +927,16 @@ integritySpecs = describe "obligations and the facts a replacement reads" $ do
         runFacts trace `shouldBe` []
       other → expectationFailure (show other)
   it "removes a cell between two air runs of other voids within the smallest allowance, with the three longest chains walked" $ do
-    let env = rigEnv (newRig defaultDiscoveryLimits recipeField)
+    let w = field
+        env = worldEnv w
         col = columnAt' 3 3
-        -- long chains of the kind union by size builds (a root of 2^62 members is 62 hops away), which one more join lengthens by one
-        chain c = [(KeyLink (RunNode c (1000 + i)), if i == 62 then RecRoot (Root (2 ^ (62 ∷ Int)) False) else RecChild (RunNode c (1001 + i))) | i ← [0 .. 62]]
+        -- long chains of the kind union by size builds (a root of 2^62 members is 62 hops away), which one more join lengthens by one;
+        -- the class is hidden, so each record names the next and the root the first, and the class's records form one ring
+        chain c =
+          [ (KeyLink (member i), RecLink (if i == 62 then LinkRoot (Root (2 ^ (62 ∷ Int)) False) else LinkChild (member (i + 1))) (Ring (Just (member ((i + 1) `mod` 63))) 0))
+          | let member i = RunNode c (1000 + i)
+          , i ← [0 .. 62]
+          ]
         chainCols = [columnAt' 5 5, columnAt' 6 6, columnAt' 7 7]
         -- the ramp lies over source stone, so removing it opens a void that joins both neighbours' voids
         runs =
@@ -963,7 +963,7 @@ integritySpecs = describe "obligations and the facts a replacement reads" $ do
                   , specBoundaryFaces = toInteger minimumBoundaryFaces
                   }
             )
-        tight = rigEnv (newRig smallest recipeField)
+        tight = worldUnder w smallest
         -- the floor beyond the upper neighbour is not one the removal may need: the provider has not supplied it
         withheld = (retainedProvider ret) {fetchFloorRun = \c z → if c == col && z == 4 then Unavailable (LookupFloor c z) else fetchFloorRun (retainedProvider ret) c z}
     case stageRemovalTraced tight (retainedHeader ret) withheld (allowanceOf smallest) (mustTile 3 3 2) of

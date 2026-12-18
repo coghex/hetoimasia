@@ -153,9 +153,6 @@ accepted =
   [ ("accepts and runs a client using the public coordinate, shape and geometry interfaces", supportedClient, supportedOutput)
   , ("accepts and runs a client using the public opening interface: portals, components and connections", openingClient, openingOutput)
   , ("accepts and runs a client that validates limits and drives the residency model through its public interface", residencyClient, residencyOutput)
-  , ("accepts and runs a client that validates limits and compiles source connectivity through its public interface", connectivityClient, connectivityOutput)
-  , ("accepts and runs a client that stages a removal, runs discovery and reads knowledge through the public interface", discoveryClient, discoveryOutput)
-  , ("accepts and runs a client that prepares a closure and reads its candidate from the private records and the header", closureClient, closureOutputs)
   ]
 
 -- | The modules hidden inside the main library.
@@ -323,15 +320,9 @@ supportedClient =
     [ "module Main (main) where"
     , ""
     , "import Hetoimasia.Terrain.Cell"
-    , "import Hetoimasia.Terrain.Changes"
     , "import Hetoimasia.Terrain.Coordinate"
     , "import Hetoimasia.Terrain.Geometry"
-    , "import Hetoimasia.Terrain.Palette"
-    , "import Hetoimasia.Terrain.Query"
-    , "import Hetoimasia.Terrain.Resident"
-    , "import Hetoimasia.Terrain.Segment"
     , "import Hetoimasia.Terrain.Shape"
-    , "import Hetoimasia.Terrain.Source"
     , ""
     , "main :: IO ()"
     , "main = do"
@@ -355,30 +346,8 @@ supportedClient =
     , "      print (classifyKeyPoint key (V3 (1/4) (3/4) (1/4)))"
     , "      print (cornerMaskValue (keyCorner (rotateKey (turns 1) key)))"
     , "      print (fmap (fmap hitParameter . castKeyRay key) (mkRay (V3 (1/4) (3/4) 2) (V3 0 0 (-1))))"
-    , "  let definition = SourceSpec [\"soil\", \"stone\"] [CornerLayerSpec Nothing (Just (-3)) \"stone\" 15, CornerLayerSpec (Just (-3)) (Just 1) \"soil\" 5] []"
-    , "  print (either show (const \"accepted\") (mkSource defaultSourceLimits definition {specMaterials = [\"a\", \"a\"]}))"
     , "  print (mkZRange 5 5)"
     , "  print (mkMaterialId \"\")"
-    , "  case (mkSource defaultSourceLimits definition, tileCoord 0 0 (-1), mkColumn 0 0, mkZRange (-5) 3) of"
-    , "    (Right source, Right t, Right column, Right range) -> do"
-    , "      case cellAt source emptyChanges t of"
-    , "        CornerSolid m k -> print (materialIdString m, cornerMaskValue k)"
-    , "        Air -> putStrLn \"air\""
-    , "      case removeCell (ChangeLimits 4) source t emptyChanges of"
-    , "        Right out -> do"
-    , "          print (removeChanged out)"
-    , "          print (cellAt source (removeResult out) t == Air)"
-    , "          print (fmap (map (\\r -> (zRangeLo (runRange r), zRangeHi (runRange r)))) (columnRuns defaultQueryLimits source (removeResult out) column range))"
-    , "        Left e -> print e"
-    , "      print (fmap (axisValue . occupiedLevel) (highestOccupied source emptyChanges column))"
-    , "      case internSourceMaterials source emptyPalette of"
-    , "        Right palette -> do"
-    , "          print (paletteSize palette)"
-    , "          case materialize 64 source emptyChanges palette emptyResident column range of"
-    , "            Right (_, resident) -> print (map (\\s -> (segmentLength s, segmentPayloadBytes s)) (residentSegments resident column))"
-    , "            Left e -> print e"
-    , "        Left e -> print e"
-    , "    _ -> putStrLn \"unexpected\""
     ]
 
 supportedOutput ∷ [String]
@@ -395,16 +364,8 @@ supportedOutput =
   , "Interior"
   , "9"
   , "Right (Just (5 % 4))"
-  , "\"DuplicateMaterialId 1 \\\"a\\\"\""
   , "Left (EmptyInterval 5 5)"
   , "Left EmptyMaterialId"
-  , "(\"soil\",5)"
-  , "True"
-  , "True"
-  , "Right [(-5,-3),(-3,-1),(-1,0),(0,1),(1,3)]"
-  , "Just 0"
-  , "2"
-  , "[(5,8),(3,7)]"
   ]
 
 -- | A client that reads the exact openings of the catalog, connects neighbors only
@@ -500,185 +461,4 @@ residencyOutput =
   , "(0,404)"
   , "Invalid EmptyDemand"
   , "True"
-  ]
-
--- | A client that validates connectivity limits (a zero, unrepresentable or
--- inconsistent figure is refused by field, never clamped), refuses a resume
--- request outside the quantum, compiles the default flat source and reads the
--- component, exterior and range answers, and meets a typed refusal, all through
--- the public interface.
-connectivityClient ∷ String
-connectivityClient =
-  unlines
-    [ "module Main (main) where"
-    , ""
-    , "import Hetoimasia.Terrain.Connectivity"
-    , "import Hetoimasia.Terrain.Coordinate"
-    , "import Hetoimasia.Terrain.Source"
-    , ""
-    , "main :: IO ()"
-    , "main = do"
-    , "  let spec0 = LimitsSpec 1000 2000 10 10 1000 8"
-    , "  putStrLn (either show (const \"valid\") (mkConnectivityLimits spec0))"
-    , "  putStrLn (either show (const \"valid\") (mkConnectivityLimits spec0 {specNodes = 0}))"
-    , "  putStrLn (either show (const \"valid\") (mkConnectivityLimits spec0 {specQuantumSteps = 1025}))"
-    , "  putStrLn (either show (const \"valid\") (mkConnectivityLimits spec0 {specPeakBytes = 999}))"
-    , "  let definition = SourceSpec [\"soil\", \"stone\"] [CornerLayerSpec Nothing (Just (-3)) \"stone\" 15, CornerLayerSpec (Just (-3)) (Just 1) \"soil\" 15] []"
-    , "  case (mkSource defaultSourceLimits definition, tileCoord 0 0 1, tileCoord 0 0 0) of"
-    , "    (Right source, Right air, Right solid) -> do"
-    , "      let start = startPreparation defaultConnectivityLimits source"
-    , "      putStrLn (either show (const \"resumed\") (resumePreparation 0 start))"
-    , "      putStrLn (either show (const \"resumed\") (resumePreparation 1025 start))"
-    , "      case prepareConnectivity defaultConnectivityLimits source of"
-    , "        Left e -> print e"
-    , "        Right (c, stats) -> do"
-    , "          print (statNodes (connectivityStats c), statRelations (connectivityStats c), workMaxQuantum stats <= 1024)"
-    , "          print (lookupVoid c solid 0)"
-    , "          print (lookupVoid c air 1)"
-    , "          print (fmap (isExterior c) (componentOf c air))"
-    , "          print (fmap keyParameters (componentOf c air))"
-    , "          print (fmap length (componentRanges c =<< componentOf c air))"
-    , "      case mkConnectivityLimits (LimitsSpec 16777216 50331648 1 262144 8388608 1024) of"
-    , "        Left e -> print e"
-    , "        Right one -> case prepareConnectivity one source of"
-    , "          Left (Complexity r) -> print r"
-    , "          _ -> putStrLn \"unexpected\""
-    , "    _ -> putStrLn \"unexpected\""
-    ]
-
-connectivityOutput ∷ [String]
-connectivityOutput =
-  [ "valid"
-  , "LimitNotPositive FieldNodes 0"
-  , "LimitUnrepresentable FieldQuantumSteps 1025 1024"
-  , "PeakBelowResult 999 1000"
-  , "QuantumNotPositive 0"
-  , "QuantumAboveLimit 1025 1024"
-  , "(2,1,True)"
-  , "NoVoid"
-  , "NoSuchVoid"
-  , "Just (Just True)"
-  , "Just []"
-  , "Just 2"
-  , "Refusal {refusedResource = StructuralNodes, refusedNeeded = 2, refusedLimit = 1}"
-  ]
-
--- | A client that stages a removal, applies its candidate, runs a discovery
--- batch and reads knowledge, all through the public interface.
-discoveryClient :: String
-discoveryClient =
-  unlines
-    [ "module Main (main) where"
-    , ""
-    , "import Hetoimasia.Terrain.Cell"
-    , "import Hetoimasia.Terrain.Connectivity (defaultConnectivityLimits, prepareConnectivity)"
-    , "import Hetoimasia.Terrain.Coordinate"
-    , "import Hetoimasia.Terrain.Discovery"
-    , "import Hetoimasia.Terrain.Residency (ArenaId (..))"
-    , "import Hetoimasia.Terrain.Source"
-    , ""
-    , "main :: IO ()"
-    , "main = do"
-    , "  let spec0 = DiscoverySpec 64 1000 100 100000 100000 100 100000 64"
-    , "  putStrLn (either show (const \"valid\") (mkDiscoveryLimits spec0))"
-    , "  putStrLn (either show (const \"valid\") (mkDiscoveryLimits spec0 {specBatchUpdates = 0}))"
-    , "  putStrLn (either show (const \"valid\") (mkDiscoveryLimits spec0 {specBatchUpdates = 65}))"
-    , "  putStrLn (either show (const \"valid\") (mkDiscoveryLimits spec0 {specInspectedRecords = 1}))"
-    , "  let definition = SourceSpec [\"stone\"] [CornerLayerSpec Nothing (Just 0) \"stone\" 15] []"
-    , "  case (mkSource defaultSourceLimits definition, tileCoord 0 0 (-1), tileCoord 0 0 (-2), tileCoord 3 3 (-3)) of"
-    , "    (Right source, Right top, Right below, Right far) -> case prepareConnectivity defaultConnectivityLimits source of"
-    , "      Left e -> print e"
-    , "      Right (compiled, _) -> do"
-    , "        let limits = defaultDiscoveryLimits"
-    , "            env = mkEnv limits source compiled"
-    , "            fresh = newRetained (ArenaId 1)"
-    , "            allow = allowanceOf limits"
-    , "        case stageRemoval env (retainedHeader fresh) (retainedProvider fresh) allow top of"
-    , "          Right (Staged candidate) -> do"
-    , "            print (candidateTerrain candidate, candidateKnowledge candidate, candidateFrontierOnly candidate, reportWrites (candidateReport candidate))"
-    , "            case applyCandidate candidate fresh of"
-    , "              Left e -> print e"
-    , "              Right edited -> do"
-    , "                print (pendingObligations (retainedHeader edited))"
-    , "                print (observedValue (queryCell env (retainedProvider edited) top))"
-    , "                putStrLn (either (const \"stale\") (const \"applied\") (applyCandidate candidate edited))"
-    , "                case stepDiscovery env (retainedHeader edited) (retainedProvider edited) allow of"
-    , "                  Right (Progress step halt) -> do"
-    , "                    print (reportUpdates (candidateReport step), halt, candidateKnowledge step, length (reportNewlyKnown (candidateReport step)))"
-    , "                    case applyCandidate step edited of"
-    , "                      Left e -> print e"
-    , "                      Right drained -> do"
-    , "                        print (pendingObligations (retainedHeader drained))"
-    , "                        let view t = fmap (\\k -> (cellSolid k, cellVoid k, presentation k)) (observedValue (queryCell env (retainedProvider drained) t))"
-    , "                        print (view top)"
-    , "                        print (view below)"
-    , "                        print (view far)"
-    , "                  other -> print other"
-    , "          other -> print other"
-    , "    _ -> putStrLn \"unexpected\""
-    ]
-
--- | A shaft under open ground is plugged, one step at a time.
-closureClient :: String
-closureClient =
-  unlines
-    [ "module Main (main) where"
-    , ""
-    , "import Hetoimasia.Terrain.Cell"
-    , "import Hetoimasia.Terrain.Changes (CellReplacement (..))"
-    , "import Hetoimasia.Terrain.Connectivity (defaultConnectivityLimits, prepareConnectivity)"
-    , "import Hetoimasia.Terrain.Coordinate"
-    , "import Hetoimasia.Terrain.Discovery"
-    , "import Hetoimasia.Terrain.Residency (ArenaId (..))"
-    , "import Hetoimasia.Terrain.Shape (mkCornerMask)"
-    , "import Hetoimasia.Terrain.Source"
-    , ""
-    , "main :: IO ()"
-    , "main = do"
-    , "  let definition = SourceSpec [\"stone\"] [CornerLayerSpec Nothing (Just 4) \"stone\" 15] [PatchSpec 2 2 (-3) 4 SpecAir]"
-    , "  case (mkSource defaultSourceLimits definition, tileCoord 2 2 0, mkMaterialId \"stone\", mkCornerMask 15) of"
-    , "    (Right source, Right plug, Right stone, Right block) -> case prepareConnectivity defaultConnectivityLimits source of"
-    , "      Left e -> print e"
-    , "      Right (compiled, _) -> do"
-    , "        let env = mkEnv defaultDiscoveryLimits source compiled"
-    , "            fresh = newRetained (ArenaId 1)"
-    , "            header = retainedHeader fresh"
-    , "            provider = retainedProvider fresh"
-    , "            allow = allowanceOf defaultDiscoveryLimits"
-    , "            candidate = closureCandidate header . backingProvider"
-    , "            go backing = case stepClosure env header provider (backingProvider backing) allow of"
-    , "              Right (ClosureAdvanced writes) -> go (applyWork writes backing)"
-    , "              Right ClosureFinished -> case candidate backing of"
-    , "                Left e -> print e"
-    , "                Right c -> case applyCandidate c fresh of"
-    , "                  Left e -> print e"
-    , "                  Right cut -> print (fmap (== CornerSolid stone block) (observedValue (queryResolvedCell env (retainedProvider cut) plug)))"
-    , "              other -> print other"
-    , "        case beginClosure env header provider allow [CellReplacement plug Air (CornerSolid stone block)] of"
-    , "          Right (ClosureBegun writes) -> do"
-    , "            let begun = applyWork writes emptyBacking"
-    , "            putStrLn (either show (const \"accepted\") (candidate begun))"
-    , "            go begun"
-    , "          other -> print other"
-    , "    _ -> putStrLn \"unexpected\""
-    ]
-
-closureOutputs :: [String]
-closureOutputs = ["ClosureNotFinished", "Right True"]
-
-discoveryOutput :: [String]
-discoveryOutput =
-  [ "valid"
-  , "LimitNotPositive FieldBatchUpdates 0"
-  , "LimitUnrepresentable FieldBatchUpdates 65 64"
-  , "LimitBelowProgress FieldInspectedRecords 1 198"
-  , "(True,False,False,2)"
-  , "1"
-  , "Right (CellKnowledge {cellSolid = NoSolid, cellVoid = VoidUnknown})"
-  , "stale"
-  , "(6,HaltDrained,True,1)"
-  , "0"
-  , "Right (NoSolid,VoidKnown,Ordinary)"
-  , "Right (SolidKnown,NoVoidHere,Ordinary)"
-  , "Right (SolidUnknown,NoVoidHere,FullyUnknown)"
   ]

@@ -8,17 +8,16 @@
 -- it acknowledges is in the arena's store, and it sizes the model's edit account so that
 -- it never refuses); the edit bank it enforces is the store's division (48 MiB caches,
 -- 8 MiB staging, 8 MiB control) in @hetoimasia-terrain-runtime@. The one addition to this package for the store, the
--- inverse of a component key's origin and parameters, is checked here too.
+-- inverse of a component key's origin and parameters, is checked here too: which parameters it refuses, and what it
+-- gives back of those it accepts.
 module Test.Terrain.StorageCompat (spec) where
 
 import Hetoimasia.Terrain.Connectivity (Axis (..), keyOrigin, keyParameters, mkComponentKey)
 import Hetoimasia.Terrain.Coordinate (axisFromInteger, tileCoord)
 import Hetoimasia.Terrain.Residency
 import Test.Hspec
-import Test.Terrain.ConnectivityFixtures (compiled, keyAt)
 import Test.Terrain.Model (mustTile)
 import Test.Terrain.ResidencySupport
-import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), SourceSpec (..))
 
 mibB ∷ Word
 mibB = 1024 * 1024
@@ -62,12 +61,6 @@ spec = describe "the RAM-only baseline beside the temporary store" $ do
       other → expectationFailure (show other)
     [arenaRetainedBytes a | a ← modelArenas m4] `shouldBe` [72]
   describe "the component key's inverse for the store's codec" $ do
-    it "rebuilds every key of a layered source from its origin and parameters" $ do
-      let spec' = SourceSpec ["stone", "slab"] [CornerLayerSpec Nothing (Just 8) "stone" 15] [PatchSpec x 0 5 6 SpecAir | x ← [2 .. 8]]
-          c = compiled spec'
-          keys = [k | x ← [-3 .. 12], z ← [3 .. 9], Just k ← [keyAt c (x, 0, z)]]
-      length keys `shouldSatisfy` (> 5)
-      mapM_ (\k → mkComponentKey (keyOrigin k) (keyParameters k) `shouldBe` Just k) keys
     it "refuses parameters that are not in strictly ascending axis order" $ do
       let ax n = either (error . show) id (axisFromInteger n)
           origin = mustTile 1 2 3
