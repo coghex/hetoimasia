@@ -261,32 +261,34 @@ spec = describe "Edits of a function arena" $ do
       first ← newHost False
       edit ← okOf (removeWith svc (hostEndpoint svc Nothing first) lease (tile 0 0 20) Nothing)
       writes ← H.addGateOnce storage (\case OpWriteAt {} → True; _ → False)
-      later ← newHost True
-      laterEdit ← okOf (removeWith svc (hostEndpoint svc Nothing later) lease (tile 0 0 (-3)) Nothing)
-      H.awaitReached writes 1
-      -- while that commit is held, the first edit takes the hand: its analysis held on its worker
-      since ← length <$> skyCalls rig
-      holdSky rig (column 0 0)
-      grant first
-      awaitSkyHeld rig (column 0 0)
-      analysed svc `shouldReturn` [1]
-      -- the later edit commits, and the first is staged again at its revision, keeping its hand
-      H.openGate writes
-      void (waitFor (readTVar (hostSettled later) >>= check . not . null))
-      settledOf later `shouldReturn` [Succeeded (ARemoved (RemoveAnswer (ArenaId 0) (Revision 1) True))]
-      releaseSky rig (column 0 0)
-      void (waitFor (readTVar (hostSettled first) >>= check . not . null))
-      settledOf first `shouldReturn` [Succeeded (ARemoved (RemoveAnswer (ArenaId 0) (Revision 2) True))]
-      -- its chunk analysed once: no column of it asked of the workers twice
-      workers ← workerThreads rig
-      asked ← drop since . reverse <$> skyCalls rig
-      let columns = [c | (c, t) ← asked, t `Set.member` workers, inChunk (RegionCoord 0 0 0) c]
-      columns `shouldNotBe` []
-      length columns `shouldBe` Set.size (Set.fromList columns)
-      mapM_ (\r → atomically (takeSTM svc r) `shouldReturn` Taken) [edit, laterEdit]
-      restIdle svc lease
-      analysed svc `shouldReturn` [0]
-      settleChecks svc
+      -- the gate opened whatever the example does, so that a failure reports rather than holding the store's workers
+      flip finally (H.openGate writes) $ do
+        later ← newHost True
+        laterEdit ← okOf (removeWith svc (hostEndpoint svc Nothing later) lease (tile 0 0 (-3)) Nothing)
+        H.awaitReached writes 1
+        -- while that commit is held, the first edit takes the hand: its analysis held on its worker
+        since ← length <$> skyCalls rig
+        holdSky rig (column 0 0)
+        grant first
+        awaitSkyHeld rig (column 0 0)
+        analysed svc `shouldReturn` [1]
+        -- the later edit commits, and the first is staged again at its revision, keeping its hand
+        H.openGate writes
+        void (waitFor (readTVar (hostSettled later) >>= check . not . null))
+        settledOf later `shouldReturn` [Succeeded (ARemoved (RemoveAnswer (ArenaId 0) (Revision 1) True))]
+        releaseSky rig (column 0 0)
+        void (waitFor (readTVar (hostSettled first) >>= check . not . null))
+        settledOf first `shouldReturn` [Succeeded (ARemoved (RemoveAnswer (ArenaId 0) (Revision 2) True))]
+        -- its chunk analysed once: no column of it asked of the workers twice
+        workers ← workerThreads rig
+        asked ← drop since . reverse <$> skyCalls rig
+        let columns = [c | (c, t) ← asked, t `Set.member` workers, inChunk (RegionCoord 0 0 0) c]
+        columns `shouldNotBe` []
+        length columns `shouldBe` Set.size (Set.fromList columns)
+        mapM_ (\r → atomically (takeSTM svc r) `shouldReturn` Taken) [edit, laterEdit]
+        restIdle svc lease
+        analysed svc `shouldReturn` [0]
+        settleChecks svc
 
   it "fails an edit whose analysis fails, moving no revision, and then answers a knowledge read and commits a removal elsewhere" $ do
     rig ← newRig
