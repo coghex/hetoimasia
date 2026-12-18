@@ -216,7 +216,10 @@ asked for its cell's chunk, are evaluated over analysed chunks, and at most one 
 hand once its whole demand is in memory, an edit once it is the edit its arena would offer for the slot but for its ground (every
 condition of that offer holds and its chunk is held), so in hand neither waits for a load. Requests that are ready wait for the hand
 in one line: a request waiting there keeps its place, newly ready ones are appended in admission order, and a place is dropped when
-its request stops being ready. One that waits takes no turn of the owner. In hand, a read's chunks are analysed one after another on
+its request stops being ready. Ready is one rule for both (`readyForHand`): the request needs the hand and its next step could run
+by the preparation's own rule (not behind the slot or a growth, in a phase that prepares), judged with the hand's own decision set
+aside, as if the hand were free and the request first in line. The owner's choice writes the line by it, the step that takes the
+hand decides by it again, and the quiescence reading counts by it. One that waits takes no turn of the owner. In hand, a read's chunks are analysed one after another on
 the generation workers, then its pinned read runs under the gates and the line every pinned read has, each step given the analysed
 chunks and keeping none; an edit has its one chunk analysed, is then offered for the slot as any edit is, and plans in the slot's
 transaction. The hand ends in one step (`endReadHand`), which releases every analysed chunk: a read's at the staging of its answer,
