@@ -1414,7 +1414,7 @@ stageFromRuns svc rid runs revision readAt = do
            Left why → atomically (terminate svc rid (Failed (HostFailure ("the runs a read gathered are not valid changes: " <> why))))
            Right changes → case reqCmd req of
              CGeneratedSurface column lo hi sky → case surfaceStand st rid req of
-               Just (LooksAbove from to) → lookAbove aid source held changes column lo hi sky from to
+               Just (LooksAbove window) → lookAbove aid source held changes column lo hi sky window
                _ → walkStep st aid source held changes column lo hi sky
              -- AN EDIT is staged from the stored changes it read and the chunks the arena holds, by the kernel's edit over function
              -- ground read with the stated levels alone ('chunkGround'), by a recipe arena's rules of staging
@@ -1626,10 +1626,13 @@ stageFromRuns svc rid runs revision readAt = do
     -- that end, at most a region's height and none under the sky level, from the top down, each read stepping over a gap no run
     -- covers to the nearest run below it ('surfaceStepDown'). The highest solid cell found is the answer, however high it was placed,
     -- and the read gives up its demand in one transaction ('answerOutside'); with none, its walk goes on from the top of its demand.
-    lookAbove ∷ ArenaId → GeneratedSource s → Chunks s → Changes → Column → Int64 → Int64 → ReadSky → Int64 → Int64 → IO ()
-    lookAbove aid source held changes column lo hi sky from to = do
+    lookAbove ∷ ArenaId → GeneratedSource s → Chunks s → Changes → Column → Int64 → Int64 → ReadSky → Maybe (Int64, Int64) → IO ()
+    lookAbove aid source held changes column lo hi sky window = do
       let skyTop = snd (surfaceLevels source sky)
-          probing = (from, to) == surfaceProbe
+          -- the first read is the one with no window, whatever levels a later window names
+          probing = isNothing window
+          from = fst (fromMaybe surfaceProbe window)
+          to = snd (fromMaybe surfaceProbe window)
           -- the levels read are at or above the sky level, where the ground asks for no chunk
           found
             | probing = Right Nothing
@@ -1661,24 +1664,24 @@ surfaceWalk st rid revision lo hi = fromMaybe (lo, hi) (surfaceCursor st rid rev
 
 -- | WHERE A SURFACE READ OVER A FUNCTION ARENA STANDS at its arena's revision: looking at and above its column's sky level, with the
 -- levels @[from, to)@ it reads next, or walking its demand's levels. With no window at this revision it looks above first, from
--- the column's last run ('surfaceProbe'); a window above the sky level is a look; any other is the walk's. 'Nothing' for any other
--- request.
-data SurfaceStand = LooksAbove !Int64 !Int64 | Walks
+-- the column's last run ('surfaceProbe'), and that first read is told apart by having no window, never by the levels it reads; a
+-- window above the sky level is a look; any other is the walk's. 'Nothing' for any other request.
+data SurfaceStand = LooksAbove !(Maybe (Int64, Int64)) | Walks
 
 surfaceStand ∷ St → RequestId → Req → Maybe SurfaceStand
 surfaceStand st rid req = case (reqCmd req, reqArena req >>= \aid → Map.lookup aid (stateArenas st)) of
   (CGeneratedSurface _ _ _ sky, Just arena)
     | Just (GenSource source _ _) ← arenaGenerator arena →
         Just $ case surfaceCursor st rid (arenaRevision arena) of
-          Nothing → uncurry LooksAbove surfaceProbe
-          Just (from, to) | to > snd (surfaceLevels source sky) → LooksAbove from to
+          Nothing → LooksAbove Nothing
+          Just window@(_, to) | to > snd (surfaceLevels source sky) → LooksAbove (Just window)
           Just _ → Walks
   _ → Nothing
 
 -- | Whether a surface read over a function arena looks at and above its sky level next.
 looksAbove ∷ St → RequestId → Req → Bool
 looksAbove st rid req = case surfaceStand st rid req of
-  Just (LooksAbove _ _) → True
+  Just (LooksAbove _) → True
   _ → False
 
 -- | The floor of a walk's step whose levels end at @top@, over a demand whose levels start at @lo@: the floor of the region holding
@@ -1788,7 +1791,7 @@ prepareReq svc rid = do
       let (_, top) = surfaceWalk st rid (arenaRevision arena) lo hi
           ranges = [(column, surfaceStepFloor lo top, top)]
        in case surfaceStand st rid req of
-            Just (LooksAbove from to) → let window = [(column, from, to)] in started aid (ReadSurface window (keepCap window (CSurface column)))
+            Just (LooksAbove look) → let (from, to) = fromMaybe surfaceProbe look; window = [(column, from, to)] in started aid (ReadSurface window (keepCap window (CSurface column)))
             _
               | lo >= hi → stage svc rid (Just aid) (arenaRevision arena) (StagedAnswer (ASurface (SurfaceAnswer aid (arenaRevision arena) Nothing)))
               | otherwise → started aid (ReadRuns ranges (keepCap ranges cmd))

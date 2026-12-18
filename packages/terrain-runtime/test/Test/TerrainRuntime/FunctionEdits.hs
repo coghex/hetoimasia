@@ -18,6 +18,8 @@ module Test.TerrainRuntime.FunctionEdits
   , surfaceOf
   , runsOf
   , block
+  , knownTile
+  , analysed
   ) where
 
 import Control.Concurrent (ThreadId, myThreadId)

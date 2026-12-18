@@ -1453,11 +1453,13 @@ requestReads st rid = maybe False wants (Map.lookup rid (stateRequests st))
     wants req = not (isOvertaken (reqCmd req)) && (null (knowledgeChunks st req) || fmap handRequest (stateReadHand st) == Just rid)
 
 -- | THE ONE TRANSITION INTO OVERTAKEN: a content commit has passed a pending replacement's precondition. Its model record, with every
--- reservation, its demand, entries and operation identity are given up (the receipt slot stays reserved under the request), and it
+-- reservation, its demand, entries, operation identity and hand are given up (the receipt slot stays reserved under the request), and it
 -- waits for the owner to tell its host the stale outcome is ready ('Announced'). Its gather, if one is running, is cancelled
 -- because 'requestReads' no longer holds.
 overtakeSTM ∷ Service → RequestId → Req → STM ()
 overtakeSTM svc rid req = do
+  -- its hand ends with its demand: it plans nothing more ('endReadHand' keeps it while the slot's plan still holds its planner)
+  endReadHand svc rid
   when (reqModel req) (withdrawRecord svc rid req)
   modifySt svc $ \s → s {stateRequests = Map.insert rid req {reqCmd = COvertaken, reqModel = False, reqDemand = [], reqReceipt = Nothing, reqPhase = Waiting} (stateRequests s)}
 

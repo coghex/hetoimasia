@@ -6,21 +6,27 @@
 module Test.TerrainRuntime.FunctionReplacements (spec) where
 
 import Control.Concurrent.STM
+import Control.Exception (finally)
 import Control.Monad (forM_, void)
 import qualified Data.Set as Set
 import Hetoimasia.Terrain.Cell (Cell (..))
 import Hetoimasia.Terrain.Changes (CellReplacement (..))
-import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, axisMinValue)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, axisMaxValue, axisMinValue)
 import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..))
-import Hetoimasia.Terrain.Residency (LimitsSpec (..), Revision (..))
+import Hetoimasia.Terrain.Residency (ArenaId (..), LimitsSpec (..), Revision (..))
 import Hetoimasia.Terrain.Runtime
+import Hetoimasia.Terrain.Runtime.Backed.Port (StoragePort (..))
+import Hetoimasia.Terrain.Runtime.Settlement
+import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (NativeOp (..))
 import Test.Hspec
+import Test.Support.Bounded (bounded)
 import Test.TerrainRuntime.Fixtures
 import Test.TerrainRuntime.FunctionArena.Rig
-import Test.TerrainRuntime.FunctionEdits (block, configOf, editConfig, onThread, onThreads, openOver, readColumn, readKnowledge, runsOf, smallConfig, surfaceOf)
+import Test.TerrainRuntime.FunctionEdits (analysed, block, configOf, editConfig, knownTile, onThread, onThreads, openOver, readColumn, readKnowledge, runsOf, smallConfig, surfaceOf)
 import Test.TerrainRuntime.FunctionKnowledge (referenceWith)
-import Test.TerrainRuntime.Replacements (Edit, answer, asking, replaced, tileOf)
+import Test.TerrainRuntime.Replacements (Edit, answer, asking, op, replaced, tileOf)
 import Test.TerrainRuntime.RevealChain (chunksGenerated, restIdle)
+import qualified Test.TerrainRuntime.Storage.Harness as H
 
 spec ∷ Spec
 spec = describe "Replacements of a function arena" $ do
@@ -68,6 +74,57 @@ spec = describe "Replacements of a function arena" $ do
       surfaceOf svc lease (column 0 0) `shouldReturn` Just (5, "rock")
       readTVarIO (rigCalls low) `shouldReturn` []
       settleChecks svc
+    -- both the highest supported: the sky level is too, and the solid placed at it is found by the look's second read, not taken for
+    -- its first
+    high ← newRig
+    withRigService high smallConfig $ \svc → do
+      lease ← openSpec svc ((generator high) {genLowest = axisMaxValue, genHighest = axisMaxValue})
+      replaced svc lease 1 (asking 0 [((0, 0, axisMaxValue), Air, block "rock")]) >>= (`shouldBe` Right (answer 1 1 True))
+      surfaceOf svc lease (column 0 0) `shouldReturn` Just (axisMaxValue, "rock")
+      readTVarIO (rigCalls high) `shouldReturn` []
+      settleChecks svc
+
+  it "gives up the hand of a replacement a commit overtakes while its analysis is on a worker and its host withholds its outcome" $ do
+    rig ← newRig
+    storage ← H.newProbe
+    withRigServicePort rig editConfig noProbe (\port → port {spSeam = H.seamFor storage}) $ \svc → do
+      (_, lease) ← openGenerated svc rig "main"
+      (_, other) ← openGenerated svc rig "other"
+      -- the replacement's chunk and the other arena's loaded first and their reveal chains done, so that only requests in hand
+      -- analyse them again
+      void (readCell svc lease (tile 0 0 20))
+      void (readKnowledge svc other knownTile)
+      restIdle svc lease
+      restIdle svc other
+      -- the replacement's host is not yet eligible, so a later removal asking for no chunk takes the slot, held at its first write
+      first ← newHost False
+      submitted ← okOf (replaceWith svc (hostEndpoint svc Nothing first) lease (op 1) (asking 0 [((0, 0, 20), block "dirt", block "rock")]))
+      writes ← H.addGateOnce storage (\case OpWriteAt {} → True; _ → False)
+      flip finally (H.openGate writes >> releaseSky rig (column 0 0)) $ do
+        later ← newHost True
+        removal ← okOf (removeWith svc (hostEndpoint svc Nothing later) lease (tile 0 0 (-3)) Nothing)
+        H.awaitReached writes 1
+        -- while that commit is held, the replacement takes the hand: its analysis held on its worker
+        holdSky rig (column 0 0)
+        grant first
+        awaitSkyHeld rig (column 0 0)
+        analysed svc `shouldReturn` [1]
+        -- its host withholds its outcome; the removal commits and overtakes it
+        atomically (writeTVar (hostEligible first) False)
+        H.openGate writes
+        void (waitFor (readTVar (hostSettled later) >>= check . not . null))
+        settledOf later `shouldReturn` [Succeeded (ARemoved (RemoveAnswer (ArenaId 0) (Revision 1) True))]
+        -- its hand is given up: once its analysis reports, a knowledge read of the other arena takes the hand and answers
+        releaseSky rig (column 0 0)
+        void (bounded (readKnowledge svc other knownTile))
+        restIdle svc other
+        analysed svc `shouldReturn` [0]
+        settledOf first `shouldReturn` []
+        grant first
+        void (waitFor (readTVar (hostSettled first) >>= check . not . null))
+        settledOf first `shouldReturn` [Failed StaleView]
+        mapM_ (\r → atomically (takeSTM svc r) `shouldReturn` Taken) [submitted, removal]
+        settleChecks svc
 
   it "answers a knowledge read of a solid built and closed in at the highest stated level as the kernel does, recording no defect" $ do
     rig ← newRig
