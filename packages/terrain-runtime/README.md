@@ -222,8 +222,10 @@ chunks and keeping none; an edit has its one chunk analysed, is then offered for
 transaction. The hand ends in one step (`endReadHand`), which releases every analysed chunk: a read's at the staging of its answer,
 its end for whatever reason (cancelled, failed, its arena or the service closed) or its admission again; an edit's when its plan's
 transaction ends, published or not, and when it stops being the edit its arena would offer for any reason but a fresh staging
-(settled, cancelled, its arena paused, closed or owing maintenance, its host no longer eligible). An edit staged again keeps the hand
-and its analysed chunk, which depend on the chunk alone. Nothing that holds the slot waits for the hand. A request that asks for no
+(settled, cancelled, its arena paused, closed or owing maintenance, its host no longer eligible). While the slot runs the edit's plan
+and that plan still holds its planner, the hand outlives the edit's end: the planner holds the analysed chunk, so it stays counted
+and no other request takes the hand until that transaction ends, cancelled or not. An edit staged again keeps the hand and its
+analysed chunk, which depend on the chunk alone. Nothing that holds the slot waits for the hand. A request that asks for no
 chunk takes no hand.
 
 The request in hand holds at most four analysed chunks (an edit one), one being made counted, apart from the chains' two: neither
