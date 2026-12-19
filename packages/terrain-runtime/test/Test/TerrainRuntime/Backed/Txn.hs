@@ -53,11 +53,12 @@ import Test.TerrainRuntime.Storage.Harness
 import Test.TerrainRuntime.Regional (directStore)
 import Test.TerrainRuntime.Store.Harness (H (..), checkH, columnAt, compareRecords, heightOf, ident0, newH, smallSpec, tileAt)
 import Test.TerrainRuntime.Store.Reference (diskWrite, emptyDisk)
-import Test.TerrainRuntime.Store.Scenes (envFor, limitsWith, sealedStack)
+import Test.TerrainRuntime.Store.Scenes (groundEnv, limitsWith, sealedStackGround, supplying)
 
--- | The environment of a scene, as #661's discovery model is configured for it.
+-- | The environment of a scene, as #661's discovery model is configured for it, with the chunks of the row of cells one example
+-- removes.
 sceneEnv ∷ D.Env
-sceneEnv = envFor (limitsWith 64) sealedStack
+sceneEnv = groundEnv (limitsWith 64) (supplying [tileAt x 2 3 | x ← [0 .. 599]] sealedStackGround)
 
 -- | Settle a run: take every step that needs no waiting, wait (one blocking transaction) for the
 -- job the runner names, and go on. Called masked, as the owner calls it.

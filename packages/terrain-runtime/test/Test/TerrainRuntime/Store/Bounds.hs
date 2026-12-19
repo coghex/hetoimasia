@@ -331,7 +331,7 @@ spec = describe groupLabel $ do
       other → expectationFailure (show other)
     go 65 `shouldBe` Refused (Invalid (TooManyUpdates 65))
     -- a tighter page bound stops a discovery batch after fewer updates, keeping the rest pending
-    let run0 = newRun smallSpec twoOpenings 64
+    let run0 = newGroundRun smallSpec twoOpeningsGround 64
         scene = runEnv run0
     r1 ← must (foldM (\r (x, y, z) → removeCell r (tileAt x y z)) run0 openingA)
     let h1 = runH r1
@@ -347,7 +347,7 @@ spec = describe groupLabel $ do
   it "a discovery batch is bounded by the work of its window, and the retry halves that work down to one write" $ do
     -- the caller's bounded retry (a fresh window with half the work, 'reduceWork') reaches discovery through the window:
     -- a plan through a window of work k plans at most k writes, so each retry plans a smaller batch than the last
-    let run0 = newRun smallSpec twoOpenings 64
+    let run0 = newGroundRun smallSpec twoOpeningsGround 64
         scene = runEnv run0
     r1 ← must (foldM (\r (x, y, z) → removeCell r (tileAt x y z)) run0 openingA)
     let h1 = runH r1
@@ -367,7 +367,7 @@ spec = describe groupLabel $ do
     and (zipWith (>=) sizes (drop 1 sizes)) `shouldBe` True
   it "plans a standalone removal, which cannot shrink, with a window of exactly its at-once bound, 16 distinct pinned versions and no tail left" $ do
     -- the removal holds its whole edit at once; only the proofs of the pages it overwrites go through checkpoints
-    let run0 = newRun smallSpec sealedStack 64
+    let run0 = newGroundRun smallSpec sealedStackGround 64
     r1 ← must (removeCell run0 (tileAt 1 1 3))
     r2 ← must (removeCell r1 (tileAt 1 1 4))
     -- unrelated runs far from the scene deepen the runs tree, and the head of the free extent holds old leaves of it
@@ -451,7 +451,7 @@ spec = describe groupLabel $ do
     hStaged ← must (stageThrough caveEnv hP (0, 0, 1))
     within "a unit of its discovery" hStaged (\bounds w → planDiscoveryWith bounds caveEnv (hStore hStaged) w)
   it "with no retirement entry left and the loose list at exactly its cap: a removal plans, and maintenance still drains the list to its soft cap" $ do
-    let run0 = newRun smallSpec sealedStack 64
+    let run0 = newGroundRun smallSpec sealedStackGround 64
     r1 ← must (removeCell run0 (tileAt 1 1 3))
     r2 ← must (removeCell r1 (tileAt 1 1 4))
     -- every entry reclaimed: nothing is left to reclaim
@@ -498,7 +498,7 @@ spec = describe groupLabel $ do
     minimumRemovalPages `shouldSatisfy` (<= maxTxnPages)
     minimumRemovalRam `shouldSatisfy` (<= txnRamLimit)
     -- and a real removal in an empty workspace is far below that bound
-    let run0 = newRun smallSpec sealedStack 64
+    let run0 = newGroundRun smallSpec sealedStackGround 64
     r1 ← must (removeCell run0 (tileAt 1 1 3))
     case runPlans r1 of
       (p : _) → do

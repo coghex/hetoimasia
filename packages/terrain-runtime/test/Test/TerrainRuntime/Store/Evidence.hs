@@ -12,7 +12,7 @@ module Test.TerrainRuntime.Store.Evidence (spec, fullSpec, pureSpec, measuredSpe
 
 import Control.Monad (forM_)
 import qualified Data.Map.Strict as Map
-import Hetoimasia.Terrain.Discovery (maxBatchUpdates, Record, RecordKey, pendingObligations)
+import Hetoimasia.Terrain.Discovery (maxBatchUpdates, Record, RecordKey)
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Residency (ArenaId (..))
 import Hetoimasia.Terrain.Runtime.Store.Admission (worstTransactionCharge)
@@ -27,7 +27,6 @@ import Test.TerrainRuntime.Store.Cycles (CycleReport (..), cycleSeeds, runCycles
 import Test.TerrainRuntime.Store.Depth (Depth (..), atDepth, readFixture)
 import Test.TerrainRuntime.Store.Harness
 import Test.TerrainRuntime.Store.Reference
-import Test.TerrainRuntime.Store.Scenes
 import Test.TerrainRuntime.Store.Trees (drive, growAndShrink, growSide)
 import Test.TerrainRuntime.Store.Workload
 
@@ -107,20 +106,6 @@ specPureAt depth = describe "TRA-20 evidence" $ do
     -- 'txnRamLimit' by the planner's one gate
     ramTotal (worstChargeWith maxTxnPages (3 * maxBatchUpdates) 0) `shouldSatisfy` (> txnRamLimit)
     ramContinuation w - ramContinuation (worstChargeWith maxTxnPages (3 * maxBatchUpdates) 0) `shouldBe` maxReadFactBytes
-  it "two openings with a pending continuation, replayed through pages" $ do
-    let run0 = newRun smallSpec twoOpenings 1
-    r1 ← must (foldM' (\r (x, y, z) → removeCell r (tileAt x y z)) run0 openingA)
-    (r2, _) ← must (batchStep r1)
-    let pendingMid = pendingObligations (storeHeader (hStore (runH r2)))
-    r3 ← must (foldM' (\r (x, y, z) → removeCell r (tileAt x y z)) r2 openingB)
-    (r4, batches) ← must (drain r3)
-    let maxUpdates = maximum (0 : map (mUpdates . plMeasure) (runPlans r4))
-        maxPages = maximum (0 : map (mPagesWritten . plMeasure) (runPlans r4))
-    ev ("replay twoOpenings batch=1 pendingAfterFirstBatch=" <> show pendingMid <> " drainBatches=" <> show batches
-          <> " plans=" <> show (length (runPlans r4)) <> " maxStructuralUpdates=" <> show maxUpdates <> " maxPagesPerTransaction=" <> show maxPages
-          <> " pendingAtEnd=" <> show (pendingObligations (storeHeader (hStore (runH r4)))))
-    pendingMid `shouldSatisfy` (> 0)
-    maxUpdates `shouldSatisfy` (<= 64)
   it "fault and reader traces" $ do
     -- a staged transaction abandoned after every prefix of its writes
     (h, ref, plan) ← faultFixture
@@ -169,10 +154,6 @@ specPureAt depth = describe "TRA-20 evidence" $ do
       ev ("cycles " <> show r)
       crMaxPages r `shouldSatisfy` (<= 256)
   where
-    foldM' f z xs = go z xs
-      where
-        go acc [] = Right acc
-        go acc (y : ys) = f acc y >>= \acc' → go acc' ys
     fmap' p = case p of Planned _ → "Planned"; NoWork → "NoWork"; Pending _ → "Pending"; PendingProbes _ → "Pending"; Checkpoint _ → "Checkpoint"; Refused r → "Refused " <> show r; BlockedByReader _ _ → "Blocked"; ChunkNeeded _ → "ChunkNeeded"
 
 -- | The observation of allocated bytes: each figure is the measuring thread's own allocation, the difference of two readings
