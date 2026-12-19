@@ -59,7 +59,7 @@ concrete precondition
 - [x] WGS-42. Read the 2D draw input and a regional copy's cells over either kind of ground — [#953]
 - [x] WGS-43. Let a regional copy ask for its regions' chunks in the residency model — [no-issue]: the model already admits a request's demand for a chunk with no cell; WGS-6's request asks as a read does
 - [ ] WGS-6. Copy and draw generated ground
-- [ ] WGS-44. Move the 2D terrain render examples onto function ground
+- [x] WGS-44. Move the 2D terrain render examples onto function ground — [#960]
 - [ ] WGS-45. Plan regional knowledge by runs over function ground — [deferred]: a measured build of WGS-6 shows the cell-by-cell plan is too slow
 - [ ] WGS-40. Move the regional snapshot examples onto a function arena
 - [ ] WGS-41. Delete the recipe side of the terrain service's fixtures and the last recipe examples of its suites
@@ -2595,6 +2595,19 @@ for the manager's ordering:
 > same day. The body now follows the cell plan step by step: knowledge
 > decides before the ground is read, only an unknown run the plan reads is
 > pending, and the visible demand is made within the plan's existing limits.
+>
+> Merged as PR #959 (`53eaee36a`, 2026-12-19), after three review rounds.
+> The kernel gives `HeldGround` with `heldGround`, `statedSky` and
+> `heldGroundLevels`; the draw input's ground is a recipe (`RecipeGround`)
+> or held generated ground with the sky levels the caller states by column
+> (`GeneratedGround`). Review round 1 found one defect, fixed: the map of
+> the draw input alone states sky levels, so a ground that was given a
+> level with `statedSky` beforehand is read with the map's level or with
+> none. Review round 2 asked for cover of code the slice adds, and the
+> manager granted it inside existing examples: the range and run limits of
+> a window that crosses chunks, adjacent missing chunks counted as one
+> run, and the round-1 defect. The suite's examples are the group "Facts
+> over generated ground". The recipe examples did not move.
 
 - **Outcome:** the 2D terrain render input, and the readers of a copied
   region's cells, read a recipe or generated ground held as chunks, and call
@@ -2712,6 +2725,21 @@ for the manager's ordering:
 
 > Added by the split of WGS-6 (manager sign-off, 2026-12-19). A test
 > migration, leaning to delete (D-8 as amended).
+>
+> Filed as #960 (manager sign-off, 2026-12-19), after WGS-42 merged. Every
+> ground the suite and the fixtures library build becomes a function
+> source held with no chunk, with the fixture's cells as stored changes
+> and no sky level stated: a flat ground, an empty world that holds
+> cells, and the camera's ground. A ground whose lowest level is its
+> highest is read with no chunk, so no fixture packs one. The examples
+> keep their names, steps and assertions; six change in the text that
+> names a ground. One is deleted, "does not grow a step's work with
+> terrain patches", which holds only because of the recipe's list of
+> patches; the row for retained removals covers growth of stored runs.
+> The dead fixtures go, and no measured figure moves. Rejected: fixtures
+> that pack chunks, which would guard nothing WGS-42's examples do not.
+> Nothing was run: an example that does not hold stops the slice and
+> comes to the manager.
 
 - **Outcome:** the examples of `terrain-render-2d` stand on function ground.
 - **Scope:** the package's fixtures and examples that build a recipe, moved
