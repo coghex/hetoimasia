@@ -12,6 +12,7 @@ import qualified Test.TerrainRender2D.CellsEvidence as CellsEvidence
 import qualified Test.TerrainRender2D.CellsProgress as CellsProgress
 import qualified Test.TerrainRender2D.CellsWork as CellsWork
 import qualified Test.TerrainRender2D.Expectation as Expectation
+import qualified Test.TerrainRender2D.GeneratedFacts as GeneratedFacts
 import qualified Test.TerrainRender2D.MapAssets as MapAssets
 import qualified Test.TerrainRender2D.Material as Material
 import qualified Test.TerrainRender2D.ModelAtBand as ModelAtBand
@@ -23,6 +24,7 @@ spec ∷ Spec
 spec = describe "TerrainRender2D" $ do
   Projection.spec
   Camera.spec
+  GeneratedFacts.spec
   MapAssets.spec
   Material.spec
   Expectation.spec

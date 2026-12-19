@@ -11,6 +11,7 @@ module Test.Terrain.Generated (spec) where
 import Control.DeepSeq (NFData (..))
 import Control.Exception (ErrorCall (..), evaluate)
 import Control.Monad (forM_)
+import Data.IORef (newIORef, readIORef)
 import Data.Proxy (Proxy (..))
 import GHC.TypeLits (KnownNat)
 import Hetoimasia.Terrain.Cell
@@ -35,6 +36,7 @@ spec = describe "Function source" $ do
   makingSpec
   packingSpec
   demandSpec
+  heldGroundSpec
   changesSpec
   editsSpec
   clientSpec
@@ -501,6 +503,26 @@ demandSpec = describe "what a read asks the caller for" $ do
       fmap occupantOf (highestOccupiedOf h (col 3 4) Nothing (reverse retained)) `shouldBe` Right (Just (21, "moss", 3))
       fmap occupantOf (highestOccupiedOf h (col 3 4) (Just 8) []) `shouldBe` Right (Just (7, "dirt", 15))
       fmap occupantOf (highestOccupiedOf h (col 3 4) (Just 8) [(rng 6 8, Tagged ReplaceAir)]) `shouldBe` Right (Just (5, "dirt", 15))
+
+heldGroundSpec ∷ Spec
+heldGroundSpec = describe "ground held with no type parameter" $
+  it "answers from its held chunks and a stated sky level, and calls neither function" $ do
+    calls ← newIORef 0
+    let first = (0, 0, 0)
+        second = (0, 0, 1)
+        third = (0, 0, 2)
+    (whole, partial) ← withGenerated (recordedSpec calls) (fail . show) $ \g → do
+      whole ← evaluate (holdAll g [first, second, third])
+      partial ← evaluate (holdAll g [first, second])
+      pure (heldGround g whole, heldGround g partial)
+    packed ← readIORef calls
+    packed `shouldSatisfy` (> 0)
+    cellAt whole emptyChanges (tile 0 0 39) `shouldBe` Right (solid "loam" 15)
+    cellAt whole emptyChanges (tile 0 0 40) `shouldBe` Right Air
+    cellAt whole emptyChanges (tile 5 5 70) `shouldBe` Right stone15
+    cellAt partial emptyChanges (tile 0 0 70) `shouldBe` Left (ChunkNeeded (RegionCoord 0 0 2))
+    cellAt (statedSky 40 partial) emptyChanges (tile 0 0 70) `shouldBe` Right Air
+    readIORef calls `shouldReturn` packed
 
 changesSpec ∷ Spec
 changesSpec = describe "changes outside the stated levels" $ do

@@ -63,10 +63,10 @@ versions ∷ Versions
 versions = Versions 1 1 1
 
 factsOf ∷ Source → TerrainFacts
-factsOf s = TerrainFacts versions s emptyChanges AllKnown
+factsOf s = TerrainFacts versions (RecipeGround s) emptyChanges AllKnown
 
 factsWith ∷ Source → Changes → Availability → TerrainFacts
-factsWith s c a = TerrainFacts versions s c a
+factsWith s c a = TerrainFacts versions (RecipeGround s) c a
 
 -- | A target of the given logical size, equal to its framebuffer.
 setup ∷ Int → Int → ViewSetup

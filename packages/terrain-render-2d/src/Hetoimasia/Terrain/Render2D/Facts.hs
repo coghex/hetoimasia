@@ -4,7 +4,7 @@
 --
 -- == Authority and availability
 --
--- Cell values come from the layered 'Source' and the retained 'Changes'
+-- Cell values come from the ground ('FactsGround') and the retained 'Changes'
 -- (TRA-2), the same authority every other consumer reads. Whether a cell may
 -- be /shown/ is a separate fact the residency owner supplies as an
 -- 'Availability': which horizontal chunks (16 x 16 columns) are published and,
@@ -22,13 +22,30 @@
 -- Levels outside the supported range hold nothing and are known air: the world
 -- ends there, and nothing wraps or clamps.
 --
+-- == Generated ground
+--
+-- The ground is a recipe's 'Source', which answers every read, or a
+-- 'HeldGround': a function source with the chunks its caller holds. A ready
+-- level whose read needs a chunk the ground does not hold is 'FUnknown', as an
+-- unready one is: never air and never solid. A retained change that fixes its
+-- own cell answers without the chunk.
+--
+-- The caller may state the sky level of chosen columns: the level at and above
+-- which the column's untouched ground is air. A stated column is read without
+-- the chunks at or above that level, so its highest solid cell can be known
+-- without holding the sky. The level is the game's promise, as its sky-level
+-- function is, and a wrong one gives a wrong picture. No reader here calls the
+-- game's sky-level function or its chunk function.
+--
 -- == Cost
 --
 -- 'columnFacts' answers a window of one column as runs over the source's
 -- intervals and the availability's, so a long gap of air, solid or removed
--- cells is one run however many levels it spans.
+-- cells is one run however many levels it spans. Generated ground is read one
+-- chunk's levels at a time, and the levels of a chunk it does not hold one by
+-- one, at most 32 a chunk; the range limit bounds both.
 --
--- State, ownership and lifetime: none. The caller owns the source, changes and
+-- State, ownership and lifetime: none. The caller owns the ground, changes and
 -- availability values; a 'TerrainFacts' only names them and never mutates
 -- them. It owns no thread or resource.
 module Hetoimasia.Terrain.Render2D.Facts
@@ -45,6 +62,7 @@ module Hetoimasia.Terrain.Render2D.Facts
   , unknownPieces
 
     -- * Facts
+  , FactsGround (..)
   , TerrainFacts (..)
   , FKind (..)
   , FRun (..)
@@ -67,7 +85,8 @@ import qualified Data.Map.Strict as Map
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Changes (Changes)
-import Hetoimasia.Terrain.Coordinate (AxisCoord, axisValue)
+import Hetoimasia.Terrain.Coordinate (AxisCoord, RegionCoord (..), TileCoord (..), axisFromInteger, axisValue)
+import Hetoimasia.Terrain.Generated (GroundFailure (..), HeldGround, heldGroundLevels, statedSky)
 import Hetoimasia.Terrain.Query
 import Hetoimasia.Terrain.Shape (ShapeKey)
 import Hetoimasia.Terrain.Source (Source)
@@ -155,11 +174,24 @@ pieces (KnownIntervals chunks) key lo hi = go lo relevant
       | a > from = (from, a, False) : go a ((a, b) : rest)
       | otherwise = let end = min b hi in (from, end, True) : go end rest
 
--- | The immutable inputs a plan reads: the version identities, the source
--- and retained removals and what is ready.
+-- | The untouched ground the facts read.
+data FactsGround
+  = -- | A recipe, which answers every read.
+    RecipeGround !Source
+  | -- | Generated ground: the chunks the caller holds, and the sky levels it
+    -- states, by column; there may be none. A stated level outside the ground's
+    -- stated levels is ignored, and its column reads as one with none stated.
+    -- The levels are worked out by the caller beforehand: a reader only looks
+    -- them up.
+    GeneratedGround !HeldGround !(Map.Map Column Integer)
+
+-- | The immutable inputs a plan reads: the version identities, the ground
+-- and retained changes and what is ready. The caller changes the versions when
+-- any of the others changes, the chunks held and the sky levels stated
+-- included.
 data TerrainFacts = TerrainFacts
   { factsVersions ∷ !Versions
-  , factsSource ∷ !Source
+  , factsGround ∷ !FactsGround
   , factsChanges ∷ !Changes
   , factsAvailability ∷ !Availability
   }
@@ -184,7 +216,9 @@ data FRun = FRun
 
 -- | The runs of one column over @[lo, hi)@, covering it exactly with no gap
 -- and no two adjacent equal kinds, or the query refusal. Levels outside the
--- supported range are air.
+-- supported range are air, and a ready level whose chunk generated ground needs
+-- and does not hold is unknown. The query limits apply to each ready piece; a
+-- stretch of unknown levels counts as one run.
 columnFacts ∷ QueryLimits → TerrainFacts → Column → Integer → Integer → Either QueryError [FRun]
 columnFacts limits facts column lo hi
   | lo >= hi = Right []
@@ -201,12 +235,51 @@ columnFacts limits facts column lo hi
     piece (a, b, False) = Right [FRun a b FAir | a < b]
     piece (a, b, True) = concat <$> traverse known (pieces (factsAvailability facts) key a b)
     known (a, b, False) = Right [FRun a b FUnknown]
-    known (a, b, True) = case mkZRange a b of
-      Left _ → Right [FRun a b FAir]
-      Right range → do
-        runs ← columnRuns limits (factsSource facts) (factsChanges facts) column range
-        pure [FRun (zRangeLo r) (zRangeHi r) (kindOf cell) | Run r cell ← runs]
-    kindOf cell = maybe FAir (uncurry FSolid) (cellOccupant cell)
+    known (a, b, True) = case factsGround facts of
+      RecipeGround source → over a b (fmap (map foundRun) . columnRuns limits source (factsChanges facts) column)
+      GeneratedGround held skies → heldFacts limits (fst (groundOf held skies column)) (factsChanges facts) column a b
+
+-- Read @[a, b)@ as a checked interval; one with no supported level is air.
+over ∷ Integer → Integer → (ZRange → Either QueryError [FRun]) → Either QueryError [FRun]
+over a b ask = either (const (Right [FRun a b FAir])) ask (mkZRange a b)
+
+foundRun ∷ Run → FRun
+foundRun (Run range cell) = FRun (zRangeLo range) (zRangeHi range) (kindOf cell)
+
+kindOf ∷ Cell → FKind
+kindOf = maybe FAir (uncurry FSolid) . cellOccupant
+
+-- The ground one column is read over, with the sky level stated for it when one
+-- inside the stated levels is, and the level at and above which that ground is
+-- air.
+groundOf ∷ HeldGround → Map.Map Column Integer → Column → (HeldGround, Integer)
+groundOf held skies column = case Map.lookup column skies of
+  Just sky | lowest <= sky && sky <= highest → (statedSky sky held, sky)
+  _ → (held, highest)
+  where
+    (lowest, highest) = heldGroundLevels held
+
+-- The runs of one ready piece over generated ground, under the query limits a
+-- recipe's column read applies. The piece is read one chunk's levels at a time;
+-- where that read names a chunk the ground does not hold, its levels are read
+-- one by one, because a retained change may fix some of them.
+heldFacts ∷ QueryLimits → HeldGround → Changes → Column → Integer → Integer → Either QueryError [FRun]
+heldFacts limits ground changes column lo hi
+  | hi - lo > toInteger (limitRangeLevels limits) = Left (RangeTooLarge (hi - lo) (limitRangeLevels limits))
+  | otherwise = do
+      runs ← coalesceRuns . concat <$> traverse chunkLevels (slices lo)
+      if null (drop bound runs) then Right runs else Left (TooManyRuns bound)
+  where
+    bound = max 0 (limitReturnedRuns limits)
+    slices a
+      | a >= hi = []
+      | otherwise = let b = min hi ((regionOfLevel a + 1) * 32) in (a, b) : slices b
+    chunkLevels (a, b) = over a b $ \range → case columnRuns limits ground changes column range of
+      Right runs → map foundRun <$> runs
+      Left _ → Right [FRun z (z + 1) (levelKind z) | z ← [a .. b - 1]]
+    levelKind z = case axisFromInteger z of
+      Left _ → FAir
+      Right level → either (const FUnknown) kindOf (cellAt ground changes (TileCoord (columnX column) (columnY column) level))
 
 coalesceRuns ∷ [FRun] → [FRun]
 coalesceRuns (FRun a b k : FRun c d l : rest)
@@ -233,17 +306,31 @@ data SurfaceResult
   deriving stock (Eq, Show)
 
 -- | The followed surface of a column. The highest cell is taken from the
--- source and retained removals together, and is reported only if its level is
--- ready.
+-- ground and retained changes together, and is reported only if its level is
+-- ready. Over generated ground the read goes down from the column's sky level,
+-- and where it needs a chunk the ground does not hold the surface is
+-- unavailable at the highest level of that chunk the read could reach, so a
+-- demand for that level names the chunk.
 surfaceAt ∷ TerrainFacts → Column → SurfaceResult
-surfaceAt facts column = case highestOccupied (factsSource facts) (factsChanges facts) column of
-  Just occupied
-    | ready (toInteger (axisValue (occupiedLevel occupied))) → SurfacePresent (occupiedLevel occupied)
-    | otherwise → SurfaceUnavailable key (Just (occupiedLevel occupied))
-  Nothing
-    | published → SurfaceAbsent
-    | otherwise → SurfaceUnavailable key Nothing
+surfaceAt facts column = case factsGround facts of
+  RecipeGround source → found (highestOccupied source (factsChanges facts) column)
+  GeneratedGround held skies →
+    let (ground, sky) = groundOf held skies column
+     in either (SurfaceUnavailable key . missing sky) found (highestOccupied ground (factsChanges facts) column)
   where
+    found = \case
+      Just occupied
+        | ready (toInteger (axisValue (occupiedLevel occupied))) → SurfacePresent (occupiedLevel occupied)
+        | otherwise → SurfaceUnavailable key (Just (occupiedLevel occupied))
+      Nothing
+        | published → SurfaceAbsent
+        | otherwise → SurfaceUnavailable key Nothing
+    -- The ground is air at and above its sky level, so a chunk the read lacks
+    -- holds a level below it.
+    missing sky = \case
+      ChunkNeeded (RegionCoord _ _ region) → either (const Nothing) Just (axisFromInteger (min (sky - 1) (toInteger region * 32 + 31)))
+      -- 'groundOf' reads no column with a sky level outside the stated levels.
+      SkyLevelOutside _ → Nothing
     key = chunkOfColumn column
     availability = factsAvailability facts
     ready level = null (unknownPieces availability key level (level + 1))

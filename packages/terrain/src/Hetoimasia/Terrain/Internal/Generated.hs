@@ -64,6 +64,10 @@ module Hetoimasia.Terrain.Internal.Generated
   , withSkyLevel
   , withColumnSkies
   , chunkGround
+  , HeldGround (..)
+  , heldGround
+  , statedSky
+  , heldGroundLevels
   , readsSky
   , askedChunks
   , GroundCell (..)
@@ -613,6 +617,27 @@ withColumnSkies levels g = g {gsSky = \column → fromMaybe (toInteger (gsLowest
 -- level. It is 'withSkyLevel' at the stated highest, for a reader with no sky level of its own, such as a load of many columns.
 chunkGround ∷ HeldSource s → HeldSource s
 chunkGround held@(HeldSource g _) = withSkyLevel (toInteger (gsHighest g)) held
+
+-- | Held ground whose type does not name its source: a function source with the chunks its caller holds, for a value kept outside
+-- the continuation of 'withGenerated'. The brand is hidden, not dropped: the chunks inside are still the source's own. Every one
+-- is made by 'heldGround', so no read through it calls the sky-level function.
+data HeldGround = ∀ s. HeldGround !(HeldSource s)
+
+-- | The ground of a function source and the chunks its caller holds, read as 'chunkGround' reads: every column from its held chunk
+-- and the stated levels alone.
+heldGround ∷ GeneratedSource s → Chunks s → HeldGround
+heldGround g chunks = HeldGround (chunkGround (HeldSource g chunks))
+
+-- | The same ground read with this sky level for every column, as 'withSkyLevel' reads: a level at or above it is air and needs no
+-- chunk. The level is the caller's promise. One outside the stated levels answers as a function that gives it would
+-- ('SkyLevelOutside').
+statedSky ∷ Integer → HeldGround → HeldGround
+statedSky sky (HeldGround held) = HeldGround (withSkyLevel sky held)
+
+-- | The lowest and the highest stated level of the ground: below the first every cell is the named material, and at and above the
+-- second every cell is air.
+heldGroundLevels ∷ HeldGround → (Integer, Integer)
+heldGroundLevels (HeldGround (HeldSource g _)) = (generatedLowest g, generatedHighest g)
 
 -- | Whether a read of the levels @[lo, hi)@ of a column shares a level with the stated levels, @[lowest, highest)@: only such a
 -- read can reach a level whose answer depends on the column's sky level. Every other read, one wholly below the lowest level

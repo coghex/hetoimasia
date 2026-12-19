@@ -131,7 +131,7 @@ supportedClient =
     , "      opaque = either (error . show) id (fullImageView 3 opaquePlane)"
     , "  case (mkSource defaultSourceLimits spec, axisFromInteger 0, mkMaterialId \"stone\") of"
     , "    (Right source, Right zero, Right stone) -> do"
-    , "      let facts = TerrainFacts (Versions 1 1 1) source emptyChanges AllKnown"
+    , "      let facts = TerrainFacts (Versions 1 1 1) (RecipeGround source) emptyChanges AllKnown"
     , "          mkColour ref = either (error . show) id (mkColourAsset ref 3 3 opaque)"
     , "          maps = [(key, either (error . show) id (mkMapAsset key 3 3 (Just UnitNormalRgbV1) opaque)) | key <- catalogKeys]"
     , "          assets = either (error . show) id (mkAssetSnapshot 3 (mkColour ColourBlank) [(stone, mkColour (ColourMaterial stone))] maps)"

@@ -196,7 +196,7 @@ sceneSource sc =
         }
 
 sceneFacts ∷ Scene → TerrainFacts
-sceneFacts sc = TerrainFacts (Versions 1 1 1) (sceneSource sc) emptyChanges AllKnown
+sceneFacts sc = TerrainFacts (Versions 1 1 1) (RecipeGround (sceneSource sc)) emptyChanges AllKnown
 
 -- | The camera of a scene: its anchor, the slice and reference or the follow,
 -- the facing, the zoom and the pan.

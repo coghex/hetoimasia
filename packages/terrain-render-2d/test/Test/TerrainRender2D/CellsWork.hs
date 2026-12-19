@@ -132,7 +132,7 @@ markedScene assets adjust extra = adjust (markedSource column extra) base
     column = firstColumn assets base
 
 withSource ∷ Source → Scene → Scene
-withSource src scene = scene {sceneFacts = (sceneFacts scene) {factsSource = src}}
+withSource src scene = scene {sceneFacts = (sceneFacts scene) {factsGround = RecipeGround src}}
 
 dimensions ∷ [Dimension]
 dimensions =

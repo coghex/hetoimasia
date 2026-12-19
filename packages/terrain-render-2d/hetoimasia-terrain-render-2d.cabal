@@ -227,6 +227,7 @@ test-suite terrain-render-2d-tests
         Test.TerrainRender2D.CellsWork
         Test.TerrainRender2D.Expectation
         Test.TerrainRender2D.Fixtures
+        Test.TerrainRender2D.GeneratedFacts
         Test.TerrainRender2D.MapAssets
         Test.TerrainRender2D.MapAssets.Reference
         Test.TerrainRender2D.Material
@@ -241,6 +242,7 @@ test-suite terrain-render-2d-tests
         bytestring >=0.12 && <0.13,
         containers >=0.8 && <0.9,
         cryptohash-sha256 >=0.11.102 && <0.12,
+        deepseq >=1.5.1 && <1.6,
         directory >=1.3.8 && <1.4,
         filepath >=1.5 && <1.6,
         hspec >=2.11 && <3,
