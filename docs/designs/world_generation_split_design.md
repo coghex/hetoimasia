@@ -56,8 +56,8 @@ concrete precondition
 - [x] WGS-37. Move the terrain service's edit and receipt examples onto a function arena — [#950]
 - [x] WGS-38. Move the backed service's examples onto a function arena — [#952]
 - [ ] WGS-39. Move the store's scene examples onto function ground
-- [ ] WGS-42. Read the 2D draw input and a regional copy's cells over either kind of ground
-- [ ] WGS-43. Let a regional copy ask for its regions' chunks in the residency model
+- [x] WGS-42. Read the 2D draw input and a regional copy's cells over either kind of ground — [#953]
+- [x] WGS-43. Let a regional copy ask for its regions' chunks in the residency model — [no-issue]: the model already admits a request's demand for a chunk with no cell; WGS-6's request asks as a read does
 - [ ] WGS-6. Copy and draw generated ground
 - [ ] WGS-44. Move the 2D terrain render examples onto function ground
 - [ ] WGS-45. Plan regional knowledge by runs over function ground — [deferred]: a measured build of WGS-6 shows the cell-by-cell plan is too slow
@@ -1023,8 +1023,8 @@ WGS-28 to WGS-31 and WGS-21 follow WGS-9 in that order, and WGS-35 to WGS-39
 follow WGS-10 in that order; WGS-40 waits for WGS-6, because a function arena
 refuses a regional snapshot until then, and WGS-41 is last. WGS-27 needs WGS-2
 only and can run beside the critical path; WGS-5 and WGS-20 wait for it. WGS-6 and WGS-7 follow WGS-34 and are
-independent of each other. WGS-42 and WGS-43 come before WGS-6 and are
-independent of each other; WGS-44 follows WGS-42; WGS-45 is filed only if a
+independent of each other. WGS-42 comes before WGS-6 (WGS-43 needed no
+issue); WGS-44 follows WGS-42; WGS-45 is filed only if a
 measured build of WGS-6 shows the need. Every intermediate state is coherent: until WGS-13
 no load reveals covered air, which stays unknown, until WGS-26 a knowledge
 read of a function arena is refused, until WGS-5 a removal or a narrowing
@@ -2443,7 +2443,28 @@ for the manager's ordering:
 
 ### WGS-42. Read the 2D draw input and a regional copy's cells over either kind of ground
 
-> Added by the split of WGS-6 (manager sign-off, 2026-12-19).
+> Added by the split of WGS-6 (manager sign-off, 2026-12-19). Filed as #953
+> the same day. The kernel gives one value for generated ground held as
+> chunks that carries no type parameter (`HeldGround`), which a regional
+> copy will hand out in WGS-6, and the draw input names a recipe or that
+> value. A level whose chunk is not held reads as unknown. Decided with it,
+> under D-18: the game may state the sky level of chosen columns as part of
+> the draw input, worked out with its own function or taken from the
+> service, so that finding a column's highest solid cell needs no chunk at
+> or above that level. With none stated the reader needs every chunk from
+> the highest stated level down to the cell. The engine calls nothing.
+> Rejected: the strict way alone (following the ground would copy a whole
+> column of empty sky regions); a reader that calls the game's sky-level
+> function (game code in a pure reader, with no typed failure). The recipe
+> examples do not move here.
+>
+> Revised after readiness round 1 (2026-12-19). The body now says which
+> demands name a ready level whose chunk is missing, as they work today:
+> the cell plan's visible demand names every pending span, the camera's
+> names the level it finds unavailable, and only the prefetch demand is
+> made from the availability alone. A stored change that fixes its own
+> cell, an exact cell or a removal, answers with no chunk, by the kernel's
+> rule. The body names every existing test file it edits.
 
 - **Outcome:** the 2D terrain render input, and the readers of a copied
   region's cells, read a recipe or generated ground held as chunks, and call
@@ -2458,20 +2479,39 @@ for the manager's ordering:
 - **Relevant decisions:** D-8, D-10, D-18
 - **Acceptance signals:** over a small function ground the test states, edited
   and not, the render input's column and surface answers equal values the
-  test states; a level whose chunk is not held is unavailable, and the demand
-  names it; a counting generator shows no call from a reader; the package's
-  recipe examples pass unchanged.
+  test states; a level whose chunk is not held is unknown, drawn as nothing
+  and named in the cell plan's visible demand, while the prefetch demand
+  comes from the availability alone, as over a recipe; the highest solid
+  cell that needs a chunk not held is unavailable and the camera's demand
+  names that chunk's region; a stored change that fixes its own cell answers
+  with no chunk; a counting generator shows no call from a reader;
+  the package's recipe examples pass unchanged.
 - **Out of scope:** the service (WGS-6); the residency model (WGS-43); moving
   the package's examples (WGS-44); GPU work.
-- **Open questions:** one, decided with this slice's draft (manager,
-  2026-12-19): what the highest solid cell of a column answers when the input
-  lacks a chunk above it.
+- **Open questions:** `None`. What the highest solid cell of a column
+  answers when the input lacks a chunk above it was decided with the draft
+  (above).
 
 ### WGS-43. Let a regional copy ask for its regions' chunks in the residency model
 
-> Added by the split of WGS-6 (manager sign-off, 2026-12-19). Over a recipe a
-> copy loads nothing. Over generated ground each copied region between the
-> stated levels needs its chunk, generated when it is not in memory (D-10).
+> **Disposition:** No issue — the residency model needs no change (manager
+> sign-off, 2026-12-19). Added by the split of WGS-6 the same day, before
+> the model was read. Over a recipe a copy loads nothing; over generated
+> ground each copied region between the stated levels needs its chunk,
+> generated when it is not in memory (D-10). The model already admits an
+> explicit request's demand for a region's chunk with no cell
+> (`SubmitQuery` with `demandChunk`): it creates a job for the chunk alone
+> when the chunk is neither held nor being loaded, charged by the row "a
+> job that loads the chunk and no cell". A knowledge read already submits
+> such demands for the chunks across its tile's faces. A query may name 257
+> regions, more than a copy's 256, and a request can be admitted again with
+> a new demand, as a surface read is. So WGS-6's request asks as a read
+> asks, step by step, and the copy keeps the packed chunk itself. The
+> copy's hold is not taught to ask: a hold lives until the game releases
+> the copy, so its interest would keep the chunks from eviction for the
+> copy's whole life, and D-18 wants the cache free to drop a chunk a copy
+> still holds. If WGS-6's design finds a gap in the model, it stops and the
+> gap comes back as a row.
 
 - **Outcome:** the residency model lets a regional copy ask for the chunks of
   its regions, charged and released as any demand for a chunk is.
@@ -2495,8 +2535,8 @@ for the manager's ordering:
 > Narrowed by a split (manager sign-off, 2026-12-19). As first written this
 > slice did not fit one pull request. It is now the service's part: a
 > regional snapshot of a function arena. The render input and the readers'
-> types are WGS-42, the copy's demand for chunks in the residency model is
-> WGS-43, the render package's examples are WGS-44, and regional knowledge
+> types are WGS-42, the copy's demand for chunks in the residency model was
+> WGS-43 and needed no issue, the render package's examples are WGS-44, and regional knowledge
 > planned by runs is WGS-45, deferred: the cell-by-cell plan answers every
 > cell, and a build's working memory already counts all 8,192 cells of a
 > region. Two questions are with the owner before this slice is drafted.
@@ -2510,12 +2550,13 @@ for the manager's ordering:
 - **Outcome:** a regional snapshot of a function arena answers every cell
   and what is known of it, and its readers call neither of the game's
   functions.
-- **Scope:** `requestRegionSnapshot` over a function arena: its admission,
-  its demand for its regions' chunks, the build with the analysed chunks it
-  needs, and the copy's charge with the chunks it holds (D-18); knowledge by
-  the cell-by-cell plan.
+- **Scope:** `requestRegionSnapshot` over a function arena: its admission;
+  its request asks for chunks as a read does, step by step, with what the
+  residency model has; the build with the analysed chunks it needs; the
+  copy's charge with the chunks it holds (D-18); knowledge by the
+  cell-by-cell plan.
 - **Phase:** 4
-- **Depends on:** WGS-42, WGS-43
+- **Depends on:** WGS-42
 - **Ordering:** `independent`
 - **Relevant decisions:** D-1, D-10, D-18, D-20, D-23
 - **Acceptance signals:** a regional copy of generated ground, edited and not,
