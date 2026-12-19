@@ -27,7 +27,7 @@ import Test.Hspec
 import Test.Support.Bounded (bounded)
 import Test.TerrainRuntime.Fixtures hiding (limitsWith)
 import qualified Test.TerrainRuntime.Storage.Harness as H
-import Test.TerrainRuntime.Store.Scenes (GroundScene (..), limitsWith, openingA, twoOpeningsGround)
+import Test.TerrainRuntime.Store.Scenes (Scene (..), limitsWith, openingA, twoOpenings)
 
 mib ∷ Word64
 mib = 1024 * 1024
@@ -335,7 +335,7 @@ spec = describe "Recovery decided like publication" $ do
           _ → pure ()
     withServiceSeam quiet defaultConfig {configDiscovery = limitsWith 1} alwaysAdmitting owner (H.seamFor probe) $ \svc → do
       client ← okOf (registerClient svc)
-      lease ← okOf (openGeneratedArena svc client "cave" (groundGenerator twoOpeningsGround)) >>= await svc >>= expectSuccess
+      lease ← okOf (openArena svc client "cave" (sceneSpec twoOpenings)) >>= await svc >>= expectSuccess
       -- the opening leaves discovery obligations behind, more than one transaction's worth
       mapM_ (\(x, y, z) → removeCell' svc lease (tile x y z)) openingA
       status ← arenaStatus svc lease >>= expectRight
