@@ -2518,6 +2518,37 @@ for the manager's ordering:
 > ring, made by the kernel's own function for a link record. Rejected:
 > leaving the record a known root, which would pass over a history the
 > kernel refuses.
+>
+> Approved in readiness round 3. Merged as PR #958 (`c1b633da7`,
+> 2026-12-19), after two review rounds: 68 moved, 2 moved with a named
+> change, 1 was deleted, 6 stay on a recipe, 25 build no ground and 5
+> stood on function ground already. Three more stayed than predicted,
+> each by the body's own rule, and all three are WGS-41's:
+>
+> - `Store.Closure`'s "refuses a stored count of the order, …" was run
+>   with its closure parts cut and failed. Without its closure, the
+>   boundaries its held changes name are not counted in the order yet,
+>   so maintenance folds them in and nothing contradicts the forged
+>   count. So the group keeps its name and the builder keeps `seal` and
+>   what it uses.
+> - `Store.Placement`'s "follows a child to a stored root only: …" was
+>   not tried: readiness round 3 found that its hand-written hidden root
+>   names no next, which a function environment refuses.
+> - `Backed.Recovery`'s "does not publish discovery that was in flight
+>   when its arena paused" passed over function ground and was put back
+>   by review round 1. Over a function arena the grant it sets its gate
+>   at can end with nothing written, naming the chunk it needs; a
+>   reclamation's write can then be the one the gate holds, with no
+>   discovery in flight, and both last assertions still hold.
+>
+> The two named changes are the first example of `Store.Closure`, with
+> its closure part cut, and `Protocol`'s facts example with its rewritten
+> root, whose prediction held. `Discovery`'s example of every committed
+> batch moved: the owner withholds internal work while an accepted
+> removal with an eligible host is not done, its chunk's analysis
+> included, unless three explicit grants have just run, so no plan of the
+> chain commits between its three removals. Waits were added in
+> `Backed.Discovery` only. No library file changed and no figure moved.
 
 - **Outcome:** the store's examples that replay discovery scenes stand on
   function ground.
@@ -2745,6 +2776,27 @@ for the manager's ordering:
 > about the service that the manager has queued: how fairness among
 > eligible removals is promised over function arenas. This slice decides
 > them only after that question is answered.
+>
+> Left by WGS-39 (PR #958) beyond `Fairness`'s two, each named in
+> WGS-39's note above with its cause: `Store.Closure`'s "refuses a stored
+> count of the order, …", with the builder's `seal` and what it uses;
+> `Store.Placement`'s "follows a child to a stored root only: …";
+> `Backed.Recovery`'s "does not publish discovery that was in flight when
+> its arena paused", which could pass with no discovery write held (the
+> cause WGS-38 met); and `Store.FunctionRecords`' "refuses to plan a
+> chunk over a recipe as invalid, changing nothing", whose subject is the
+> recipe.
+>
+> A correction to the reason given above for `Fairness`'s two (designer,
+> 2026-12-19, from the code PR #958 cites). An eligible removal is not
+> offered for the slot while its chunk is analysed, but the owner still
+> counts it as waiting and withholds internal work except on its turn
+> (`waitingRemoval` in `contenders`). So removals made eligible together
+> do keep internal work to its one grant in four over a function arena,
+> and the two examples may hold there and test what they state. They
+> were left untried on a reason the code does not bear out. Whether the
+> queued question still stands, or this slice simply tries the two, is
+> the manager's to say.
 
 - **Outcome:** every example of `hetoimasia-terrain-runtime`'s suites stands
   on a function arena or on no ground.
