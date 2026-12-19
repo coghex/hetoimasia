@@ -185,7 +185,7 @@ newScene name cells (w, h) =
     }
 
 -- | The materials a fixture's cells may name: what the fixtures' ground declares.
-data Material = Stone | Soil | Ore | Loam | Granite
+data Material = Stone | Soil | Ore | Loam | Granite | Diagnostic
   deriving stock (Eq, Show, Bounded, Enum)
 
 instance NFData Material where
@@ -198,6 +198,7 @@ materialName = \case
   Ore → "ore"
   Loam → "loam"
   Granite → "granite"
+  Diagnostic → "diagnostic"
 
 -- | Function ground that is stone below a level and air from it up, held with no chunk: nothing lies
 -- between its lowest and highest levels, so no read asks for one.
