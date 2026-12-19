@@ -55,7 +55,7 @@ concrete precondition
 - [x] WGS-36. Move the terrain service's read examples onto a function arena — [#948]
 - [x] WGS-37. Move the terrain service's edit and receipt examples onto a function arena — [#950]
 - [x] WGS-38. Move the backed service's examples onto a function arena — [#952]
-- [ ] WGS-39. Move the store's scene examples onto function ground
+- [x] WGS-39. Move the store's scene examples onto function ground — [#957]
 - [x] WGS-42. Read the 2D draw input and a regional copy's cells over either kind of ground — [#953]
 - [x] WGS-43. Let a regional copy ask for its regions' chunks in the residency model — [no-issue]: the model already admits a request's demand for a chunk with no cell; WGS-6's request asks as a read does
 - [ ] WGS-6. Copy and draw generated ground
@@ -2434,6 +2434,32 @@ for the manager's ordering:
 > An added wait is for the reveal chain alone, as in WGS-36 and WGS-37.
 > Nothing was run: an example that does not hold stays on the recipe side
 > unchanged and named, for WGS-41.
+>
+> Merged as PR #954 (`aaa8cd592`, 2026-12-19), after three review rounds,
+> the third for a base update. 107 moved, where 113 were predicted; 6 open
+> no arena and 26 stay on a recipe, as predicted. Six more were left on
+> their recipe for WGS-41 with one cause: three rows and one example of
+> `Service` about a grant that waits, and both rows of `Held`. Over a
+> function arena an edit that asks for a chunk is offered for the slot
+> only while it is the request in hand with that chunk analysed on a
+> generation worker, one request at a time. So a removal whose host turns
+> eligible does not wait for the slot at once, and no gate or allowed wait
+> shows when its analysis has ended. Three of the six passed over
+> function ground and were left all the same, because their assertions
+> would have held whether or not a grant waited: review round 1 found
+> that for `Held`. The
+> manager amended the wait for two groups: in `Pause`'s one-shot read
+> fault and in the fifteen of `Sweep`'s removal ending paths the wait
+> before the gate or fault is the service's quiescence, so that a
+> reclamation cannot take it. No library file changed, and no figure
+> moved but the compile account of the nine open paths.
+>
+> The pull request waited for #931, a flaky example of `FunctionEdits`
+> ("keeps one request in hand: …") that failed twice in a row on its head
+> in CI. Its cause was in the example's setup: it took its mark of the
+> sky-level calls before the arena's reveal chain had finished with the
+> chunks its first read loaded. Fixed by one `restIdle` before the mark,
+> PR #956 (`e938f78a2`); no assertion changed.
 
 - **Outcome:** the examples of the backed service stand on a function arena.
 - **Scope:** the `Backed` modules but `Outcomes`, which opens no arena, and
@@ -2453,14 +2479,33 @@ for the manager's ordering:
 > this slice, because they stand on the store's scenes: all of `Txn`
 > (13), `Discovery` (5) and `Fairness` (2), and one of `Recovery`. The
 > scenes' function forms are designed here (manager, 2026-12-19).
+>
+> Filed as #957 (manager sign-off, 2026-12-19), after WGS-38 merged. The
+> scenes gain a function side beside their recipe side, which WGS-40
+> still uses. Of the thirteen modules' 107 examples, 71 are predicted to
+> move, 2 move with a named change (the two of the closure module, with
+> their closure parts cut and the builder's closure half removed), 1 is
+> deleted as a duplicate, 3 stay on a recipe, 24 build no ground and 6
+> stand on function ground already. The reread after WGS-38 merged
+> changed one prediction: the two examples of `Fairness` stay on their
+> recipe by name, untried, for WGS-41. Each makes nine or twelve removals
+> eligible together and asserts how the slot's grants fall while they all
+> wait, and over a function arena they do not all wait (the cause WGS-38
+> met). The third that stays is the store's example of a chunk planned
+> over a recipe. The rule for an example that will not move whole now
+> also covers an assertion the reveal chain or a worker's call can upset,
+> and an example that passes but would pass whether or not what its name
+> states took place. Nothing was run: the predictions most in need of a
+> run are named in the body.
 
 - **Outcome:** the store's examples that replay discovery scenes stand on
   function ground.
 - **Scope:** the store's scenes and the modules that use them (`Bounds`,
   `Evidence`, `Placement`, `Protocol`, `Regions`, `Replay`, `Tagged`) with
-  their full-depth forms, moved or deleted under the owner's rule. It
-  decides the two examples WGS-10 left in the store's closure module, and
-  the builder.
+  their full-depth forms, and the backed service's examples that stand on
+  those scenes (`Txn`, `Discovery`, one of `Recovery`), moved or deleted
+  under the owner's rule. It decides the two examples WGS-10 left in the
+  store's closure module, and the builder.
 - **Phase:** 3
 - **Depends on:** WGS-38
 - **Ordering:** `not on the critical path`
@@ -2668,6 +2713,17 @@ for the manager's ordering:
 > edit of a function arena waits for a generation worker, so an order or
 > an empty account asserted over a recipe is not promised. Three need a
 > new scenario over a function arena, not a new ground.
+>
+> Left by WGS-38 (PR #954): six examples about a grant that waits, four
+> of `Service` and both rows of `Held`, and five of `Ranges` about a
+> recipe arena's surface windows. Left by WGS-39 (#957), untried: the two
+> examples of `Fairness`. The six and the two have one cause: over a
+> function arena an eligible removal takes the hand and has its chunk
+> analysed before it is offered for the slot, so removals made eligible
+> together do not wait together. `Fairness`'s two wait on a question
+> about the service that the manager has queued: how fairness among
+> eligible removals is promised over function arenas. This slice decides
+> them only after that question is answered.
 
 - **Outcome:** every example of `hetoimasia-terrain-runtime`'s suites stands
   on a function arena or on no ground.
