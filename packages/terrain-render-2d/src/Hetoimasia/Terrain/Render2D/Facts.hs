@@ -181,6 +181,8 @@ data FactsGround
   | -- | Generated ground: the chunks the caller holds, and the sky levels it
     -- states, by column; there may be none. A stated level outside the ground's
     -- stated levels is ignored, and its column reads as one with none stated.
+    -- The map alone states them: a sky level the ground was given with
+    -- 'statedSky' does not count here.
     -- The levels are worked out by the caller beforehand: a reader only looks
     -- them up.
     GeneratedGround !HeldGround !(Map.Map Column Integer)
@@ -249,15 +251,17 @@ foundRun (Run range cell) = FRun (zRangeLo range) (zRangeHi range) (kindOf cell)
 kindOf ∷ Cell → FKind
 kindOf = maybe FAir (uncurry FSolid) . cellOccupant
 
--- The ground one column is read over, with the sky level stated for it when one
--- inside the stated levels is, and the level at and above which that ground is
--- air.
+-- The ground one column is read over, and the level at and above which that
+-- ground is air: the sky level stated for the column when one inside the stated
+-- levels is, and the highest stated level otherwise. The ground is always read
+-- with that level, so one its maker gave it with 'statedSky' is not kept.
 groundOf ∷ HeldGround → Map.Map Column Integer → Column → (HeldGround, Integer)
-groundOf held skies column = case Map.lookup column skies of
-  Just sky | lowest <= sky && sky <= highest → (statedSky sky held, sky)
-  _ → (held, highest)
+groundOf held skies column = (statedSky sky held, sky)
   where
     (lowest, highest) = heldGroundLevels held
+    sky = case Map.lookup column skies of
+      Just level | lowest <= level && level <= highest → level
+      _ → highest
 
 -- The runs of one ready piece over generated ground, under the query limits a
 -- recipe's column read applies. The piece is read one chunk's levels at a time;
