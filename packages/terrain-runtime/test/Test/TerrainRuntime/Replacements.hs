@@ -2,7 +2,8 @@
 -- or not placing solid could sever a way through, and replayed from their receipts.
 --
 -- Every race is decided by a gate or a grant, never by a delay, and every example asserts outcomes. The one wait that is
--- not a gate is for discovery to drain before knowledge beyond the changed cells is read.
+-- not a gate is for discovery, or a function arena's reveal chain, to drain: before knowledge beyond the changed cells is read,
+-- and before a fault, a gate or a reading its work would disturb.
 module Test.TerrainRuntime.Replacements
   ( spec
 
@@ -26,7 +27,7 @@ import Hetoimasia.Terrain.Cell (Cell (..), mkMaterialId)
 import Hetoimasia.Terrain.Coordinate (TileCoord, axisValue, decomposeTile)
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Query (Occupied (..), Run (..))
-import Hetoimasia.Terrain.Residency (ArenaId (..), LimitsSpec (..), Revision (..), modelRegions, regionBytes, regionCoord)
+import Hetoimasia.Terrain.Residency (ArenaId (..), LimitsSpec (..), Revision (..), modelJobs, modelRegions, regionBytes, regionCoord)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Receipt
 import Hetoimasia.Terrain.Runtime.Settlement
@@ -52,8 +53,8 @@ soil, fraction ∷ Cell
 soil = CornerSolid (either (error . show) id (mkMaterialId "soil")) (either (error . show) id (mkCornerMask 15))
 fraction = CornerSolid (either (error . show) id (mkMaterialId "soil")) (either (error . show) id (mkCornerMask 14))
 
--- | Soil fills every column up to level 40 ('soilOverStone'): 'source' is the top soil cell on one side of a region seam,
--- and 'yard' the air above the flat surface on the other.
+-- | Soil fills every column up to level 40 ('groundSpec', and 'soilOverStone'): 'source' is the top soil cell on one side of a
+-- region seam, and 'yard' the air above the flat surface on the other.
 source, yard ∷ At
 source = (15, 0, 39)
 yard = (16, 0, 40)
@@ -99,12 +100,19 @@ slots svc lease = atomically (inspectReceiptsSTM svc lease)
 revisionOf ∷ Service → ArenaLease → IO Revision
 revisionOf svc lease = maybe (fail "the arena is gone") (pure . viewRevision) =<< inspectArena svc lease
 
--- | Wait until discovery and reclamation have drained, so that content and knowledge are of one pair of revisions.
+-- | Wait until discovery (over a function arena, its reveal chain) and reclamation have drained, so that content and knowledge are
+-- of one pair of revisions.
 drained ∷ Service → ArenaLease → IO ()
 drained svc lease = waitDrain $ do
   heldStatusSTM svc lease >>= \st →
     check (statusDiscovery st == DiscoveryIdle && statusPendingReclaimBytes st == 0)
   backedAtRestSTM svc >>= check
+
+-- | Wait until the work an arena's reveal chain goes on with after a load or an edit has run out, the chunks it asks for included.
+chainIdle ∷ Service → ArenaLease → IO ()
+chainIdle svc lease = waitDrain $ do
+  heldStatusSTM svc lease >>= check . (== DiscoveryIdle) . statusDiscovery
+  inspectModelSTM svc >>= check . null . modelJobs
 
 -- | What every read says of some cells at one version: the content revision with the cells, and the knowledge revision with
 -- what is known of them.
@@ -239,19 +247,9 @@ spec = describe "A conditional replacement through the live arena" $ do
       topOf svc lease yard >>= (`shouldBe` Just 40)
       settleChecks svc
 
-  it "succeeds unchanged for a pair that asks for what both cells hold, and replays that receipt" $
-    withService defaultConfig $ \svc → do
-      (_, lease) ← openMain svc "main"
-      let asked = asking 0 [(source, soil, soil), (yard, Air, Air)]
-      replaced svc lease 1 asked >>= (`shouldBe` Right (answer 1 0 False))
-      replaced svc lease 1 asked >>= (`shouldBe` Right (answer 1 0 False))
-      revisionOf svc lease >>= (`shouldBe` Revision 0)
-      slots svc lease >>= (`shouldBe` Just (1, 0))
-      settleChecks svc
-
   it "settles a stale view for a stale destination beside a valid source, for an old revision, and for a request both stale and sealing" $
     withService defaultConfig $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       replaced svc lease 1 (asking 0 [(source, soil, soil), (yard, soil, Air)]) >>= (`shouldBe` Left (Failed StaleView))
       replaced svc lease 2 (asking 0 [(source, soil, Air), (yard, soil, soil)]) >>= (`shouldBe` Left (Failed StaleView))
       cellsNow svc lease [source, yard] >>= (`shouldBe` [soil, Air])
@@ -267,7 +265,7 @@ spec = describe "A conditional replacement through the live arena" $ do
 
   it "settles a stale view when another edit overtakes a staged pair, for one that would commit" $
     withService defaultConfig $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       carveDoorway svc lease
       host ← newHost False
       request ← okOf (replaceWith svc (hostEndpoint svc Nothing host) lease (op 1) (asking 2 intoYard))
@@ -332,10 +330,11 @@ spec = describe "A conditional replacement through the live arena" $ do
       settleChecks svc
 
   it "charges a region no more for a cell changed back and forth: what one replacement shrinks the next fills" $
-    withService (configWith (\limits → limits {specExtentX = 1, specExtentY = 1, specExtentZ = 1})) $ \svc → do
-      (_, lease) ← openMain svc "main"
+    withService (groundConfigWith (\limits → limits {specExtentX = 1, specExtentY = 1, specExtentZ = 1})) $ \svc → do
+      (_, lease) ← openGround svc "main"
       let at = (0, 0, 0)
-          charged = map regionBytes . modelRegions <$> inspectModel svc
+          -- read once the reveal chain has loaded the chunks across the cell's faces, which are listed beside its region
+          charged = chainIdle svc lease >> map regionBytes . modelRegions <$> inspectModel svc
       full ← cellNow svc lease at
       cornered ← case full of
         CornerSolid material _ → pure (CornerSolid material (either (error . show) id (mkCornerMask 12)))
@@ -357,7 +356,7 @@ spec = describe "A conditional replacement through the live arena" $ do
           PointGatherPage request page → atomically (modifyTVar' pages (<> [(request, page)]))
           _ → pure ()
     withServiceSeam quiet defaultConfig alwaysAdmitting (Probe note) (H.seamFor storage) $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       -- the store holds a run beside the source, and both cells are resident, so the pair waits for no load
       void (removeCell' svc lease (tile 15 1 39))
       cellsNow svc lease [source, yard] >>= (`shouldBe` [soil, Air])
@@ -372,6 +371,8 @@ spec = describe "A conditional replacement through the live arena" $ do
         (mine, PageNo page) ← waitFor (readTVar pages >>= \case [held] → pure held; _ → retry)
         void (removeCell' svc lease (tile 0 0 39))
         waitFor (stagedEditEffect svc request >>= check . (== Just StagedStale))
+        -- the reveal chain of that removal has read what it reads, so the fault below is met by the pair's read alone
+        chainIdle svc lease
         -- that read fails when it is let go: its gather was cancelled, so nothing hears of it
         H.addRule storage 1 (\case OpReadAt offset _ → offset == page * pageSizeW; _ → False) (H.FailWith (Errno 5))
         H.openGate reading
@@ -395,7 +396,7 @@ spec = describe "A conditional replacement through the live arena" $ do
 
   it "admits the last changing edit while an overtaken pair's host withholds its grant" $
     withService defaultConfig {configFirstRevision = maxBound - 3} $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       host ← newHost False
       request ← okOf (replaceWith svc (hostEndpoint svc Nothing host) lease (op 1) (asking (maxBound - 3) intoYard))
       void (removeCell' svc lease (tile 0 0 39))
@@ -424,7 +425,7 @@ spec = describe "A conditional replacement through the live arena" $ do
             other → expectationFailure (show (n, requestEntries request, other))
         taken svc lease n request = asked svc lease n request >>= (`shouldBe` Nothing)
     withService defaultConfig $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       taken svc lease 1 (asking 0 [(source, soil, soil)])
       -- the held identity is classified before the request's own validity
       taken svc lease 1 (asking 0 [(source, soil, gravel)])
@@ -433,8 +434,8 @@ spec = describe "A conditional replacement through the live arena" $ do
       taken svc lease 3 (asking 9 intoYard)
       taken svc lease 4 (asking 0 intoYard)
       settleChecks svc
-    withService (configWith (\limits → limits {specExtentX = 1, specExtentY = 1, specExtentZ = 1})) $ \svc → do
-      (_, lease) ← openMain svc "main"
+    withService (groundConfigWith (\limits → limits {specExtentX = 1, specExtentY = 1, specExtentZ = 1})) $ \svc → do
+      (_, lease) ← openGround svc "main"
       let inside = (0, 0, 0)
       full ← cellNow svc lease inside
       taken svc lease 1 (asking 0 [(inside, full, full)])
@@ -446,7 +447,7 @@ spec = describe "A conditional replacement through the live arena" $ do
 
   it "admits, commits and replays a pair that can only leave the content as it is when no further revision is left" $
     withService defaultConfig {configFirstRevision = maxBound - 1} $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       let unchanged = asking (maxBound - 1) [(source, soil, soil), (yard, Air, Air)]
       replaceAt svc lease (op 1) (asking (maxBound - 1) intoYard) >>= (\r → refusedWith r `shouldBe` Just RefusedExhausted)
       replaced svc lease 2 unchanged >>= (`shouldBe` Right (answer 2 (maxBound - 1) False))
@@ -456,15 +457,18 @@ spec = describe "A conditional replacement through the live arena" $ do
 
   it "accounts a staged pair by its cells, in two regions or in one" $
     withService defaultConfig $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       forM_ [(1, intoYard), (2, [((1, 0, 39), soil, Air), ((1, 0, 40), Air, soil)])] $ \(n, edits) → do
         host ← newHost False
         request ← okOf (replaceWith svc (hostEndpoint svc Nothing host) lease (op n) (asking (fromIntegral n - 1) edits))
         waitFor (stagedEditEffect svc request >>= check . (== Just StagedAdvances))
+        -- each reading of the account is made with the reveal chain's work run out
+        chainIdle svc lease
         atomically (usageSTM svc) >>= (`shouldBe` [])
         grant host
         waitFor (readTVar (hostSettled host) >>= check . not . null)
         settledOf host >>= (`shouldBe` [Succeeded (AReplaced (answer n (fromIntegral n) True))])
+        chainIdle svc lease
         atomically (usageSTM svc) >>= (`shouldBe` [])
       settleChecks svc
 
@@ -505,7 +509,7 @@ spec = describe "A conditional replacement through the live arena" $ do
   it "leaves both cells and every committed receipt when the arena's lease is released first, or no receipt slot is free" $ do
     gate ← newDisarmedGate
     withGatedService defaultConfig alwaysAdmitting (\case PointBeforeCommit _ → True; _ → False) gate $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       client ← okOf (registerClient svc)
       other ← okOf (attachArena svc client "main") >>= await svc >>= expectSuccess
       let nothing = asking 0 [(yard, Air, Air)]
@@ -528,9 +532,11 @@ spec = describe "A conditional replacement through the live arena" $ do
   it "leaves both cells, the revision and the committed receipts when storage fails" $ do
     storage ← H.newProbe
     withServiceSeam quiet defaultConfig alwaysAdmitting noProbe (H.seamFor storage) $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       let nothing = asking 0 [(yard, Air, Air)]
       replaced svc lease 1 nothing >>= (`shouldBe` Right (answer 1 0 False))
+      -- both cells' regions and the chunk are in and staged, so the next write is the replacement's own
+      cellsNow svc lease [source, yard] >>= (`shouldBe` [soil, Air])
       drained svc lease
       H.addRule storage 1 (\case OpWriteAt {} → True; _ → False) (H.FailWith (Errno 5))
       replaced svc lease 2 (asking 0 intoYard) >>= (`shouldSatisfy` \case Left (Failed (StorageFailed _)) → True; _ → False)
@@ -542,7 +548,7 @@ spec = describe "A conditional replacement through the live arena" $ do
 
   it "lets a host that refuses any new revision settle a replay, an unchanged pair and a stale one, and withholds a change, sealing or not" $
     withService defaultConfig $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       carveDoorway svc lease
       let committed = asking 2 [(source, soil, soil)]
       replaced svc lease 1 committed >>= (`shouldBe` Right (answer 1 2 False))
@@ -573,14 +579,15 @@ spec = describe "A conditional replacement through the live arena" $ do
       settleChecks svc
 
   it "keeps the receipt and both versions through held reads, eviction and reload" $
-    withService (tightConfig (2, 1, 2) 2 4096) $ \svc → do
-      (_, lease) ← openMain svc "main"
+    withService (tightGroundConfig (2, 1, 2) 2 4096) $ \svc → do
+      (_, lease) ← openGround svc "main"
       let low = (1, 0, 1)
           high = (16, 0, 64)
           pair = [low, high]
           held = map (fst . decomposeTile . tileOf) pair
           asked = asking 0 [(low, soil, Air), (high, Air, soil)]
-          others = [(x, y, z) | z ← [-32, 32, -64], y ← [0, 16, -16], x ← [0, 32, -16, 48, -32]]
+          -- each in a region of its own between the stated levels, so each holds its chunk: with the pair's they overfill the bank
+          others = [(x, y, z) | z ← [-32, 32, 0], y ← [0, 16, -16], x ← [0, 32, -16, 48, -32, 64], (x, y, z) /= (0, 0, 0)]
           resident = any ((`elem` held) . regionCoord) . modelRegions <$> inspectModel svc
           press [] = fail "the regions stayed resident"
           press (here : rest) = do
@@ -609,7 +616,7 @@ spec = describe "A conditional replacement through the live arena" $ do
           -- its observation is wrong, in this arena and in the next
           mistaken = Intent 3 [((1, 0, 39), Air, soil)] (1 / 4)
           journal = [moved, narrowed, mistaken]
-      (client, first) ← openMain svc "main"
+      (client, first) ← openGround svc "main"
       (outcome, credited) ← carryOut svc first Map.empty moved
       fmap replacedChanged outcome `shouldBe` Right True
       acknowledgeReceipt svc first (op 1) >>= (`shouldBe` Right Acknowledged)
@@ -620,7 +627,7 @@ spec = describe "A conditional replacement through the live arena" $ do
       afterRefusal `shouldBe` credited
       -- the arena ends with its store and its receipts; the application still holds its log and its credits
       okOf (releaseLease svc first)
-      second ← okOf (openArena svc client "rebuilt" soilOverStone) >>= await svc >>= expectSuccess
+      second ← okOf (openGeneratedArena svc client "rebuilt" groundSpec) >>= await svc >>= expectSuccess
       rebuilt ← foldIntents (carryOut svc second) credited journal
       rebuilt `shouldBe` Map.fromList [(1, 1 / 16), (2, 1 / 8)]
       sum (Map.elems rebuilt) `shouldBe` 3 / 16

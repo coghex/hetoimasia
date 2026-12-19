@@ -14,11 +14,12 @@ import Data.Maybe (fromMaybe)
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (Cell (..), Column, cellOccupant, mkMaterialId, mkZRange)
 import Hetoimasia.Terrain.Changes (ChangeRun (..), Replacement (..), narrowedCell)
-import Hetoimasia.Terrain.Coordinate (TileCoord, decomposeTile)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, decomposeTile)
 import qualified Hetoimasia.Terrain.Discovery as D
+import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..))
 import Hetoimasia.Terrain.Palette (emptyPalette, internMaterial)
 import Hetoimasia.Terrain.Query (Occupied (..), Run (..))
-import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..), modelRegions, regionCoord)
+import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..), modelJobs, modelRegions, regionCoord)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (packTerrain, regionEntryBytes, shortBytes, terrainRunBytes, unpackTerrain, worstRegionBytes)
 import Hetoimasia.Terrain.Runtime.Settlement
@@ -39,6 +40,22 @@ narrowSource =
     , PatchSpec 1 0 0 1 (SpecCorner "stone" 15)
     , PatchSpec 2 0 0 1 (SpecCorner "stone" 5)
     ]
+
+-- | The cells of 'narrowSource' in columns (0, 0) and (1, 0) and in every column beside them, stated by a function from level 0 up,
+-- stone being the named material below: stone to level 31 and soil from 32 to 39, the sky from level 40, and from level 6 in column
+-- (0, 0). It has no slope at (2, 0, 0).
+narrowGround ∷ GeneratorSpec Ground
+narrowGround =
+  groundSpec
+    { genLowest = 0
+    , genHighest = 40
+    , genSkyLevel = \c → if c == column 0 0 then 6 else 40
+    , genChunk = \(RegionCoord rx ry rz) lx ly → case (rz, (rx, ry, lx, ly) == (0, 0, 0, 0)) of
+        (0, True) → [SolidStretch 6 Stone FullBlock]
+        (0, False) → [SolidStretch 32 Stone FullBlock]
+        (1, False) → [SolidStretch 8 Soil FullBlock]
+        _ → []
+    }
 
 type At = (Integer, Integer, Integer)
 
@@ -69,6 +86,12 @@ quiet' svc lease = waitDrain $ do
   heldStatusSTM svc lease >>= \st →
     check (statusDiscovery st == DiscoveryIdle && statusPendingReclaimBytes st == 0)
   backedAtRestSTM svc >>= check
+
+-- | Wait until the work an arena's reveal chain goes on with after a load or an edit has run out, the chunks it asks for included.
+chainIdle ∷ Service → ArenaLease → IO ()
+chainIdle svc lease = waitDrain $ do
+  heldStatusSTM svc lease >>= check . (== DiscoveryIdle) . statusDiscovery
+  inspectModelSTM svc >>= check . null . modelJobs
 
 -- | Everything a client can read of one cell and of the region holding it, at one version.
 data Seen = Seen
@@ -363,14 +386,17 @@ spec = describe "A conditional corner edit through the live arena" $ do
       settleChecks svc
 
   it "answers the narrowed cell after repeated eviction and reload from the arena's store" $
-    withService (tightConfig (2, 1, 2) 2 4096) $ \svc → do
-      (_, lease) ← openMain' svc
+    withService (tightGroundConfig (2, 1, 2) 2 4096) $ \svc → do
+      (_, lease) ← openFunction svc
       corner ← cellNow svc lease (1, 0, 0)
       full ← cellNow svc lease (0, 0, 1)
       narrow svc lease (1, 0, 0) corner 7 Nothing >>= (`shouldBe` Right (RemoveAnswer (ArenaId 0) (Revision 1) True))
       narrow svc lease (0, 0, 1) full 14 Nothing >>= (`shouldBe` Right (RemoveAnswer (ArenaId 0) (Revision 2) True))
+      -- the chunks the reveal chain loads across the faces the edits opened are in before the pressure begins
+      chainIdle svc lease
       let (held, _) = decomposeTile (tileOf (0, 0, 1))
-          others = [(x, y, z) | z ← [0, -32, 64], y ← [0, 16, -16], x ← [16, 32, -16, 48, -32], (x, y, z) /= (0, 0, 32)]
+          -- each in a region of its own between the stated levels, so each holds its chunk: with the edited one they overfill the bank
+          others = [(x, y, z) | z ← [0, 32], y ← [0, 16, -16], x ← [16, 32, -16, 48, -32, 64, -48, 80]]
           press [] = pure False
           press (at : rest) = do
             _ ← cellNow svc lease at
@@ -392,12 +418,12 @@ spec = describe "A conditional corner edit through the live arena" $ do
   it "leaves the old version observable when the staging read fails" $ do
     probe ← H.newProbe
     withServiceSeam quiet defaultConfig alwaysAdmitting noProbe (H.seamFor probe) $ \svc → do
-      (_, lease) ← openMain' svc
+      (_, lease) ← openFunction svc
       full ← cellNow svc lease (0, 0, 3)
       other ← cellNow svc lease (0, 0, 4)
       -- history in the store, so the next staging reads a page; that read comes back short
       narrow svc lease (0, 0, 4) other 14 Nothing >>= (`shouldBe` Right (RemoveAnswer (ArenaId 0) (Revision 1) True))
-      -- the setup's own discovery and reclamation have drained, so the fault is met by the target's staging read alone
+      -- the setup's own reveal chain and reclamation have drained, so the fault is met by the target's staging read alone
       quiet' svc lease
       H.addRule probe 1 (\case OpReadAt {} → True; _ → False) H.ZeroBytes
       narrow svc lease (0, 0, 3) full 14 Nothing >>= (`shouldSatisfy` \case Left (Failed (StorageFailed (FaultIntegrity _))) → True; _ → False)
@@ -485,4 +511,11 @@ openMain' ∷ Service → IO (Client, ArenaLease)
 openMain' svc = do
   client ← okOf (registerClient svc)
   lease ← okOf (openArena svc client "main" narrowSource) >>= await svc >>= expectSuccess
+  pure (client, lease)
+
+-- | The same over 'narrowGround'.
+openFunction ∷ Service → IO (Client, ArenaLease)
+openFunction svc = do
+  client ← okOf (registerClient svc)
+  lease ← okOf (openGeneratedArena svc client "main" narrowGround) >>= await svc >>= expectSuccess
   pure (client, lease)
