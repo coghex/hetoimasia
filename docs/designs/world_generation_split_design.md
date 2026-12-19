@@ -2217,6 +2217,53 @@ for the manager's ordering:
 > arena and not a new ground, for WGS-41. That the 93 hold is a prediction,
 > nothing having been run; an example that does not hold stays on the
 > recipe side unchanged and named, for WGS-41.
+>
+> Revised after readiness round 1 (2026-12-18): the examples that stand on
+> a bank too small for their workload may be restated, within a named
+> bound (bank sizes, the regions of the workload and a count of it; at most
+> 60 regions an example), until they meet their pressure over function
+> ground, where a bank must hold the chunk figure for each region and a
+> chunk is charged far less. The over-budget example gets limits under
+> which its removal is admitted. An example whose pressure is not met stays
+> on the recipe side for WGS-41, though every assertion passes.
+>
+> Revised after readiness round 2 (2026-12-18): pressure is the workload's
+> regions, once loaded, being charged more than the resident bank holds;
+> pending demand alone does not count. A configuration of an example's own
+> takes the default staging bank, which holds the service's fixed
+> reservations. A deletion whose cover is left on the recipe side is not
+> made.
+>
+> Revised after readiness round 3 (2026-12-18): a deletion stands only
+> when every assertion of the deleted example has a named cover. Three
+> deletions were not made: two examples move as they are, and one moves
+> onto a function ground of its own. Only the regions the model keeps count
+> towards pressure, so the example of camera demand retried at a borrow's
+> release stays on the recipe for WGS-41. Predicted then: 95 move, 8 are
+> deleted, 4 stay and 7 open no arena. Approved in round 4.
+>
+> Merged as PR #947 (`d1a8601eb`): 91 moved, 6 deleted, 10 left on a
+> recipe and 7 on no ground. No library file changed and no figure moved.
+> A wait for the reveal chain's work was added in three places. Six of the
+> ten left on a recipe have one cause, and are named for WGS-41. Over a
+> function arena a load waits for a generation worker to make its chunk,
+> and an edit that asked for a chunk waits for a worker to analyse it.
+> Four examples of `Hardening`, one of them in three rows, assert an order
+> or an empty account the service does not promise there: "prepares
+> nothing between a removal's eligibility and its decision, however many
+> requests keep arriving" (5, 20 and 60; the first two were to be deleted
+> and stay with their cover), "serves an eligible staged commit while a
+> producer keeps cancelling and replacing cache-hit reads", "gives a queued
+> load its turn while ready requests keep arriving elsewhere" and "retires
+> every in-flight account when the owner is interrupted while a load
+> runs". A job whose call a worker has claimed keeps its credits until
+> that worker lets go, also after the owner has ended. Open for the
+> service, from the first of the four: a stream of reads can run ahead of
+> an eligible removal for as long as the analysis of its chunk takes. The
+> other four left on a recipe are the issue's own: one that takes a
+> regional snapshot (WGS-40), and two about a request waiting to be
+> admitted again and the borrow-release example (WGS-41). The suite's CI
+> run went from 707 s to 524 s.
 
 - **Outcome:** the service's shared test fixture opens a function arena over
   ground stated once, and the examples of open, close, authority and
@@ -2337,6 +2384,12 @@ for the manager's ordering:
   snapshot, so this slice cannot come before it.
 
 ### WGS-41. Delete the recipe side of the terrain service's fixtures and the last recipe examples of its suites
+
+> Left for this slice by WGS-35 (PR #947): nine examples of `Hardening`,
+> named in WGS-35's note above. Six have the worker cause: a load or an
+> edit of a function arena waits for a generation worker, so an order or
+> an empty account asserted over a recipe is not promised. Three need a
+> new scenario over a function arena, not a new ground.
 
 - **Outcome:** every example of `hetoimasia-terrain-runtime`'s suites stands
   on a function arena or on no ground.
