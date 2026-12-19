@@ -22,7 +22,7 @@ spec ∷ Spec
 spec = describe "An arena's full receipt table, measured" $ do
   it "keeps no more on the heap than the table is charged, with distinct two-entry requests in every slot" $
     withService defaultConfig $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       -- eight distinct operations, each a request of two entries at its own positions: one removal and one held cell
       forM_ [0 .. fromIntegral receiptSlots - 1] $ \n → do
         solid ← cellValue <$> readCell svc lease (tile n 0 5)
@@ -42,7 +42,7 @@ spec = describe "An arena's full receipt table, measured" $ do
   forM_ [("a pair that changes two regions", True, True), ("an unchanged pair", False, True), ("one changed cell", True, False)] $ \(label, changes, pair) →
    it ("keeps no more on the heap for a replacement's record than it is charged, pending and untaken after its receipt is acknowledged, for " <> label) $
     withService defaultConfig $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       solid ← cellValue <$> readCell svc lease (tile 0 0 5)
       held ← cellValue <$> readCell svc lease (tile 0 0 50)
       let entries = ReceiptEntry (tile 0 0 5) solid (if changes then Air else solid) : [ReceiptEntry (tile 0 0 50) held held | pair]
@@ -71,7 +71,7 @@ spec = describe "An arena's full receipt table, measured" $ do
   forM_ [("a pair", True), ("one cell", False)] $ \(label, pair) →
    it ("keeps no more on the heap for an overtaken replacement's record than it is charged while its host withholds the grant, for " <> label) $
     withService defaultConfig $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       solid ← cellValue <$> readCell svc lease (tile 0 0 5)
       held ← cellValue <$> readCell svc lease (tile 0 0 50)
       let entries = ReceiptEntry (tile 0 0 5) solid Air : [ReceiptEntry (tile 0 0 50) held held | pair]
@@ -93,7 +93,7 @@ spec = describe "An arena's full receipt table, measured" $ do
   forM_ [("a replay", False), ("an identity conflict", True)] $ \(label, conflicting) →
     it ("keeps no more on the heap than it is charged for " <> label <> " waiting for its host, its receipt acknowledged, and once delivered") $
       withService defaultConfig $ \svc → do
-        (_, lease) ← openMain svc "main"
+        (_, lease) ← openGround svc "main"
         solid ← cellValue <$> readCell svc lease (tile 0 0 5)
         held ← cellValue <$> readCell svc lease (tile 0 0 50)
         let packed final = either (error . show) id (mkReceiptRequest (ArenaId 0) (Revision 0) [ReceiptEntry (tile 0 0 50) held final])

@@ -13,7 +13,7 @@ import Data.Word (Word64)
 import qualified Data.Map.Strict as Map
 import Hetoimasia.Terrain.Cell (Cell (..), MaterialId, mkMaterialId)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..))
-import Hetoimasia.Terrain.Residency (Bank (StagingBank), BusyReason (BankFull), LimitsSpec (..), Revision (..), modelRegions, regionCoord, regionGeneration, regionLastUse)
+import Hetoimasia.Terrain.Residency (Bank (StagingBank), BusyReason (BankFull), LimitsSpec (..), Revision (..), modelJobs, modelRegions, regionCoord, regionGeneration, regionLastUse)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Receipt
 import Hetoimasia.Terrain.Runtime.Settlement
@@ -57,7 +57,7 @@ material = either (error . show) id . mkMaterialId
 op ∷ Integer → OperationId
 op n = fromMaybe (error "not an operation identity") (mkOperationId n)
 
--- | A cell of region (0, 0, 0) that soil fills in 'soilOverStone' (soil to level 40, air above), the region above it (a
+-- | A cell of region (0, 0, 0) that soil fills in the fixture's ground (soil to level 40, air above), the region above it (a
 -- vertical neighbour) and one nothing in the example touches.
 inside, inAir ∷ At
 inside = (3, 3, 10)
@@ -100,12 +100,19 @@ state svc lease = do
   model ← inspectModel svc
   pure ((viewRevision view, viewKnowledgeRevision view, viewGeneration view), [(regionCoord r, regionGeneration r, regionLastUse r) | r ← modelRegions model])
 
--- | Wait until discovery and reclamation have drained, so that the revisions are those every later read sees.
+-- | Wait until discovery (over a function arena, its reveal chain) and reclamation have drained, so that the revisions are those
+-- every later read sees.
 drained ∷ Service → ArenaLease → IO ()
 drained svc lease = waitDrain $ do
   heldStatusSTM svc lease >>= \st →
     check (statusDiscovery st == DiscoveryIdle && statusPendingReclaimBytes st == 0)
   backedAtRestSTM svc >>= check
+
+-- | Wait until the work an arena's reveal chain goes on with after a load or an edit has run out, the chunks it asks for included.
+chainIdle ∷ Service → ArenaLease → IO ()
+chainIdle svc lease = waitDrain $ do
+  heldStatusSTM svc lease >>= check . (== DiscoveryIdle) . statusDiscovery
+  inspectModelSTM svc >>= check . null . modelJobs
 
 -- | The retained bank's figure.
 bankHeld ∷ Service → IO [(String, Integer)]
@@ -124,8 +131,10 @@ unedited ∷ Spec
 unedited =
   it "answers no for every region of an unedited arena, whether it is resident or was never loaded, and asking loads none" $
     withService defaultConfig $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       _ ← readCell svc lease (tile 3 3 3)
+      -- the reveal chain has staged the chunk the read loaded, so nothing but the read below could load a region
+      chainIdle svc lease
       resident ← map regionCoord . modelRegions <$> inspectModel svc
       resident `shouldSatisfy` elem edited'
       resident `shouldSatisfy` notElem above
@@ -148,7 +157,7 @@ edits = describe "after an explicit edit" $ do
     $ \(name, edit, expected) →
       it ("answers yes for the region of " <> name <> ", and no for its neighbour and a region apart") $
         withService defaultConfig $ \svc → do
-          (_, lease) ← openMain svc "main"
+          (_, lease) ← openGround svc "main"
           edit svc lease
           view ← inspectArena svc lease >>= maybe (fail "the arena is gone") pure
           answer ← ask svc lease [edited', above, apart]
@@ -162,14 +171,14 @@ boundary = describe "at the boundary between two regions" $ do
   it "answers yes for a region's top level alone, and for the floor of the region above alone" $
     forM_ [((3, 3, 31), [Just True, Just False]), ((7, 7, 32), [Just False, Just True])] $ \(at, expected) →
       withService defaultConfig $ \svc → do
-        (_, lease) ← openMain svc "main"
+        (_, lease) ← openGround svc "main"
         removed svc lease at
         answer ← ask svc lease [edited', above]
         says answer [edited', above] `shouldBe` expected
         settleChecks svc
   it "marks only the region of the cell an edit changes when its run joins one across the boundary" $
     withService defaultConfig $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       removed svc lease (3, 3, 32)
       ask svc lease [edited', above] >>= \answer → says answer [edited', above] `shouldBe` [Just False, Just True]
       -- the level below joins the run of air across the floor: its own region is marked, and no region beside the two
@@ -183,7 +192,7 @@ restored ∷ Spec
 restored = describe "after a restoration" $ do
   it "answers yes for a region whose only changed cell was replaced by its source cell" $
     withService defaultConfig $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       removed svc lease inside
       ask svc lease [edited'] >>= \answer → says answer [edited'] `shouldBe` [Just True]
       -- the cell goes back to what the source holds there
@@ -193,7 +202,7 @@ restored = describe "after a restoration" $ do
       settleChecks svc
   it "answers yes for a solid placed in the source's air and narrowed away to air again" $
     withService defaultConfig $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       replaced svc lease 1 inAir Air soilCell
       void (okOf (narrowAt svc lease (tile 3 3 45) soilCell (either (error . show) id (mkCornerMask 0)) Nothing) >>= await svc >>= expectSuccess)
       answer ← ask svc lease [above, edited']
@@ -205,7 +214,7 @@ pairAcrossASide ∷ Spec
 pairAcrossASide =
   it "answers yes for both regions of a replacement whose two cells are in regions on either side of a boundary" $
     withService defaultConfig $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       replacedAll svc lease 1 [((15, 0, 39), soilCell, Air), ((16, 0, 40), Air, soilCell)]
       let left = region 0 0 1
           right = region 1 0 1
@@ -220,7 +229,7 @@ coherence =
   it "reports the revision it pinned and every flag of that one state, while a removal commits during its read of the first region" $ do
     storage ← H.newProbe
     withServiceSeam quiet defaultConfig alwaysAdmitting noProbe (H.seamFor storage) $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       removed svc lease inside
       drained svc lease
       pinned ← maybe (fail "the arena is gone") (pure . viewRevision) =<< inspectArena svc lease
@@ -269,7 +278,7 @@ retainedBank =
 admittedAtItsCharge ∷ Spec
 admittedAtItsCharge =
   it "admits a one-region read in 256 free bytes when its host settles directly, refuses it when its host prepares, and admits that in 384" $ do
-    let setup svc = snd <$> openMain svc "main"
+    let setup svc = snd <$> openGround svc "main"
     base ← withService defaultConfig $ \svc → setup svc >> bankHeld svc
     let submitted preparing free = withService defaultConfig {configRetainedBytes = fromInteger (sum (map snd base)) + free} $ \svc → do
           lease ← setup svc
@@ -316,7 +325,7 @@ endpointOf preparing svc host
 
 heldWhileDelivering ∷ Bool → [RegionCoord] → IO ()
 heldWhileDelivering preparing regions = withService defaultConfig $ \svc → do
-  (_, lease) ← openMain svc "main"
+  (_, lease) ← openGround svc "main"
   base ← sum . map snd <$> bankHeld svc
   -- a host that prepares its settlement is charged a unit more, for the engine's answer its prepared value keeps alive
   let charged = chargeFor (length regions) + if preparing then 128 else 0
@@ -381,7 +390,7 @@ cancelled = describe "a cancelled read" $ do
    it ("decides a cancellation at once but keeps the request's record charged until its read in flight has drained" <> (if preparing then ", its host preparing the settlement" else "")) $ do
     storage ← H.newProbe
     withServiceSeam quiet defaultConfig alwaysAdmitting noProbe (H.seamFor storage) $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       removed svc lease inside
       drained svc lease
       base ← sum . map snd <$> bankHeld svc
@@ -409,7 +418,7 @@ cancelled = describe "a cancelled read" $ do
     let twoFinished = \case PointRegionStep _ 2 → True; _ → False
         regions = [region x y 0 | x ← [0, 1], y ← [0, 1]]
     withGatedServiceUsing (gatedProbe twoFinished gate) gate $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       base ← sum . map snd <$> bankHeld svc
       armGate gate
       host ← newHost True
@@ -431,7 +440,7 @@ cancelled = describe "a cancelled read" $ do
     gate ← newDisarmedGate
     let delivering = \case PointGathered {} → True; _ → False
     withGatedServiceUsing (gatedProbe delivering gate) gate $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       removed svc lease inside
       drained svc lease
       base ← sum . map snd <$> bankHeld svc
@@ -457,7 +466,7 @@ residencyAndRevisions ∷ Spec
 residencyAndRevisions =
   it "loads nothing and leaves the revisions, the residency and its generation as they were, and charges no bank for copied content" $
     withService defaultConfig $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       removed svc lease inside
       _ ← readCell svc lease (tile 40 40 3)
       drained svc lease
@@ -499,7 +508,7 @@ refusals =
         settleChecks svc
     it "a lease of another service" $
       withService defaultConfig $ \svc → withService defaultConfig $ \other → do
-        (_, lease) ← openMain other "main"
+        (_, lease) ← openGround other "main"
         asked ← editedIn svc lease [edited']
         refusedWith asked `shouldBe` Just RefusedAuthority
         settleChecks svc
@@ -515,7 +524,7 @@ pausedOn svc lease = do
 failure ∷ Spec
 failure = describe "fails typed when a page it must read cannot be read, and never answers a region no" $ do
   let setup probe k = withServiceSeam quiet defaultConfig alwaysAdmitting noProbe (H.seamFor probe) $ \svc → do
-        (_, lease) ← openMain svc "main"
+        (_, lease) ← openGround svc "main"
         removed svc lease inside
         drained svc lease
         atFirst ← ask svc lease [edited', above]

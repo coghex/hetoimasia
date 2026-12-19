@@ -14,9 +14,10 @@ import Data.Maybe (fromMaybe)
 import qualified Data.Text as Text
 import Hetoimasia.Terrain.Cell (Cell (..), MaterialId, maxMaterialIdBytes, mkMaterialId)
 import Hetoimasia.Terrain.Shape (mkCornerMask)
-import Hetoimasia.Terrain.Coordinate (TileCoord, decomposeTile)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, decomposeTile)
 import Hetoimasia.Terrain.Discovery (Capacity (..), DiscoveryLimits, DiscoverySpec (..), minimumRetainedBytes, mkDiscoveryLimits)
-import Hetoimasia.Terrain.Residency (ArenaId (..), LimitsSpec (..), Revision (..), modelRegions, regionCoord)
+import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..))
+import Hetoimasia.Terrain.Residency (ArenaId (..), LimitsSpec (..), Revision (..), modelJobs, modelRegions, regionCoord)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Receipt
 import Hetoimasia.Terrain.Runtime.Settlement
@@ -80,11 +81,17 @@ answer n revision = ReplaceAnswer (op n) (ArenaId 0) (Revision (fromInteger revi
 firstRemoval ∷ ReplaceAnswer
 firstRemoval = answer 1 1 True
 
+-- | Wait until the work an arena's reveal chain goes on with after a load or an edit has run out, the chunks it asks for included.
+chainIdle ∷ Service → ArenaLease → IO ()
+chainIdle svc lease = waitDrain $ do
+  heldStatusSTM svc lease >>= check . (== DiscoveryIdle) . statusDiscovery
+  inspectModelSTM svc >>= check . null . modelJobs
+
 spec ∷ Spec
 spec = describe "An arena's edit receipts" $ do
   it "commits a receipt with the exchange and keeps it after the request is retired and the arena is edited again" $
     withService defaultConfig $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       solid ← cellNow svc lease solidAt
       let asked = requestOf 0 [removing solidAt solid]
       replaced svc lease 1 asked >>= (`shouldBe` Right firstRemoval)
@@ -100,7 +107,7 @@ spec = describe "An arena's edit receipts" $ do
 
   it "commits an unchanged success as a receipt and replays it, with the revision it found" $
     withService defaultConfig $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       void (removeCell' svc lease (tile 0 0 6))
       let asked = requestOf 1 [removing airAt Air]
           unchanged = answer 7 1 False
@@ -112,7 +119,7 @@ spec = describe "An arena's edit receipts" $ do
 
   it "treats reversed entries as the same request and a different request under the same identity as a conflict" $
     withService defaultConfig $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       solid ← cellNow svc lease solidAt
       let forward = [removing solidAt solid, holding airAt Air]
           asked = requestOf 0 forward
@@ -139,7 +146,7 @@ spec = describe "An arena's edit receipts" $ do
 
   it "refuses a fresh identity when the table is full, and still replays and acknowledges" $
     withService defaultConfig $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       let asked = requestOf 0 [removing airAt Air]
           unchanged n = answer n 0 False
       forM_ [1 .. fromIntegral receiptSlots] $ \n → replaced svc lease n asked >>= (`shouldBe` Right (unchanged n))
@@ -162,7 +169,7 @@ spec = describe "An arena's edit receipts" $ do
   it "gives two identical contenders one publication and one receipt" $ do
     gate ← newDisarmedGate
     withGatedService defaultConfig alwaysAdmitting (\case PointStaging _ → True; _ → False) gate $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       solid ← cellNow svc lease solidAt
       let asked = requestOf 0 [removing solidAt solid]
       armGate gate
@@ -189,7 +196,7 @@ spec = describe "An arena's edit receipts" $ do
   it "releases a reservation when its request is cancelled, so the identity is fresh again" $ do
     gate ← newDisarmedGate
     withGatedService defaultConfig alwaysAdmitting (\case PointStaging _ → True; _ → False) gate $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       solid ← cellNow svc lease solidAt
       let asked = requestOf 0 [removing solidAt solid]
       armGate gate
@@ -207,7 +214,7 @@ spec = describe "An arena's edit receipts" $ do
 
   it "keeps no lasting slot for a request that is stale at admission or at its decision" $
     withService defaultConfig $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       solid ← cellNow svc lease solidAt
       replaced svc lease 1 (requestOf 9 [removing solidAt solid]) >>= (`shouldBe` Left (Failed StaleView))
       slots svc lease >>= (`shouldBe` Just (0, 0))
@@ -229,7 +236,7 @@ spec = describe "An arena's edit receipts" $ do
   it "releases the reservation of a request whose lease is released" $ do
     gate ← newDisarmedGate
     withGatedService defaultConfig alwaysAdmitting (\case PointStaging _ → True; _ → False) gate $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       other ← okOf (registerClient svc)
       attached ← okOf (attachArena svc other "main") >>= await svc >>= expectSuccess
       solid ← cellNow svc lease solidAt
@@ -245,7 +252,7 @@ spec = describe "An arena's edit receipts" $ do
 
   it "lets any live lease of the arena acknowledge, and nothing else" $
     withService defaultConfig $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       other ← okOf (registerClient svc)
       attached ← okOf (attachArena svc other "main") >>= await svc >>= expectSuccess
       solid ← cellNow svc lease solidAt
@@ -262,7 +269,7 @@ spec = describe "An arena's edit receipts" $ do
 
   it "never admits an invalid identity or request, and reserves nothing for one" $
     withService defaultConfig $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       solid ← cellNow svc lease solidAt
       map mkOperationId [0, -1, maxOperationId + 1] `shouldBe` [Nothing, Nothing, Nothing]
       fmap operationIdValue (mkOperationId maxOperationId) `shouldBe` Just maxOperationId
@@ -282,19 +289,22 @@ spec = describe "An arena's edit receipts" $ do
       settleChecks svc
 
   it "replays after the arena's resident detail was evicted and reloaded" $
-    withService (tightConfig (2, 1, 2) 2 4096) $ \svc → do
-      (_, lease) ← openMain svc "main"
+    withService (tightGroundConfig (2, 1, 2) 2 4096) $ \svc → do
+      (_, lease) ← openGround svc "main"
       let at = (0, 0, 1)
       solid ← cellNow svc lease at
       let asked = requestOf 0 [removing at solid]
           (held, _) = decomposeTile (tileOf at)
-          others = [(x, y, z) | z ← [0, -32, 64], y ← [0, 16, -16], x ← [16, 32, -16, 48, -32], (x, y, z) /= (0, 0, 32)]
+          -- each in a region of its own between the stated levels, so each holds its chunk: with the edited one they overfill the bank
+          others = [(x, y, z) | z ← [0, -32, 32], y ← [0, 16, -16], x ← [16, 32, -16, 48, -32, 64]]
           press [] = pure False
           press (here : rest) = do
             _ ← cellNow svc lease here
             resident ← any ((== held) . regionCoord) . modelRegions <$> inspectModel svc
             if resident then press rest else pure True
       replaced svc lease 1 asked >>= (`shouldBe` Right firstRemoval)
+      -- the chunks the reveal chain loads across the faces the removal opened are in before the pressure begins
+      chainIdle svc lease
       press others >>= (`shouldBe` True)
       replaced svc lease 1 asked >>= (`shouldBe` Right firstRemoval)
       slots svc lease >>= (`shouldBe` Just (1, 0))
@@ -304,10 +314,10 @@ spec = describe "An arena's edit receipts" $ do
     withService defaultConfig $ \svc → do
       let retained = fst <$> atomically (inspectRetainedChargesSTM svc)
           retainedRow = fmap (\row → (limitRowCounted row, limitRowHeld row)) . filter ((== "retained bank") . limitRowName) <$> inspectLimits svc
-      (client, lease) ← openMain svc "main"
+      (client, lease) ← openGround svc "main"
       retained >>= (`shouldBe` receiptTableBytes)
       retainedRow >>= (`shouldBe` [(receiptTableBytes, receiptTableBytes)])
-      second ← okOf (openArena svc client "second" soilOverStone) >>= await svc >>= expectSuccess
+      second ← okOf (openGeneratedArena svc client "second" groundSpec) >>= await svc >>= expectSuccess
       retained >>= (`shouldBe` 2 * receiptTableBytes)
       -- filling a table adds nothing: it was charged in full when its arena was made
       solid ← cellNow svc lease solidAt
@@ -321,15 +331,15 @@ spec = describe "An arena's edit receipts" $ do
 
   it "creates no arena whose table cannot be funded, and at the least bank that opens one an ordinary edit works" $
     withService defaultConfig {configRetainedBytes = receiptTableBytes + 160} $ \svc → do
-      (client, lease) ← openMain svc "main"
-      openArena svc client "second" soilOverStone <&> refusedWith >>= (`shouldBe` Just (RefusedBusy BusyRetained))
+      (client, lease) ← openGround svc "main"
+      openGeneratedArena svc client "second" groundSpec <&> refusedWith >>= (`shouldBe` Just (RefusedBusy BusyRetained))
       void (removeCell' svc lease (tile 0 0 5))
       settleChecks svc
 
   forM_ [(160, False), (192, True)] $ \(spare, fits) →
     it ("admits a replacement only where its replay would be admitted too, with " <> show spare <> " bytes free beside the arena's table") $
       withService defaultConfig {configRetainedBytes = receiptTableBytes + spare} $ \svc → do
-        (_, lease) ← openMain svc "main"
+        (_, lease) ← openGround svc "main"
         let asked = either (error . show) id (mkReceiptRequest (ArenaId 0) (Revision 0) [ReceiptEntry (tile 0 0 50) Air Air])
             identity = fromMaybe (error "identity") (mkOperationId 1)
             replace = replaceAt svc lease identity asked
@@ -346,11 +356,11 @@ spec = describe "An arena's edit receipts" $ do
   forM_ [(160, False), (192, True)] $ \(spare, second) →
     it ("opens a second arena beside a held receipt only with its replay's room spare, with " <> show spare <> " bytes beside two tables") $
       withService defaultConfig {configRetainedBytes = 2 * receiptTableBytes + spare} $ \svc → do
-        (client, lease) ← openMain svc "main"
+        (client, lease) ← openGround svc "main"
         let asked = either (error . show) id (mkReceiptRequest (ArenaId 0) (Revision 0) [ReceiptEntry (tile 0 0 50) Air Air])
             identity = fromMaybe (error "identity") (mkOperationId 1)
             replace = replaceAt svc lease identity asked
-            another = openArena svc client "second" soilOverStone
+            another = openGeneratedArena svc client "second" groundSpec
         committed ← okOf replace >>= await svc >>= expectSuccess
         if second
           then void (okOf another >>= await svc >>= expectSuccess)
@@ -364,7 +374,7 @@ spec = describe "An arena's edit receipts" $ do
 
   it "settles a pair that needs more obligations than the limit holds, and commits the pairs that need none or one" $
     withService defaultConfig {configDiscovery = discoveryOf 1 50331648} $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       upper ← cellValue <$> readCell svc lease (tile 0 0 5)
       lower ← cellValue <$> readCell svc lease (tile 3 0 5)
       let asked revision entries = either (error . show) id (mkReceiptRequest (ArenaId 0) (Revision revision) entries)
@@ -403,7 +413,7 @@ spec = describe "An arena's edit receipts" $ do
             PointCommitted {} → join (atomically (swapTVar onCommit (pure ())))
             _ → pure ()
       withServiceUsing defaultConfig {configDiscovery = discoveryOf (if pairing then 2 else 1) 50331648} alwaysAdmitting probe $ \svc → do
-        (_, lease) ← openMain svc "main"
+        (_, lease) ← openGround svc "main"
         let targets = [tile 3 0 5, tile 6 0 5]
             cells = mapM (fmap cellValue . readCell svc lease) targets
             slightly = either (error . show) id (mkCornerMask 14)
@@ -456,8 +466,8 @@ spec = describe "An arena's edit receipts" $ do
 
   it "starts and commits a pair with more command slots than the derived edit bank could hold unclamped" $
     -- 2^33 slots of two cells at 72 bytes each is past the 1 TiB a limit may have
-    withService (configWith (\limits → limits {specQueuedCommands = 2 ^ (33 ∷ Int)})) $ \svc → do
-      (_, lease) ← openMain svc "main"
+    withService (groundConfigWith (\limits → limits {specQueuedCommands = 2 ^ (33 ∷ Int)})) $ \svc → do
+      (_, lease) ← openGround svc "main"
       was ← mapM (fmap cellValue . readCell svc lease) [tile 0 0 5, tile 3 0 5]
       let request = either (error . show) id (mkReceiptRequest (ArenaId 0) (Revision 0) (zipWith (\at cell → ReceiptEntry at cell Air) [tile 0 0 5, tile 3 0 5] was))
       done ← okOf (replaceAt svc lease (fromMaybe (error "identity") (mkOperationId 1)) request) >>= await svc >>= expectSuccess
@@ -466,7 +476,7 @@ spec = describe "An arena's edit receipts" $ do
 
   it "settles an edit that does not fit the retained-byte limit, changes nothing, and keeps serving" $
     withService defaultConfig {configDiscovery = discoveryOf 65536 (toInteger minimumRetainedBytes)} $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       soil ← cellValue <$> readCell svc lease (tile 0 0 5)
       stone ← cellValue <$> readCell svc lease (tile 0 0 (-5))
       let turn x revision = do
@@ -488,9 +498,9 @@ spec = describe "An arena's edit receipts" $ do
   it "counts the table of every arena in the retained bank across opens that fail" $
     withService defaultConfig $ \svc → do
       client ← okOf (registerClient svc)
-      leases ← forM ["a", "b", "c"] $ \name → okOf (openArena svc client name soilOverStone) >>= await svc >>= expectSuccess
+      leases ← forM ["a", "b", "c"] $ \name → okOf (openGeneratedArena svc client name groundSpec) >>= await svc >>= expectSuccess
       -- an open that fails (the name is taken) leaves no table behind
-      okOf (openArena svc client "a" soilOverStone) >>= await svc >>= (`shouldBe` Left (Failed NameInUse))
+      okOf (openGeneratedArena svc client "a" groundSpec) >>= await svc >>= (`shouldBe` Left (Failed NameInUse))
       fst <$> atomically (inspectRetainedChargesSTM svc) >>= (`shouldBe` fromIntegral (length leases) * receiptTableBytes)
       settleChecks svc
 
@@ -499,10 +509,21 @@ spec = describe "An arena's edit receipts" $ do
       client ← okOf (registerClient svc)
       let longA = replicate maxMaterialIdBytes 'a'
           longB = replicate maxMaterialIdBytes 'b'
-          source = layered [(Just 0, Just 10, longA, 15), (Just 10, Just 20, longB, 15)] []
+          -- the first from level 0 to 9 and the second from 10 to 19, the sky from level 20, and the first below level 0
+          ground =
+            groundSpec
+              { genMaterialName = \case
+                  Soil → longB
+                  Stone → longA
+              , genBelowMaterial = Stone
+              , genLowest = 0
+              , genHighest = 20
+              , genSkyLevel = const 20
+              , genChunk = \(RegionCoord _ _ z) _ _ → if z == 0 then [SolidStretch 10 Stone FullBlock, SolidStretch 10 Soil FullBlock] else []
+              }
           -- the identifiers are built here, independently of the arena's own
           solidOf name = CornerSolid (either (error . show) id (mkMaterialId name)) (either (error . show) id (mkCornerMask 15))
-      lease ← okOf (openArena svc client "long" source) >>= await svc >>= expectSuccess
+      lease ← okOf (openGeneratedArena svc client "long" ground) >>= await svc >>= expectSuccess
       let retained = fst <$> atomically (inspectRetainedChargesSTM svc)
           asked = requestOf 0 [ReceiptEntry (tileOf (0, 0, 5)) (solidOf longA) Air, holding (0, 0, 15) (solidOf longB)]
       retained >>= (`shouldBe` receiptTableBytes)
@@ -520,7 +541,7 @@ spec = describe "An arena's edit receipts" $ do
 
   it "keeps no receipt reachable once its arena has closed, though a borrowed snapshot keeps the retiring arena" $
     withService defaultConfig $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       solid ← cellNow svc lease solidAt
       replaced svc lease 1 (requestOf 0 [removing solidAt solid]) >>= (`shouldBe` Right firstRemoval)
       slots svc lease >>= (`shouldBe` Just (1, 0))
@@ -537,7 +558,7 @@ spec = describe "An arena's edit receipts" $ do
     it ("settles against the table as the host's callbacks left it: an acknowledgment made while the host grants another operation stays made, for " <> label) $ do
       gate ← newDisarmedGate
       withGatedService defaultConfig alwaysAdmitting (\case PointBeforeCommit _ → True; _ → False) gate $ \svc → do
-        (_, lease) ← openMain svc "main"
+        (_, lease) ← openGround svc "main"
         solid ← cellNow svc lease solidAt
         replaced svc lease 1 (requestOf 0 [removing solidAt solid]) >>= (`shouldBe` Right firstRemoval)
         armed ← newTVarIO False
@@ -567,7 +588,7 @@ spec = describe "An arena's edit receipts" $ do
 
   it "answers a replay with a settled request its holder takes once, as the original removal's, with the table full" $
     withService defaultConfig $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       let asked = requestOf 0 [removing airAt Air]
       forM_ [1 .. fromIntegral receiptSlots] $ \n → replaced svc lease n asked >>= (`shouldBe` Right (answer n 0 False))
       (endpoint, box) ← arrivalEndpoint
@@ -584,7 +605,7 @@ spec = describe "An arena's edit receipts" $ do
     it ("keeps an acknowledgment the host makes while it grants " <> label) $ do
       gate ← newDisarmedGate
       withGatedService defaultConfig alwaysAdmitting (\case PointBeforeCommit _ → True; _ → False) gate $ \svc → do
-        (_, lease) ← openMain svc "main"
+        (_, lease) ← openGround svc "main"
         solid ← cellNow svc lease solidAt
         replaced svc lease 1 (requestOf 0 [removing solidAt solid]) >>= (`shouldBe` Right firstRemoval)
         armed ← newTVarIO False
@@ -613,7 +634,7 @@ spec = describe "An arena's edit receipts" $ do
     it ("settles an edit once when the host releases the arena's last lease while it grants it, for " <> label) $ do
       gate ← newDisarmedGate
       withGatedService defaultConfig alwaysAdmitting (\case PointBeforeCommit _ → True; _ → False) gate $ \svc → do
-        (_, lease) ← openMain svc "main"
+        (_, lease) ← openGround svc "main"
         solid ← cellNow svc lease solidAt
         armed ← newTVarIO False
         settled ← newTVarIO []
@@ -642,7 +663,7 @@ spec = describe "An arena's edit receipts" $ do
 
   it "holds a replay until its host is eligible and delivers the original receipt once when it is granted" $
     withService defaultConfig $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       solid ← cellNow svc lease solidAt
       let asked = requestOf 0 [removing solidAt solid]
       replaced svc lease 1 asked >>= (`shouldBe` Right firstRemoval)
@@ -661,7 +682,7 @@ spec = describe "An arena's edit receipts" $ do
 
   it "withdraws a replay that was cancelled before its host granted it, and keeps the receipt" $
     withService defaultConfig $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       solid ← cellNow svc lease solidAt
       let asked = requestOf 0 [removing solidAt solid]
       replaced svc lease 1 asked >>= (`shouldBe` Right firstRemoval)
@@ -678,7 +699,7 @@ spec = describe "An arena's edit receipts" $ do
   forM_ [("a replay", False), ("an identity conflict", True)] $ \(label, conflicting) →
     it ("ends the owner and leaves nothing to take when the callback that settles " <> label <> " throws") $
       withService defaultConfig $ \svc → do
-        (_, lease) ← openMain svc "main"
+        (_, lease) ← openGround svc "main"
         solid ← cellNow svc lease solidAt
         let asked = requestOf 0 [removing solidAt solid]
         replaced svc lease 1 asked >>= (`shouldBe` Right firstRemoval)
@@ -705,8 +726,8 @@ spec = describe "An arena's edit receipts" $ do
 
   -- what the arena decides at admission from its own state settles at admission, whatever the host or the command pool says
   it "delivers a stale receipted request's failure when the submission returns, with its host withholding eligibility and the command pool full" $
-    withService (configWith (\limits → limits {specQueuedCommands = 2})) $ \svc → do
-      (_, lease) ← openMain svc "main"
+    withService (groundConfigWith (\limits → limits {specQueuedCommands = 2})) $ \svc → do
+      (_, lease) ← openGround svc "main"
       solid ← cellNow svc lease solidAt
       -- two reads pending behind hosts that are not eligible fill the pool: another request is refused as busy
       holders ← forM [tile 0 0 0, tile 1 0 0] $ \at → do
@@ -724,7 +745,7 @@ spec = describe "An arena's edit receipts" $ do
 
   it "records a provider defect, and leaves nothing to take, when the callback that settles a stale receipted request throws" $
     withService defaultConfig $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       solid ← cellNow svc lease solidAt
       let throwing = Endpoint {endpointReady = pure (), endpointEligible = pure True, endpointSettle = \_ → throwSTM (ErrorCall "the host's settlement failed"), endpointPrepare = Nothing}
       -- the failure is decided and delivered at admission; the callback throws, which is recorded and never escapes into the submitter
@@ -740,7 +761,7 @@ spec = describe "An arena's edit receipts" $ do
   forM_ [("a replay", False, StagedReplay), ("an identity conflict", True, StagedStale)] $ \(label, conflicting, effect) →
     it ("tells a host that withholds revision-advancing edits that " <> label <> " advances none, so it can grant it") $
       withService defaultConfig $ \svc → do
-        (_, lease) ← openMain svc "main"
+        (_, lease) ← openGround svc "main"
         solid ← cellNow svc lease solidAt
         let asked = requestOf 0 [removing solidAt solid]
             again = if conflicting then requestOf 0 [removing solidAt solid, holding airAt Air] else asked
@@ -763,7 +784,7 @@ spec = describe "An arena's edit receipts" $ do
 
   it "tells a host that withholds revision-advancing edits that an overtaken receipted request settles stale, and releases its slot" $
     withService defaultConfig $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       solid ← cellNow svc lease solidAt
       handle ← newTVarIO Nothing
       settled ← newTVarIO []
@@ -797,7 +818,7 @@ spec = describe "An arena's edit receipts" $ do
     ] $ \(label, build, effect, delivered) →
     it ("delivers what the staged-effect query told the host, for " <> label) $
       withService defaultConfig $ \svc → do
-        (_, lease) ← openMain svc "main"
+        (_, lease) ← openGround svc "main"
         solid ← cellNow svc lease solidAt
         other ← cellNow svc lease (0, 0, 6)
         -- revision 1 after one removal: a request at revision 0 is overtaken, one at revision 1 is current
@@ -823,7 +844,7 @@ spec = describe "An arena's edit receipts" $ do
   it "settles a stale replacement without reaching storage, whether the arena moved past it or its observed cell is not the cell now: a writer that fails pauses nothing" $ do
     storage ← H.newProbe
     withServiceSeam quiet defaultConfig alwaysAdmitting noProbe (H.seamFor storage) $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       solid ← cellNow svc lease solidAt
       host ← newHost False
       -- admitted at the current revision, staged, and withheld by its host
@@ -834,8 +855,9 @@ spec = describe "An arena's edit receipts" $ do
       void (removeCell' svc lease (tile 0 0 6))
       waitFor (stagedEditEffect svc overtaken >>= check . (== Just StagedStale))
       settledOf host >>= (`shouldBe` [])
-      -- the owner's own work for the overtaking edit (discovery, reclamation) has drained, so that no write but one a request
-      -- below caused can meet the fault
+      -- the owner's own work for the overtaking edit (the reveal chain with the chunks it loads, reclamation) has drained, so that no
+      -- write but one a request below caused can meet the fault
+      chainIdle svc lease
       waitDrain (backedQuiescentSTM svc >>= check)
       -- from here the storage writer fails: an edit that reached it would pause the arena and settle with the failure
       H.addRule storage 1 (\case OpWriteAt {} → True; _ → False) (H.FailWith (Errno 5))
