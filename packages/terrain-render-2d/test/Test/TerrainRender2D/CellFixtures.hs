@@ -267,7 +267,7 @@ sceneFrom facing cut x y src knowledge availability =
     , sceneConfig = defaultCellConfig
     }
   where
-    factsWith' s a = TerrainFacts (Versions 1 1 1) s emptyChanges a
+    factsWith' s a = TerrainFacts (Versions 1 1 1) (RecipeGround s) emptyChanges a
 
 inputsOf ∷ AssetSnapshot → Scene → CellInputs
 inputsOf assets scene =

@@ -60,6 +60,14 @@
 -- source only for the levels no segment holds, so a load needs no chunk its own levels do not. 'dropChunk' stops holding one
 -- chunk. None of them changes an answer the reads above give.
 --
+-- == Ground held outside the source's continuation
+--
+-- 'HeldGround' is a source with the chunks its caller holds and no type parameter, for a value that cannot name the source's brand.
+-- 'heldGround' makes one; it is read as any ground is, and each read answers what it answers over 'chunkGround' of the same source
+-- and chunks. 'statedSky' reads it with a sky level the caller states, as 'withSkyLevel' does, and 'heldGroundLevels' gives its
+-- stated levels. No read through it calls the sky-level function or the chunk function. It keeps its source and its chunks alive
+-- for as long as it is held.
+--
 -- State, ownership and lifetime: none. Every value is immutable and every function pure; the caller owns the 'Chunks' it holds,
 -- and a chunk is held only by the source that packed it: every source, packed chunk, set of held chunks and held source carries
 -- the type parameter @s@ that 'withGenerated' makes fresh for each source, so a chunk of one source does not type-check against
@@ -98,6 +106,12 @@ module Hetoimasia.Terrain.Generated
   , HeldSource
   , holding
   , GroundFailure (..)
+
+    -- * Ground with no type parameter
+  , HeldGround
+  , heldGround
+  , statedSky
+  , heldGroundLevels
 
     -- * A service's reads
   , readsSky

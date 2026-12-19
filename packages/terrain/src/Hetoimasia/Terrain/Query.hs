@@ -33,7 +33,8 @@
 -- == One interface over two kinds of source
 --
 -- Every answer above is a method of 'Ground', which a recipe 'Source' and a function source held with its packed chunks
--- ('HeldSource', "Hetoimasia.Terrain.Generated") both instantiate, and a retained removal or replacement applies on top of either
+-- ('HeldSource', "Hetoimasia.Terrain.Generated") both instantiate ('Hetoimasia.Terrain.Generated.HeldGround' is the second kind with
+-- its source's type parameter hidden, and answers as it does), and a retained removal or replacement applies on top of either
 -- the same way. Over a recipe an answer is the value itself, as it always was. Over a function source it is the same value
 -- under 'GroundFailure': the read names the chunk the caller does not hold, or the column whose sky level is outside the stated
 -- levels. The caller, never a read, decides where the function runs. A read asks only for what it reads:
@@ -234,6 +235,18 @@ instance Ground (HeldSource s) where
   groundMaterials (HeldSource generated _) = generatedMaterialList generated
 
   readingGround held edit = edit (cellAt held)
+
+-- | A held source whose type parameter is hidden answers as the held source inside it.
+instance Ground HeldGround where
+  type Answer HeldGround a = Either GroundFailure a
+
+  cellAt (HeldGround held) = cellAt held
+  columnRuns limits (HeldGround held) = columnRuns limits held
+  columnRunsOf limits (HeldGround held) = columnRunsOf limits held
+  highestOccupied (HeldGround held) = highestOccupied held
+  highestOccupiedOf (HeldGround held) = highestOccupiedOf held
+  groundMaterials (HeldGround held) = groundMaterials held
+  readingGround (HeldGround held) edit = readingGround held edit
 
 
 -- | The occupant of a found solid cell.

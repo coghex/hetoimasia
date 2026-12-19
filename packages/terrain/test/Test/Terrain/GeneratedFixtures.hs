@@ -33,6 +33,9 @@ module Test.Terrain.GeneratedFixtures
   , manyRuns
   , packedFixtures
 
+    -- * Ground that counts the calls of its functions
+  , recordedSpec
+
     -- * Ground stated cell by cell
   , Spot
   , rock
@@ -61,6 +64,7 @@ module Test.Terrain.GeneratedFixtures
   ) where
 
 import Control.DeepSeq (NFData (..))
+import Data.IORef (IORef, modifyIORef')
 import Data.Kind (Type)
 import Data.List.NonEmpty (group)
 import qualified Data.List.NonEmpty as NonEmpty
@@ -72,6 +76,7 @@ import Hetoimasia.Terrain.Coordinate
 import Hetoimasia.Terrain.Generated
 import Hetoimasia.Terrain.Query (Run (..))
 import Hetoimasia.Terrain.Shape (cornerMaskValue, keyCorner, mkCornerMask)
+import System.IO.Unsafe (unsafePerformIO)
 
 -- | The game's own material type of the examples.
 data Mat = Stone | Dirt | Grass | Moss
@@ -354,6 +359,35 @@ manyRuns = Fixture "a chunk of 32 runs a column over 4,095 materials" (0, 0, 0) 
 -- the irregular chunk and the chunk of 32 runs a column.
 packedFixtures ∷ [Fixture]
 packedFixtures = [fixtureOf solidRock (0, 0, 0), fixtureOf flat (0, 0, 0), fixtureOf features (0, 0, 0), fixtureOf irregular (0, 0, 0), manyRuns]
+
+-- | The two materials of the recorded ground.
+data Strata = StoneStratum | LoamStratum
+  deriving stock (Eq, Show, Bounded, Enum)
+
+instance NFData Strata where
+  rnf material = material `seq` ()
+
+-- | Levels 0 to 96: stone at levels 0 to 35 and loam at 36 to 39 in every column, the sky level 40; column (5, 5) also holds air at 40
+-- to 63 and stone at 64 to 71, its sky level 72. Each of its two functions adds one to the count at every call.
+recordedSpec ∷ IORef Int → GeneratorSpec Strata
+recordedSpec calls =
+  GeneratorSpec
+    { genMaterialName = \case
+        StoneStratum → "stone"
+        LoamStratum → "loam"
+    , genBelowMaterial = StoneStratum
+    , genLowest = 0
+    , genHighest = 96
+    , genSkyLevel = \(Column x y) → counted (if (axisValue x, axisValue y) == (5, 5) then 72 else 40)
+    , genChunk = \(RegionCoord rx ry rz) lx ly → counted $ case rz of
+        1 → [SolidStretch 4 StoneStratum FullBlock, SolidStretch 4 LoamStratum FullBlock]
+        2 → [SolidStretch 8 StoneStratum FullBlock | (rx, ry, lx, ly) == (0, 0, 5, 5)]
+        _ → [SolidStretch 32 StoneStratum FullBlock | rz <= 0]
+    }
+  where
+    counted ∷ a → a
+    counted answer = unsafePerformIO (answer <$ modifyIORef' calls (+ 1))
+    {-# NOINLINE counted #-}
 
 -- | The coalesced runs of a column's stated cells over @[lo, hi)@.
 cellsToRuns ∷ [(Integer, Cell)] → [(Integer, Integer, Cell)]
