@@ -16,12 +16,15 @@ import Data.Text (Text)
 import qualified Data.Text as Text
 import Hetoimasia.LuaEngine.Profile (CountLimit (CopiedValueDepth, RequestsPerInstance, RequestsPerVm, SceneDepth), fixedM1Profile)
 import Hetoimasia.LuaEngine.Terrain (issuePick, terrainCodes, terrainCodesFor, terrainFailureReply)
-import Hetoimasia.Scripting.Lua.Admission (ExpectedFailure (expectedCode))
+import Hetoimasia.Scripting.Lua.Admission (ExpectedFailure (..))
 import Hetoimasia.Scripting.Lua.Provider (ProviderReply (..))
+import Hetoimasia.Terrain.Cell (mkColumn)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..))
 import Hetoimasia.Terrain.Discovery (Capacity (CapacityObligations))
+import Hetoimasia.Terrain.Generated (ChunkFailure (SkyOutsideLevels))
 import Hetoimasia.Terrain.Query (QueryError (TooManyRuns), QueryLimits (..), defaultQueryLimits)
 import Hetoimasia.Terrain.Residency (ArenaId (..), LimitsSpec (..), Revision (..), mkLimits)
-import Hetoimasia.Terrain.Runtime (Config (..), Failure (..), FullWhy (..), StorageFault (..), Point (PointCaptured), Precondition (..), Probe (..), censusRequests, closeService, defaultConfig, inspectCensusSTM)
+import Hetoimasia.Terrain.Runtime (Config (..), Failure (..), FullWhy (..), GeneratorFailure (..), StorageFault (..), Point (PointCaptured), Precondition (..), Probe (..), censusRequests, closeService, defaultConfig, inspectCensusSTM)
 import Hetoimasia.Terrain.Source (SourceError (TooManyMaterials), SourceLimits (..), defaultSourceLimits, definitionHeaderBytes, materialRecordBytes)
 import Test.Hspec
 import Test.LuaEngine.Facade.Support
@@ -549,26 +552,34 @@ spec = describe "Terrain matrices" $ do
       $ \(fault, code) → case terrainFailureReply (StorageFailed fault) of
         ProviderExpected found → expectedCode found `shouldBe` code
         other → expectationFailure (show fault <> " was not an expected failure: " <> take 80 (show other))
-    -- each endpoint declares the storage codes the service can settle it with, and only those
+    -- a generator's failure, whichever it is, is one code and one fixed message, with no other field: its detail stays in the engine
+    let region = RegionCoord 0 0 0
+        column = either (error . show) id (mkColumn 16 0)
+    forM_ [ChunkThrew region, ChunkRefused region (SkyOutsideLevels column), ColumnSkyFailed column] $ \failure →
+      case terrainFailureReply (Generator failure) of
+        ProviderExpected found →
+          found `shouldBe` ExpectedFailure "generator_failure" "the arena's generator failed for ground this request needs: nothing changed" Nothing Nothing
+        other → expectationFailure (show failure <> " was not an expected failure: " <> take 80 (show other))
+    -- each endpoint declares the storage codes and the generator's the service can settle it with, and only those
     let storage = filter (`notElem` take 7 terrainCodes) . terrainCodesFor
     map (\e → (e, storage e)) ["terrain_open", "terrain_attach", "terrain_cell", "terrain_column", "terrain_surface", "terrain_remove", "terrain_narrow", "terrain_replace", "terrain_incarnation", "terrain_status", "terrain_grow_storage", "terrain_retry_storage"]
       `shouldBe` [ ("terrain_open", ["source_complexity", "storage_unsupported", "reservation_failed", "storage_io"])
                  , ("terrain_attach", [])
-                 , ("terrain_cell", ["storage_io", "storage_integrity"])
-                 , ("terrain_column", ["storage_io", "storage_integrity"])
-                 , ("terrain_surface", ["storage_io", "storage_integrity"])
-                 , ("terrain_remove", ["storage_full", "storage_io", "storage_integrity", "edit_capacity"])
-                 , ("terrain_narrow", ["storage_full", "storage_io", "storage_integrity", "edit_capacity"])
-                 , ("terrain_replace", ["storage_full", "storage_io", "storage_integrity", "edit_capacity", "may_seal", "identity_conflict", "receipt_capacity"])
+                 , ("terrain_cell", ["storage_io", "storage_integrity", "generator_failure"])
+                 , ("terrain_column", ["storage_io", "storage_integrity", "generator_failure"])
+                 , ("terrain_surface", ["storage_io", "storage_integrity", "generator_failure"])
+                 , ("terrain_remove", ["storage_full", "storage_io", "storage_integrity", "edit_capacity", "generator_failure"])
+                 , ("terrain_narrow", ["storage_full", "storage_io", "storage_integrity", "edit_capacity", "generator_failure"])
+                 , ("terrain_replace", ["storage_full", "storage_io", "storage_integrity", "edit_capacity", "may_seal", "identity_conflict", "receipt_capacity", "generator_failure"])
                  , ("terrain_incarnation", [])
                  , ("terrain_status", [])
                  , ("terrain_grow_storage", ["storage_unsupported", "reservation_failed", "storage_io", "storage_size_not_increased"])
                  , ("terrain_retry_storage", ["storage_io"])
                  ]
-    -- the eighteen codes are exactly the ten the failures above map to, the seven storage codes and a full receipt table's
+    -- the nineteen codes are exactly the ten the failures above map to, the seven storage codes, a full receipt table's and the generator's
     terrainCodes
       `shouldMatchList` [ "not_found", "arena_closed", "stale_view", "definition", "source_failure", "too_large", "name_in_use", "edit_capacity", "may_seal", "identity_conflict", "receipt_capacity"
-                        , "source_complexity", "storage_unsupported", "reservation_failed", "storage_full", "storage_io", "storage_integrity", "storage_size_not_increased"
+                        , "source_complexity", "storage_unsupported", "reservation_failed", "storage_full", "storage_io", "storage_integrity", "storage_size_not_increased", "generator_failure"
                         ]
     -- what the service never declared to a script is the host's defect, never a code
     forM_ [Superseded "overtaken", HostFailure "an accounting defect"] $ \failure →
