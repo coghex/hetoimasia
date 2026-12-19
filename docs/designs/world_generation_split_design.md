@@ -54,7 +54,7 @@ concrete precondition
 - [x] WGS-35. Put the terrain service's test fixture on a function arena, with its open, close, authority and budget examples — [#946]
 - [x] WGS-36. Move the terrain service's read examples onto a function arena — [#948]
 - [x] WGS-37. Move the terrain service's edit and receipt examples onto a function arena — [#950]
-- [ ] WGS-38. Move the backed service's examples onto a function arena
+- [x] WGS-38. Move the backed service's examples onto a function arena — [#952]
 - [ ] WGS-39. Move the store's scene examples onto function ground
 - [ ] WGS-6. Copy and draw generated ground
 - [ ] WGS-40. Move the regional snapshot examples onto a function arena
@@ -2355,6 +2355,17 @@ for the manager's ordering:
 > is of a closure. Three examples that stand on a small bank may be
 > restated for pressure. Nothing was run: an example that does not hold
 > stays on the recipe side unchanged and named, for WGS-41.
+>
+> Approved in readiness round 1. Merged as PR #951 (`131622f0e`), after
+> one review round: 93 moved, 1 deleted, 25 left on a recipe and 3 on no
+> ground, as predicted. Every prediction held in its first run, so none
+> was left for WGS-41 beyond the one named. Only the five test modules
+> changed, and no figure moved. The deleted example has a third cover,
+> for the arena's revision after a replay, which the readiness review
+> found. A wait was added in seven places, each for the reveal chain
+> alone: until the arena's discovery is idle and the model holds no job.
+> The three pressure examples read longer lists of other regions under
+> the same bank.
 
 - **Outcome:** the service's examples of edits and receipts stand on a
   function arena.
@@ -2371,6 +2382,24 @@ for the manager's ordering:
 
 ### WGS-38. Move the backed service's examples onto a function arena
 
+> Filed as #952 (manager sign-off, 2026-12-19), after WGS-37 merged. Of
+> the twelve modules' 145 examples, 113 are predicted to move, none is
+> deleted, 6 open no arena, and 26 stay on a recipe. Twenty-one of those
+> stand on the store's recipe scenes and are WGS-39's: all of `Txn` (13),
+> `Discovery` (5) and `Fairness` (2), and `Recovery`'s "does not publish
+> discovery that was in flight when its arena paused". Five of `Ranges`
+> assert how a recipe arena's surface read slides its windows, and stay
+> for WGS-41, which decides between deleting them and writing a
+> function-ground example of a surface read's walk through stored
+> changes. Two of `Ranges` move onto function grounds of their own. The
+> nine examples of the backed open's ending paths that WGS-10 left whole
+> move with one named change: each expects the compile account empty
+> after its open, because a function open compiles nothing. The two
+> full-depth forms move and must build; a run of them is no condition.
+> An added wait is for the reveal chain alone, as in WGS-36 and WGS-37.
+> Nothing was run: an example that does not hold stays on the recipe side
+> unchanged and named, for WGS-41.
+
 - **Outcome:** the examples of the backed service stand on a function arena.
 - **Scope:** the `Backed` modules but `Outcomes`, which opens no arena, and
   `Compile`, which WGS-10 deletes; their full-depth forms; moved or deleted
@@ -2384,6 +2413,11 @@ for the manager's ordering:
 - **Open questions:** `None`
 
 ### WGS-39. Move the store's scene examples onto function ground
+
+> WGS-38 (#952) leaves twenty-one examples of the backed service for
+> this slice, because they stand on the store's scenes: all of `Txn`
+> (13), `Discovery` (5) and `Fairness` (2), and one of `Recovery`. The
+> scenes' function forms are designed here (manager, 2026-12-19).
 
 - **Outcome:** the store's examples that replay discovery scenes stand on
   function ground.
