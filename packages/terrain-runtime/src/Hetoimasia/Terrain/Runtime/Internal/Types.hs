@@ -819,12 +819,10 @@ data Cmd
   = -- | An open: the name, the validated source, the creating client, and the allowance of the arena's store
     -- (the service's own, or the one the open named, validated by the same rules at admission).
     COpen !Text !ArenaGround !Word64 !StoreConfig
-  | -- | An attach by name for this client, and whether it is restricted to an arena over a recipe: a restricted attach that finds an
-    -- arena over a function settles as one that finds no arena.
-    CAttach !Text !Word64 !Bool
-  | -- | An attach through a live creator lease (its identity) rather than a name, for this client: it issues a nonowner lease. Its
-    -- last field restricts it to an arena over a recipe, as 'CAttach''s does.
-    CAttachFrom !Word64 !Word64 !Bool
+  | -- | An attach by name for this client.
+    CAttach !Text !Word64
+  | -- | An attach through a live creator lease (its identity) rather than a name, for this client: it issues a nonowner lease.
+    CAttachFrom !Word64 !Word64
   | -- | A cell read, with its column's sky level when it was asked (a read over a function arena that meets the stated levels). The
     -- tile and the sky level are unpacked into the command, so a staged read's record keeps its bound ('ReadSky').
     CCell {-# UNPACK #-} !TileCoord {-# UNPACK #-} !ReadSky

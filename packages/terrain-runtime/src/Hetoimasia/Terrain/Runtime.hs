@@ -84,7 +84,6 @@ module Hetoimasia.Terrain.Runtime
   , attachArena
   , attachArenaFrom
   , creatorLeaseSTM
-  , creatorRecipeLeaseSTM
   , cellAt
   , columnAt
   , surfaceAt
@@ -575,19 +574,6 @@ creatorLeaseSTM svc lease =
           _ → Left RefusedAuthority
     )
     (admitting svc)
-
--- | 'creatorLeaseSTM' for a lease that may be published to a consumer that reaches only arenas over a recipe: a live creator lease
--- of an arena over a function is 'RefusedInvalid'.
-creatorRecipeLeaseSTM ∷ Service → ArenaLease → STM (Either Refused ())
-creatorRecipeLeaseSTM svc lease =
-  creatorLeaseSTM svc lease >>= \case
-    Left refused → pure (Left refused)
-    Right () → do
-      st <- readSt svc
-      pure $ case leaseOf svc lease st of
-        Right (_, ls) | maybe False functionArena (Map.lookup (leaseArena ls) (stateArenas st)) →
-          Left (RefusedInvalid "the lease's arena is over a function, which this consumer does not reach")
-        _ → Right ()
 
 cellAt ∷ Service → ArenaLease → TileCoord → IO (Either Refused (Pending CellAnswer))
 cellAt svc lease tile = arrival (\case ACell a → Just a; _ → Nothing) (\ep → cellWith svc ep lease tile)

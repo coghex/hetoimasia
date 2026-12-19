@@ -210,8 +210,8 @@ import Hetoimasia.Terrain.Runtime.Settlement
   ( Endpoint (..)
   , PreparedSettlement (..)
   , TakeOutcome (..)
-  , attachRecipeArenaFromWith
-  , attachRecipeArenaWith
+  , attachArenaFromWith
+  , attachArenaWith
   , cancel
   , cellWith
   , columnWith
@@ -394,7 +394,7 @@ newtype SettlementRejected = SettlementRejected Text
 instance Exception SettlementRejected
 
 -- | The expected failure codes the terrain requests supply (D-19, the manager's two authorizations, TRA-23's seven storage
--- codes, the edit capacity code and a replacement's three): the only codes a terrain reply may carry. Any other outcome of the service is a defect of the host. Each endpoint declares
+-- codes, the edit capacity code, a replacement's three and the generator's failure): the only codes a terrain reply may carry. Any other outcome of the service is a defect of the host. Each endpoint declares
 -- the subset it can settle with ('terrainCodesFor').
 terrainCodes ∷ [Text]
 terrainCodes =
@@ -416,6 +416,7 @@ terrainCodes =
   , "may_seal"
   , "identity_conflict"
   , "receipt_capacity"
+  , "generator_failure"
   ]
 
 -- | The expected codes of one terrain endpoint (by its name): the seven of TRA-5 for the calls that had them, and the storage codes
@@ -425,15 +426,16 @@ terrainCodes =
 -- meets a removal's, the refusal of the detour test, a conflicting operation identity and a receipt table with no slot; a growth meets its
 -- reservation's refusals, an I/O failure (its allocation, or the release of an earlier extra) and a smaller size; a retry meets the
 -- I/O failure of an extra's release (its probes' failures are recorded as pauses, never its settlement). An attach meets none, and a
--- status and an incarnation read, which the adapter settles itself, only their arena's closure, and a regional read the same. A storage code an endpoint does not declare is a defect there.
+-- status and an incarnation read, which the adapter settles itself, only their arena's closure, and a regional read the same. A read and an
+-- edit of an arena over the game's generator also meet the generator's failure, declared last. A storage code an endpoint does not declare is a defect there.
 terrainCodesFor ∷ Text → [Text]
 terrainCodesFor name
   | name == openName = base <> ["source_complexity", "storage_unsupported", "reservation_failed", "storage_io"]
   | name `elem` [attachName, attachHostName] = base
-  | name `elem` [removeName, narrowName] = base <> ["storage_full", "storage_io", "storage_integrity", "edit_capacity"]
-  | name == replaceName = base <> ["storage_full", "storage_io", "storage_integrity", "edit_capacity", "may_seal", "identity_conflict", "receipt_capacity"]
+  | name `elem` [removeName, narrowName] = base <> ["storage_full", "storage_io", "storage_integrity", "edit_capacity", "generator_failure"]
+  | name == replaceName = base <> ["storage_full", "storage_io", "storage_integrity", "edit_capacity", "may_seal", "identity_conflict", "receipt_capacity", "generator_failure"]
   | name == incarnationName = ["arena_closed"]
-  | name `elem` [cellName, columnName, surfaceName] = base <> ["storage_io", "storage_integrity"]
+  | name `elem` [cellName, columnName, surfaceName] = base <> ["storage_io", "storage_integrity", "generator_failure"]
   | name == statusName = ["arena_closed"]
   | name == growName = ["arena_closed", "storage_unsupported", "reservation_failed", "storage_io", "storage_size_not_increased"]
   | name == retryName = ["arena_closed", "storage_io"]
@@ -597,8 +599,8 @@ hooks = tfHooks . envFacade
 -- opened, whatever name it was opened under.
 --
 -- The lease must be, now, a live creator (owner) lease of a live arena of the facade's service: one that is another service's, an
--- attachment, or already released or closed is refused ('RefusedAuthority'), as is a closed service ('RefusedClosed'); a lease of an
--- arena over a function, which Lua does not reach, is 'RefusedInvalid' and makes no injection. The injection
+-- attachment, or already released or closed is refused ('RefusedAuthority'), as is a closed service ('RefusedClosed'). The arena may be
+-- over a recipe or over the game's generator. The injection
 -- BORROWS it: it acquires no lease, never releases the host's and keeps no arena alive. The host's lease stays the host's, with its
 -- native view; it is released with the host's scope, and releasing the arena's last creator lease closes the arena with Lua attached.
 -- A lease that ends later is not an error of the injection: an attachment that would be issued from it settles @not_found@. The facade
@@ -606,7 +608,7 @@ hooks = tfHooks . envFacade
 -- refused either, since every instance of the session is then in an unpublished root.
 terrainInjectionWithArena ∷ TerrainFacade → RootKey → ArenaLease → IO (Either Refused TerrainInjection)
 terrainInjectionWithArena facade root lease =
-  atomically (Terrain.creatorRecipeLeaseSTM (tfService facade) lease) <&> \case
+  atomically (Terrain.creatorLeaseSTM (tfService facade) lease) <&> \case
     Left refused → Left refused
     Right () → Right (injectionOver (Just (Published root lease)) facade)
 
@@ -1285,8 +1287,8 @@ failureReply = \case
   NameInUse → expected "name_in_use" "an arena of this name is open or being opened in this content root"
   Superseded why → ProviderFailure ("terrain: a request was overtaken and cannot be admitted again: " <> Text.take 200 why)
   HostFailure why → ProviderFailure ("terrain: " <> Text.take 200 why)
-  -- Lua reaches no arena over a function, so a generator's failure is never one of its outcomes: no code is declared for it
-  Generator _ → ProviderFailure "terrain: a generator's failure reached an adapter that serves arenas over a recipe only"
+  -- which region or column failed, and why, stays inside the engine: a script is given the code and the message and nothing else
+  Generator _ → expected "generator_failure" "the arena's generator failed for ground this request needs: nothing changed"
   -- The typed storage outcomes (TRA-23): each is its service's stable code with a fixed message. The fault's own detail (pages,
   -- offsets, operations, figures) is the service's diagnostics and never reaches a script; a code the contract does not declare
   -- is a defect, as for any other outcome.
@@ -1710,10 +1712,12 @@ submitToService env submission found settling = do
           }
   let admitAsk = case pdAsk found of
         AskOpen client name spec options → openArenaWithOptions (service env) ep client name spec options
-        -- Lua reaches arenas over a recipe only: an attach that resolves to an arena over a function settles not_found
-        AskAttach client name → attachRecipeArenaWith (service env) ep client name
-        AskAttachHost (Just (client, source)) → attachRecipeArenaFromWith (service env) ep client source
+        -- an attach reaches an arena over a recipe or over the game's generator alike
+        AskAttach client name → attachArenaWith (service env) ep client name
+        AskAttachHost (Just (client, source)) → attachArenaFromWith (service env) ep client source
         AskAttachHost Nothing → throwIO (TerrainCompositionRefused "an attachment with no published arena reached the service's admission")
+        -- over a function arena a read's own column's sky level may be asked here, on this thread, before the service admits it: the
+        -- only function of the game this adapter's calls run ('Hetoimasia.Terrain.Runtime.Settlement.cellWith')
         AskCell lease tile → cellWith (service env) ep lease tile
         AskColumn lease column range → columnWith (service env) ep lease column range
         AskSurface lease column → surfaceWith (service env) ep lease column

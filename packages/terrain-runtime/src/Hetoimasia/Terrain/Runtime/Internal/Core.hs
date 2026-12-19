@@ -618,11 +618,10 @@ data Submission
     SubOpen !Client !Text !ArenaGround !StoreConfig
   | -- | An open whose definition was refused before admission: it settles with this failure once its client is checked.
     SubOpenInvalid !Client !Failure
-  | -- | An attach by name, and whether it is restricted to an arena over a recipe.
-    SubAttach !Client !Text !Bool
-  | -- | An attach through a live creator lease of this service: the destination client, the source lease, and whether it is
-    -- restricted to an arena over a recipe.
-    SubAttachFrom !Client !ArenaLease !Bool
+  | -- | An attach by name.
+    SubAttach !Client !Text
+  | -- | An attach through a live creator lease of this service: the destination client and the source lease.
+    SubAttachFrom !Client !ArenaLease
   | -- | A cell read, with its column's sky level if its caller asked it.
     SubCell !ArenaLease !TileCoord !AskedSky
   | -- | A column read, with its column's sky level as a cell read has it.
@@ -1646,16 +1645,16 @@ decide editStep svc st rid = \case
   SubOpenInvalid client failure → pure $ do
     _ <- first' ShortRefused (clientOf svc client st)
     Left (ShortFailed failure)
-  SubAttach client name restricted → pure $ do
+  SubAttach client name → pure $ do
     cid <- first' ShortRefused (clientOf svc client st)
     checkName name
     when (leaseUse >= configMaxLeases config) (Left (ShortRefused (RefusedBusy BusyLeases)))
     forM_ (capacityRefusal config st True) (Left . busyWhy)
-    Right (Insertion (CAttach name cid restricted) Nothing cid Nothing False [] Nothing)
+    Right (Insertion (CAttach name cid) Nothing cid Nothing False [] Nothing)
   -- AN ATTACH THROUGH A CREATOR LEASE validates its source here and again where the destination lease is issued: a lease of another
   -- service, or a live lease that is not an owner lease, is not authority (a refusal); a lease that is gone, ended or whose arena has
   -- closed is an expired grant, settled not_found at once (no request, claim or lease is held for it).
-  SubAttachFrom client (ArenaLease tag lid) restricted → pure $ do
+  SubAttachFrom client (ArenaLease tag lid) → pure $ do
     cid <- first' ShortRefused (clientOf svc client st)
     when (tag /= serviceTag svc) (Left (ShortRefused RefusedAuthority))
     case Map.lookup lid (stateLeases st) of
@@ -1666,7 +1665,7 @@ decide editStep svc st rid = \case
         | otherwise → Right ()
     when (leaseUse >= configMaxLeases config) (Left (ShortRefused (RefusedBusy BusyLeases)))
     forM_ (capacityRefusal config st True) (Left . busyWhy)
-    Right (Insertion (CAttachFrom lid cid restricted) Nothing cid Nothing False [] Nothing)
+    Right (Insertion (CAttachFrom lid cid) Nothing cid Nothing False [] Nothing)
   SubCell lease tile@(TileCoord _ _ z) asked → readCommand lease asked (CCell tile) (toInteger (axisValue z)) (toInteger (axisValue z) + 1) False
   SubColumn lease column range asked
     -- Before any region is enumerated: a range of any length is refused here, in

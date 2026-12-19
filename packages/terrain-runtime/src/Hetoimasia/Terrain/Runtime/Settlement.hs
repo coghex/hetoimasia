@@ -33,8 +33,6 @@ module Hetoimasia.Terrain.Runtime.Settlement
   , openGeneratedArenaWithOptions
   , attachArenaWith
   , attachArenaFromWith
-  , attachRecipeArenaWith
-  , attachRecipeArenaFromWith
   , cellWith
   , columnWith
   , surfaceWith
@@ -156,23 +154,14 @@ openStoreConfig svc options = case openAllowanceBytes options of
 
 -- | Obtain a lease on an existing arena of the same service, by name.
 attachArenaWith ∷ Service → Endpoint → Client → Text → IO (Either Refused Request)
-attachArenaWith svc ep client name = atomically (admit svc ep (SubAttach client name False))
-
--- | 'attachArenaWith' restricted to arenas over a recipe: a name that resolves to an arena over a function settles 'NotFound', as
--- an absent name does, and issues no lease. The check is made where the lease is issued.
-attachRecipeArenaWith ∷ Service → Endpoint → Client → Text → IO (Either Refused Request)
-attachRecipeArenaWith svc ep client name = atomically (admit svc ep (SubAttach client name True))
-
--- | 'attachArenaFromWith' restricted to arenas over a recipe, as 'attachRecipeArenaWith' is.
-attachRecipeArenaFromWith ∷ Service → Endpoint → Client → ArenaLease → IO (Either Refused Request)
-attachRecipeArenaFromWith svc ep client source = atomically (admit svc ep (SubAttachFrom client source True))
+attachArenaWith svc ep client name = atomically (admit svc ep (SubAttach client name))
 
 -- | Obtain a lease of this client on the arena a live creator lease of the same service holds. The source is validated when it is
 -- admitted and again where the lease is issued: a lease of another service, or one that is not an owner lease, is refused
 -- ('RefusedAuthority'); a source that was released, whose client ended or whose arena closed settles 'NotFound'. The new lease is never
 -- an owner lease, whichever client asks: releasing it never closes the arena, and growth and retry through it are refused.
 attachArenaFromWith ∷ Service → Endpoint → Client → ArenaLease → IO (Either Refused Request)
-attachArenaFromWith svc ep client source = atomically (admit svc ep (SubAttachFrom client source False))
+attachArenaFromWith svc ep client source = atomically (admit svc ep (SubAttachFrom client source))
 
 -- | A cell read. Over a function arena whose stated levels hold the cell, its column's sky level is asked first, once, on the
 -- caller's thread ('readWith').

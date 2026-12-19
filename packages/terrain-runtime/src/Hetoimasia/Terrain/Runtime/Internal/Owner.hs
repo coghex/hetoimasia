@@ -2099,8 +2099,8 @@ commitRead svc st rid req r = case (reqCmd req, readRevisions r, readFootprint r
 commitPrepared ∷ Service → St → RequestId → Req → Staged → STM CommitResult
 commitPrepared svc st rid req sg = case (reqCmd req, stagedWork sg) of
   (COpen name source cid _, StagedOpen prepared) → commitOpen name source cid prepared
-  (CAttach name cid restricted, StagedControl) → commitAttach name cid restricted
-  (CAttachFrom source cid restricted, StagedControl) → commitAttachFrom source cid restricted
+  (CAttach name cid, StagedControl) → commitAttach name cid
+  (CAttachFrom source cid, StagedControl) → commitAttachFrom source cid
   -- AN EDIT IS DISPATCHED ON ITS EFFECT, the same 'editEffect' the staged-effect query answers: one that advances the revision takes the
   -- slot (the storage writer), step by step for one whose closure the store must build first; one the commit will settle stale (its
   -- precondition is past, or an observed cell is not the cell now) settles here, in the host-granted arbitration, and never reaches
@@ -2168,11 +2168,9 @@ commitPrepared svc st rid req sg = case (reqCmd req, stagedWork sg) of
                 endpointSettle ep (Succeeded (AOpened (ArenaLease tag lid)))
                 pure (CommitOpened aid)
     arenaRevisionOf store = D.authContent (D.hAuthority (storeHeader store))
-    -- AN ATTACH RESTRICTED TO RECIPE ARENAS (an adapter's) finds no arena whose ground is a function: it settles not_found
-    commitAttach name cid restricted = case Map.lookup name (stateNames st) of
+    commitAttach name cid = case Map.lookup name (stateNames st) of
       Just (ClaimLive aid)
         | Just arena <- Map.lookup aid (stateArenas st)
-        , not (restricted && functionArena arena)
         , Map.member cid (stateClients st)
         , stateNextLease st /= maxBound → do
             let lid = stateNextLease st
@@ -2190,12 +2188,11 @@ commitPrepared svc st rid req sg = case (reqCmd req, stagedWork sg) of
       _ → settleFailure NotFound
     -- The destination lease is issued only while the source is still a live owner lease of a live arena (an expired grant is not_found),
     -- and is never an owner lease, whoever asks: releasing it ends its client's interest only.
-    commitAttachFrom source cid restricted = case Map.lookup source (stateLeases st) of
+    commitAttachFrom source cid = case Map.lookup source (stateLeases st) of
       Just ls
         | leaseLive ls
         , leaseOwner ls
-        , Just arena <- Map.lookup (leaseArena ls) (stateArenas st)
-        , not (restricted && functionArena arena)
+        , Map.member (leaseArena ls) (stateArenas st)
         , Map.member cid (stateClients st)
         , stateNextLease st /= maxBound → do
             let lid = stateNextLease st
