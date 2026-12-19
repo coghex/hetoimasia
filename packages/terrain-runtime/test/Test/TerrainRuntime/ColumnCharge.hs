@@ -15,11 +15,12 @@ import Control.Monad (forM_)
 import Data.IORef (newIORef)
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (Column, ZRange, zRangeLevels)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..))
+import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..))
 import Hetoimasia.Terrain.Query (QueryError (..), QueryLimits (..), defaultQueryLimits)
 import Hetoimasia.Terrain.Residency (Bank (..), BusyReason (BankFull), Ledger (..), Slot (..), bankLedger, modelHolds, modelJobs, slotInUse)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Settlement
-import Hetoimasia.Terrain.Source (CellSpec (..), PatchSpec (..), SourceSpec)
 import Test.Hspec
 import Test.TerrainRuntime.Fixtures
 import Test.TerrainRuntime.Preparation (preparedHost)
@@ -34,7 +35,7 @@ chargeOf limits asked = 384 + 96 * fromInteger (min (zRangeLevels asked) (max 0 
 charge ∷ ZRange → Word64
 charge = chargeOf defaultQueryLimits
 
--- | The column every example reads over 'soilOverStone': stone below level -3, soil up to level 40 and air above, with no patch.
+-- | The column every example reads over 'groundSpec': stone below level -3, soil up to level 40 and air above.
 ground ∷ Column
 ground = column 5 5
 
@@ -98,23 +99,32 @@ isJob, isCaptured ∷ Point → Bool
 isJob = \case PointJob {} → True; _ → False
 isCaptured = \case PointCaptured {} → True; _ → False
 
--- | What an arena over 'soilOverStone' holds of the retained bank once opened, measured on a service of its own.
+-- | What an arena over 'groundSpec' holds of the retained bank once opened, measured on a service of its own.
 openedBase ∷ IO Word64
-openedBase = withService defaultConfig $ \svc → openMain svc "main" >> (fst <$> charged svc)
+openedBase = withService defaultConfig $ \svc → openGround svc "main" >> (fst <$> charged svc)
 
 -- | Stone from level 0 to 64 with air at every even level of column (0, 0): a range of 17 levels from 0 answers 17 runs.
-striped ∷ SourceSpec
-striped = layered [(Just 0, Just 64, "stone", 15)] [PatchSpec 0 0 (2 * k) (2 * k + 1) SpecAir | k ← [0 .. 31]]
+striped ∷ GeneratorSpec Ground
+striped =
+  groundSpec
+    { genLowest = 0
+    , genHighest = 64
+    , genSkyLevel = const 64
+    , genChunk = \(RegionCoord rx ry rz) lx ly →
+        if rz < 0 || rz > 1
+          then [SolidStretch 32 Stone FullBlock | rz < 0]
+          else if (rx, ry, lx, ly) == (0, 0, 0, 0) then concat (replicate 16 [AirStretch 1, SolidStretch 1 Stone FullBlock]) else [SolidStretch 32 Stone FullBlock]
+    }
 
--- | A gated column read of a fresh arena over this source under these limits: admitted, its first load held at the gate, and the
+-- | A gated column read of a fresh arena over this ground under these limits: admitted, its first load held at the gate, and the
 -- bank's charge for it there; then the gate opened and its settlement awaited, and taken. The bank holds what it held before once it
 -- settles.
-gatedColumn ∷ Config → Bool → SourceSpec → Column → ZRange → (Word64 → Expectation) → (Settlement → Expectation) → IO ()
+gatedColumn ∷ Config → Bool → GeneratorSpec Ground → Column → ZRange → (Word64 → Expectation) → (Settlement → Expectation) → IO ()
 gatedColumn config preparing source at asked whileHeld settled = do
   gate ← newDisarmedGate
   withGatedService config alwaysAdmitting isJob gate $ \svc → do
     client ← okOf (registerClient svc)
-    lease ← okOf (openArena svc client "main" source) >>= await svc >>= expectSuccess
+    lease ← okOf (openGeneratedArena svc client "main" source) >>= await svc >>= expectSuccess
     (base, _) ← charged svc
     host ← newHost True
     endpoint ← endpointFor svc preparing host
@@ -144,7 +154,7 @@ spec = describe "A column read's charge" $ do
         charge asked `shouldBe` expected
         gate ← newDisarmedGate
         withGatedService defaultConfig alwaysAdmitting isJob gate $ \svc → do
-          (_, lease) ← openMain svc "main"
+          (_, lease) ← openGround svc "main"
           (base, _) ← charged svc
           host ← newHost False
           endpoint ← endpointFor svc preparing host
@@ -171,17 +181,18 @@ spec = describe "A column read's charge" $ do
       let limits = defaultQueryLimits {limitReturnedRuns = 16}
           config = defaultConfig {configQueryLimits = limits}
       chargeOf limits (from 64) `shouldBe` 1920
-      gatedColumn config preparing soilOverStone ground (from 64) (`shouldBe` 1920) (\s → () <$ columnOf s)
+      gatedColumn config preparing groundSpec ground (from 64) (`shouldBe` 1920) (\s → () <$ columnOf s)
       gatedColumn config preparing striped (column 0 0) (range 0 17) (`shouldBe` 1920) (`shouldBe` Failed (TooLarge (TooManyRuns 16)))
 
     it ("charges a column 384 from admission with a returned-run limit below zero, and fails it TooManyRuns 0, giving its charge back: " <> hostOf preparing) $ do
       let config = defaultConfig {configQueryLimits = defaultQueryLimits {limitReturnedRuns = -1}}
-      gatedColumn config preparing soilOverStone ground (from 64) (`shouldBe` 384) (`shouldBe` Failed (TooLarge (TooManyRuns 0)))
+      -- from a stated level: one that started below the lowest would settle at admission and load nothing
+      gatedColumn config preparing groundSpec ground (range 0 64) (`shouldBe` 384) (`shouldBe` Failed (TooLarge (TooManyRuns 0)))
 
     it ("keeps a stale column's charge while it is read again, and delivers it at the new revision: " <> hostOf preparing) $ do
       gate ← newDisarmedGate
       withGatedService defaultConfig alwaysAdmitting isCaptured gate $ \svc → do
-        (_, lease) ← openMain svc "main"
+        (_, lease) ← openGround svc "main"
         (base, _) ← charged svc
         let asked = from 64
         host ← newHost False
@@ -213,7 +224,7 @@ spec = describe "A column read's charge" $ do
           removalRecord = 160
           config = defaultConfig {configRetainedBytes = base + 2 * charge asked + removalRecord}
       withService config $ \svc → do
-        (_, lease) ← openMain svc "main"
+        (_, lease) ← openGround svc "main"
         older ← newHost False
         olderEndpoint ← endpointFor svc preparing older
         olderRequest ← okOf (columnWith svc olderEndpoint lease ground asked)
@@ -253,7 +264,7 @@ spec = describe "A column read's charge" $ do
           whole = charge asked
       whole `shouldBe` 98688
       withService (defaultConfig {configRetainedBytes = base + 2 * whole}) $ \svc → do
-        (_, lease) ← openMain svc "main"
+        (_, lease) ← openGround svc "main"
         readers ← mapM (const (newHost False)) [1 ∷ Int, 2]
         staged' ← mapM (\host → do
           endpoint ← endpointFor svc preparing host
@@ -283,7 +294,7 @@ spec = describe "A column read's charge" $ do
     it ("returns every byte when a column is cancelled while it waits for its regions: " <> hostOf preparing) $ do
       gate ← newDisarmedGate
       withGatedService defaultConfig alwaysAdmitting isJob gate $ \svc → do
-        (_, lease) ← openMain svc "main"
+        (_, lease) ← openGround svc "main"
         atStart ← held svc
         host ← newHost False
         endpoint ← endpointFor svc preparing host
@@ -302,7 +313,7 @@ spec = describe "A column read's charge" $ do
 
     it ("returns every byte when a column is cancelled while its answer is staged, the grant withheld: " <> hostOf preparing) $
       withService defaultConfig $ \svc → do
-        (_, lease) ← openMain svc "main"
+        (_, lease) ← openGround svc "main"
         atStart ← held svc
         host ← newHost False
         endpoint ← endpointFor svc preparing host
@@ -318,7 +329,7 @@ spec = describe "A column read's charge" $ do
     it ("keeps a column cancelled while the owner computes its answer charged until the owner's safe point, then returns it once: " <> hostOf preparing) $ do
       gate ← newDisarmedGate
       withGatedService defaultConfig alwaysAdmitting isCaptured gate $ \svc → do
-        (_, lease) ← openMain svc "main"
+        (_, lease) ← openGround svc "main"
         atStart ← held svc
         (base, _) ← charged svc
         let asked = from 64
@@ -342,7 +353,7 @@ spec = describe "A column read's charge" $ do
 
   it "refuses a range past the range limit before admission, charging nothing" $
     withService defaultConfig $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       atStart ← held svc
       refused ← columnAt svc lease ground (range 0 8193)
       refusedWith refused `shouldSatisfy` \case Just (RefusedInvalid _) → True; _ → False
@@ -355,7 +366,7 @@ spec = describe "A column read's charge" $ do
     let asked = from 64
         free bytes = defaultConfig {configRetainedBytes = base + bytes}
     withService (free (charge asked - 1)) $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       atStart ← held svc
       refused ← columnAt svc lease ground asked
       refusedWith refused `shouldBe` Just (RefusedBusy (BusyModel (BankFull StagingBank (base + charge asked - 1) base (charge asked))))
@@ -363,7 +374,7 @@ spec = describe "A column read's charge" $ do
       charged svc >>= (`shouldBe` (base, []))
       settleChecks svc
     withService (free (charge asked)) $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       answer ← okOf (columnAt svc lease ground asked) >>= await svc >>= expectSuccess
       length (columnAnswerRuns answer) `shouldBe` 3
       charged svc >>= (`shouldBe` (base, []))

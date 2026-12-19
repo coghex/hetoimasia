@@ -25,6 +25,7 @@ module Test.TerrainRuntime.Fixtures
   , openGround
   , expectedGround
   , tightGroundConfig
+  , microGroundConfigSlots
   , groundConfigWith
 
     -- * Gates
@@ -91,6 +92,7 @@ import Hetoimasia.Foundation.Log (Logger, callbackSink, defaultLogFilter, mkLogg
 import Hetoimasia.Foundation.Worker (withWorkerGroup)
 import Data.Maybe (fromMaybe, listToMaybe)
 import Data.Text (Text)
+import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (Cell (..), Column, ZRange, mkColumn, mkZRange, materialIdString)
 import Hetoimasia.Terrain.Shape (cornerMaskValue)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, tileCoord)
@@ -243,6 +245,15 @@ tightGroundConfig extent spare edit = defaultConfig {configLimits = either (erro
     residentBank = minimumBytes (spec 0) ResidentBank + spare * (404 + chunkCharge)
     -- the largest chunk of 'groundSpec', two runs in each of its 256 columns
     chunkCharge = 2648
+
+-- | 'microConfigSlots' for a function arena: its limits with the chunk figure, queries of two regions (the fewest at which a
+-- one-cell edit that asks for its chunk is admitted), and the smallest resident bank the minimum budgets accept with them, plus the
+-- same 100 bytes. The staging bank is the default configuration's, as 'tightGroundConfig's is.
+microGroundConfigSlots ∷ Int → Config
+microGroundConfigSlots slots = defaultConfig {configLimits = either (error . show) id (mkLimits (spec residentBank)), configRetainedBytes = microRetainedBytes}
+  where
+    spec bytes = microSpec slots 2 chunkFigure bytes (toInteger (limitBytes (configLimits defaultConfig) StagingBank))
+    residentBank = minimumBytes (spec 0) ResidentBank + 100
 
 -- | 'configWith' for a function arena: the approved profile with the chunk figure, with some figures changed.
 groundConfigWith ∷ (LimitsSpec → LimitsSpec) → Config
@@ -409,30 +420,38 @@ microConfigSlots slots = microConfigWith slots 4000
 -- | The same with a given number of command slots and bytes of staging above the
 -- smallest valid bank.
 microConfigWith ∷ Int → Integer → Config
-microConfigWith slots headroom = defaultConfig {configLimits = limits, configRetainedBytes = 2000 + fromIntegral receiptTableBytes}
+microConfigWith slots headroom = defaultConfig {configLimits = limits, configRetainedBytes = microRetainedBytes}
   where
-    spec resident staging =
-      LimitsSpec
-        { specResidentBytes = resident
-        , specEditBytes = 4096
-        , specStagingBytes = staging
-        , specLoadJobs = 1
-        , specQueuedCommands = fromIntegral slots
-        , specPinsPerView = 1
-        , specAgingQuanta = 3
-        , specQueryRegions = 1
-        , specExtentX = 1
-        , specExtentY = 1
-        , specExtentZ = 2
-        , specHoldRegions = 0
-        , specCameraRegions = 0
-        , specChunkBytes = 0
-        }
+    spec = microSpec slots 1 0
     valid resident staging = either (const Nothing) Just (mkLimits (spec resident staging))
     smallest = fromMaybe (error "no micro bank") (listToMaybe [r | r <- [100, 150 .. 100000], Just _ <- [valid r 1000000]])
     stagingFor resident = fromMaybe (error "no micro staging") (listToMaybe [t | t <- [500, 1000 .. 1000000], Just _ <- [valid resident t]])
     -- the receipt table is charged in the retained bank, which the staging bank carries: both grow by it, so the rest is as it was
     limits = fromMaybe (error "micro limits are invalid") (valid (smallest + 100) (stagingFor smallest + headroom + toInteger receiptTableBytes))
+
+-- | The retained allowance of a micro configuration.
+microRetainedBytes ∷ Word64
+microRetainedBytes = 2000 + receiptTableBytes
+
+-- | The limits of a micro configuration: command slots, the regions of a query, a chunk figure, a resident bank and a staging bank.
+microSpec ∷ Int → Integer → Integer → Integer → Integer → LimitsSpec
+microSpec slots query chunk resident staging =
+  LimitsSpec
+    { specResidentBytes = resident
+    , specEditBytes = 4096
+    , specStagingBytes = staging
+    , specLoadJobs = 1
+    , specQueuedCommands = fromIntegral slots
+    , specPinsPerView = 1
+    , specAgingQuanta = 3
+    , specQueryRegions = query
+    , specExtentX = 1
+    , specExtentY = 1
+    , specExtentZ = 2
+    , specHoldRegions = 0
+    , specCameraRegions = 0
+    , specChunkBytes = chunk
+    }
 
 -- | A source from layers @(min, max, material, shape)@ and patches, for an
 -- independent expectation.

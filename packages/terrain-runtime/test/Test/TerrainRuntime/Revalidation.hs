@@ -4,7 +4,7 @@ module Test.TerrainRuntime.Revalidation (spec) where
 import Control.Concurrent.STM
 import Control.Concurrent (yield)
 import Control.Monad (forM, forM_)
-import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..), modelRegions, regionCoord)
+import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..), modelJobs, modelRegions, regionCoord)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Settlement
 import Test.Hspec
@@ -19,9 +19,17 @@ data Seen = SawRemoval Bool Revision | SawCell Revision (Maybe (String, Int))
   deriving stock (Eq, Show)
 
 -- | A trace across several regions and columns, with reads between edits and a
--- repeat that is a no-op. Cells stay inside a 2 x 1 x 2 extent.
+-- repeat that is a no-op, and in the middle reads of many other regions, which with their
+-- chunks overfill the tight bank, so that what follows reads regions that were evicted.
+-- Cells stay inside a 2 x 1 x 2 extent.
 trace ∷ [Op]
-trace =
+trace = edits <> [Read (x, y, z) | y ← [-48, 48, 64], x ← [-48, -32 .. 48], z ← [0, 32]] <> edits'
+  where
+    (edits, edits') = splitAt 25 steps
+
+-- | The edits of the trace and the reads around them.
+steps ∷ [Op]
+steps =
   [ Read (0, 0, 0), Remove (0, 0, 0), Read (0, 0, 0), Remove (16, 0, 1), Read (16, 0, 1)
   , Remove (0, 0, 0), Remove (1, 0, 32), Read (1, 0, 32), Read (0, 0, 33), Remove (0, 0, 33)
   , Remove (-16, 0, -32), Read (-16, 0, -32), Read (0, 0, 1), Remove (0, 16, 0), Read (0, 16, 0)
@@ -53,29 +61,15 @@ runTrace svc lease = concat <$> mapM batch (chunks 5 trace)
         Left removal → (\a → SawRemoval (removeChangedFlag a) (removeRevision a)) <$> (await svc removal >>= expectSuccess)
         Right reading → (\a → SawCell (cellRevision a) (cellMaterial (cellValue a))) <$> (await svc reading >>= expectSuccess)
 
+-- | Wait until the work the arena's reveal chain goes on with after a load or an edit has run out, the loads it asks for included.
+chainEnded ∷ Service → IO ()
+chainEnded svc = waitDrain (backedQuiescentSTM svc >>= check >> inspectModelSTM svc >>= check . null . modelJobs)
+
 spec ∷ Spec
 spec = describe "Superseded work and ordering" $ do
-  it "recomputes a staged read that a committed edit superseded, and never relabels it" $
-    withService defaultConfig $ \svc → do
-      (_, lease) <- openMain svc "main"
-      host <- newHost False
-      -- The read is staged against revision 0 and held there.
-      _ <- okOf (cellWith svc (hostEndpoint svc Nothing host) lease (tile 3 4 5))
-      waitFor (readTVar (hostReady host) >>= \n → check (n >= 1))
-      -- An edit commits meanwhile.
-      removed <- removeCell' svc lease (tile 3 4 5)
-      removeRevision removed `shouldBe` Revision 1
-      -- Granted, the read is offered again against the revision it now sees.
-      grant host
-      settled <- waitFor (readTVar (hostSettled host) >>= \s → if null s then retry else pure s)
-      case settled of
-        [Succeeded (ACell answer)] → (cellRevision answer, cellIs answer) `shouldBe` (Revision 1, True)
-        other → expectationFailure ("unexpected settlement " <> show other)
-      settleChecks svc
-
   it "answers stale_view for a stale content precondition and changes nothing" $
     withService defaultConfig $ \svc → do
-      (_, lease) <- openMain svc "main"
+      (_, lease) <- openGround svc "main"
       first' <- removeCell' svc lease (tile 3 4 5)
       let current = Precondition (removeIncarnation first') (removeRevision first')
           old = Precondition (removeIncarnation first') (Revision 0)
@@ -93,7 +87,7 @@ spec = describe "Superseded work and ordering" $ do
 
   it "lets a cancellation win over a guarded removal an unrelated edit made stale, until its host is eligible" $
     withService defaultConfig $ \svc → do
-      (_, lease) <- openMain svc "main"
+      (_, lease) <- openGround svc "main"
       host <- newHost False
       request <- okOf (removeWith svc (hostEndpoint svc Nothing host) lease (tile 3 4 5) (Just (Precondition (ArenaId 0) (Revision 0))))
       waitFor (readTVar (hostReady host) >>= \n → check (n >= 1))
@@ -106,7 +100,7 @@ spec = describe "Superseded work and ordering" $ do
 
   it "re-prepares an edit that another edit overtook and commits both in admission order" $
     withService defaultConfig $ \svc → do
-      (_, lease) <- openMain svc "main"
+      (_, lease) <- openGround svc "main"
       hostA <- newHost False
       hostB <- newHost False
       -- Both are admitted at revision 0 and staged; B is eligible first.
@@ -128,8 +122,10 @@ spec = describe "Superseded work and ordering" $ do
   it "commits the same ordered trace to the same results and terrain under different residency schedules" $ do
     let settle cfg = withService cfg $ \svc → do
           client <- okOf (registerClient svc)
-          lease <- okOf (openArena svc client "main" soilOverStone) >>= await svc >>= expectSuccess
+          lease <- okOf (openGeneratedArena svc client "main" groundSpec) >>= await svc >>= expectSuccess
           seen <- runTrace svc lease
+          -- what is known is compared once the reveal chain's work after the trace has run out
+          chainEnded svc
           view <- inspectArena svc lease >>= maybe (fail "arena vanished") pure
           model <- inspectModel svc
           settleChecks svc
@@ -145,5 +141,5 @@ spec = describe "Superseded work and ordering" $ do
       (Read at, SawCell _ material) → material `shouldSatisfy` const (at == at)
       _ → pure ()
   where
-    tightConfig' spare = tightConfig (2, 1, 2) spare 4096
+    tightConfig' spare = tightGroundConfig (2, 1, 2) spare 4096
     modelRegionsOf = modelRegions

@@ -25,7 +25,8 @@ import Data.IORef (atomicModifyIORef', newIORef, writeIORef)
 import Data.List (isInfixOf, sort)
 import Data.Maybe (isNothing)
 import Data.Word (Word64)
-import Hetoimasia.Terrain.Coordinate (decomposeTile, mkLocalCoord)
+import Hetoimasia.Terrain.Coordinate (TileCoord, decomposeTile, mkLocalCoord)
+import Hetoimasia.Terrain.Generated (maxPackedChunkBytes)
 import Hetoimasia.Terrain.Residency
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Settlement
@@ -66,7 +67,7 @@ chargingJobsWhere selects resident scratch c =
 chargingJobs ∷ Word64 → Word64 → Charged → Charged
 chargingJobs = chargingJobsWhere (const True)
 
--- | The default limits with one load-job slot and a chunk figure of zero.
+-- | The default limits with one load-job slot.
 oneLoadSpec ∷ LimitsSpec
 oneLoadSpec =
   LimitsSpec
@@ -83,10 +84,19 @@ oneLoadSpec =
     , specExtentZ = 32
     , specHoldRegions = 256
     , specCameraRegions = 16384
-    , specChunkBytes = 0
+    , specChunkBytes = toInteger maxPackedChunkBytes
     }
   where
     mib = 1024 * 1024
+
+-- | A cell below the fixture ground's lowest stated level. Its load and its removal ask for no chunk: they are charged no chunk
+-- figure and wait for no generation worker, so the amounts the examples pin are those of the cell alone.
+deep ∷ Integer → TileCoord
+deep x = tile x 1 (-63)
+
+-- | Wait until the work the arenas' reveal chains go on with after a load or an edit has run out, the loads it asks for included.
+chainEnded ∷ Service → IO ()
+chainEnded svc = waitDrain (backedQuiescentSTM svc >>= check >> inspectModelSTM svc >>= check . null . modelJobs)
 
 mentions ∷ String → [String] → Bool
 mentions needle = any (needle `isInfixOf`)
@@ -106,10 +116,10 @@ spec = describe "The accounting oracle and its controls" $ do
           gate <- newDisarmedGate
           withGatedService defaultConfig alwaysAdmitting (\p → case p of PointJob {} → True; _ → False) gate $ \svc → (\a → a `finally` openGate gate) $ do
             client <- okOf (registerClient svc)
-            lease <- okOf (openArena svc client "main" soilOverStone) >>= await svc >>= expectSuccess
+            lease <- okOf (openGeneratedArena svc client "main" groundSpec) >>= await svc >>= expectSuccess
             armGate gate
             host <- newHost True
-            _ <- okOf (cellWith svc (hostEndpoint svc Nothing host) lease (tile 1 1 1))
+            _ <- okOf (cellWith svc (hostEndpoint svc Nothing host) lease (deep 1))
             awaitReached gate
             void (act svc)
             openGate gate
@@ -152,9 +162,9 @@ spec = describe "The accounting oracle and its controls" $ do
       gate <- newDisarmedGate
       withGatedService defaultConfig alwaysAdmitting (\p → case p of PointJob {} → True; _ → False) gate $ \svc → (\a → a `finally` openGate gate) $ do
         client <- okOf (registerClient svc)
-        lease <- okOf (openArena svc client "main" soilOverStone) >>= await svc >>= expectSuccess
+        lease <- okOf (openGeneratedArena svc client "main" groundSpec) >>= await svc >>= expectSuccess
         armGate gate
-        _ <- okOf (cellAt svc lease (tile 1 1 1))
+        _ <- okOf (cellAt svc lease (deep 1))
         awaitReached gate
         (length . runningJobs . censusRunning <$> atomically (inspectCensusSTM svc)) `shouldReturn` 1
         openGate gate
@@ -167,7 +177,7 @@ spec = describe "The accounting oracle and its controls" $ do
   -- duplicate exists, and its control is a model that charges one.)
   describe "no handoff duplicate" $ do
     let afterCommit act = withService defaultConfig $ \svc → do
-          (_, lease) <- openMain svc "main"
+          (_, lease) <- openGround svc "main"
           _ <- readCell svc lease (tile 1 1 1)
           _ <- removeCell' svc lease (tile 1 1 1)
           void (act svc)
@@ -195,11 +205,11 @@ spec = describe "The accounting oracle and its controls" $ do
     let atStaging act = do
           gate <- newDisarmedGate
           withGatedService defaultConfig alwaysAdmitting (\p → case p of PointStaging _ → True; _ → False) gate $ \svc → (\a → a `finally` openGate gate) $ do
-            (_, lease) <- openMain svc "main"
-            _ <- readCell svc lease (tile 1 1 1)
+            (_, lease) <- openGround svc "main"
+            _ <- readCell svc lease (deep 1)
             armGate gate
             host <- newHost True
-            _ <- okOf (removeWith svc (hostEndpoint svc Nothing host) lease (tile 1 1 1) Nothing)
+            _ <- okOf (removeWith svc (hostEndpoint svc Nothing host) lease (deep 1) Nothing)
             awaitReached gate
             void (act svc)
             openGate gate
@@ -232,14 +242,14 @@ spec = describe "The accounting oracle and its controls" $ do
           gate <- newDisarmedGate
           withGatedService defaultConfig alwaysAdmitting (\p → case p of PointJob {} → True; _ → False) gate $ \svc → (\a → a `finally` openGate gate) $ do
             client <- okOf (registerClient svc)
-            lease <- okOf (openArena svc client "main" soilOverStone) >>= await svc >>= expectSuccess
+            lease <- okOf (openGeneratedArena svc client "main" groundSpec) >>= await svc >>= expectSuccess
             armGate gate
             first <- newHost True
             second <- newHost True
-            _ <- okOf (cellWith svc (hostEndpoint svc Nothing first) lease (tile 1 1 1))
+            _ <- okOf (cellWith svc (hostEndpoint svc Nothing first) lease (deep 1))
             awaitReached gate
             -- The owner is held at the first job; a second one is admitted and waits.
-            _ <- okOf (cellWith svc (hostEndpoint svc Nothing second) lease (tile 17 1 1))
+            _ <- okOf (cellWith svc (hostEndpoint svc Nothing second) lease (deep 17))
             void (act svc)
             openGate gate
             void (waitFor (settledSTM first))
@@ -287,16 +297,16 @@ spec = describe "The accounting oracle and its controls" $ do
                 _ → pure ()
           withServiceUsing oneLoad alwaysAdmitting staged $ \svc → (\a → a `finally` (openGate first >> openGate second)) $ do
             client <- okOf (registerClient svc)
-            lease <- okOf (openArena svc client "main" soilOverStone) >>= await svc >>= expectSuccess
+            lease <- okOf (openGeneratedArena svc client "main" groundSpec) >>= await svc >>= expectSuccess
             act svc lease (writeIORef stage) (first, second)
     it "charges the second of two one-cell jobs in a fresh region 148 against its grant of 404 once the first completes, and passes" $
       withStaged $ \svc lease setStage (first, second) → do
         hostA <- newHost True
         hostB <- newHost True
         setStage 1
-        _ <- okOf (cellWith svc (hostEndpoint svc Nothing hostA) lease (tile 1 1 1))
+        _ <- okOf (cellWith svc (hostEndpoint svc Nothing hostA) lease (deep 1))
         awaitReached first
-        _ <- okOf (cellWith svc (hostEndpoint svc Nothing hostB) lease (tile 2 1 1))
+        _ <- okOf (cellWith svc (hostEndpoint svc Nothing hostB) lease (deep 2))
         setStage 2
         openGate first
         -- the owner is held at the second job: the first one's report has reached the model (it
@@ -312,10 +322,10 @@ spec = describe "The accounting oracle and its controls" $ do
         void (waitFor (settledSTM hostB))
     it "fails the comparison for a job granted 148 in a region with detail, returned nothing, and charged 147" $
       withStaged $ \svc lease setStage (first, _) → do
-        _ <- readCell svc lease (tile 1 1 1)
+        _ <- readCell svc lease (deep 1)
         host <- newHost True
         setStage 1
-        _ <- okOf (cellWith svc (hostEndpoint svc Nothing host) lease (tile 2 1 1))
+        _ <- okOf (cellWith svc (hostEndpoint svc Nothing host) lease (deep 2))
         awaitReached first
         (_, held, charged) <- look svc
         [(hjGrantedResident j, cjResident x, cjReturned x) | j ← heldJobs held, x ← cJobs charged, cjJob x == hjJob j] `shouldBe` [(148, 148, 0)]
@@ -330,9 +340,11 @@ spec = describe "The accounting oracle and its controls" $ do
   describe "a borrow and a view description" $ do
     it "records the regions a borrowed snapshot covers, and a model that names fewer fails the comparison" $
       withService defaultConfig $ \svc → do
-        (_, lease) <- openMain svc "main"
+        (_, lease) <- openGround svc "main"
         _ <- readCell svc lease (tile 1 1 1)
         _ <- readCell svc lease (tile 1 1 33)
+        -- the model's own interests of the reveal chain's loads would cover what the shortened record takes away
+        chainEnded svc
         let regions = [fst (decomposeTile (tile 1 1 1)), fst (decomposeTile (tile 1 1 33))]
         outcome <- withSnapshot svc lease regions $ \_ → do
           (_, held, charged) <- look svc
@@ -358,7 +370,7 @@ spec = describe "The accounting oracle and its controls" $ do
   describe "a snapshot's backing in the retained bank" $ do
     let withBorrow act =
           withService defaultConfig $ \svc → do
-            (_, lease) <- openMain svc "main"
+            (_, lease) <- openGround svc "main"
             _ <- readCell svc lease (tile 1 1 1)
             outcome <- withSnapshot svc lease [fst (decomposeTile (tile 1 1 1))] $ \_ → act svc lease
             either (expectationFailure . show) pure outcome
@@ -410,7 +422,7 @@ spec = describe "The accounting oracle and its controls" $ do
 
   it "records the regions a view's accepted demand describes, and a model that names fewer fails the comparison" $
       withService defaultConfig $ \svc → do
-        (client, lease) <- openMain svc "main"
+        (client, lease) <- openGround svc "main"
         view <- okOf (openView svc client)
         let demanded = [fst (decomposeTile (tile 1 1 1)), fst (decomposeTile (tile 17 1 1))]
         _ <- okOf (setViewDemand svc view lease [RegionDemand r (coverageTile (either (error . show) id (mkLocalCoord 0 0 0))) False | r ← demanded])
@@ -431,8 +443,10 @@ spec = describe "The accounting oracle and its controls" $ do
 
   it "reads the census and the record without changing the model, its clock, its requests or its limits" $
     withService defaultConfig $ \svc → do
-      (_, lease) <- openMain svc "main"
+      (_, lease) <- openGround svc "main"
       _ <- readCell svc lease (tile 1 1 1)
+      -- the reveal chain's work after the load moves the model by itself
+      chainEnded svc
       let observe = do
             m <- inspectModel svc
             rows <- inspectLimits svc
@@ -448,7 +462,7 @@ spec = describe "The accounting oracle and its controls" $ do
   -- service retains no edit, so the live arena is charged nothing and holds nothing for them.)
   it "returns every account of an arena with committed edits when the arena retires" $
     withService defaultConfig $ \svc → do
-      (_, lease) <- openMain svc "main"
+      (_, lease) <- openGround svc "main"
       _ <- readCell svc lease (tile 1 1 0)
       forM_ [tile 1 1 0, tile 1 1 2, tile 1 1 1] (void . removeCell' svc lease)
       (model, census) <- snap svc

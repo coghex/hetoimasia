@@ -13,6 +13,7 @@ module Test.TerrainRuntime.RecordCharge (spec) where
 import Control.Concurrent.STM
 import Control.Monad (forM_)
 import Data.IORef (newIORef)
+import Data.Text (Text)
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Residency (Bank (..), BusyReason (BankFull), Ledger (..), Slot (..), bankLedger, modelHolds, modelJobs, slotInUse)
 import Hetoimasia.Terrain.Runtime
@@ -33,7 +34,7 @@ settledRegional = 160
 -- | One read of the model: what it is, how it is asked, and what its record is charged until its answer is settled.
 data ModelRead = ModelRead String (Service → Endpoint → ArenaLease → IO (Either Refused Request)) Word64
 
--- | A cell, a column, a surface and what is known of a cell, over 'soilOverStone'. A column of eight levels is charged 96 bytes
+-- | A cell, a column, a surface and what is known of a cell, over 'groundSpec'. A column of eight levels is charged 96 bytes
 -- more for each ("Test.TerrainRuntime.ColumnCharge").
 modelReads ∷ [ModelRead]
 modelReads =
@@ -91,9 +92,9 @@ isJob = \case PointJob {} → True; _ → False
 isCaptured = \case PointCaptured {} → True; _ → False
 isStep = \case PointRegionStep {} → True; _ → False
 
--- | What an arena over 'soilOverStone' holds of the retained bank once opened, measured on a service of its own.
-openedBase ∷ IO Word64
-openedBase = withService defaultConfig $ \svc → openMain svc "main" >> (fst <$> charged svc)
+-- | What an arena opened so holds of the retained bank once opened, measured on a service of its own.
+openedBase ∷ (Service → Text → IO (Client, ArenaLease)) → IO Word64
+openedBase open = withService defaultConfig $ \svc → open svc "main" >> (fst <$> charged svc)
 
 spec ∷ Spec
 spec = describe "A read's record charge" $ do
@@ -102,7 +103,7 @@ spec = describe "A read's record charge" $ do
       it ("charges " <> show record <> " while it waits for its region and for its grant, and nothing once settled: " <> name <> ", " <> hostOf preparing) $ do
         gate ← newDisarmedGate
         withGatedService defaultConfig alwaysAdmitting isJob gate $ \svc → do
-          (_, lease) ← openMain svc "main"
+          (_, lease) ← openGround svc "main"
           (base, _) ← charged svc
           host ← newHost False
           endpoint ← endpointFor svc preparing host
@@ -159,10 +160,10 @@ spec = describe "A read's record charge" $ do
         settleChecks svc
 
   it "refuses a cell read at the record check with 383 bytes free, holding nothing of it, and admits it with 384" $ do
-    base ← openedBase
+    base ← openedBase openGround
     let free bytes = defaultConfig {configRetainedBytes = base + bytes}
     withService (free (readRecord - 1)) $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       atStart ← held svc
       refused ← cellAt svc lease (tile 3 3 0)
       refusedWith refused `shouldBe` Just (RefusedBusy (BusyModel (BankFull StagingBank (base + readRecord - 1) base readRecord)))
@@ -170,13 +171,13 @@ spec = describe "A read's record charge" $ do
       charged svc >>= (`shouldBe` (base, []))
       settleChecks svc
     withService (free readRecord) $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       _ ← readCell svc lease (tile 3 3 0)
       charged svc >>= (`shouldBe` (base, []))
       settleChecks svc
 
   it "refuses a regional snapshot of one region at the record check with 383 bytes free, for its reservation with its reservation and 383 free, and admits it with its reservation and 384, a refusal holding nothing" $ do
-    base ← openedBase
+    base ← openedBase openMain
     let reservation = regionSnapshotReservation 1
         free bytes = defaultConfig {configRetainedBytes = base + bytes}
         refusedAt bytes = withService (free bytes) $ \svc → do
@@ -198,11 +199,13 @@ spec = describe "A read's record charge" $ do
       charged svc >>= (`shouldBe` (base, []))
       settleChecks svc
 
-  forM_ modelReads $ \(ModelRead name submit _) → do
+  -- a column's cancellation, waiting for its regions and staged, is "Test.TerrainRuntime.ColumnCharge"'s, and the staged cancellation of
+  -- the others "Test.TerrainRuntime.StagedReads"'s
+  forM_ [(name, submit) | ModelRead name submit _ ← modelReads, name /= "a column"] $ \(name, submit) →
     it ("returns every byte when it is cancelled while it waits for its region: " <> name) $ do
       gate ← newDisarmedGate
       withGatedService defaultConfig alwaysAdmitting isJob gate $ \svc → do
-        (_, lease) ← openMain svc "main"
+        (_, lease) ← openGround svc "main"
         atStart ← held svc
         host ← newHost False
         armGate gate
@@ -217,24 +220,10 @@ spec = describe "A read's record charge" $ do
         atomically (usageSTM svc) >>= (`shouldBe` [])
         settleChecks svc
 
-    it ("returns every byte when it is cancelled while its answer is staged, the grant withheld: " <> name) $
-      withService defaultConfig $ \svc → do
-        (_, lease) ← openMain svc "main"
-        atStart ← held svc
-        host ← newHost False
-        request ← okOf (submit svc (hostEndpoint svc Nothing host) lease)
-        staged svc host
-        cancel svc request >>= (`shouldBe` CancelWon)
-        drained svc
-        settledOf host >>= (`shouldBe` [Cancelled])
-        held svc >>= (`shouldBe` atStart)
-        atomically (usageSTM svc) >>= (`shouldBe` [])
-        settleChecks svc
-
   it "keeps a cell read cancelled while the owner computes its answer charged 384 until the owner's safe point, then returns it once" $ do
     gate ← newDisarmedGate
     withGatedService defaultConfig alwaysAdmitting isCaptured gate $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       atStart ← held svc
       (base, _) ← charged svc
       host ← newHost True

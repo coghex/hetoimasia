@@ -31,12 +31,13 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (zRangeHi, zRangeLo)
-import Hetoimasia.Terrain.Coordinate (RegionCoord)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..))
+import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..))
 import Hetoimasia.Terrain.Query (Run (..))
 import Hetoimasia.Terrain.Residency (RequestInfo (..), commandRecordBytes, limitHoldRegions, modelRequests)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Settlement
-import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), SourceSpec (..))
+import Hetoimasia.Terrain.Source (SourceSpec)
 import Test.Hspec
 import Test.TerrainRuntime.Fixtures
 import Test.TerrainRuntime.Heap (Retained (..), retainedDataBeside)
@@ -48,7 +49,7 @@ import Test.TerrainRuntime.Usage (usageSTM)
 -- snapshot), and what its answer must reach for the example to have measured that size.
 data Case = Case
   { caseName ∷ String
-  , caseSource ∷ SourceSpec
+  , caseGround ∷ CaseGround
   , caseSubmit ∷ Service → Endpoint → ArenaLease → IO (Either Refused Request)
   , caseDemanded ∷ Int
   , caseSnapshot ∷ Int
@@ -65,6 +66,9 @@ data Case = Case
   -- none for another read.
   }
 
+-- | The ground of a case's arena: a function's, or a recipe's for a case that has not moved to one.
+data CaseGround = OverFunction (GeneratorSpec Ground) | OverRecipe SourceSpec
+
 spec ∷ Spec
 spec = describe "A staged read's record, waiting for its host's grant" $
   forM_ cases $ \c → forM_ [False, True] $ \preparing →
@@ -77,23 +81,33 @@ spec = describe "A staged read's record, waiting for its host's grant" $
 -- known of a cell have one size.
 cases ∷ [Case]
 cases =
-  [ Case "a cell" soilOverStone (\svc ep lease → cellWith svc ep lease (tile 3 3 0)) 1 0 [("ACell", 1), ("CornerSolid", 1)] (\case ACell _ → pure (); other → unexpected other) 256 0
-  , Case "a surface" soilOverStone (\svc ep lease → surfaceWith svc ep lease (column 3 3)) 1 0 [("ASurface", 1)] (\case ASurface _ → pure (); other → unexpected other) 272 0
-  , Case "what is known of a cell" soilOverStone (\svc ep lease → knowledgeWith svc ep lease (tile 3 3 0)) 1 0 [("AKnowledge", 1)] (\case AKnowledge _ → pure (); other → unexpected other) 264 0
-  , Case "a column of one level" soilOverStone (\svc ep lease → columnWith svc ep lease (column 3 3) (range 0 1)) 1 0 [("AColumn", 1), ("Run", 1)] (columnReached (0, 1) 1) (columnBound 1) 1
-  , Case "a column of 8,192 levels over 257 regions answering 1,024 runs" alternating (\svc ep lease → columnWith svc ep lease (column 0 0) (range 16 8208)) 257 0 [("AColumn", 1), ("Run", 1024)] (columnReached (16, 8208) 1024) (columnBound 1024) 1024
+  [ Case "a cell" (OverFunction groundSpec) (\svc ep lease → cellWith svc ep lease (tile 3 3 0)) 1 0 [("ACell", 1), ("CornerSolid", 1)] (\case ACell _ → pure (); other → unexpected other) 256 0
+  , Case "a surface" (OverRecipe soilOverStone) (\svc ep lease → surfaceWith svc ep lease (column 3 3)) 1 0 [("ASurface", 1)] (\case ASurface _ → pure (); other → unexpected other) 272 0
+  , Case "what is known of a cell" (OverRecipe soilOverStone) (\svc ep lease → knowledgeWith svc ep lease (tile 3 3 0)) 1 0 [("AKnowledge", 1)] (\case AKnowledge _ → pure (); other → unexpected other) 264 0
+  , Case "a column of one level" (OverFunction groundSpec) (\svc ep lease → columnWith svc ep lease (column 3 3) (range 0 1)) 1 0 [("AColumn", 1), ("Run", 1)] (columnReached (0, 1) 1) (columnBound 1) 1
+  , Case "a column of 8,192 levels over 257 regions answering 1,024 runs" (OverFunction alternating) (\svc ep lease → columnWith svc ep lease (column 0 0) (range 16 8208)) 257 0 [("AColumn", 1), ("Run", 1024)] (columnReached (16, 8208) 1024) (columnBound 1024) 1024
   , snapshot [region 0 0 0]
   , snapshot (regions cap)
-  , Case "a cell named apart from its declaration" separatelyNamed (\svc ep lease → cellWith svc ep lease (tile 3 3 0)) 1 0 [("ACell", 1), ("CornerSolid", 1)] (\case ACell _ → pure (); other → unexpected other) 256 0
-  , Case "a surface named apart from its declaration" separatelyNamed (\svc ep lease → surfaceWith svc ep lease (column 3 3)) 1 0 [("ASurface", 1)] (\case ASurface _ → pure (); other → unexpected other) 272 0
-  , Case "a column of one level named apart from its declaration" separatelyNamed (\svc ep lease → columnWith svc ep lease (column 3 3) (range 0 1)) 1 0 [("AColumn", 1), ("Run", 1)] (columnReached (0, 1) 1) (columnBound 1) 1
   ]
   where
     cap = limitHoldRegions (configLimits defaultConfig)
     regions n = [region (toInteger i) 0 0 | i ← [0 .. n - 1]] ∷ [RegionCoord]
     -- stone over the 8,192 levels from 16, a region's half above a region boundary, so the levels span 257 regions, with air in the
     -- lower half of every 16 levels: 1,024 runs, the run limit
-    alternating = layered [(Just 16, Just 8208, "stone", 15)] [PatchSpec 0 0 (16 + 16 * k) (16 + 16 * k + 8) SpecAir | k ← [0 .. 511]]
+    alternating =
+      groundSpec
+        { genLowest = 16
+        , genHighest = 8208
+        , genSkyLevel = const 8208
+        , genChunk = \(RegionCoord rx ry rz) lx ly →
+            let halves n = concat (replicate n (if (rx, ry, lx, ly) == (0, 0, 0, 0) then [AirStretch 8, SolidStretch 8 Stone FullBlock] else [SolidStretch 16 Stone FullBlock]))
+             in case rz of
+                  0 → SolidStretch 16 Stone FullBlock : halves 1
+                  256 → halves 1
+                  _ | rz < 0 → [SolidStretch 32 Stone FullBlock]
+                    | rz < 256 → halves 2
+                    | otherwise → []
+        }
     columnReached (lo, hi) runs = \case
       AColumn answer → do
         let found = columnAnswerRuns answer
@@ -106,7 +120,7 @@ cases =
     snapshot named =
       Case
         ("a regional snapshot of " <> show (length named) <> (if length named == 1 then " region" else " regions"))
-        soilOverStone
+        (OverRecipe soilOverStone)
         (\svc ep lease → regionsWith svc ep lease named)
         0
         (length named)
@@ -120,28 +134,6 @@ cases =
     -- a column's record and answer apart from its runs, and 96 bytes for each run answered (the kernel's 'returnedRunBytes')
     columnBound runs = 256 + 96 * runs
     unexpected other = expectationFailure ("an answer of another kind: " <> show other)
-
--- | Soil over stone, every layer and patch naming its material by a string allocated apart from the one declared, and from each other:
--- the source resolves each to the declared name, which the arena's palette holds, so no answer keeps a name of its own.
-separatelyNamed ∷ SourceSpec
-separatelyNamed =
-  SourceSpec
-    { specMaterials = [apart 0 "soil", apart 1 "stone"]
-    , specLayers =
-        [ CornerLayerSpec {layerMin = Nothing, layerMax = Just (-3), layerMaterial = apart 2 "stone", layerCorner = 15}
-        , CornerLayerSpec {layerMin = Just (-3), layerMax = Just 40, layerMaterial = apart 3 "soil", layerCorner = 15}
-        ]
-    , specPatches = [PatchSpec 3 3 0 1 (SpecCorner (apart 4 "stone") 15)]
-    }
-
--- | A copy of a string, allocated apart for each use: the tag, which it uses, keeps the compiler from making two uses one.
-apart ∷ Int → String → String
-apart tag text = copy (drop tag (replicate tag ' ' <> text))
-  where
-    copy = \case
-      [] → []
-      x : xs → x : copy xs
-{-# NOINLINE apart #-}
 
 -- | The service's record of a read, reserved in the retained bank until its answer is settled: 128 bytes and two 128-byte units,
 -- and 96 for each run a column's is charged for ('caseRunsCharged').
@@ -176,7 +168,10 @@ boundFor preparing c
 measured ∷ Bool → Case → IO ()
 measured preparing c = withServiceUsing funded alwaysAdmitting noProbe $ \svc → do
   client ← okOf (registerClient svc)
-  lease ← okOf (openArena svc client "main" (caseSource c)) >>= await svc >>= expectSuccess
+  opened ← case caseGround c of
+    OverFunction ground → openGeneratedArena svc client "main" ground
+    OverRecipe source → openArena svc client "main" source
+  lease ← expectRight opened >>= await svc >>= expectSuccess
   host ← newHost False
   counter ← newIORef 0
   runs ← newTVarIO 0

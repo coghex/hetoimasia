@@ -16,17 +16,19 @@ import Control.Monad (filterM, forM_, replicateM_, unless, void, when)
 import Data.IORef
 import Data.Text (pack)
 import Data.Word (Word64)
-import Hetoimasia.Terrain.Coordinate (RegionCoord, decomposeTile)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..), decomposeTile)
+import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..))
 import Hetoimasia.Terrain.Residency
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Settlement
-import Hetoimasia.Terrain.Source (SourceSpec)
 import Test.Hspec
 import Test.TerrainRuntime.Fixtures
 import Test.TerrainRuntime.Usage (jobStartDisagreements, usageSTM)
 
 data World = World
-  { wClients ∷ IORef [Client]
+  { wTiles ∷ [(Integer, Integer, Integer)]
+  -- ^ The cells the steps choose from.
+  , wClients ∷ IORef [Client]
   , wLeases ∷ IORef [ArenaLease]
   , wRequests ∷ IORef [(Request, Host)]
   , wViews ∷ IORef [View]
@@ -48,11 +50,25 @@ pick world xs = Just . (xs !!) <$> next world (length xs)
 tiles ∷ [(Integer, Integer, Integer)]
 tiles = [(x, 0, z) | x ← [0, 1, 16, 17, -16], z ← [0, 1, 32]]
 
--- | Soil two levels thick over stone: a column's surface sits at level 1 and can be
--- edited down to -1, which is outside the tight extent, so a surface query that an
--- edit supersedes can be refused permanently when it is admitted again.
-thinSoil ∷ SourceSpec
-thinSoil = layered [(Just (-5), Just 0, "stone", 15), (Just 0, Just 2, "soil", 15)] []
+-- | The cells of the runs under capacity pressure, all inside the micro extent: each in a region of its own whose chunk a read
+-- of it asks for, and far more regions than the bank holds with their chunks.
+crowdedTiles ∷ [(Integer, Integer, Integer)]
+crowdedTiles = [(16 * x, 16 * y, 1) | x ← [-3 .. 3], y ← [-3 .. 3]]
+
+-- | One level of soil over stone: a column's surface sits at level 1, and level 0, the level under the lowest stated one, lies
+-- inside the two levels of the tight and micro extents. So a surface query's whole demand, which reaches down to it, is one
+-- region the extent allows, at its first admission and whenever an edit supersedes it.
+thinSoil ∷ GeneratorSpec Ground
+thinSoil =
+  groundSpec
+    { genLowest = 1
+    , genHighest = 2
+    , genSkyLevel = const 2
+    , genChunk = \(RegionCoord _ _ z) _ _ → case compare z 0 of
+        LT → [SolidStretch 32 Stone FullBlock]
+        EQ → [SolidStretch 1 Stone FullBlock, SolidStretch 1 Soil FullBlock]
+        GT → []
+    }
 
 spec ∷ Spec
 spec = describe "A randomized interleaving over the service" $ do
@@ -60,7 +76,7 @@ spec = describe "A randomized interleaving over the service" $ do
   jobsSeen <- runIO (newIORef (0 ∷ Int))
   forM_ [1 .. 24 ∷ Word64] $ \seed →
     it ("keeps every invariant and settles every request exactly once (seed " <> show seed <> ")") $
-      runSeed (tightConfig (2, 1, 2) 3 4096) False seed >>= \(n, _, j) → modifyIORef' plain (+ n) >> modifyIORef' jobsSeen (+ j)
+      runSeed (tightGroundConfig (2, 1, 2) 3 4096) tiles False seed >>= \(n, _, j) → modifyIORef' plain (+ n) >> modifyIORef' jobsSeen (+ j)
   covers "the plain runs" plain
   it "has load jobs the owner ran, each checked at the moment it started, across the plain runs" $ readIORef jobsSeen >>= \n → n `shouldSatisfy` (> 0)
   -- The same, with cancellations, lease releases and client ends injected by the owner
@@ -68,19 +84,17 @@ spec = describe "A randomized interleaving over the service" $ do
   injected <- runIO (newIORef (0 ∷ Int))
   forM_ [1 .. 24 ∷ Word64] $ \seed →
     it ("keeps every invariant when releases arrive while a preparation runs (seed " <> show seed <> ")") $
-      runSeed (tightConfig (2, 1, 2) 3 4096) True seed >>= \(n, _, _) → modifyIORef' injected (+ n)
+      runSeed (tightGroundConfig (2, 1, 2) 3 4096) tiles True seed >>= \(n, _, _) → modifyIORef' injected (+ n)
   covers "the runs with releases inside preparations" injected
-  -- And under capacity pressure that later clears: a bank that holds about two
-  -- regions and two commands, so refusals and waits are routine; every request must
+  -- And under capacity pressure that later clears: a bank that the
+  -- cells of the steps overfill with their regions and chunks several times over, one load job and three commands, so refusals and waits are routine; every request must
   -- still settle once the hosts are granted.
   pressed <- runIO (newIORef (0 ∷ Int))
   forM_ [1 .. 16 ∷ Word64] $ \seed →
     it ("settles every request once pressure clears (seed " <> show seed <> ")") $
-      runSeed (microConfigSlots 3) True (seed + 100) >>= \(n, _, _) → modifyIORef' pressed (+ n)
+      runSeed (microGroundConfigSlots 3) crowdedTiles True (seed + 100) >>= \(n, _, _) → modifyIORef' pressed (+ n)
   covers "the runs under capacity pressure" pressed
   -- And under tight service-wide limits (two arenas, a handful of leases and views),
-  -- with staging four times its minimum (since a load's scratch counts the runs it
-  -- reads, these seeds reach no retiring arena at three times),
   -- where a closed arena whose snapshot is borrowed is routinely retiring while an
   -- open is admitted or refused. After every step each limit's count must equal the
   -- entities holding the resource of every state, retiring included, and no
@@ -89,18 +103,18 @@ spec = describe "A randomized interleaving over the service" $ do
   retiringSeen <- runIO (newIORef (0 ∷ Int))
   forM_ [1 .. 24 ∷ Word64] $ \seed →
     it ("counts every resource-holding entity against every limit (seed " <> show seed <> ")") $
-      runSeed ((tightConfigStaging 4 (2, 1, 2) 3 4096) {configMaxArenas = 2, configMaxLeases = 5, configMaxViews = 2, configMaxClients = 3}) True (seed + 200) >>= \(n, r, _) → modifyIORef' limited (+ n) >> modifyIORef' retiringSeen (+ r)
+      runSeed ((tightGroundConfig (2, 1, 2) 3 4096) {configMaxArenas = 2, configMaxLeases = 5, configMaxViews = 2, configMaxClients = 3}) tiles True (seed + 200) >>= \(n, r, _) → modifyIORef' limited (+ n) >> modifyIORef' retiringSeen (+ r)
   covers "the runs under tight service limits" limited
   it "has steps where a closed arena was still retiring across the runs under tight service limits" $ readIORef retiringSeen >>= \n → n `shouldSatisfy` (> 0)
   where
     -- A single seed may by chance end with no success; a group of them must not.
     covers label counter = it ("has requests that succeed across " <> label) $ readIORef counter >>= \n → n `shouldSatisfy` (> 0)
 
--- | One seeded run. With the injection on, the owner performs a seeded cancellation,
+-- | One seeded run, its steps choosing among the cells given. With the injection on, the owner performs a seeded cancellation,
 -- lease release or client end inside each preparation, and the model and table are
 -- checked there too, while the credits are held.
-runSeed ∷ Config → Bool → Word64 → IO (Int, Int, Int)
-runSeed config inject seed = do
+runSeed ∷ Config → [(Integer, Integer, Integer)] → Bool → Word64 → IO (Int, Int, Int)
+runSeed config cells inject seed = do
   hook <- newIORef Nothing
   let probe = Probe $ \point → case point of
         PointStaging _ | inject → inside hook
@@ -108,12 +122,12 @@ runSeed config inject seed = do
         PointJob arena loaded → job hook arena loaded
         _ → pure ()
   withServiceUsing config alwaysAdmitting probe $ \svc → do
-        world <- World <$> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef (seed * 7919) <*> newIORef [] <*> newIORef 0 <*> newIORef 0
+        world <- World cells <$> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef (seed * 7919) <*> newIORef [] <*> newIORef 0 <*> newIORef 0
         writeIORef hook (Just (svc, world))
         -- Two clients and a first arena, so the steps have something to act on.
         forM_ [0, 1 ∷ Int] $ \_ → registerClient svc >>= either (const (pure ())) (\c → modifyIORef' (wClients world) (c :))
         firstClient <- head' <$> readIORef (wClients world)
-        forM_ firstClient $ \c → openArena svc c "arena0" thinSoil >>= either (const (pure ())) (\p → await svc p >>= either (const (pure ())) (\l → modifyIORef' (wLeases world) (l :)))
+        forM_ firstClient $ \c → openGeneratedArena svc c "arena0" thinSoil >>= either (const (pure ())) (\p → await svc p >>= either (const (pure ())) (\l → modifyIORef' (wLeases world) (l :)))
         replicateM_ 300 (harvest world >> randomStep svc world 0 >> checkAll svc world)
         -- Every host is granted and every result taken as it settles: no request may
         -- stay waiting on a refusal that will never clear, so all of them settle.
@@ -238,7 +252,7 @@ randomStep svc world depth = do
           host <- newHost True
           submit host =<< attachArenaWith svc (hostEndpoint svc Nothing host) c name
       | r < 43 → withLease $ \l → do
-          Just (x, y, z) <- pick world tiles
+          Just (x, y, z) <- pick world (wTiles world)
           host <- newHost =<< fmap (== 0) (next world 3)
           kind <- next world 3
           submit host =<< case kind of
@@ -246,7 +260,7 @@ randomStep svc world depth = do
             1 → columnWith svc (hostEndpoint svc Nothing host) l (column x y) (range 0 2)
             _ → surfaceWith svc (hostEndpoint svc Nothing host) l (column x y)
       | r < 68 → withLease $ \l → do
-          Just (x, y, z) <- pick world tiles
+          Just (x, y, z) <- pick world (wTiles world)
           host <- newHost =<< fmap (/= 0) (next world 3)
           submit host =<< removeWith svc (hostEndpoint svc Nothing host) l (tile x y z) Nothing
       | r < 73 → do
@@ -259,7 +273,7 @@ randomStep svc world depth = do
       | r < 89 → pick world clients >>= mapM_ (endClient svc)
       | r < 93 → viewStep
       | r < 98 && depth < 2 → withLease $ \l → do
-          Just (x, y, z) <- pick world tiles
+          Just (x, y, z) <- pick world (wTiles world)
           let (area, _) = decomposeTile (tile x y z)
           void $ withSnapshot svc l [area] $ \_ → do
             -- Often the borrower's own arena is closed while the borrow is held: the
@@ -274,7 +288,7 @@ randomStep svc world depth = do
     withLease k = readIORef (wLeases world) >>= pick world >>= mapM_ k
     opened c name = do
       host <- newHost True
-      r <- openArenaWith svc (hostEndpoint svc Nothing host) c name thinSoil
+      r <- openGeneratedArenaWith svc (hostEndpoint svc Nothing host) c name thinSoil
       submit host r
       -- The creator's lease arrives through the host; remember it once settled.
       settled <- settledOf host
@@ -298,7 +312,7 @@ randomStep svc world depth = do
       case (kind, views, leases) of
         (0, _, _) → withClientView
         (1, v : _, l : _) → do
-          Just (x, y, z) <- pick world tiles
+          Just (x, y, z) <- pick world (wTiles world)
           let (area, local) = decomposeTile (tile x y z)
           _ <- setViewDemand svc v l [RegionDemand area (coverageTile local) False]
           pure ()
