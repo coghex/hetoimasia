@@ -1,6 +1,7 @@
 -- | A read whose answer is staged and waits for its host's grant keeps only what it needs to be delivered: what a caller sees of it
 -- is unchanged. An answer the arena has moved past is computed again and delivered at the current revisions, for a host that settles
--- directly and one that prepares; a regional snapshot settles at the version it pinned, its charge becoming its footprint; and a waiting read that is cancelled gives everything back.
+-- directly and one that prepares; a regional snapshot settles at the version it pinned, its charge becoming its footprint; and a
+-- waiting read that is cancelled gives everything back.
 --
 -- Every order here is set by the host's grant, a removal awaited before it, or a gate; how many times a preparing host's preparation
 -- ran is an outcome its host observes, and is counted.

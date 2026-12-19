@@ -86,9 +86,10 @@ spec = describe "A randomized interleaving over the service" $ do
     it ("keeps every invariant when releases arrive while a preparation runs (seed " <> show seed <> ")") $
       runSeed (tightGroundConfig (2, 1, 2) 3 4096) tiles True seed >>= \(n, _, _) → modifyIORef' injected (+ n)
   covers "the runs with releases inside preparations" injected
-  -- And under capacity pressure that later clears: a bank that the
-  -- cells of the steps overfill with their regions and chunks several times over, one load job and three commands, so refusals and waits are routine; every request must
-  -- still settle once the hosts are granted.
+  -- And under capacity pressure that later clears: a bank of two
+  -- regions of a query and their loads, which the regions the steps choose from, each with its
+  -- chunk, overfill several times over, with one load job and three commands, so refusals and
+  -- waits are routine; every request must still settle once the hosts are granted.
   pressed <- runIO (newIORef (0 ∷ Int))
   forM_ [1 .. 16 ∷ Word64] $ \seed →
     it ("settles every request once pressure clears (seed " <> show seed <> ")") $
