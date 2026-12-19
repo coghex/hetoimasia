@@ -53,7 +53,7 @@ concrete precondition
 - [x] WGS-10. Delete the terrain service's examples whose subject is the recipe — [#944]
 - [x] WGS-35. Put the terrain service's test fixture on a function arena, with its open, close, authority and budget examples — [#946]
 - [x] WGS-36. Move the terrain service's read examples onto a function arena — [#948]
-- [ ] WGS-37. Move the terrain service's edit and receipt examples onto a function arena
+- [x] WGS-37. Move the terrain service's edit and receipt examples onto a function arena — [#950]
 - [ ] WGS-38. Move the backed service's examples onto a function arena
 - [ ] WGS-39. Move the store's scene examples onto function ground
 - [ ] WGS-6. Copy and draw generated ground
@@ -2301,6 +2301,25 @@ for the manager's ordering:
 > cover. Four sets of examples that stand on a small bank may be restated
 > for pressure as WGS-35's were. Nothing was run: an example that does not
 > hold stays on the recipe side unchanged and named, for WGS-41.
+>
+> Revised after readiness rounds 1 and 2 (2026-12-19): an open that an
+> example makes itself keeps its client, its name and its path, and only
+> its ground changes. Pressure is reckoned inside one live arena, a run's
+> evidence is read while that arena is open, and the suite's ordinary pass
+> decides. Approved in round 3.
+>
+> Merged as PR #949 (`3232b399d`), after one review round: 191 moved, 14
+> deleted, 18 left on a recipe and 6 on no ground, as predicted. None was
+> left for WGS-41 beyond the four rows. No library file changed and no
+> figure moved. One manager amendment (948-A): the suite's own account
+> (`Test.TerrainRuntime.Usage`) learned the one state only a function
+> arena has, a region listed with a chunk and no detail, which a
+> knowledge read asks for across its tile's face and the reveal chain
+> across a face an edit opened; a job that loads a chunk alone holds no
+> detail reservation. A wait was added in six places. The seeded runs
+> under capacity pressure met their condition by one eviction in the
+> ordinary pass: on one capability most runs end their 300 steps before
+> the owner has loaded much. The suite's CI run went from 745 s to 603 s.
 
 - **Outcome:** the service's examples of reads and their charges stand on a
   function arena.
@@ -2318,6 +2337,24 @@ for the manager's ordering:
 - **Open questions:** `None`
 
 ### WGS-37. Move the terrain service's edit and receipt examples onto a function arena
+
+> Filed as #950 (manager sign-off, 2026-12-19), after WGS-36 merged. Of
+> the five modules' 122 examples, 93 are predicted to move (one reads its
+> two cells before its storage fault is armed), 1 is deleted as a
+> duplicate, 3 open no arena, and 25 stay on a recipe. Twenty-four of
+> those take or ask for a regional snapshot, most through a helper that
+> reads a cell every way, for WGS-40: ten of `Narrowing`'s and five of
+> `Replacements`' among them. One stays for WGS-41: "gives discovery its
+> turn while removals refused for capacity are still queued, so later
+> ones commit". The reveal chain's plans take the slot with discovery's
+> fairness after explicit work, as over a recipe, but an obligation takes
+> the chain two plans or more with a worker's analysis between, so twelve
+> removals do not settle whether a second one commits. WGS-41 decides
+> whether to write a function-ground example sized for the chain's plans.
+> The two examples WGS-10 left whole move whole: none of their assertions
+> is of a closure. Three examples that stand on a small bank may be
+> restated for pressure. Nothing was run: an example that does not hold
+> stays on the recipe side unchanged and named, for WGS-41.
 
 - **Outcome:** the service's examples of edits and receipts stand on a
   function arena.
