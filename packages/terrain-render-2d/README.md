@@ -59,8 +59,8 @@ GLFW, runtime terrain service or GPU backend package reaches it.
 Every value is immutable and every function is pure, so there is no state to own:
 
 - The *caller* owns the one current `CameraState` and replaces it with each
-  transition's result, and owns the `Source`, `Changes` and `Availability` values
-  a `TerrainFacts` names. The residency owner is the writer of availability.
+  transition's result, and owns the ground (a `Source`, or a `HeldGround` and the
+  sky levels stated for it), `Changes` and `Availability` values a `TerrainFacts` names. The residency owner is the writer of availability.
 - A `CellPlan` is a whole immutable value. Planning again returns a new one; a
   retained older plan is never changed. The adoption and lifetime of a plan
   belong to its consumer.
@@ -151,7 +151,7 @@ gesture accumulators.
   supported level, which includes the same cells. Manual, it is the selected level
   exactly with no headroom.
 - **Follow.** The surface is the highest remaining solid cell of the anchor column
-  from the source *and* retained removals. Adopting it sets `camClip` and moves
+  from the ground *and* retained changes. Adopting it sets `camClip` and moves
   `camRef` to the surface's top plane, `surface + 1`. A *known empty* column
   preserves the current slice and reference and reports `FollowColumnEmpty`. A
   column whose facts are *unavailable* is not empty: the slice and reference are
@@ -184,9 +184,9 @@ gesture accumulators.
 
 ## Facts, availability and the three-way answer
 
-`TerrainFacts` names a `Source`, the retained `Changes` and an `Availability`,
+`TerrainFacts` names the ground (`FactsGround`), the retained `Changes` and an `Availability`,
 with the `Versions` (arena incarnation, content revision, residency generation)
-the caller stamps on them. Cell values come from the source plus removals (the
+the caller stamps on them. Cell values come from the ground plus the retained changes (the
 TRA-2 authority); whether a cell may be *shown* is the residency owner's
 `Availability`: per horizontal chunk (16 × 16 columns), the half-open level
 intervals that are ready, or `AllKnown`. A level in no ready interval is
@@ -199,6 +199,51 @@ seam between them is invisible.
 
 `columnFacts` reads a window of one column as runs over the source's and the
 availability's intervals; a long gap of air, solid or removed cells is one run.
+
+### The two forms of ground
+
+* `RecipeGround source` is a recipe's `Source`, which answers every read.
+* `GeneratedGround ground skies` is a [function source](../terrain/README.md#function-source) held
+  with its packed chunks (`HeldGround`), and the sky levels the caller states: a finite map
+  from columns to levels, which may be empty. No reader calls the game's sky-level function
+  or its chunk function, whatever is held and whatever is stated.
+
+Over generated ground a ready level answers what the kernel's `cellAt` answers over the held
+chunks and the retained changes. A level whose read needs a chunk the ground does not hold is
+`FUnknown`, never air and never solid. No chunk is needed below the lowest stated level, at or
+above the highest, at or above the column's stated sky level, or where a retained change fixes its
+own cell (an exact cell, or air). The query limits apply to each ready piece as they do over a
+recipe, a stretch of unknown levels counting as one run. The ground is read one chunk's levels at a
+time, and the levels of a chunk that is not held one by one, at most 32 a chunk.
+
+**Stated sky levels.** A recipe is whole, so its highest solid cell is always known. Generated
+ground may hold rock anywhere below a column's sky level, so with none stated `surfaceAt`
+needs every chunk from the highest stated level down to the first solid cell, regions of plain
+air included. With a column's sky level stated, it needs none at or above that level. Where it
+needs a chunk that is not held it answers `SurfaceUnavailable` with the highest level of that
+chunk's region below the sky level (the highest stated level when none is stated), so the
+demand made from it names that region. A stated level outside the ground's stated levels is ignored.
+
+**A chunk that is not held, in a plan and a camera.** An `FUnknown` level takes one path, whether
+the availability or a missing chunk made it unknown:
+
+* Knowledge decides first. An undiscovered level is fog and a pending one is pending, and
+  neither reads the ground.
+* An `FUnknown` run the plan reads is a pending span: drawn as nothing, hiding nothing.
+* The visible demand is made from the pending spans the plan keeps, within its limits, so it
+  names such a level unless a limit cut its chunk (`cdTruncated`).
+* Following, and a jump with no level, demand the level `surfaceAt` reports.
+* The prefetch demand and a jump to a stated level ask the availability alone. Neither names a ready
+  level whose chunk is missing, and such a jump lands on it.
+
+**What the caller owes.**
+
+* It marks ready only levels the ground can answer, because the prefetch demand and a jump to
+  a stated level never read the ground and would not ask for a chunk behind a ready level.
+* A sky level it states is the game's promise, as the game's sky-level function is: a wrong one
+  gives a wrong picture. It works the levels out beforehand; a reader only looks them up.
+* It changes the `Versions` when the chunks held or the sky levels stated change, as for any
+  other change to the facts.
 
 ## Terrain atlases and checked regions (TRA-17)
 
@@ -407,7 +452,7 @@ immutable snapshot and returns values.
 
 | Input | Module | What it is |
 | --- | --- | --- |
-| Terrain facts | `Facts` | The source, retained removals and availability (unchanged). |
+| Terrain facts | `Facts` | The ground (a recipe, or generated ground held as chunks), retained changes and availability. |
 | Knowledge | `Knowledge` | Per cell: `CellUndiscovered`, `CellDiscovered`, `CellSolidKnown` or `CellPending`, as a default, uniform 32-level region summaries and exact column runs (most specific wins), with a caller revision. |
 | Assets | `Assets` | The colour artwork and map **coverage planes** (TRA-15 `CoveragePlane`, 96 x 64) of one adopted style, each with its texture and coverage version. |
 | Camera, setup, configuration | `Camera`, `Projection`, `Cells` | The existing camera and view setup; a `CellConfig` with the 250-level band, slack, prefetch margin and `CellLimits`. |

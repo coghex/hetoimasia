@@ -25,7 +25,7 @@ transactional ownership, revisions and live offload (TRA-4), Lua copying
 | `Hetoimasia.Terrain.Discovery.Stored` | The constructors of a closure's private records, for a store's codec, whose values are used as it builds them |
 | `Hetoimasia.Terrain.Cell` | Authored materials, the air-or-solid cell value, half-open Z intervals, columns |
 | `Hetoimasia.Terrain.Source` | The declarative layered source: definition, validation, limits and byte accounting |
-| `Hetoimasia.Terrain.Generated` | The function source: the caller's material type, stated levels, sky-level and chunk functions, packing a chunk, and reading it from held chunks |
+| `Hetoimasia.Terrain.Generated` | The function source: the caller's material type, stated levels, sky-level and chunk functions, packing a chunk, reading it from held chunks, and held ground with no type parameter (`HeldGround`) |
 | `Hetoimasia.Terrain.Pockets` | The pockets of covered air of one packed chunk of a function source: open sky, pockets, their identities, sky contact and face openings |
 | `Hetoimasia.Terrain.Changes` | Retained replacements: tagged air and corner-mask runs, whole-cell removal, conditional narrowing, merge and restore |
 | `Hetoimasia.Terrain.Query` | Cell, complete column-range and highest-occupied queries over source plus changes |
@@ -480,7 +480,8 @@ oversized or endless definition costs work bounded by the limit.
 whether or not any cell is resident and does not depend on request order. Its
 functions are the methods of `Ground`, which a recipe `Source` and a function
 source with its held chunks (`HeldSource`, see [Function source](#function-source))
-both instantiate; over a recipe each answer is the value described here.
+both instantiate; over a recipe each answer is the value described here. `HeldGround` is that second
+kind with its source's type parameter hidden, and answers as it does.
 
 - `cellAt` answers `Air` or `CornerSolid material mask`. `cellShapeKey` gives a
   stored cell the `ShapeKey` the geometry table lists for it (`Nothing` for air).
@@ -531,8 +532,9 @@ bank or budget figure is added.
 Making a source calls neither function. The continuation receives the source under a type
 parameter `s` it cannot name, which `withGenerated` makes fresh for each source: the source,
 the chunks it packs, the chunks held and the held source all carry it, so a chunk packed by
-one source does not type-check against another's reads. A source lives as long as its
-continuation runs.
+one source does not type-check against another's reads. A source lives as long as something
+holds it; a value kept past the continuation hides the parameter, as
+[held ground](#held-ground-with-no-type-parameter) does.
 
 ### Return form
 
@@ -589,6 +591,26 @@ A service that holds chunks for its callers uses five more pure exports, none of
   because a packed chunk already holds air at and above every column's sky level.
 * `materializeReusing` materializes over a held source keeping the resident cells it is merged with as they are, and asks the source
   only for the levels no resident segment holds, so a load needs no chunk its own levels do not.
+
+### Held ground with no type parameter
+
+A held source carries the type parameter of its source, which a value kept outside the
+source's continuation cannot name. `HeldGround` hides it: one value that a draw input or a
+regional copy can hold.
+
+* `heldGround source chunks` makes one. It is a `Ground` whose reads answer
+  `Either GroundFailure`, and each answers what it answers over `chunkGround (holding source chunks)`:
+  every column from its held chunk and the stated levels alone. With no sky level to go by, a
+  highest-occupied read starts at the highest stated level and needs every chunk from there
+  down to the first solid cell, chunks of plain air included.
+* `statedSky sky ground` is the same ground read with that sky level for every column, as
+  `withSkyLevel` reads: no chunk at or above the level is needed. The level is the caller's
+  promise, and one outside the stated levels answers `SkyLevelOutside` where a read depends on it.
+* `heldGroundLevels ground` gives the lowest and the highest stated level.
+
+No read through a `HeldGround` calls the sky-level function or the chunk function. The value is
+immutable, owns no thread or resource, and keeps its source and the chunks it was given alive
+for as long as it is held.
 
 ### Size
 
