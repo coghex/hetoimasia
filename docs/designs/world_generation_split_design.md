@@ -2457,6 +2457,14 @@ for the manager's ordering:
 > column of empty sky regions); a reader that calls the game's sky-level
 > function (game code in a pure reader, with no typed failure). The recipe
 > examples do not move here.
+>
+> Revised after readiness round 1 (2026-12-19). The body now says which
+> demands name a ready level whose chunk is missing, as they work today:
+> the cell plan's visible demand names every pending span, the camera's
+> names the level it finds unavailable, and only the prefetch demand is
+> made from the availability alone. A stored change that fixes its own
+> cell, an exact cell or a removal, answers with no chunk, by the kernel's
+> rule. The body names every existing test file it edits.
 
 - **Outcome:** the 2D terrain render input, and the readers of a copied
   region's cells, read a recipe or generated ground held as chunks, and call
@@ -2471,10 +2479,12 @@ for the manager's ordering:
 - **Relevant decisions:** D-8, D-10, D-18
 - **Acceptance signals:** over a small function ground the test states, edited
   and not, the render input's column and surface answers equal values the
-  test states; a level whose chunk is not held is unavailable; the highest
-  solid cell that needs a chunk not held is unavailable and its demand names
-  that chunk's region, while a window's demand comes from the availability
-  alone, as over a recipe; a counting generator shows no call from a reader;
+  test states; a level whose chunk is not held is unknown, drawn as nothing
+  and named in the cell plan's visible demand, while the prefetch demand
+  comes from the availability alone, as over a recipe; the highest solid
+  cell that needs a chunk not held is unavailable and the camera's demand
+  names that chunk's region; a stored change that fixes its own cell answers
+  with no chunk; a counting generator shows no call from a reader;
   the package's recipe examples pass unchanged.
 - **Out of scope:** the service (WGS-6); the residency model (WGS-43); moving
   the package's examples (WGS-44); GPU work.
