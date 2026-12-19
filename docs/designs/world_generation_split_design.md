@@ -56,7 +56,11 @@ concrete precondition
 - [x] WGS-37. Move the terrain service's edit and receipt examples onto a function arena — [#950]
 - [x] WGS-38. Move the backed service's examples onto a function arena — [#952]
 - [ ] WGS-39. Move the store's scene examples onto function ground
+- [ ] WGS-42. Read the 2D draw input and a regional copy's cells over either kind of ground
+- [ ] WGS-43. Let a regional copy ask for its regions' chunks in the residency model
 - [ ] WGS-6. Copy and draw generated ground
+- [ ] WGS-44. Move the 2D terrain render examples onto function ground
+- [ ] WGS-45. Plan regional knowledge by runs over function ground — [deferred]: a measured build of WGS-6 shows the cell-by-cell plan is too slow
 - [ ] WGS-40. Move the regional snapshot examples onto a function arena
 - [ ] WGS-41. Delete the recipe side of the terrain service's fixtures and the last recipe examples of its suites
 - [ ] WGS-7. Read and edit a host-opened generated arena from Lua
@@ -1019,7 +1023,9 @@ WGS-28 to WGS-31 and WGS-21 follow WGS-9 in that order, and WGS-35 to WGS-39
 follow WGS-10 in that order; WGS-40 waits for WGS-6, because a function arena
 refuses a regional snapshot until then, and WGS-41 is last. WGS-27 needs WGS-2
 only and can run beside the critical path; WGS-5 and WGS-20 wait for it. WGS-6 and WGS-7 follow WGS-34 and are
-independent of each other. Every intermediate state is coherent: until WGS-13
+independent of each other. WGS-42 and WGS-43 come before WGS-6 and are
+independent of each other; WGS-44 follows WGS-42; WGS-45 is filed only if a
+measured build of WGS-6 shows the need. Every intermediate state is coherent: until WGS-13
 no load reveals covered air, which stays unknown, until WGS-26 a knowledge
 read of a function arena is refused, until WGS-5 a removal or a narrowing
 of a function arena is refused with a typed error, and until WGS-34 a
@@ -1030,7 +1036,8 @@ by the splits of WGS-4, WGS-19, WGS-20 and WGS-21 by the split of WGS-9, and
 WGS-22 by D-22, WGS-23 by the first review of WGS-4, WGS-24 and WGS-25 by
 the split of WGS-13, and WGS-26 by the first review of WGS-13, and WGS-27 to WGS-31 by the split
 of WGS-20, and WGS-32, WGS-33 and WGS-34 by the splits of WGS-5, and WGS-35 to
-WGS-41 by the split of WGS-10, and all sit in
+WGS-41 by the split of WGS-10, and WGS-42 to WGS-45 by the split of WGS-6,
+and all sit in
 work order, not numeric order.
 
 Interaction with the shape retirement in flight (#837, then #838, then #836),
@@ -1047,8 +1054,8 @@ for the manager's ordering:
   shapes only. It is cleanest after #836; before it, the two conflict in text,
   not in meaning.
 - **#838** (draw corner shapes) rewrites `terrain-render-2d`'s catalog and
-  examples. WGS-6 moves those examples onto function ground and comes after
-  it.
+  examples. WGS-44 (split from WGS-6) moves those examples onto function
+  ground and comes after it.
 - **WGS-9, WGS-10, WGS-11** rewrite fixtures #836 also rewrites (side shapes
   out of every fixture). They come after #836.
 - **WGS-1** touches none of these paths and can run beside the retirement.
@@ -2434,27 +2441,129 @@ for the manager's ordering:
 - **Out of scope:** new behaviour; the modules of the other slices.
 - **Open questions:** `None`
 
-### WGS-6. Copy and draw generated ground
+### WGS-42. Read the 2D draw input and a regional copy's cells over either kind of ground
 
-- **Outcome:** a regional snapshot and the 2D terrain render input read
-  generated ground without calling the game's function.
-- **Scope:** `RegionSnapshot` over a generated arena; `regionCell` and the
-  `terrain-render-2d` cell and fact readers over it; regional knowledge
-  planned by runs over generated ground (moved from WGS-3, whose cell-by-cell
-  plan answers until then).
+> Added by the split of WGS-6 (manager sign-off, 2026-12-19).
+
+- **Outcome:** the 2D terrain render input, and the readers of a copied
+  region's cells, read a recipe or generated ground held as chunks, and call
+  neither of the game's functions.
+- **Scope:** `terrain-render-2d`'s `TerrainFacts`, `columnFacts` and
+  `surfaceAt` over either kind of ground; what the kernel gives a holder of
+  chunks to read them by, outside the service; ground the input does not hold
+  reads as unavailable, never as air. No service change.
 - **Phase:** 4
 - **Depends on:** WGS-34
 - **Ordering:** `independent`
-- **Relevant decisions:** D-1
+- **Relevant decisions:** D-8, D-10, D-18
+- **Acceptance signals:** over a small function ground the test states, edited
+  and not, the render input's column and surface answers equal values the
+  test states; a level whose chunk is not held is unavailable, and the demand
+  names it; a counting generator shows no call from a reader; the package's
+  recipe examples pass unchanged.
+- **Out of scope:** the service (WGS-6); the residency model (WGS-43); moving
+  the package's examples (WGS-44); GPU work.
+- **Open questions:** one, decided with this slice's draft (manager,
+  2026-12-19): what the highest solid cell of a column answers when the input
+  lacks a chunk above it.
+
+### WGS-43. Let a regional copy ask for its regions' chunks in the residency model
+
+> Added by the split of WGS-6 (manager sign-off, 2026-12-19). Over a recipe a
+> copy loads nothing. Over generated ground each copied region between the
+> stated levels needs its chunk, generated when it is not in memory (D-10).
+
+- **Outcome:** the residency model lets a regional copy ask for the chunks of
+  its regions, charged and released as any demand for a chunk is.
+- **Scope:** the pure model in `hetoimasia-terrain`: a copied hold's demand
+  for its regions' chunks alone, its charge, its failure and its release. No
+  service change.
+- **Phase:** 4
+- **Depends on:** WGS-32
+- **Ordering:** `independent`
+- **Relevant decisions:** D-10, D-17, D-20, D-22
+- **Acceptance signals:** a copy's demand creates a job for each chunk that
+  is not held and none for one that is; a failed job reports the copy among
+  its callers and no other; the copy's release ends its interest and no
+  other's; every ledger stays derived from the model's records under the
+  randomized interleaving; a recipe arena's charges are unchanged.
+- **Out of scope:** the service (WGS-6); the copies' budget (WGS-6).
+- **Open questions:** `None`; D-17 carries a stop rule on the budgets.
+
+### WGS-6. Copy and draw generated ground
+
+> Narrowed by a split (manager sign-off, 2026-12-19). As first written this
+> slice did not fit one pull request. It is now the service's part: a
+> regional snapshot of a function arena. The render input and the readers'
+> types are WGS-42, the copy's demand for chunks in the residency model is
+> WGS-43, the render package's examples are WGS-44, and regional knowledge
+> planned by runs is WGS-45, deferred: the cell-by-cell plan answers every
+> cell, and a build's working memory already counts all 8,192 cells of a
+> region. Two questions are with the owner before this slice is drafted.
+> The first is D-18's stop rule. By the code's constants the most a copied
+> region may hold rises from 66,832 to 84,864 bytes, its chunk at most
+> 18,008 and 24 to hold it, so the largest single copy the 16 MiB budget
+> admits falls from 201 regions to 158. The second would amend D-23: whether
+> a copy's build takes the request in hand's four analysed chunks, one
+> region at a time.
+
+- **Outcome:** a regional snapshot of a function arena answers every cell
+  and what is known of it, and its readers call neither of the game's
+  functions.
+- **Scope:** `requestRegionSnapshot` over a function arena: its admission,
+  its demand for its regions' chunks, the build with the analysed chunks it
+  needs, and the copy's charge with the chunks it holds (D-18); knowledge by
+  the cell-by-cell plan.
+- **Phase:** 4
+- **Depends on:** WGS-42, WGS-43
+- **Ordering:** `independent`
+- **Relevant decisions:** D-1, D-10, D-18, D-20, D-23
 - **Acceptance signals:** a regional copy of generated ground, edited and not,
-  answers every cell as `cellAt` does at its revision; a counting generator
-  shows no call from a reader of the copy or of the render input; the render
-  input equals the values the test states; every enabled `terrain-render-2d`
-  example stands on a function.
-- **Out of scope:** GPU work; Widdershins' own streaming.
-- **Open questions:** `None`; D-18 carries a stop rule: the measured figures
-  go to the owner before this slice is filed. The size of a chunk's generated
-  ground is WGS-16's figure and its measured report.
+  answers every cell as `cellAt` does at its revision and what is known of
+  it as `knowledgeAt` does; a counting generator shows no call from a reader
+  of the copy; a copy answers the same after its chunks left memory; the
+  reservation and the footprint count the chunks; the pull request reports
+  the build's time, which is no condition.
+- **Out of scope:** GPU work; Widdershins' own streaming; the render package
+  (WGS-42, WGS-44).
+- **Open questions:** two, with the owner (above). D-18 carries a stop rule:
+  the figures go to the owner before this slice is filed. The size of a
+  chunk's generated ground is WGS-16's figure and its measured report.
+
+### WGS-44. Move the 2D terrain render examples onto function ground
+
+> Added by the split of WGS-6 (manager sign-off, 2026-12-19). A test
+> migration, leaning to delete (D-8 as amended).
+
+- **Outcome:** the examples of `terrain-render-2d` stand on function ground.
+- **Scope:** the package's fixtures and examples that build a recipe, moved
+  or deleted under the owner's rule.
+- **Phase:** 4
+- **Depends on:** WGS-42
+- **Ordering:** `not on the critical path`
+- **Relevant decisions:** D-8
+- **Acceptance signals:** as WGS-19's, for this package; every example that
+  stays stands on a function.
+- **Out of scope:** new behaviour; GPU work; the service's suites.
+- **Open questions:** `None`
+
+### WGS-45. Plan regional knowledge by runs over function ground
+
+> **Deferred:** a measured build of WGS-6 shows the cell-by-cell plan is too
+> slow. Added by the split of WGS-6 (manager sign-off, 2026-12-19); it was
+> moved to WGS-6 from WGS-3.
+
+- **Outcome:** the pure kernel plans a region's knowledge over function
+  ground by runs, evaluating fewer cells than the cell-by-cell plan.
+- **Scope:** `planRegionKnowledgeOf` over a function environment.
+- **Phase:** 4
+- **Depends on:** WGS-6
+- **Ordering:** `not on the critical path`
+- **Relevant decisions:** D-13
+- **Acceptance signals:** the assembled answer equals `queryCell` at every
+  cell of grounds the test states; the plan's evaluations are reported.
+- **Out of scope:** the service.
+- **Open questions:** `None`
 
 ### WGS-40. Move the regional snapshot examples onto a function arena
 
