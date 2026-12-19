@@ -18,7 +18,10 @@
 -- The rule is the owner's: never under-charged. For every bank, slot and arena, in every
 -- state, the charge is at least what the service holds; the comparison is exact only
 -- where the issue states an exact charge (a request's command record, a removal's edit
--- and staging reservations, the command slots, the snapshot holds, the retained bank). Both views are plain
+-- and staging reservations, the command slots, the snapshot holds, the retained bank). One state exists only over a
+-- function arena: a chunk with no detail, which a knowledge read asks for across its tile's face and the reveal chain
+-- across a face an edit opened. A region listed so holds no detail to compare, and the job that loads it no detail
+-- reservation; that the service holds exactly the chunks it is charged for is 'inspectInvariants''s. Both views are plain
 -- data, so a test can damage one of them the way a faulty model would and require the
 -- comparison to fail: that is how the oracle is itself tested.
 module Test.TerrainRuntime.Usage
@@ -43,6 +46,7 @@ module Test.TerrainRuntime.Usage
 import Control.Concurrent.STM (STM)
 import qualified Data.Map.Strict as Map
 import Data.Map.Strict (Map)
+import Data.Maybe (isJust)
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Coordinate (RegionCoord)
 import Hetoimasia.Terrain.Residency
@@ -239,6 +243,8 @@ data ChargedRegion = ChargedRegion
   , crBytes ∷ Word64
   , crEvicting ∷ Bool
   , crDuplicate ∷ Maybe Word64
+  , -- | Listed with a chunk and no detail: no cell of it was loaded and no detail byte is charged.
+    crChunkAlone ∷ Bool
   }
 
 data Charged = Charged
@@ -272,7 +278,7 @@ chargedOf ∷ Model → Charged
 chargedOf m =
   Charged
     { cArenas = [(arenaId a, arenaRetainedBytes a) | a ← modelArenas m]
-    , cRegions = [ChargedRegion (regionArena r) (regionCoord r) (regionBytes r) (regionEvicting r) (regionHandoff r) | r ← modelRegions m]
+    , cRegions = [ChargedRegion (regionArena r) (regionCoord r) (regionBytes r) (regionEvicting r) (regionHandoff r) (isJust (regionChunkBytes r) && asksNoCell (regionCoverage r) && regionBytes r == 0) | r ← modelRegions m]
     , cJobs = [ChargedJob (jobId j) (jobArena j) (jobRegion j) (jobPhase j) (jobActive j + jobDeferred j) (jobScratch j) (jobReturned j) | j ← modelJobs m]
     , cRequests = [(requestId r, requestRemoval r, requestResidentActive r + requestResidentDeferred r) | r ← modelRequests m]
     , cResident = bankLedger m ResidentBank
@@ -291,6 +297,10 @@ chargedOf m =
     , cViewPins = slotInUse m ViewPinSlot
     , cRetained = Nothing
     }
+
+-- | Whether what was asked of a region, or loaded of it, names no cell.
+asksNoCell ∷ Coverage → Bool
+asksNoCell = null . coverageIntervals
 
 -- | The retained bank's charges, read from the service, added to the model's.
 withRetained ∷ (Word64, [(HoldId, Word64)]) → Charged → Charged
@@ -395,6 +405,8 @@ disagreements h c =
     -- ===== END EXPECTED SIDE =====
     modelGrowth = sumW [g | (_, _, g) ← cRequests c]
     modelRegionBytes = Map.fromList [((crArena r, crRegion r), (crBytes r, crEvicting r)) | r ← cRegions c]
+    -- A chunk held with no detail beside it: the detail the service holds there is none, as it is charged.
+    chunksAlone = [(crArena r, crRegion r) | r ← cRegions c, crChunkAlone r]
     -- A region the owner has discarded but the model has not yet released (it is evicting) is
     -- still charged until its victim is released.
     regionRows =
@@ -410,6 +422,7 @@ disagreements h c =
         <> [ "region " <> show key <> " is charged " <> show bytes <> " bytes by the model (not evicting) but the service holds none of it"
            | (key, (bytes, False)) ← Map.toList modelRegionBytes
            , key `notElem` map fst serviceRegions
+           , key `notElem` chunksAlone
            ]
     -- Each arena's retained changes, live or retiring, against the arena's own charge.
     arenaRows =
@@ -501,8 +514,8 @@ disagreements h c =
 
 -- | What must hold while the owner is about to run a load job for a region: the owner
 -- recorded the job it runs (with its slot and its reservation and scratch from its
--- coverage), and every bank, slot and arena still covers what the service holds,
--- that job in its own amounts.
+-- coverage; a job that loads a chunk alone, no cell asked, holds no detail reservation), and
+-- every bank, slot and arena still covers what the service holds, that job in its own amounts.
 jobStartDisagreements ∷ Census → Model → ArenaId → RegionCoord → [String]
 jobStartDisagreements census m arena region =
   [ "the owner is about to run the job for " <> show (arena, region) <> " but it is not recorded as running"
@@ -512,7 +525,9 @@ jobStartDisagreements census m arena region =
        | j ← recorded
        , (what, n) ← [("resident reservation", hjResident j), ("scratch", hjScratch j), ("slot", hjSlots j)]
        , n == 0
+       , not (what == "resident reservation" && hjJob j `elem` chunkJobs)
        ]
     <> usageDisagreements census m
   where
     recorded = [j | j ← heldJobs (heldOf census), hjArena j == arena, hjRegion j == region, hjSlots j > 0]
+    chunkJobs = [jobId j | j ← modelJobs m, jobLoadsChunk j, asksNoCell (jobCoverage j)]
