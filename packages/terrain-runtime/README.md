@@ -381,9 +381,7 @@ kept as no change, as the kernel has it, and its region stays an edited region. 
 admission and creates nothing, settlement-seam forms included: what is known is read a cell at a time (regional snapshots are WGS-6).
 
 `editedIn`, leases, `arenaStatus`, `growArena`, `retryArena` and close work as for a recipe. A native attach, by name or from a lease,
-reaches either kind. `attachRecipeArenaWith` and `attachRecipeArenaFromWith` restrict an attach to recipe arenas: one that resolves to a
-function arena settles `NotFound` where the lease would be issued and issues none. The Lua adapter attaches only through them, and
-`terrainInjectionWithArena` refuses to publish a function arena's lease (`RefusedInvalid`), so Lua does not reach one.
+reaches either kind.
 
 ## State, owner, thread and lifetime
 
@@ -954,8 +952,7 @@ the stores only after the borrowers finish.
 | An open on an unqualified filesystem; a reservation that fails; a source past a compile bound | `storage_unsupported` / `reservation_failed` / `source_complexity` (settled), nothing published, the name released |
 | A smaller growth | `storage_size_not_increased`; an equal one succeeds unchanged |
 | Over a function arena: a specification `withGenerated` refuses, or one that throws while the open makes it; a chunk `packChunk` refuses; a function that throws while a chunk is packed; a read's own column's sky level outside the stated levels or throwing | `Generator` (settled) with `SpecificationRefused`, `SpecificationThrew`, `ChunkRefused region failure`, `ChunkThrew region` or `ColumnSkyFailed column`. The model decides which requests of a failed job settle; every credit returns, nothing of the chunk is held, nothing reads as air, the arena is not paused, and a later job gets a new call. An asynchronous exception propagates in the thread it reached instead. The exception's text goes to the log |
-| An open over a generator when the chunk figure is below `maxPackedChunkBytes`; an operation through a function arena's lease that is [not yet](#function-arenas) served; publishing a function arena's lease to Lua | `RefusedInvalid` before admission |
-| A restricted attach that resolves to a function arena | `NotFound` (settled), no lease |
+| An open over a generator when the chunk figure is below `maxPackedChunkBytes`; an operation through a function arena's lease that is [not yet](#function-arenas) served | `RefusedInvalid` before admission |
 | Preparation failure (unexpected) | `HostFailure` (settled); the previous state is kept |
 | Accounting defect after valid admission | `HostFailure`, a recorded `AccountingDefect`, and the owner ends |
 | Provider defect: a settlement, readiness or eligibility callback that throws | A recorded `ProviderDefect`, nothing committed or staged, every request settled once, and the owner ends |

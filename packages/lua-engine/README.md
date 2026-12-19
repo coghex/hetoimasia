@@ -1352,8 +1352,8 @@ module. Every call is a dot call with exactly its declared arguments; a request-
 | Call | Contract |
 | --- | --- |
 | `api.terrain.open(name, definition [, options])` | request a session- and content-root-local named arena. The result is this instance's **owner** lease, the arena's only owner lease, settled only after the source is prepared, its file reserved and its first roots written. `options` is omitted, `nil` or a record whose only field is an optional `storage_bytes`: the arena's allowance (see [storage](#storage-status-growth-and-recovery-tra-23)) |
-| `api.terrain.attach(name)` | request this instance's **attachment** lease to an existing arena of the same session and content root, including when the instance is the creator. A missing arena and a pending open answer `not_found`, without waiting |
-| `api.terrain.attach_host()` | request this instance's **attachment** lease to the one arena the host published to this instance's content root ([the host's publication](#the-host-published-arena)). Takes no arguments. Nothing published to the root (including a session composed with the plain `terrainInjection`) and a grant that has expired settle `not_found`; an arena the host closed after the lease was issued and before it was published settles `arena_closed`. Either role; the success value is an ordinary arena handle |
+| `api.terrain.attach(name)` | request this instance's **attachment** lease to an existing arena of the same session and content root, over a recipe or over the game's generator, including when the instance is the creator. A missing arena and a pending open answer `not_found`, without waiting |
+| `api.terrain.attach_host()` | request this instance's **attachment** lease to the one arena the host published to this instance's content root ([the host's publication](#the-host-published-arena)), over a recipe or over the game's generator. Takes no arguments. Nothing published to the root (including a session composed with the plain `terrainInjection`) and a grant that has expired settle `not_found`; an arena the host closed after the lease was issued and before it was published settles `arena_closed`. Either role; the success value is an ordinary arena handle |
 | `api.terrain.cell(arena, {x=, y=, z=})` | the content revision, and air or an authored material and shape |
 | `api.terrain.column(arena, {x=, y=, z_min=, z_max=})` | the complete coalesced runs, air included, of the half-open range `[z_min, z_max)` at one revision; more than 1,024 runs settles `too_large`, never a truncated answer |
 | `api.terrain.surface(arena, {x=, y=})` | the highest occupied cell after edits, explicitly absent for an empty column |
@@ -1362,13 +1362,23 @@ module. Every call is a dot call with exactly its declared arguments; a request-
 | `api.terrain.replace(arena, replacement [, pick])` | change one or two cells from what was observed to what is asked, in one atomic edit under an operation identity that keeps its receipt (see [replacement](#replacement-and-acknowledgment)); an optional `pick` carries the observation |
 | `api.terrain.incarnation(arena)` | the incarnation of the arena this lease names, which a replacement states with its observed revision; settled at the call as a status is, through any live lease. One above the VM's integer ceiling is a host defect |
 | `api.terrain.acknowledge(arena, operation)` | free an operation's receipt, at once: answers a word, not a request (see [replacement](#replacement-and-acknowledgment)) |
-| `api.terrain.region(arena, {x=, y=, z=})` | one 16 × 16 × 32 region, named by its region indices, copied whole: terrain and discovery at one pair of revisions (see [a regional read](#a-regional-read)) |
+| `api.terrain.region(arena, {x=, y=, z=})` | one 16 × 16 × 32 region, named by its region indices, copied whole: terrain and discovery at one pair of revisions (see [a regional read](#a-regional-read)). Over an arena of the game's generator it is an ordinary error at the call until regional copies of one exist |
 | `api.terrain.status(arena)` | a bounded, copied, advisory snapshot of the arena's storage and discovery, through any of this instance's leases of it |
 | `api.terrain.grow_storage(arena, new_bytes)` | creator lease only: commit a larger allowance; the size already committed is an idempotent success, a smaller one settles `storage_size_not_increased`; never a shrink |
 | `api.terrain.retry_storage(arena)` | creator lease only: one explicit, bounded re-test of what paused the arena; a ready arena is an idempotent success |
 | `api.terrain.release(arena)` | non-waiting release of this instance's lease through the host's release path: `done`, `retiring` or `already_released`, repeatable |
 
 `api.terrain.open` and the definition record it decodes (see **Definitions** below) are frozen legacy: they gain no feature, are unsupported, and are kept so that existing content runs; their own examples still run until the slices that move fixtures onto a function source replace them.
+
+<a id="an-arena-over-a-generator"></a>
+**An arena over the game's generator.** Only the host's Haskell code supplies a generator and opens an arena over one; a script reads and
+edits it through an attachment (`attach` by its name, or `attach_host` when the host published it). Every call through the attachment is
+what it is over a recipe arena, in the same reply shapes, with two differences. A read or an edit whose ground the generator could not give
+settles `generator_failure`, below. `region` is declined by the service at the hand-off, an ordinary error that holds nothing, until
+regional copies of such an arena exist. The generator's chunk function runs only on the terrain service's generation workers. Its
+sky-level function runs there too, and for a script's `cell`, `column` or `surface` whose answer can depend on it, also once, for the read's own
+column, on the thread that hands the request to the service (`submitToService`), before the service admits it, as it runs on a native
+caller's thread. An edit asks no sky level on that thread.
 
 **Results** (`api.request.take`, `{status = "success", value = V}`; a failure is `{status = "failure", error = {code, message}}`;
 the kinds are `terrain_arena`, `terrain_cell`, `terrain_column`, `terrain_surface`, `terrain_remove`, `terrain_narrow`, `terrain_replace`,
@@ -1421,16 +1431,19 @@ patch value needs `material` and `corner_mask`, and an air patch value carries n
 **Expected failures** are `not_found`, `arena_closed`, `stale_view`, `definition`, `source_failure`, `too_large` and `name_in_use`, and
 the storage codes `source_complexity`, `storage_unsupported`, `reservation_failed`, `storage_full`, `storage_io`, `storage_integrity` and
 `storage_size_not_increased`, `edit_capacity` (a removal, narrowing or replacement whose change the arena cannot hold: nothing changed,
-and the script may ask again), and a replacement's `may_seal` (no longer produced), `identity_conflict` and `receipt_capacity`. Each request declares only the storage codes the service's classification of its command can settle it
+and the script may ask again), a replacement's `may_seal` (no longer produced), `identity_conflict` and `receipt_capacity`, and `generator_failure` (a read, removal,
+narrowing or replacement of [an arena over the game's generator](#an-arena-over-a-generator) whose ground the generator failed to give:
+nothing changed. A script is given the code and one fixed message; which region or column failed, and why, stays inside the engine).
+Each request declares only the codes the service's classification of its command can settle it
 with (`terrainCodesFor`); one it does not declare is a defect there:
 
-| Request | Storage codes it declares |
+| Request | Codes it declares beyond the seven earlier ones |
 | --- | --- |
 | open | `source_complexity`, `storage_unsupported`, `reservation_failed`, `storage_io` |
 | attach, attach_host | none |
-| cell, column, surface | `storage_io`, `storage_integrity` |
-| remove, narrow | `storage_full`, `storage_io`, `storage_integrity`, and `edit_capacity` |
-| replace | `storage_full`, `storage_io`, `storage_integrity`, `edit_capacity`, and `may_seal`, `identity_conflict`, `receipt_capacity` |
+| cell, column, surface | `storage_io`, `storage_integrity`, and `generator_failure` |
+| remove, narrow | `storage_full`, `storage_io`, `storage_integrity`, `edit_capacity`, and `generator_failure` |
+| replace | `storage_full`, `storage_io`, `storage_integrity`, `edit_capacity`, `may_seal`, `identity_conflict`, `receipt_capacity`, and `generator_failure` |
 | status, incarnation | none (their only expected failure is `arena_closed`) |
 | grow_storage | `storage_unsupported`, `reservation_failed`, `storage_io`, `storage_size_not_increased` (and `arena_closed`) |
 | retry_storage | `storage_io`, an earlier extra's failed release (and `arena_closed`) |
@@ -1621,7 +1634,8 @@ that exists only under another root or session is `not_found` and says nothing o
 **The host-published arena.** `terrainInjectionWithArena ∷ TerrainFacade → RootKey → ArenaLease → IO (Either Refused TerrainInjection)` is
 the `terrainInjection` of the same facade whose instances of one content root can also call `api.terrain.attach_host()`. It validates the
 host's lease against the facade's service and borrows it: the lease must be, then, a live creator (owner) lease of a live arena, and one
-of another service, an attachment, or one already released or closed is refused (`RefusedAuthority`; a closed service `RefusedClosed`).
+of another service, an attachment, or one already released or closed is refused (`RefusedAuthority`; a closed service `RefusedClosed`). The arena may be over a recipe or over [the game's
+generator](#an-arena-over-a-generator).
 It acquires no lease, never releases the host's and keeps no arena alive; closing the arena's last creator lease closes it with Lua
 attached, and the attachments' requests settle `arena_closed`. The key names the root exactly: an instance is in it when the UTF-8
 encoding of its content root equals `rootKeyBytes`; a key matching no root of the session refuses nothing, and every instance there is
