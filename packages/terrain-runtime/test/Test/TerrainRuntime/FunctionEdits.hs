@@ -105,6 +105,8 @@ spec = describe "Edits of a function arena" $ do
       (_, second) ← openGenerated svc rig "second"
       (_, third) ← openGenerated svc rig "third"
       void (readKnowledge svc second knownTile)
+      -- the read does not wait for the reveal chain: rested here, so that after the mark only a request in hand analyses its chunks
+      restIdle svc second
       since ← length <$> skyCalls rig
       holdSky rig (column 16 0)
       -- the edit's settlement is left untaken: its commit alone ends its hand
