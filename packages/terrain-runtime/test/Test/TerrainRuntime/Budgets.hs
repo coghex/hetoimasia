@@ -8,9 +8,9 @@ import Control.Concurrent.STM
 import Control.Exception (finally)
 import Control.Monad (forM, forM_)
 import Data.IORef (modifyIORef', newIORef, readIORef)
-import Data.Maybe (fromMaybe, listToMaybe)
 import Hetoimasia.Terrain.Cell (Cell (..))
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), decomposeTile, mkLocalCoord)
+import Hetoimasia.Terrain.Generated (maxPackedChunkBytes)
 import Hetoimasia.Terrain.Residency
 import Hetoimasia.Terrain.Runtime
 import Test.Hspec
@@ -26,48 +26,50 @@ oneCell r = RegionDemand r (either (error . show) coverageTile (mkLocalCoord 0 0
 spread ∷ Int → (Integer, Integer, Integer)
 spread n = (toInteger (n `mod` 4) * 16, 0, toInteger (n `div` 4 `mod` 5 - 2) * 32)
 
+-- | Cells in distinct regions that each hold a chunk: over the function ground a loaded region is charged its chunk (2,648 bytes
+-- here, two runs a column) beside its detail, so about forty of them overfill a tight resident bank, and a dozen do not.
+crowded ∷ Int → (Integer, Integer, Integer)
+crowded n = (toInteger (n `mod` 8) * 16, toInteger (1 + n `div` 8) * 16, 32)
+
 resident ∷ Model → Word
 resident m = fromIntegral (length (modelRegions m))
 
 -- | Limits whose camera description may name far more regions than the resident bank
--- holds: one explicit region per query, a resident bank of about two one-cell regions,
--- and a camera cap of 64 regions. The explicit request guarantee (the minimum budgets)
--- holds at these figures; the camera demand has no capacity guarantee.
+-- holds: at most two explicit regions per query, a resident bank little above the smallest
+-- the minimum budgets accept with the chunk figure, and a camera cap of 64 regions. The
+-- explicit request guarantee (the minimum budgets) holds at these figures; the camera demand
+-- has no capacity guarantee. The staging bank is the default one, which holds the analysed
+-- chunks' fixed reservations beside the model's minimum and the retained allowance.
 overBudget ∷ Config
-overBudget = defaultConfig {configLimits = limits, configRetainedBytes = 2000 + fromIntegral receiptTableBytes}
+overBudget = defaultConfig {configLimits = either (error . show) id (mkLimits (spec' (minimumBytes (spec' 0) ResidentBank + 700))), configRetainedBytes = 2000 + fromIntegral receiptTableBytes}
   where
-    spec' bytes staging =
+    spec' bytes =
       LimitsSpec
         { specResidentBytes = bytes
         , specEditBytes = 4096
-        , specStagingBytes = staging
+        , specStagingBytes = toInteger (limitBytes (configLimits defaultConfig) StagingBank)
         , specLoadJobs = 4
         , specQueuedCommands = 8
         , specPinsPerView = 1
         , specAgingQuanta = 3
-        , specQueryRegions = 1
+        , specQueryRegions = 2
         , specExtentX = 1
         , specExtentY = 1
         , specExtentZ = 2
         , specHoldRegions = 0
         , specCameraRegions = 64
-        , specChunkBytes = 0
+        , specChunkBytes = toInteger maxPackedChunkBytes
         }
-    valid bytes staging = either (const Nothing) Just (mkLimits (spec' bytes staging))
-    smallest = fromMaybe (error "no resident bank") (listToMaybe [r | r ← [100, 150 .. 200000], Just _ ← [valid r 1000000]])
-    stagingFor bytes = fromMaybe (error "no staging bank") (listToMaybe [s | s ← [500, 1000 .. 2000000], Just _ ← [valid bytes s]])
-    -- the receipt table is charged in the retained bank, which the staging bank carries: both grow by it, so the rest is as it was
-    limits = fromMaybe (error "over-budget limits are invalid") (valid (smallest + 700) (stagingFor smallest + 40000 + toInteger receiptTableBytes))
 
 spec ∷ Spec
 spec = describe "Budgets against real owned data" $ do
   it "cannot overbook any bank under concurrent admissions with tiny budgets" $
-    withService (tightConfig (2, 1, 2) 2 512) $ \svc → do
-      (_, lease) <- openMain svc "main"
+    withService (tightGroundConfig (2, 1, 2) 2 512) $ \svc → do
+      (_, lease) <- openGround svc "main"
       problems <- newTVarIO []
       let worker n = do
-            forM_ [n * 7 .. n * 7 + 17] $ \k → do
-              let (x, y, z) = spread k
+            forM_ [n * 10 .. n * 10 + 17] $ \k → do
+              let (x, y, z) = crowded k
                   attempt = do
                     r <- cellAt svc lease (tile x y z)
                     case r of
@@ -85,12 +87,12 @@ spec = describe "Budgets against real owned data" $ do
       readTVarIO problems `shouldReturn` []
       model <- inspectModel svc
       -- Eviction really happened: far fewer regions are resident than were touched.
-      resident model `shouldSatisfy` (< 20)
+      resident model `shouldSatisfy` (< 48)
       settleChecks svc
 
   it "keeps a held snapshot coherent through an edit and eviction pressure, and keeps its bytes charged" $
-    withService (tightConfig (2, 1, 2) 1 512) $ \svc → do
-      (_, lease) <- openMain svc "main"
+    withService (tightGroundConfig (2, 1, 2) 1 512) $ \svc → do
+      (_, lease) <- openGround svc "main"
       let (held, _) = decomposeTile (tile 0 0 0)
       earlier <- readCell svc lease (tile 0 0 0)
       cellIs earlier `shouldBe` False
@@ -100,8 +102,8 @@ spec = describe "Budgets against real owned data" $ do
         [(rs) | (_, _, Borrow, rs) ← holds] `shouldBe` [[held]]
         removeCell' svc lease (tile 0 0 0) >>= (`shouldBe` RemoveAnswer (cellIncarnation earlier) (Revision 1) True) . id
         -- Pressure from other regions evicts what it may, never the held one.
-        forM_ [4 .. 15] $ \k → do
-          let (x, y, z) = spread k
+        forM_ [0 .. 39] $ \k → do
+          let (x, y, z) = crowded k
           readCell svc lease (tile x y z)
         regions <- map regionCoord . modelRegions <$> inspectModel svc
         held `elem` regions `shouldBe` True
@@ -119,7 +121,7 @@ spec = describe "Budgets against real owned data" $ do
   it "retires a shared job's credits only at the safe point, not at cancellation" $ do
     gate <- newDisarmedGate
     withGatedService defaultConfig alwaysAdmitting (\p → case p of PointJob _ _ → True; _ → False) gate $ \svc → do
-      (_, lease) <- openMain svc "main"
+      (_, lease) <- openGround svc "main"
       armGate gate
       first' <- okOf (cellAt svc lease (tile 3 4 5))
       second <- okOf (cellAt svc lease (tile 3 4 5))
@@ -140,8 +142,8 @@ spec = describe "Budgets against real owned data" $ do
       settleChecks svc
 
   it "keeps latest-value camera demand bounded across replacement, and explicit work progresses beside it" $
-    withService (tightConfig (2, 1, 2) 2 512) $ \svc → do
-      (client, lease) <- openMain svc "main"
+    withService (tightGroundConfig (2, 1, 2) 2 512) $ \svc → do
+      (client, lease) <- openGround svc "main"
       view <- okOf (openView svc client)
       forM_ [0 .. 39 ∷ Int] $ \k → do
         let demand = [oneCell (RegionCoord (fromIntegral (j `mod` 3)) 0 (fromIntegral (k `mod` 4) - 2)) | j ← [0 .. 3 ∷ Int]]
@@ -152,9 +154,9 @@ spec = describe "Budgets against real owned data" $ do
         length (modelViews model) `shouldBe` 1
         sum [length (viewDemand v) | v ← modelViews model] `shouldSatisfy` (<= 4)
         -- An explicit request is never blocked by camera holdings.
-        let (x, y, z) = spread (k + 3)
+        let (x, y, z) = crowded k
         answer <- readCellPatient svc lease (tile x y z)
-        cellMaterial (cellValue answer) `shouldBe` expectedMaterial soilOverStone [] (x, y, z)
+        cellMaterial (cellValue answer) `shouldBe` expectedGround [] (x, y, z)
         inspectInvariants svc >>= (`shouldBe` [])
       okOf (clearViewDemand svc view)
       closeView svc view
@@ -174,8 +176,8 @@ spec = describe "Budgets against real owned data" $ do
           probePoint (gatedProbe (\p → case p of PointJob {} → True; _ → False) gate) point
         regionOf k = let (x, y, z) = spread k in fst (decomposeTile (tile x y z))
         cell k = let (x, y, z) = spread k in tile x y z
-    withServiceUsing (tightConfig (2, 1, 2) 20 512) alwaysAdmitting recorder $ \svc → (\act → act `finally` openGate gate) $ do
-      (client, lease) <- openMain svc "main"
+    withServiceUsing (tightGroundConfig (2, 1, 2) 20 512) alwaysAdmitting recorder $ \svc → (\act → act `finally` openGate gate) $ do
+      (client, lease) <- openGround svc "main"
       view <- okOf (openView svc client)
       armGate gate
       first <- okOf (cellAt svc lease (cell 0))
@@ -204,10 +206,10 @@ spec = describe "Budgets against real owned data" $ do
   -- removal are both admitted and complete beside it.
   it "admits an over-budget view demand best effort, and still completes an explicit query and a removal without withdrawing it" $
     withService overBudget $ \svc → do
-      (client, lease) <- openMain svc "main"
+      (client, lease) <- openGround svc "main"
       view <- okOf (openView svc client)
-      -- Twelve one-cell regions along one row: far more than the resident bank holds.
-      let demanded = [RegionCoord (fromIntegral n) 0 0 | n ← [0 .. 11 ∷ Int]]
+      -- Forty one-cell regions along one row: with their chunks, far more than the resident bank holds.
+      let demanded = [RegionCoord (fromIntegral n) 0 0 | n ← [0 .. 39 ∷ Int]]
 
       receipt <- okOf (setViewDemand svc view lease (map oneCell demanded))
       -- The setup this example stands on: some of the demand is admitted and the rest is
@@ -219,9 +221,9 @@ spec = describe "Budgets against real owned data" $ do
       pendingBefore <- viewPendingOf svc
       pendingBefore `shouldSatisfy` (not . null)
       -- An explicit query outside the demand completes with the right material (never air).
-      let (x, y, z) = (16 * 14, 0, 0)
+      let (x, y, z) = (16 * 42, 0, 0)
       answer <- readCellPatient svc lease (tile x y z)
-      cellMaterial (cellValue answer) `shouldBe` expectedMaterial soilOverStone [] (x, y, z)
+      cellMaterial (cellValue answer) `shouldBe` expectedGround [] (x, y, z)
       -- And an explicit removal commits at the next revision.
       removed <- removePatient svc lease (tile x y z)
       (removeChangedFlag removed, removeRevision removed) `shouldBe` (True, Revision 1)

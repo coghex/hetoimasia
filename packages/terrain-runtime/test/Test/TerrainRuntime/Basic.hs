@@ -3,9 +3,9 @@
 module Test.TerrainRuntime.Basic (spec) where
 
 import Hetoimasia.Terrain.Cell (Cell (..), zRangeHi, zRangeLo)
-import Hetoimasia.Terrain.Coordinate (axisFromInteger)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..), axisFromInteger)
+import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..))
 import Hetoimasia.Terrain.Query (Occupied (..), QueryError (..), Run (..))
-import Hetoimasia.Terrain.Source (CellSpec (..), PatchSpec (..))
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Runtime
 import Test.Hspec
@@ -16,7 +16,7 @@ spec = describe "The terrain service" $ do
   it "opens an arena, reads a cell, removes it and reads air at the next revision" $
     withService defaultConfig $ \svc → do
       client <- okOf (registerClient svc)
-      lease <- okOf (openArena svc client "main" soilOverStone) >>= await svc >>= expectSuccess
+      lease <- okOf (openGeneratedArena svc client "main" groundSpec) >>= await svc >>= expectSuccess
       atFirst <- okOf (cellAt svc lease (tile 3 4 5)) >>= await svc >>= expectSuccess
       cellRevision atFirst `shouldBe` Revision 0
       case cellValue atFirst of
@@ -35,14 +35,9 @@ spec = describe "The terrain service" $ do
       _ <- pure (ArenaId 0)
       pure ()
 
-  it "answers a complete column, a surface, and an explicit absence, through edits" $
+  it "answers a complete column and a surface, through edits" $
     withService defaultConfig $ \svc → do
-      client <- okOf (registerClient svc)
-      let definition =
-            layered
-              [(Just (-10), Just (-3), "stone", 15), (Just (-3), Just 40, "soil", 15)]
-              [PatchSpec 5 5 (-100) 100 SpecAir]
-      lease <- okOf (openArena svc client "columns" definition) >>= await svc >>= expectSuccess
+      (_, lease) <- openGround svc "columns"
       runs <- okOf (columnAt svc lease (column 0 0) (range (-5) 3)) >>= await svc >>= expectSuccess
       [(zRangeLo (runRange r), zRangeHi (runRange r), cellMaterial (runCell r)) | r <- columnAnswerRuns runs]
         `shouldBe` [(-5, -3, Just ("stone", 15)), (-3, 3, Just ("soil", 15))]
@@ -57,17 +52,12 @@ spec = describe "The terrain service" $ do
       [(zRangeLo (runRange r), zRangeHi (runRange r), cellMaterial (runCell r)) | r <- columnAnswerRuns gapped]
         `shouldBe` [(-2, 0, Just ("soil", 15)), (0, 1, Nothing), (1, 3, Just ("soil", 15))]
       columnRevision gapped `shouldBe` Revision 2
-      -- An authored empty column explicitly answers absent; it is not unknown.
-      empty <- okOf (surfaceAt svc lease (column 5 5)) >>= await svc >>= expectSuccess
-      surfaceTop empty `shouldBe` Nothing
       settleChecks svc
 
   it "settles too_large for a column answer past the run limit and never truncates" $
     withService defaultConfig $ \svc → do
       client <- okOf (registerClient svc)
-      let alternating = [PatchSpec 0 0 (2 * k) (2 * k + 1) SpecAir | k ← [0 .. 599]]
-          definition = layered [(Just 0, Just 2000, "stone", 15)] alternating
-      lease <- okOf (openArena svc client "busy" definition) >>= await svc >>= expectSuccess
+      lease <- okOf (openGeneratedArena svc client "busy" alternating) >>= await svc >>= expectSuccess
       okOf (columnAt svc lease (column 0 0) (range 0 1200)) >>= await svc
         >>= (`shouldBe` Left (Failed (TooLarge (TooManyRuns 1024))))
       -- A range past the level limit is refused before admission.
@@ -78,3 +68,15 @@ spec = describe "The terrain service" $ do
       settleChecks svc
   where
     axis z = either (error . show) id (axisFromInteger z)
+
+-- | Stone from level 0 to the sky level, 2,000, with air at every even level below 1,200 in column (0, 0) alone.
+alternating ∷ GeneratorSpec Ground
+alternating =
+  groundSpec
+    { genLowest = 0
+    , genHighest = 2000
+    , genSkyLevel = const 2000
+    , genChunk = \(RegionCoord rx ry rz) lx ly →
+        let holed z = (rx, ry, lx, ly) == (0, 0, 0, 0) && z < 1200 && even z
+         in [if z >= 2000 || holed z then AirStretch 1 else SolidStretch 1 Stone FullBlock | z ← [rz * 32 .. rz * 32 + 31]]
+    }

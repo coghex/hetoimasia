@@ -39,8 +39,10 @@ spec = describe "R1 and R2: credits are released at the safe point, capacity ref
     it ("keeps every credit of a request whose preparation is running until the preparation has ended (" <> show how <> ")") $ do
       gate <- newDisarmedGate
       withGatedService defaultConfig alwaysAdmitting (\p → case p of PointStaging _ → True; _ → False) gate $ \svc → do
-        (_, lease) <- openMain svc "main"
+        (_, lease) <- openGround svc "main"
         _ <- readCell svc lease (tile 1 1 1)
+        -- the reveal chain's work after the load holds credits of its own: it runs out first
+        backedAtRest svc
         armGate gate
         host <- newHost True
         request <- okOf (removeWith svc (hostEndpoint svc Nothing host) lease (tile 1 1 1) Nothing)
@@ -80,7 +82,7 @@ spec = describe "R1 and R2: credits are released at the safe point, capacity ref
       client ← okOf (registerClient svc)
       -- several incarnations on one service: nothing about a refused grant may accumulate
       forM_ [1 .. 3 ∷ Int] $ \cycle' → do
-        lease ← okOf (openArena svc client (pack ("pressure" <> show cycle')) soilOverStone) >>= await svc >>= expectSuccess
+        lease ← okOf (openGeneratedArena svc client (pack ("pressure" <> show cycle')) groundSpec) >>= await svc >>= expectSuccess
         _ ← removeCell' svc lease (tile 3 4 9)
         backedAtRest svc
         edit ← newHost False
@@ -114,7 +116,7 @@ spec = describe "R1 and R2: credits are released at the safe point, capacity ref
   it "remembers nothing about a transaction whose arena ended while its write was in flight" $ do
     probe ← H.newProbe
     withServiceSeam quiet defaultConfig alwaysAdmitting noProbe (H.seamFor probe) $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       _ ← readCell svc lease (tile 1 1 1)
       backedAtRest svc
       gate ← H.addGate probe isWrite

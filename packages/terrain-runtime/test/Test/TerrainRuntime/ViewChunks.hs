@@ -1,6 +1,7 @@
--- | A view asks for no generated chunk: whatever its demands say, the service's
--- model is given a camera demand that asks for none. The model has the configured
--- chunk figure, and its minimum budgets with it.
+-- | A view demand does not say which chunks it asks for: whatever it says, the
+-- service's model is given a camera demand that asks for a region's chunk exactly
+-- when one of its levels lies between the ground's stated levels. The model has the
+-- configured chunk figure, and its minimum budgets with it.
 module Test.TerrainRuntime.ViewChunks (spec) where
 
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), mkLocalCoord)
@@ -30,7 +31,7 @@ initialSpec =
     }
 
 spec ∷ Spec
-spec = describe "View demands ask for no chunk" $ do
+spec = describe "A view demand does not say which chunks it asks for" $ do
   it "accepts a view demand that asks for a chunk and reserves what the same demand reserves without the ask" $ do
     let home = RegionCoord 0 0 0
         cover = either (error . show) coverageTile (mkLocalCoord 0 0 0)
@@ -38,14 +39,14 @@ spec = describe "View demands ask for no chunk" $ do
         charged asking = do
           gate ← newDisarmedGate
           withGatedService defaultConfig alwaysAdmitting (\case PointJob _ _ → True; _ → False) gate $ \svc → do
-            (client, lease) ← openMain svc "main"
+            (client, lease) ← openGround svc "main"
             view ← okOf (openView svc client)
             armGate gate
             given ← okOf (setViewDemand svc view lease [RegionDemand home cover asking])
             receiptAdmitted given `shouldBe` [home]
             awaitReached gate
             m ← inspectModel svc
-            ([interestChunk i | i ← modelInterests m], [jobAsksChunk j | j ← modelJobs m]) `shouldBe` ([False], [False])
+            ([interestChunk i | i ← modelInterests m], [jobAsksChunk j | j ← modelJobs m]) `shouldBe` ([True], [True])
             pure [(ledgerOccupied l, ledgerReserved l) | b ← allBanks, let l = bankLedger m b]
     asked ← charged True
     unasked ← charged False
