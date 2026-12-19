@@ -2482,9 +2482,10 @@ for the manager's ordering:
 >
 > Filed as #957 (manager sign-off, 2026-12-19), after WGS-38 merged. The
 > scenes gain a function side beside their recipe side, which WGS-40
-> still uses. Of the thirteen modules' 107 examples, 71 are predicted to
-> move, 2 move with a named change (the two of the closure module, with
-> their closure parts cut and the builder's closure half removed), 1 is
+> still uses. Of the thirteen modules' 107 examples, 70 are predicted to
+> move, 3 move with a named change (the two of the closure module, with
+> their closure parts cut and the builder's closure half removed, and
+> one of `Protocol` named in the round-2 note below), 1 is
 > deleted as a duplicate, 3 stay on a recipe, 25 build no ground and 5
 > stand on function ground already. The reread after WGS-38 merged
 > changed one prediction: the two examples of `Fairness` stay on their
@@ -2507,6 +2508,16 @@ for the manager's ordering:
 > uses it, a group is renamed only if every example of it moved, and the
 > acceptance is read from the final head. The counts were corrected: the
 > first example of `FunctionRecords` builds no ground.
+>
+> Revised after readiness round 2 (2026-12-19). The body now states what
+> a history written by hand keeps over function ground: a node added to a
+> hidden class joins its ring, a node added to a known class names no
+> next, and a replaced record keeps the ring it carried. One example of
+> `Protocol` rewrites a root over such a fixture and moves with that
+> record changed: the root keeps its new size but stays hidden with its
+> ring, made by the kernel's own function for a link record. Rejected:
+> leaving the record a known root, which would pass over a history the
+> kernel refuses.
 
 - **Outcome:** the store's examples that replay discovery scenes stand on
   function ground.
