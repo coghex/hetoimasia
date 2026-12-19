@@ -56,7 +56,7 @@ concrete precondition
 - [x] WGS-37. Move the terrain service's edit and receipt examples onto a function arena — [#950]
 - [x] WGS-38. Move the backed service's examples onto a function arena — [#952]
 - [ ] WGS-39. Move the store's scene examples onto function ground
-- [ ] WGS-42. Read the 2D draw input and a regional copy's cells over either kind of ground
+- [x] WGS-42. Read the 2D draw input and a regional copy's cells over either kind of ground — [#953]
 - [ ] WGS-43. Let a regional copy ask for its regions' chunks in the residency model
 - [ ] WGS-6. Copy and draw generated ground
 - [ ] WGS-44. Move the 2D terrain render examples onto function ground
@@ -2443,7 +2443,20 @@ for the manager's ordering:
 
 ### WGS-42. Read the 2D draw input and a regional copy's cells over either kind of ground
 
-> Added by the split of WGS-6 (manager sign-off, 2026-12-19).
+> Added by the split of WGS-6 (manager sign-off, 2026-12-19). Filed as #953
+> the same day. The kernel gives one value for generated ground held as
+> chunks that carries no type parameter (`HeldGround`), which a regional
+> copy will hand out in WGS-6, and the draw input names a recipe or that
+> value. A level whose chunk is not held reads as unknown. Decided with it,
+> under D-18: the game may state the sky level of chosen columns as part of
+> the draw input, worked out with its own function or taken from the
+> service, so that finding a column's highest solid cell needs no chunk at
+> or above that level. With none stated the reader needs every chunk from
+> the highest stated level down to the cell. The engine calls nothing.
+> Rejected: the strict way alone (following the ground would copy a whole
+> column of empty sky regions); a reader that calls the game's sky-level
+> function (game code in a pure reader, with no typed failure). The recipe
+> examples do not move here.
 
 - **Outcome:** the 2D terrain render input, and the readers of a copied
   region's cells, read a recipe or generated ground held as chunks, and call
@@ -2458,14 +2471,16 @@ for the manager's ordering:
 - **Relevant decisions:** D-8, D-10, D-18
 - **Acceptance signals:** over a small function ground the test states, edited
   and not, the render input's column and surface answers equal values the
-  test states; a level whose chunk is not held is unavailable, and the demand
-  names it; a counting generator shows no call from a reader; the package's
-  recipe examples pass unchanged.
+  test states; a level whose chunk is not held is unavailable; the highest
+  solid cell that needs a chunk not held is unavailable and its demand names
+  that chunk's region, while a window's demand comes from the availability
+  alone, as over a recipe; a counting generator shows no call from a reader;
+  the package's recipe examples pass unchanged.
 - **Out of scope:** the service (WGS-6); the residency model (WGS-43); moving
   the package's examples (WGS-44); GPU work.
-- **Open questions:** one, decided with this slice's draft (manager,
-  2026-12-19): what the highest solid cell of a column answers when the input
-  lacks a chunk above it.
+- **Open questions:** `None`. What the highest solid cell of a column
+  answers when the input lacks a chunk above it was decided with the draft
+  (above).
 
 ### WGS-43. Let a regional copy ask for its regions' chunks in the residency model
 
