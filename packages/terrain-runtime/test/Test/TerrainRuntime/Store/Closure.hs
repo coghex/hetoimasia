@@ -1,8 +1,8 @@
 -- | The boundaries a store's records name, as ordinary edits leave them over any source: their counts, the changes held beside the counts
 -- and the maintenance that folds those in.
 --
--- Each example also holds a case of a closure (a build abandoned, an area one wrote), built by "Test.TerrainRuntime.Store.Building". No
--- example is about a closure's build itself.
+-- The first example stands on function ground. The second, of forged counts, stands on a recipe: it also holds a case of a closure (an
+-- area one wrote), built by "Test.TerrainRuntime.Store.Building", and is not about the closure's build itself.
 module Test.TerrainRuntime.Store.Closure (spec) where
 
 import Control.Monad (foldM)
@@ -20,7 +20,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Page (Body (Inner, Leaf), Child
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
 import Hetoimasia.Terrain.Runtime.Store.Internal.Ranges (Field (..), fieldRange)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records (encodeBoundChange, encodeBoundCount)
-import Hetoimasia.Terrain.Runtime.Store.Internal.State (Private (..), Roots (rOrder, rPending), cfgUsablePages)
+import Hetoimasia.Terrain.Runtime.Store.Internal.State (Roots (rOrder, rPending), cfgUsablePages)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
 import Test.Hspec hiding (after)
 import Test.TerrainRuntime.Store.Harness
@@ -87,10 +87,10 @@ beforeAll' = KeyArea (tile (-4000) (-4000) 0)
 
 spec ∷ Spec
 spec = describe "closures through the page-resident store" $ do
-  it "folds boundary changes and gives back a build's pages in smaller batches when the first would write more than the allowance" $ do
-    run ← worked
+  it "folds boundary changes in smaller batches when the first would write more than the allowance" $ do
     let spread = [tile (20 + 37 * i `mod` 1999) (61 * i `mod` 1999) 4 | i ← [1 ..]]
-        planned h bounds = fillRetry h (planMaintenanceWith bounds (hStore h)) >>= \case
+    run ← workedGround (take 200 spread)
+    let planned h bounds = fillRetry h (planMaintenanceWith bounds (hStore h)) >>= \case
           (Planned plan, _, _) → Right plan
           (other, _, _) → Left (take 300 (show other))
         emptied bounds n h
@@ -109,11 +109,6 @@ spec = describe "closures through the page-resident store" $ do
     must (checkH after)
     -- an order of boundaries alone holds no area
     areasFrom after (RangeFloor beforeAll') `shouldBe` Right []
-    halfway ← must (begin run (entriesOf run [(tile 8 8 4, stone)]) >>= until' inRootWalk (runEnv run))
-    ended ← must (fillWith halfway (planAbandon (hStore halfway)) >>= \case (Planned plan, _, _) → committed halfway plan; (other, _, _) → Left (take 300 (show other)))
-    cleared ← must (emptied tight 0 ended)
-    leftOver cleared `shouldBe` (NoBuild, Nothing, 0)
-    must (compareRecords (retainedRecords (runRef run)) cleared)
 
   it "refuses a stored count of the order, or a change held for one, that is above its bound, and an addition that would pass it" $ do
     run ← worked

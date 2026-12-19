@@ -32,7 +32,7 @@ probes = [(x, y, z) | x ← [0 .. 10], y ← [-1 .. 4], z ← [4 .. 8]]
 spec ∷ Spec
 spec = describe "#661's records replayed through the page-resident store" $ do
   it "opens one end, drains the discovery and reads the same knowledge back through fresh windows" $ do
-    let run0 = newRun smallSpec twoOpenings 64
+    let run0 = newGroundRun smallSpec twoOpeningsGround 64
     r1 ← must (cellsOf openingA [] run0)
     (r2, batches) ← must (drain r1)
     batches `shouldSatisfy` (> 0)
@@ -42,7 +42,7 @@ spec = describe "#661's records replayed through the page-resident store" $ do
     must (knowledgeThrough (runH r2) (\p → queryCell (runEnv r2) p (tileAt 5 3 5)))
       `shouldReturn` CellKnowledge NoSolid VoidKnown
   it "replays mixed-family sources: edits and fresh windows agree with the reference, known solid and void included" $ do
-    let run0 = newRun smallSpec mixedFamilies 64
+    let run0 = newGroundRun smallSpec mixedFamiliesGround 64
         known p = queryCell (runEnv run0) p
     r1 ← must (cellsOf mixedWallA [] run0)
     must (compareKnowledge r1 [tileAt x y z | (x, y, z) ← probes])
@@ -72,7 +72,7 @@ spec = describe "#661's records replayed through the page-resident store" $ do
     must (compareKnowledge r5 [tileAt x y z | (x, y, z) ← probes])
     isRight (checkH (runH r5)) `shouldBe` True
   it "keeps the known, unknown and pending distinction before any batch runs" $ do
-    let run0 = newRun smallSpec twoOpenings 64
+    let run0 = newGroundRun smallSpec twoOpeningsGround 64
     r1 ← must (cellsOf openingA [] run0)
     -- nothing is discovered until a batch inspects the obligations, yet they are stored
     pendingObligations (storeHeader (hStore (runH r1))) `shouldSatisfy` (> 0)
@@ -80,7 +80,7 @@ spec = describe "#661's records replayed through the page-resident store" $ do
     pend `shouldSatisfy` (/= Nothing)
     must (compareKnowledge r1 [tileAt x y z | (x, y, z) ← probes])
   it "takes two openings with partial batches and a pending continuation between them" $ do
-    let run0 = newRun smallSpec twoOpenings 1
+    let run0 = newGroundRun smallSpec twoOpeningsGround 1
     r1 ← must (cellsOf openingA [] run0)
     (r2, _) ← must (batchStep r1)
     pendingObligations (storeHeader (hStore (runH r2))) `shouldSatisfy` (> 0)
@@ -94,13 +94,13 @@ spec = describe "#661's records replayed through the page-resident store" $ do
       ramTotal (mRam (plMeasure p)) `shouldSatisfy` (<= 4 * 1024 * 1024)
       mUpdates (plMeasure p) `shouldSatisfy` (<= 64)
   it "joins runs and aliases in a stack and reads them back" $ do
-    let run0 = newRun smallSpec sealedStack 4
+    let run0 = newGroundRun smallSpec sealedStackGround 4
         col = [(3, 3, z) | z ← [4, 6, 5, 7, 3]]
     r1 ← must (cellsOf col [] run0)
     (r2, _) ← must (drain r1)
     must (compareKnowledge r2 [tileAt 3 3 z | z ← [0 .. 9]])
   it "appends nothing for air and for a cell already removed" $ do
-    let run0 = newRun smallSpec sealedStack 64
+    let run0 = newGroundRun smallSpec sealedStackGround 64
     r1 ← must (removeCell run0 (tileAt 0 0 3))
     let v1 = storeVersion (hStore (runH r1))
     r2 ← must (removeCell r1 (tileAt 0 0 3)) -- already removed
@@ -108,7 +108,7 @@ spec = describe "#661's records replayed through the page-resident store" $ do
     storeVersion (hStore (runH r3)) `shouldBe` v1
     diskWrites (hDisk (runH r3)) `shouldBe` diskWrites (hDisk (runH r1))
   it "refuses a stale plan and plans again against the new base instead of relabelling" $ do
-    let run0 = newRun smallSpec sealedStack 64
+    let run0 = newGroundRun smallSpec sealedStackGround 64
         h = runH run0
         env = runEnv run0
     (a, _, _) ← must (fillWith h (\w → planRemoval env (hStore h) w (tileAt 1 1 3)))
@@ -121,7 +121,7 @@ spec = describe "#661's records replayed through the page-resident store" $ do
         c `shouldSatisfy` (\p → case p of Planned _ → True; _ → False)
       _ → expectationFailure "both removals should plan"
   it "reports which revision a plan advances and checks the arithmetic" $ do
-    let run0 = newRun smallSpec twoOpenings 64
+    let run0 = newGroundRun smallSpec twoOpeningsGround 64
     r1 ← must (cellsOf [(1, 0, 5)] [] run0)
     case runPlans r1 of
       (p : _) → do

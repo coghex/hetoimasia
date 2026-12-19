@@ -14,7 +14,7 @@ import Data.Bifunctor (first)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Short as SBS
 import Hetoimasia.Terrain.Coordinate (TileCoord)
-import Hetoimasia.Terrain.Discovery (Allowance (..), Env, Node (..), ReadSet (..), Record (..), RecordKey (..), Root (..), allowanceOf, envLimits, maxBatchUpdates, Step (..), candidateReport, reportWrites, pendingObligations, retainedHeader, retainedProvider, stepDiscoveryTraced, worstEdgeReads, worstEdgeWrites)
+import Hetoimasia.Terrain.Discovery (Allowance (..), Env, Link (..), Node (..), ReadSet (..), Record (..), RecordKey (..), Ring (..), Root (..), allowanceOf, envLimits, linkOf, linkRecord, maxBatchUpdates, noRing, Step (..), candidateReport, reportWrites, pendingObligations, retainedHeader, retainedProvider, stepDiscoveryTraced, worstEdgeReads, worstEdgeWrites)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
@@ -209,7 +209,7 @@ protocolSpec ∷ Depth → Spec
 protocolSpec depth = describe "the facade's caller protocol, followed exactly, for every starting work limit" $ do
   let limits = [1 .. 64 ∷ Int]
       withScene = do
-        let run0 = newRun smallSpec twoOpenings 64
+        let run0 = newGroundRun smallSpec twoOpeningsGround 64
         r1 ← must (foldM (\r (x, y, z) → removeCell r (tileAt x y z)) run0 openingA)
         pure (run0, r1)
   it "defines the atomic unit of each planner once, and the window of the smallest unit of each fits at every height and pin count" $ do
@@ -290,7 +290,7 @@ protocolSpec depth = describe "the facade's caller protocol, followed exactly, f
           printLine ("PROTOCOL discovery at once: heights " <> show (hrec, hf, retireInternalsOf hP) <> ", 16 pinned, start " <> show start <> ", bound " <> show lim <> ", held " <> show (mWindowPages (plMeasure pl)) <> ", " <> show (cCheckpoints c) <> " checkpoints, " <> show (cReductions c) <> " reductions")
         other → expectationFailure ("start " <> show start <> ": " <> take 300 (show other))
   it "plans a standalone removal through the protocol at every starting limit 1..64 as it does with no limit (it is atomic and reads none)" $ do
-    let run0 = newRun smallSpec sealedStack 64
+    let run0 = newGroundRun smallSpec sealedStackGround 64
         env = runEnv run0
         h = runH run0
         tile = tileAt 2 2 3
@@ -346,7 +346,7 @@ protocolSpec depth = describe "the facade's caller protocol, followed exactly, f
     pendingObligations (storeHeader (hStore (runH rDone))) `shouldBe` 0
     must (checkH (runH rDone))
     batches `shouldSatisfy` (> 0)
-    let run0 = newRun smallSpec sealedStack 64
+    let run0 = newGroundRun smallSpec sealedStackGround 64
     (_, planned, _) ← must (unlimited (runH run0) (\hh w → planRemovalWith standardBounds (runEnv run0) (hStore hh) w (tileAt 2 2 3)))
     case planned of
       Planned _ → pure ()
@@ -376,18 +376,32 @@ protocolSpec depth = describe "the facade's caller protocol, followed exactly, f
 -- ---------------------------------------------------------------------------
 -- The read phase
 
+-- | The link records of a hidden class of a function source, given each node and its link: the records form one ring, each naming the
+-- next and the last naming the first.
+ringed ∷ [(Node, Link)] → [(RecordKey, Record)]
+ringed members = [(linkKey node, linkRecord link noRing {ringNext = Just next}) | ((node, link), next) ← zip members (drop 1 nodes ++ take 1 nodes)]
+  where
+    nodes = map fst members
+
+-- | Fillers of the links tree: one hidden class, every node but the root a child of the root.
+fillerStar ∷ Int → [(RecordKey, Record)]
+fillerStar fillers = ringed [(filler x, if x == 0 then LinkRoot (Root 1 False) else LinkChild (filler 0)) | x ← [0 .. fillers - 1]]
+  where
+    filler x = RunNode (columnAt (toInteger (x ∷ Int)) 100) 0
+
 -- | A store whose links tree is deep (the fillers) and holds two union-find chains of @hops@ links, one under each of the runs
 -- [1,2) and [3,4) of the column (2,2): every link of a chain is a node of a distinct leaf. Removing the cell between the runs
--- joins them, and joining reads both chains one record at a time, each a lookup through the whole links tree.
+-- joins them, and joining reads both chains one record at a time, each a lookup through the whole links tree. Each chain and the
+-- fillers are a hidden class, whose records form one ring ('ringed').
 chainStore ∷ Int → Int → Either String (H, Env, TileCoord)
 chainStore hops fillers = do
-  let run0 = newRun smallSpec sealedStack 64
+  let run0 = newGroundRun smallSpec sealedStackGround 64
       spacing = max 1 (fillers `div` (2 * hops + 2))
       node tag i = RunNode (columnAt (toInteger (10 + (2 * i + tag) * spacing)) 101) 0
       colRun lo = RunNode (columnAt 2 2) lo
-      chain tag start = [(linkKey (if i == 0 then start else node tag i), if i == hops then rootRec 1 False else childRec (node tag (i + 1))) | i ← [0 .. hops]]
+      chain tag start = ringed ([(if i == 0 then start else node tag i, LinkChild (node tag (i + 1))) | i ← [0 .. hops - 1]] ++ [(node tag hops, LinkRoot (Root 1 False))])
       runs = [(runKey 2 2 1, runRec 2), (runKey 2 2 3, runRec 4)]
-      star = [(linkKey (RunNode (columnAt (toInteger x) 100) 0), if x == 0 then rootRec 1 False else childRec (RunNode (columnAt 0 100) 0)) | x ← [0 .. fillers - 1]]
+      star = fillerStar fillers
       writes = [(k, Just v) | (k, v) ← runs ++ chain 0 (colRun 1) ++ chain 1 (colRun 3) ++ star]
       chunks [] = []
       chunks xs = let (a, b) = splitAt 60 xs in a : chunks b
@@ -435,25 +449,35 @@ samePlan a b = plPages a == plPages b && plNext a == plNext b && plEffects a == 
 
 
 -- | A store after the removal of an opening, whose obligations are inspected through long chains: every union-find root the first
--- inspection reads is replaced by the head of a chain of @hops@ links, each in a leaf of its own, ending in the same root record.
+-- batch reads is replaced by the head of a chain of @hops@ links, each in a leaf of its own, ending in the same root record.
 chainedDiscovery ∷ Int → Int → Either String (H, Env)
 chainedDiscovery hops fillers = do
-  let run0 = newRun smallSpec twoOpenings 64
+  let run0 = newGroundRun smallSpec twoOpeningsGround 64
   r1 ← foldM (\r (x, y, z) → removeCell r (tileAt x y z)) run0 openingA
   let env = runEnv r1
       (_, ReadSet rs _ _ _ _ _) = stepDiscoveryTraced env (retainedHeader (runRef r1)) (retainedProvider (runRef r1)) (allowanceOf (envLimits env))
-      -- the nodes it read as a root (a stored one, or the implicit one of a node with no record): each becomes the head of a chain
-      -- ending in the root it had
-      targets = [(node, root) | (KeyLink node, v) ← rs, Just root ← [case v of Just (RecRoot r) → Just r; Nothing → Just (Root 1 False); _ → Nothing]]
+      -- the nodes it read as a root (a stored one, with or without a ring, or the implicit one of a node with no record, which is a ring
+      -- of itself): each becomes the head of a chain ending in the root it had
+      targets = [(node, root, ring) | (KeyLink node, v) ← rs, Just (root, ring) ← [maybe (Just (Root 1 False, noRing {ringNext = Just node})) asRoot v]]
+      asRoot r = case linkOf r of
+        Just (LinkRoot root, ring) → Just (root, ring)
+        _ → Nothing
       n = max 1 (length targets)
       spacing = max 1 (fillers `div` (n * (hops + 1) + 2))
       cn i k = RunNode (columnAt (toInteger (10 + (k * n + i) * spacing)) 102) 0
-      chainFor (i, (node, root)) = (KeyLink node, RecChild (cn i 1)) : [(KeyLink (cn i k), RecChild (cn i (k + 1))) | k ← [1 .. hops - 1]] ++ [(KeyLink (cn i hops), RecRoot root)]
-      star = [(KeyLink (RunNode (columnAt (toInteger x) 100) 0), if x == 0 then rootRec 1 False else childRec (RunNode (columnAt 0 100) 0)) | x ← [0 .. fillers - 1]]
+      -- the head keeps the ring it carried and its place in it, the chain's links joining a hidden class's ring after the head; the links of
+      -- a known class name no next
+      chainFor (i, (node, root, ring)) =
+        let names next = if rootKnown root then noRing else noRing {ringNext = next}
+            headRing = if rootKnown root then ring else ring {ringNext = Just (cn i 1)}
+         in (KeyLink node, linkRecord (LinkChild (cn i 1)) headRing)
+              : [(KeyLink (cn i k), linkRecord (LinkChild (cn i (k + 1))) (names (Just (cn i (k + 1))))) | k ← [1 .. hops - 1]]
+              ++ [(KeyLink (cn i hops), linkRecord (LinkRoot root) (names (ringNext ring)))]
+      star = fillerStar fillers
       writes = [(k, Just v) | (k, v) ← concatMap chainFor (zip [0 ..] targets) ++ star]
       chunks [] = []
       chunks xs = let (a, b) = splitAt 60 xs in a : chunks b
-  if null targets then Left "the first inspection read no union-find root" else Right ()
+  if null targets then Left "the first batch read no union-find root" else Right ()
   h ← foldM (\hh ws → do
                (h', out) ← commitDelta hh Ordinary (deltaFor (hStore hh) False False 1 ws)
                case out of
@@ -539,7 +563,7 @@ readPhaseSpec = describe "the read phase: records are facts, a window never hold
     -- a RAM bound that stops the batch after fewer updates (the batch of the scene is refused for it, a shrinkable refusal): the planner answers
     -- with a checkpoint whose fact is the halved allowance, the window it hands on carries the reduced work limit and no memo, and the call
     -- planned from that window is the smaller batch; the window the trace starts from carries a memo
-    run0 ← pure (newRun smallSpec twoOpenings 64)
+    run0 ← pure (newGroundRun smallSpec twoOpeningsGround 64)
     r1 ← must (foldM (\r (x, y, z) → removeCell r (tileAt x y z)) run0 openingA)
     let scene = runEnv run0
         h1 = runH r1
@@ -605,7 +629,7 @@ readPhaseSpec = describe "the read phase: records are facts, a window never hold
     -- INVARIANT 2: a reduction releases all the state of the batch it abandons. The read phase hands its reads on as facts at each checkpoint; the
     -- batch of the scene is refused for the continuation bound (shrinkable), and the continuation bound admits the smaller batch ALONE: the
     -- smaller batch is planned from a window that carries none of the larger one's packed reads
-    run0 ← pure (newRun smallSpec twoOpenings 64)
+    run0 ← pure (newGroundRun smallSpec twoOpeningsGround 64)
     r1 ← must (foldM (\r (x, y, z) → removeCell r (tileAt x y z)) run0 openingA)
     let scene = runEnv run0
         h1 = runH r1
@@ -685,7 +709,7 @@ readPhaseSpec = describe "the read phase: records are facts, a window never hold
     all (\(_, same, left) → same && left == 0) drained `shouldBe` True
   it "a read allowance below what a batch needs ends the batch early as progress with the inspections it completed, never as a refusal" $ do
     -- both openings removed: several obligations, several inspections in one batch
-    let run0 = newRun smallSpec twoOpenings 64
+    let run0 = newGroundRun smallSpec twoOpeningsGround 64
     r1 ← must (foldM (\r (x, y, z) → removeCell r (tileAt x y z)) run0 (openingA ++ openingB))
     let env = runEnv r1
         hdr = retainedHeader (runRef r1)
@@ -785,9 +809,13 @@ readPhaseSpec = describe "the read phase: records are facts, a window never hold
               Checkpoint fs → pure fs
               other → expectationFailure ("no checkpoint: " <> take 200 (show other)) >> fail "cp"
     facts ← firstCheckpoint (storeWindow (hStore h)) 0
-    -- the committed state changes under the facts: the end of the first chain gets another root record
+    -- the committed state changes under the facts: the end of the first chain gets another root record, of another size, still hidden and
+    -- with the ring it carries
     let endOfChain = linkKey (RunNode (columnAt (toInteger (10 + (2 * 12 + 0) * max 1 (8192 `div` (2 * 12 + 2)) ∷ Int)) 101) 0)
-    (h2, out) ← must (commitDelta h Ordinary (deltaFor (hStore h) False False 1 [(endOfChain, Just (rootRec 5 True))]))
+    ring ← must (recordsOfStore h) >>= \records → case lookup endOfChain records >>= linkOf of
+      Just (LinkRoot _, ring) → pure ring
+      other → expectationFailure ("the first chain does not end in a root: " <> show other) >> fail "ring"
+    (h2, out) ← must (commitDelta h Ordinary (deltaFor (hStore h) False False 1 [(endOfChain, Just (linkRecord (LinkRoot (Root 5 False)) ring))]))
     case out of
       Committed _ → pure ()
       other → expectationFailure ("the change was not committed: " <> show other)

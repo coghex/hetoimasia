@@ -6,6 +6,10 @@
 -- filled page by page from the disk; the reference applies the candidate #661
 -- itself produces from its own in-memory records; after every committed step the
 -- store's records, read back from pages, must equal the reference's.
+--
+-- Each scene is stated on two sides. The recipe side ('Scene') is a source of layers and patches. The function side
+-- ('GroundScene') states the same cells as a function specification, held with the packed chunks an example's cells lie in or
+-- that its queries read. A 'Run' and its drivers work over either.
 module Test.TerrainRuntime.Store.Scenes
   ( Scene (..)
   , twoOpenings
@@ -28,6 +32,26 @@ module Test.TerrainRuntime.Store.Scenes
   , identFor
   , yard
   , rooms
+
+    -- * The function side
+  , Rock (..)
+  , GroundScene (..)
+  , CellRegion
+  , groundScene
+  , groundEnv
+  , groundIdent
+  , groundCell
+  , withGround
+  , supplying
+  , newGroundRun
+  , twoOpeningsGround
+  , sealedStackGround
+  , mixedFamiliesGround
+  , yardGround
+  , roomsGround
+  , junctionGround
+
+    -- * The drivers
   , batchStep
   , batchStepWith
   , drain
@@ -35,12 +59,22 @@ module Test.TerrainRuntime.Store.Scenes
   , compareKnowledge
   ) where
 
+import Control.DeepSeq (NFData (..))
 import Control.Monad (foldM)
 import qualified Data.ByteString as BS
+import Data.Kind (Type)
+import Data.List.NonEmpty (group)
+import qualified Data.List.NonEmpty as NonEmpty
+import qualified Data.Map.Strict as Map
+import Data.Maybe (fromMaybe)
+import qualified Data.Set as Set
+import Hetoimasia.Terrain.Cell (Cell)
 import Hetoimasia.Terrain.Connectivity (defaultConnectivityLimits, prepareConnectivity)
-import Hetoimasia.Terrain.Changes (CellReplacement)
-import Hetoimasia.Terrain.Coordinate (TileCoord)
-import Hetoimasia.Terrain.Palette (emptyPalette, internSourceMaterials)
+import Hetoimasia.Terrain.Changes (CellReplacement, Changes)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord (..), axisValue)
+import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratedSource, GeneratorSpec (..), HeldSource, PackedChunk, Stretch (..), generatedMaterials, holdChunk, holding, noChunks, packChunk, withGenerated)
+import Hetoimasia.Terrain.Palette (emptyPalette, internMaterial, internSourceMaterials)
+import Hetoimasia.Terrain.Query (cellAt)
 import Hetoimasia.Terrain.Shape (CornerMask)
 import Hetoimasia.Terrain.Discovery
 import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), SourceSpec (..), defaultSourceLimits, mkSource)
@@ -132,7 +166,8 @@ envFor limits scene = case mkSource defaultSourceLimits (sceneSpec scene) of
 data Run = Run
   { runH ∷ H
   , runRef ∷ Retained
-  , runScene ∷ Scene
+  , runEnvOf ∷ DiscoveryLimits → Env
+  -- ^ The environment of the run's scene under given limits.
   , runBatch ∷ Integer
   , runEnv ∷ Env
   , runPlans ∷ [Plan]
@@ -141,7 +176,7 @@ data Run = Run
 -- | A fresh store and reference for a scene, with the batch size of its
 -- environment.
 newRun ∷ StoreSpec → Scene → Integer → Run
-newRun spec scene batch = Run (newH spec (identFor scene)) (newRetained (ArenaId 1)) scene batch (envFor (limitsWith batch) scene) []
+newRun spec scene batch = Run (newH spec (identFor scene)) (newRetained (ArenaId 1)) (`envFor` scene) batch (envFor (limitsWith batch) scene) []
 
 -- | The identity of a scene's store: its arena and source numbers and the palette of the scene's own materials, interned in authored order
 -- as an arena interns its source.
@@ -204,7 +239,7 @@ batchStepWith planWith run0 = do
     NoWork → Right (run, False)
     Planned plan → do
       let n = toInteger (mUpdates (plMeasure plan))
-          envN = envFor (limitsWith n) (runScene run)
+          envN = runEnvOf run (limitsWith n)
       refStep ← either (Left . ("reference: " <>) . show) Right (stepDiscovery envN (retainedHeader (runRef run)) (retainedProvider (runRef run)) (allowanceOf (envLimits envN)))
       cand ← case refStep of
         Progress c _ → Right c
@@ -260,6 +295,144 @@ yard = Scene "yard" (SourceSpec ["stone", "slab"] [CornerLayerSpec Nothing (Just
 -- their y. Everything else is stone, up to the top of the world.
 rooms ∷ [Integer] → Scene
 rooms doors = Scene "rooms" (SourceSpec ["stone", "slab"] [CornerLayerSpec Nothing Nothing "stone" 15] ([PatchSpec x y 2 3 SpecAir | x ← [1 .. 4] <> [6 .. 9], y ← [1 .. 13]] <> [PatchSpec 5 y 2 3 SpecAir | y ← doors]))
+
+-- ---------------------------------------------------------------------------
+-- The function side
+
+-- | The materials of the function side, in the order it declares them: those the recipe side names.
+data Rock = Stone | Slab
+  deriving stock (Bounded, Enum, Eq, Show)
+
+instance NFData Rock where
+  rnf material = material `seq` ()
+
+-- | A region of cells: 16 columns by 16 and 32 levels, by floor division.
+type CellRegion = (Integer, Integer, Integer)
+
+-- | A function source held with the chunks supplied with it: its specification, for an open by the service, and the same source made
+-- once, for the kernel's environment and the pure overlay.
+data GroundScene = ∀ (s ∷ Type). GroundScene
+  { groundName ∷ String
+  , groundGenerator ∷ GeneratorSpec Rock
+  , groundSource ∷ GeneratedSource s
+  , groundChunks ∷ Map.Map CellRegion (PackedChunk s)
+  , groundHeld ∷ Ground s
+  }
+
+-- | A scene over a specification, with the chunks of these regions supplied.
+groundScene ∷ String → GeneratorSpec Rock → [CellRegion] → GroundScene
+groundScene name spec regions =
+  withGenerated spec (\e → error ("source refused: " <> show e)) $ \source →
+    supplyRegions regions (GroundScene name spec source Map.empty noGround)
+
+supplyRegions ∷ [CellRegion] → GroundScene → GroundScene
+supplyRegions regions (GroundScene name spec source chunks held) = GroundScene name spec source (chunks <> added) (foldr (withChunk . groundChunk source) held added)
+  where
+    added = Map.fromList [(region, packed region) | region ← regions, Map.notMember region chunks]
+    packed region@(x, y, z) = either (\e → error ("chunk " <> show region <> " refused: " <> show e)) id (packChunk source (RegionCoord (fromInteger x) (fromInteger y) (fromInteger z)))
+
+-- | The scene with the chunks of these tiles supplied as well.
+supplying ∷ [TileCoord] → GroundScene → GroundScene
+supplying tiles = supplyRegions (Set.toList (Set.fromList [(level x `div` 16, level y `div` 16, level z `div` 32) | TileCoord x y z ← tiles]))
+  where
+    level = toInteger . axisValue
+
+-- | The kernel's environment over a scene, its chunks supplied.
+groundEnv ∷ DiscoveryLimits → GroundScene → Env
+groundEnv limits (GroundScene {groundSource = source, groundHeld = held}) = mkFunctionEnv limits source held
+
+-- | A scene's source with its chunks held, for the pure overlay.
+withGround ∷ GroundScene → (∀ (s ∷ Type). HeldSource s → r) → r
+withGround (GroundScene {groundSource = source, groundChunks = chunks}) k = k (holding source (foldr holdChunk noChunks chunks))
+
+-- | The cell the pure overlay gives at a tile.
+groundCell ∷ GroundScene → Changes → TileCoord → Cell
+groundCell scene changes t = withGround scene (\held → either (\e → error ("no cell at " <> show t <> ": " <> show e)) id (cellAt held changes t))
+
+-- | The identity of a scene's store, its palette the scene's materials interned in the order they are declared.
+groundIdent ∷ GroundScene → StoreIdentity
+groundIdent (GroundScene {groundSource = source}) =
+  ident0 {siPalette = either (\e → error ("palette refused: " <> show e)) id (foldM (\palette m → snd <$> internMaterial m palette) emptyPalette (generatedMaterials source))}
+
+-- | 'newRun' over a scene's function side.
+newGroundRun ∷ StoreSpec → GroundScene → Integer → Run
+newGroundRun spec scene batch = Run (newH spec (groundIdent scene)) (newRetained (ArenaId 1)) (`groundEnv` scene) batch (groundEnv (limitsWith batch) scene) []
+
+-- | Stone below a sky at a level that every column shares, but for the cells stated, which hold a shape of a material or air. Level 0 is
+-- the lowest stated level: below it all is stone.
+stoneBut ∷ Integer → [((Integer, Integer, Integer), Maybe (Rock, GeneratedShape))] → GeneratorSpec Rock
+stoneBut sky stated =
+  GeneratorSpec
+    { genMaterialName = \case
+        Stone → "stone"
+        Slab → "slab"
+    , genBelowMaterial = Stone
+    , genLowest = 0
+    , genHighest = sky
+    , genSkyLevel = const sky
+    , genChunk = \(RegionCoord rx ry rz) lx ly →
+        let x = toInteger rx * 16 + toInteger lx
+            y = toInteger ry * 16 + toInteger ly
+            base = toInteger rz * 32
+         in [stretch (fromIntegral (NonEmpty.length levels)) (NonEmpty.head levels) | levels ← group [at x y z | z ← [base .. base + 31]]]
+    }
+  where
+    cells = Map.fromList stated
+    at x y z
+      | z >= sky = Nothing
+      | otherwise = fromMaybe (Just (Stone, FullBlock)) (Map.lookup (x, y, z) cells)
+    stretch thickness = maybe (AirStretch thickness) (uncurry (SolidStretch thickness))
+
+-- | The regions that hold the cells of the scenes about the origin and the cells beside them, of the given layers of regions.
+aroundOrigin ∷ [Integer] → [CellRegion]
+aroundOrigin layers = [(x, y, z) | x ← [-1 .. 1], y ← [-1 .. 1], z ← layers]
+
+air ∷ [(Integer, Integer, Integer)] → [((Integer, Integer, Integer), Maybe (Rock, GeneratedShape))]
+air cells = [(cell, Nothing) | cell ← cells]
+
+caveCells ∷ [(Integer, Integer, Integer)]
+caveCells = [(x, 0, 5) | x ← [2 .. 8]] <> [(5, y, 5) | y ← [1 .. 3]]
+
+-- | The cells of 'twoOpenings'.
+twoOpeningsGround ∷ GroundScene
+twoOpeningsGround = groundScene "two openings" (stoneBut 8 (air caveCells)) (aroundOrigin [0])
+
+-- | The cells of 'sealedStack'.
+sealedStackGround ∷ GroundScene
+sealedStackGround = groundScene "sealed stack" (stoneBut 8 []) (aroundOrigin [0])
+
+-- | The cells of 'mixedFamilies'; the corner zero of its east wall is air.
+mixedFamiliesGround ∷ GroundScene
+mixedFamiliesGround = groundScene "mixed families" (stoneBut 8 (air caveCells <> shaped)) (aroundOrigin [0])
+  where
+    shaped =
+      [ ((1, 0, 5), Just (Stone, FullBlock))
+      , ((1, 0, 6), Just (Slab, RampN))
+      , ((1, 0, 7), Just (Slab, RampW))
+      , ((9, 0, 6), Just (Slab, RampE))
+      , ((9, 0, 7), Nothing)
+      , ((4, 0, 4), Just (Slab, PeakNW))
+      ]
+
+-- | The cells of 'yard'.
+yardGround ∷ GroundScene
+yardGround = groundScene "yard" (stoneBut 4 []) (aroundOrigin [0])
+
+-- | The level the rock of 'roomsGround' and 'junctionGround' ends at, above every level the examples edit.
+rockTop ∷ Integer
+rockTop = 96
+
+-- | The cells of 'rooms' up to 'rockTop'.
+roomsGround ∷ [Integer] → GroundScene
+roomsGround doors = groundScene "rooms" (stoneBut rockTop (air cells)) (aroundOrigin [0 .. 2])
+  where
+    cells = [(x, y, 2) | x ← [1 .. 4] <> [6 .. 9], y ← [1 .. 13]] <> [(5, y, 2) | y ← doors]
+
+-- | A six-way junction at (8, 8, 4) with an arm of three cells each way, in rock up to 'rockTop'.
+junctionGround ∷ GroundScene
+junctionGround = groundScene "junction" (stoneBut rockTop (air cells)) (aroundOrigin [0])
+  where
+    cells = [(x, 8, 4) | x ← [5 .. 11]] <> [(8, y, 4) | y ← [5 .. 7] <> [9 .. 11]] <> [(8, 8, z) | z ← [1 .. 3] <> [5 .. 7]]
 
 -- | What a request to replace observed cells came to, on the reference and on the store alike.
 data Placement

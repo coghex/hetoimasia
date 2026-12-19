@@ -17,7 +17,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.State (cfgUsablePages)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (windowInsert)
 import Hetoimasia.Terrain.Shape (mkCornerMask)
 import Test.Hspec hiding (after)
-import Test.TerrainRuntime.Store.Building (cleaned, entriesOf, worked)
+import Test.TerrainRuntime.Store.Building (cleaned, entriesOf, workedGround)
 import Test.TerrainRuntime.Store.Harness
 import Test.TerrainRuntime.Store.Reference (diskRead, diskWrite)
 import Test.TerrainRuntime.Store.Scenes
@@ -61,9 +61,9 @@ agrees what expected h = do
     then Left (what <> ": the pages mark " <> show (Set.toList held) <> ", the edits changed " <> show (Set.toList expected))
     else if answers /= wanted then Left (what <> ": the point lookup answers " <> show (zip probes answers)) else Right ()
 
--- | A store of the rooms scene: two rooms at level 2 behind a doorway at (5, 3, 2), in rock to the top of the world.
+-- | A store of the rooms scene: two rooms at level 2 behind a doorway at (5, 3, 2), in rock.
 roomsRun ∷ Run
-roomsRun = newRun smallSpec (rooms [3]) 64
+roomsRun = newGroundRun smallSpec (roomsGround [3]) 64
 
 placedOrFail ∷ Run → [(TileCoord, Cell)] → Either String Run
 placedOrFail run cells =
@@ -163,7 +163,7 @@ spec = describe "the mark of a region an explicit edit changed a cell of" $ do
 
   it "is no record: a range of the links tree ends before the marks, and the record after the last link is the pending work after them" $ do
     -- the junction after edits, discovery and a certified pair, with one removal's discovery still pending: links, a mark and a todo
-    run ← worked
+    run ← workedGround []
     let h = runH run
     must (marksH h) `shouldReturn` Set.singleton (0, 0, 0)
     -- the records, read range by range, are the reference's, and no mark is among them
