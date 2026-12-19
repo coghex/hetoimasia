@@ -15,7 +15,7 @@ import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Changes
 import Hetoimasia.Terrain.Coordinate
 import Hetoimasia.Terrain.Generated
-import Hetoimasia.Terrain.Query (defaultQueryLimits)
+import Hetoimasia.Terrain.Query (QueryError (..), QueryLimits (..), defaultQueryLimits)
 import Hetoimasia.Terrain.Render2D.Camera
 import Hetoimasia.Terrain.Render2D.Cells
 import Hetoimasia.Terrain.Render2D.Facts
@@ -95,6 +95,10 @@ runs given (x, y) lo hi = case columnFacts defaultQueryLimits given (column x y)
   Left refusal → error ("the window was refused: " <> show refusal)
   Right found → [(a, b, kind) | FRun a b kind ← found]
 
+-- | Limits of 96 levels a window and this many returned runs.
+limited ∷ Int → QueryLimits
+limited count = QueryLimits {limitReturnedRuns = count, limitRangeLevels = 96}
+
 stone, loam ∷ FKind
 stone = block "stone"
 loam = block "loam"
@@ -124,10 +128,18 @@ windows = do
     let given = facts (held [First, Second, Third]) [] emptyChanges
     runs given (0, 0) (-4) 100 `shouldBe` [(-4, 36, stone), (36, 40, loam), (40, 100, FAir)]
     runs given (5, 5) 32 96 `shouldBe` [(32, 36, stone), (36, 40, loam), (40, 64, FAir), (64, 72, stone), (72, 96, FAir)]
-  it "answers unknown for the levels of a chunk that is not held" $ overGround $ \held →
+    -- the limits hold for the whole window: five runs over the three chunks, at most three in any one
+    columnFacts (limited 5) given (column 5 5) 0 96 `shouldBe` Right [FRun 0 36 stone, FRun 36 40 loam, FRun 40 64 FAir, FRun 64 72 stone, FRun 72 96 FAir]
+    columnFacts (limited 4) given (column 5 5) 0 96 `shouldBe` Left (TooManyRuns 4)
+    columnFacts (limited 5) given (column 5 5) 0 97 `shouldBe` Left (RangeTooLarge 97 96)
+  it "answers unknown for the levels of a chunk that is not held" $ overGround $ \held → do
     runs (facts (held [First, Third]) [] emptyChanges) (0, 0) 0 96 `shouldBe` [(0, 32, stone), (32, 64, FUnknown), (64, 96, FAir)]
-  it "needs no chunk at or above a stated sky level" $ overGround $ \held →
+    -- two chunks that are not held are one unknown run
+    columnFacts (limited 1) (facts (held [First]) [] emptyChanges) (column 0 0) 32 96 `shouldBe` Right [FRun 32 96 FUnknown]
+  it "needs no chunk at or above a stated sky level" $ overGround $ \held → do
     runs (facts (held [First, Second]) [((0, 0), 40)] emptyChanges) (0, 0) 0 96 `shouldBe` [(0, 36, stone), (36, 40, loam), (40, 96, FAir)]
+    -- the facts' own map states the levels, not a level the ground was given before
+    runs (facts (statedSky 40 (held [First, Second])) [] emptyChanges) (0, 0) 0 96 `shouldBe` [(0, 36, stone), (36, 40, loam), (40, 64, FAir), (64, 96, FUnknown)]
 
 surfaces ∷ Spec
 surfaces = it "answers the highest solid cell, or the level whose chunk it lacks" $ overGround $ \held → do
@@ -136,6 +148,7 @@ surfaces = it "answers the highest solid cell, or the level whose chunk it lacks
   surfaceAt whole (column 0 0) `shouldBe` SurfacePresent (axis 39)
   surfaceAt whole (column 5 5) `shouldBe` SurfacePresent (axis 71)
   surfaceAt (partial []) (column 0 0) `shouldBe` missingAt 95
+  surfaceAt (facts (statedSky 40 (held [First, Second])) [] emptyChanges) (column 0 0) `shouldBe` missingAt 95
   surfaceAt (partial [((0, 0), 40)]) (column 0 0) `shouldBe` SurfacePresent (axis 39)
 
 changed ∷ Spec
