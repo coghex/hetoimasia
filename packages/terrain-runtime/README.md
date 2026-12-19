@@ -1125,7 +1125,8 @@ labels: an external client cannot construct, forge or update one, and none carri
 or a snapshot. Reading them takes no hold, interest or reservation and changes no residency, LRU order or
 scheduling. The check requires: each region charged at least what its detail
 holds, and no region held by the service with no model record (nor charged, unless
-evicting, when the service holds none); the model charging no handoff duplicate for any region
+evicting, when the service holds none; over a function arena a region listed with a chunk and no
+detail is no such charge, and `inspectInvariants` compares the chunks held with those charged); the model charging no handoff duplicate for any region
 (nothing is transferred); a removal's resident growth at
 least the worst case of a segment (two bytes and a tag bit a cell for a dense segment, 68, less the two bytes
 of a uniform one) and its edit and staging reservations as stated; the staging bank's
@@ -1145,7 +1146,8 @@ each held request demands, one hold record for each region each borrow covers an
 the ledger is also compared exactly with the model's own entity lists (consistency of the model with itself,
 named as such, not an independent expectation). These comparisons
 run after every step of the property, inside every held borrow, at every job (where the record
-must also show the job running, with a slot and non-zero amounts) and, with releases
+must also show the job running, with a slot and non-zero amounts, but for the detail reservation
+of a job that loads a chunk alone) and, with releases
 injected, inside the preparation hook right after each cancellation, lease release or
 client end, before the owner resumes. The property ends with every bank, occupied as well as reserved,
 every slot and every arena at zero: no charge outlives its holder.
