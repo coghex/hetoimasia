@@ -63,7 +63,7 @@ concrete precondition
 - [ ] WGS-45. Plan regional knowledge by runs over function ground — [deferred]: a measured build of WGS-6 shows the cell-by-cell plan is too slow
 - [ ] WGS-40. Move the regional snapshot examples onto a function arena
 - [ ] WGS-41. Delete the recipe side of the terrain service's fixtures and the last recipe examples of its suites
-- [ ] WGS-7. Read and edit a host-opened generated arena from Lua
+- [x] WGS-7. Read and edit a host-opened generated arena from Lua — [#955]
 - [ ] WGS-11. Move the Lua terrain suites onto a host-opened function arena
 
 ## Epic contract
@@ -582,6 +582,11 @@ that loading grants no knowledge (`T:831-834` at `e23421ae`).
   this for the present mechanics stage: a player-facing fog of war, cleared
   only by player-controlled units, will be designed later and settles it.
 
+Noted 2026-12-19, as the manager relayed it: the owner confirmed that game
+rules use the knowledge the simulation's ticks produce only, and that terrain
+a camera loads is for display only. That is the direction the later design
+named above takes. No slice of this arc changes with this note.
+
 Rejected: no covered air in generated ground (D-2); caves named by the
 generator (it rules out raw 3D functions and puts the burden on the game);
 revealing only on a camera view; forgetting on unload.
@@ -673,6 +678,16 @@ chunk may hold rises above today's 66,832 bytes (`R:449`) so that the copies'
 budget counts that ground when the cache drops a chunk a copy still holds.
 Stop rule: WGS-6 measures the larger maximum and what it does to the 16 MiB
 budget, and brings the figures to the owner before it is filed.
+
+Answered by the owner, 2026-12-19. The copies' budget stays 16 MiB. The most
+a copied region of a function arena may hold is today's 66,832 bytes, its
+chunk at most 18,008, and the bytes of the objects that hold the chunk in
+the copy, which the pull request of WGS-6 reports exactly. The largest single
+copy of a function arena an empty budget admits is then 158 regions, against
+201 for a recipe arena, whose figures do not move. That holds for any holding
+cost up to 245 bytes a region; past 245 the work stops and the figure comes
+back to the owner. Rejected: raising the budget by about 3.6 MB, taken from
+staging, to keep 201.
 
 D-10 restricts the engine only. Widdershins owns its function and may call it
 anywhere in its own code: a world map, a preview, an estimate over ground that
@@ -815,6 +830,19 @@ default staging with 22,384 bytes above the model's minimum, which is no
 headroom; 24 MiB would leave 8,410,992); sharing the chain's two by turns (the
 kernel's query answered a neighbour at a time, and knowledge reads and the
 chain waiting for each other).
+
+Amended by the owner, 2026-12-19, on the question WGS-6's draft brought. What
+is known of a copied region needs the pockets of its own chunk and of the
+chunks across its faces. The owner chose: a regional copy's build takes the
+request in hand, as a knowledge read and an edit do, and holds its four
+analysed chunks for one region at a time, giving them up between regions. No
+analysed chunk, count or reservation is added and no figure moves. Given up:
+while one region of a copy is worked out, a dig or a knowledge read that
+needs chunks waits for that region, and a copy waits its turn behind them
+the same way. Rejected: four analysed chunks of a copy's own (16 MiB more
+from staging, which leaves 22,384 bytes above the model's minimum); seven of
+its own, a region and its six neighbours at once (about 18.2 MB, more than
+staging has spare).
 
 ### D-24. One piece of reveal-chain work in hand in the whole service
 
@@ -1022,9 +1050,9 @@ follows the slices that give its package function support; WGS-19, WGS-20,
 WGS-28 to WGS-31 and WGS-21 follow WGS-9 in that order, and WGS-35 to WGS-39
 follow WGS-10 in that order; WGS-40 waits for WGS-6, because a function arena
 refuses a regional snapshot until then, and WGS-41 is last. WGS-27 needs WGS-2
-only and can run beside the critical path; WGS-5 and WGS-20 wait for it. WGS-6 and WGS-7 follow WGS-34 and are
-independent of each other. WGS-42 comes before WGS-6 (WGS-43 needed no
-issue); WGS-44 follows WGS-42; WGS-45 is filed only if a
+only and can run beside the critical path; WGS-5 and WGS-20 wait for it. WGS-7 follows WGS-34.
+WGS-6 follows WGS-42 and WGS-7 (WGS-43 needed no
+issue), and WGS-11 follows WGS-6, WGS-7 and WGS-8; WGS-44 follows WGS-42; WGS-45 is filed only if a
 measured build of WGS-6 shows the need. Every intermediate state is coherent: until WGS-13
 no load reveals covered air, which stays unknown, until WGS-26 a knowledge
 read of a function arena is refused, until WGS-5 a removal or a narrowing
@@ -2465,6 +2493,11 @@ for the manager's ordering:
 > made from the availability alone. A stored change that fixes its own
 > cell, an exact cell or a removal, answers with no chunk, by the kernel's
 > rule. The body names every existing test file it edits.
+>
+> Revised after readiness round 2 (2026-12-19), and approved in round 3 the
+> same day. The body now follows the cell plan step by step: knowledge
+> decides before the ground is read, only an unknown run the plan reads is
+> pending, and the visible demand is made within the plan's existing limits.
 
 - **Outcome:** the 2D terrain render input, and the readers of a copied
   region's cells, read a recipe or generated ground held as chunks, and call
@@ -2539,13 +2572,20 @@ for the manager's ordering:
 > WGS-43 and needed no issue, the render package's examples are WGS-44, and regional knowledge
 > planned by runs is WGS-45, deferred: the cell-by-cell plan answers every
 > cell, and a build's working memory already counts all 8,192 cells of a
-> region. Two questions are with the owner before this slice is drafted.
-> The first is D-18's stop rule. By the code's constants the most a copied
-> region may hold rises from 66,832 to 84,864 bytes, its chunk at most
-> 18,008 and 24 to hold it, so the largest single copy the 16 MiB budget
-> admits falls from 201 regions to 158. The second would amend D-23: whether
-> a copy's build takes the request in hand's four analysed chunks, one
-> region at a time.
+> region.
+>
+> The owner answered its two questions on 2026-12-19. D-18's stop rule: the
+> copies' budget stays 16 MiB, and the largest single copy of a function
+> arena it admits is 158 regions (D-18, as answered). An earlier form of
+> this note gave 84,864 bytes a region with 24 to hold the chunk; the 24 was
+> an estimate, and the exact holding cost is the pull request's to report,
+> with a stop at 245 bytes. D-23 is amended: a copy's build takes the request
+> in hand, one region at a time. Decided with the draft (manager,
+> 2026-12-19): the build holds one reader pin for all its regions, so the
+> pin also waits while chunks are generated and analysed, and cancelling
+> frees it. This slice now depends on WGS-7 as well: the region reply from
+> Lua over a function arena moved here from WGS-7. Its draft is signed for
+> these answers and is filed after #953 and WGS-7 have merged.
 
 - **Outcome:** a regional snapshot of a function arena answers every cell
   and what is known of it, and its readers call neither of the game's
@@ -2554,9 +2594,10 @@ for the manager's ordering:
   its request asks for chunks as a read does, step by step, with what the
   residency model has; the build with the analysed chunks it needs; the
   copy's charge with the chunks it holds (D-18); knowledge by the
-  cell-by-cell plan.
+  cell-by-cell plan; the Lua adapter's region reply over either kind of
+  ground.
 - **Phase:** 4
-- **Depends on:** WGS-42
+- **Depends on:** WGS-42, WGS-7
 - **Ordering:** `independent`
 - **Relevant decisions:** D-1, D-10, D-18, D-20, D-23
 - **Acceptance signals:** a regional copy of generated ground, edited and not,
@@ -2567,8 +2608,7 @@ for the manager's ordering:
   the build's time, which is no condition.
 - **Out of scope:** GPU work; Widdershins' own streaming; the render package
   (WGS-42, WGS-44).
-- **Open questions:** two, with the owner (above). D-18 carries a stop rule:
-  the figures go to the owner before this slice is filed. The size of a
+- **Open questions:** `None`. The owner answered both (above). The size of a
   chunk's generated ground is WGS-16's figure and its measured report.
 
 ### WGS-44. Move the 2D terrain render examples onto function ground
@@ -2648,6 +2688,18 @@ for the manager's ordering:
 
 ### WGS-7. Read and edit a host-opened generated arena from Lua
 
+> Filed as #955 (2026-12-19). Two rulings of the manager and one answer of
+> the owner shaped it. The region reply left this slice: a function arena
+> refuses a regional copy until WGS-6, which brings it, and until then a
+> script's region call there is an ordinary error. There is one attach
+> rule: attach by name reaches a function arena as attach from the host's
+> publication does, and the service's three recipe-only forms are removed.
+> The owner chose a new Lua code, `generator_failure`, for a generator's
+> failure, declared by cell, column, surface, remove, narrow and replace;
+> rejected: reusing `source_failure`. Said in the body, and no rule change:
+> the service asks a read's own column's sky level on its caller's thread,
+> which for a script is the adapter's hand-off.
+
 - **Outcome:** a Lua instance attached to an arena its host opened over a
   generator reads and edits it through `api.terrain` unchanged.
 - **Scope:** the Lua terrain adapter over a host-published function arena;
@@ -2656,13 +2708,18 @@ for the manager's ordering:
 - **Depends on:** WGS-34
 - **Ordering:** `not on the critical path`
 - **Relevant decisions:** D-6, D-8
-- **Acceptance signals:** new read, edit and region examples pass over a
+- **Acceptance signals:** new read and edit examples pass over a
   host-published function arena, against values the tests state.
 - **Out of scope:** generators written in Lua; moving existing suites
-  (WGS-11).
+  (WGS-11); the region reply over a function arena (WGS-6).
 - **Open questions:** `None`
 
 ### WGS-11. Move the Lua terrain suites onto a host-opened function arena
+
+> Depends on WGS-6 as well (manager, 2026-12-19): four of its modules make
+> a script's region call (`Region`, and `Corners`, `Narrowing` and
+> `Replacement` in places), and a regional copy of a function arena exists
+> only after WGS-6.
 
 - **Outcome:** every Lua terrain example reaches its arena by attaching to
   one the host opened over a function.
@@ -2671,7 +2728,7 @@ for the manager's ordering:
   subject is the recipe table (the open's own admission, naming and decoding)
   are deleted (D-8 as amended).
 - **Phase:** 4
-- **Depends on:** WGS-7, WGS-8
+- **Depends on:** WGS-6, WGS-7, WGS-8
 - **Ordering:** `not on the critical path`
 - **Relevant decisions:** D-6, D-8
 - **Acceptance signals:** no Lua terrain example calls `api.terrain.open`;
