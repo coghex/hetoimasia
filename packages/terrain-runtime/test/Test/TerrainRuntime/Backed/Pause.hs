@@ -31,10 +31,13 @@ spec = describe "A paused arena" $ do
     probe ← H.newProbe
     withServiceSeam quiet defaultConfig alwaysAdmitting noProbe (H.seamFor probe) $ \svc → do
       client ← okOf (registerClient svc)
-      first ← okOf (openArena svc client "first" soilOverStone) >>= await svc >>= expectSuccess
-      second ← okOf (openArena svc client "second" soilOverStone) >>= await svc >>= expectSuccess
+      first ← okOf (openGeneratedArena svc client "first" groundSpec) >>= await svc >>= expectSuccess
+      second ← okOf (openGeneratedArena svc client "second" groundSpec) >>= await svc >>= expectSuccess
       -- history in the first arena's store: its next staging read reads a page
       _ ← removeCell' svc first (tile 3 4 9)
+      -- the internal work after that commit (the reveal chain's, and reclamation) has run out, so the fault below is the next
+      -- removal's
+      waitDrain (backedQuiescentSTM svc >>= check)
       -- that read comes back short: a page that ended inside itself is storage_integrity
       H.addRule probe 1 isRead H.ZeroBytes
       failed ← removeAt svc first (tile 3 4 5) Nothing >>= expectRight >>= await svc
@@ -60,7 +63,7 @@ spec = describe "A paused arena" $ do
   storageFull Routine
 
 -- | The storage_full trace at its whole size: the default overhead, so buried removals fill the
--- whole 64 MiB allowance (about 2,945 of them).
+-- whole 64 MiB allowance (about 2,945 of them when it was last measured, over a recipe arena).
 fullSpec ∷ Spec
 fullSpec = describe "A paused arena (full depth)" (storageFull Full)
 
@@ -80,7 +83,7 @@ storageFull depth =
         overhead = atDepth depth (Just (allowance - usable * toInteger pageSize)) Nothing
         config = defaultConfig {configStore = (configStore defaultConfig) {specAllowanceBytes = allowance, specOverheadBytes = overhead}}
     withServiceSeam quiet config alwaysAdmitting noProbe (H.seamFor probe) $ \svc → do
-      (client, lease) ← openMain svc "main"
+      (client, lease) ← openGround svc "main"
       _ ← removeCell' svc lease (tile 0 0 (-32))
       -- nothing else reads now (internal work after that commit has finished), so the one held read is
       -- the load's

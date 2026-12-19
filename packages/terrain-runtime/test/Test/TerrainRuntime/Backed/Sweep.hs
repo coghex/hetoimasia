@@ -23,9 +23,6 @@ module Test.TerrainRuntime.Backed.Sweep (spec) where
 import Control.Concurrent.STM
 import Control.Exception (finally)
 import Control.Monad (forM_, when)
-import Data.Word (Word64)
-import qualified Hetoimasia.Terrain.Connectivity as C
-import Hetoimasia.Terrain.Source (defaultSourceLimits, mkSource)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Settlement
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (NativeOp (..))
@@ -70,7 +67,7 @@ spec = do
               PointBeforeCommit _ → atomically (H.countEvents probe isWrite >>= \n → modifyTVar' atDecision (<> [n]))
               _ → pure ()
         withServiceSeam quiet defaultConfig alwaysAdmitting owner (H.seamFor probe) $ \svc → do
-          (_, lease) ← openMain svc "main"
+          (_, lease) ← openGround svc "main"
           _ ← removeCell' svc lease (tile 3 4 9)
           bankAtRest svc
           writesBefore ← atomically (H.countEvents probe isWrite)
@@ -85,7 +82,7 @@ spec = do
       forM_ [1 .. writes] $ \k → do
         probe ← H.newProbe
         withServiceSeam quiet defaultConfig alwaysAdmitting noProbe (H.seamFor probe) $ \svc → do
-          (_, lease) ← openMain svc "main"
+          (_, lease) ← openGround svc "main"
           _ ← removeCell' svc lease (tile 3 4 9)
           bankAtRest svc
           -- the k-th page write fails: the first k - 1 were written, the rest never are
@@ -113,7 +110,7 @@ spec = do
     applies _ _ = True
 
 -- | Where an open is held: its file's reservation in flight (held at the native seam), or prepared
--- completely (compiled, its file reserved, its initial store made) and waiting for its host's
+-- completely (its palette prepared, its file reserved, its initial store made) and waiting for its host's
 -- eligibility to be published (the delayed logical open).
 data OpenStep = OpenReserving | OpenDelayed
   deriving stock (Eq, Show, Enum, Bounded)
@@ -136,7 +133,7 @@ deadOpenClosing = do
   withServiceSeam quiet defaultConfig alwaysAdmitting noProbe (H.seamFor probe) $ \svc → do
     client ← okOf (registerClient svc)
     host ← newHost False
-    request ← okOf (openArenaWith svc (hostEndpoint svc Nothing host) client "main" soilOverStone)
+    request ← okOf (openGeneratedArenaWith svc (hostEndpoint svc Nothing host) client "main" groundSpec)
     waitFor (readTVar (hostReady host) >>= \n → check (n >= 1))
     closeGate ← H.addGateOnce probe isClose
     flip finally (H.openGate closeGate) $ do
@@ -163,7 +160,7 @@ openCase step exit = do
     let unhold = forM_ gate H.openGate
     host ← newHost (step /= OpenDelayed)
     flip finally unhold $ do
-      request ← okOf (openArenaWith svc (hostEndpoint svc Nothing host) client "main" soilOverStone)
+      request ← okOf (openGeneratedArenaWith svc (hostEndpoint svc Nothing host) client "main" groundSpec)
       -- reach the step
       case (step, gate) of
         (OpenDelayed, _) → waitFor (readTVar (hostReady host) >>= \n → check (n >= 1))
@@ -187,22 +184,23 @@ openCase step exit = do
         _ → settled `shouldSatisfy` \case [Succeeded _] → False; _ → True
     bankAtRest svc
     oracle svc
-    atomically (inspectCompileSTM svc) >>= \(use, _) → use `shouldBe` (if exit == OpenByComplete then perArenaUse else 0)
+    atomically (inspectCompileSTM svc) >>= \(use, _) → use `shouldBe` 0
     -- the name is free again (or still the completed arena's: a second open of it is refused)
     when (exit `notElem` [OpenByClientEnd, OpenByServiceClose, OpenByComplete]) $ do
-      lease ← okOf (openArena svc client "main" soilOverStone) >>= await svc >>= expectSuccess
+      lease ← okOf (openGeneratedArena svc client "main" groundSpec) >>= await svc >>= expectSuccess
       _ ← readCell svc lease (tile 0 0 0)
       pure ()
-  where
-    perArenaUse = fixtureShare
 
 sweepCase ∷ Step → Exit → IO ()
 sweepCase step exit = do
   probe ← H.newProbe
   withServiceSeam quiet defaultConfig alwaysAdmitting noProbe (H.seamFor probe) $ \svc → do
-    (client, lease) ← openMain svc "main"
+    (client, lease) ← openGround svc "main"
     -- history in the cell's column, so that its staging read has a page to read
     _ ← removeCell' svc lease (tile 3 4 9)
+    -- the internal work after that commit (the reveal chain's, and reclamation) has run out, so the call held or failed below is
+    -- the next removal's
+    bankAtRest svc
     let target = tile 3 4 5
         held = case step of
           Staged → Nothing
@@ -247,9 +245,3 @@ sweepCase step exit = do
     when (exit /= ByLeaseRelease && exit /= ByServiceClose) $ do
       found ← readCell svc lease target
       cellIs found `shouldBe` committed
-
--- | What the fixture arena keeps of the compile account: its compiled connectivity and member index.
-fixtureShare ∷ Word64
-fixtureShare = case mkSource defaultSourceLimits soilOverStone of
-  Left e → error ("the fixture source was refused: " <> show e)
-  Right src → either (error . show) (\(_, st) → fromInteger (C.workResultBytes st + 32 * C.workNodes st)) (C.prepareConnectivity C.defaultConnectivityLimits src)

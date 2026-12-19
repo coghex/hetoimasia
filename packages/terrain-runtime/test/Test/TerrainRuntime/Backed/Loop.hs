@@ -55,7 +55,7 @@ fullSpec = describe "The owner's loop (full depth)" $
     -- the retirement backlog (16,384 pages) is reached before the allowance is
     let config = defaultConfig {configStore = (configStore defaultConfig) {specAllowanceBytes = 192 * 1024 * 1024}}
     withServiceSeam quiet config alwaysAdmitting noProbe (H.seamFor probe) $ \svc → do
-      (client, lease) ← openMain svc "main"
+      (client, lease) ← openGround svc "main"
       _ ← removeCell' svc lease (tile 0 0 (-32))
       waitDrain (backedQuiescentSTM svc >>= check)
       -- the pin: a view's load job whose page read is held, far from the removals
@@ -100,7 +100,7 @@ spec ∷ Spec
 spec = describe "The owner's loop" $ do
   it "settles every removal with its ordinary result past the boundary changes one leaf holds: the owner makes room before it plans the next" $
     withServiceUsing defaultConfig alwaysAdmitting noProbe $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       let cells = [tile (4 * i) (4 * i + 1) (-3 * i - 2) | i ← [0 .. 59]]
       -- all admitted before the first is awaited, so an edit is always waiting for the writer
       requests ← mapM (\at → okOf (removeAt svc lease at Nothing)) cells
@@ -113,11 +113,11 @@ spec = describe "The owner's loop" $ do
   it "lets another arena's reads and writes settle while an older open's host is not eligible, never choosing the younger open in vain, and publishes both opens in order once it is" $
     withServiceUsing defaultConfig alwaysAdmitting noProbe $ \svc → do
       client ← okOf (registerClient svc)
-      other ← okOf (openArena svc client "other" soilOverStone) >>= await svc >>= expectSuccess
+      other ← okOf (openGeneratedArena svc client "other" groundSpec) >>= await svc >>= expectSuccess
       older ← newHost False
       younger ← newHost True
-      _ ← okOf (openArenaWith svc (hostEndpoint svc Nothing older) client "older" soilOverStone)
-      _ ← okOf (openArenaWith svc (hostEndpoint svc Nothing younger) client "younger" soilOverStone)
+      _ ← okOf (openGeneratedArenaWith svc (hostEndpoint svc Nothing older) client "older" groundSpec)
+      _ ← okOf (openGeneratedArenaWith svc (hostEndpoint svc Nothing younger) client "younger" groundSpec)
       -- both are prepared and staged; the younger one's host is eligible, the older one's is not
       forM_' [older, younger] $ \host → waitFor (readTVar (hostReady host) >>= \n → check (n >= 1))
       -- another arena's write and read go through its storage jobs and settle meanwhile
@@ -149,7 +149,7 @@ spec = describe "The owner's loop" $ do
           _ → pure ()
     ended ← try $ withServiceSeam quiet defaultConfig alwaysAdmitting points (H.seamFor probe) $ \svc → do
       client ← okOf (registerClient svc)
-      lease ← okOf (openArena svc client "main" soilOverStone) >>= await svc >>= expectSuccess
+      lease ← okOf (openGeneratedArena svc client "main" groundSpec) >>= await svc >>= expectSuccess
       waitDrain (backedQuiescentSTM svc >>= check)
       -- the write's native call is held: once submitted, the job stays in flight
       writes ← H.addGate probe isWrite

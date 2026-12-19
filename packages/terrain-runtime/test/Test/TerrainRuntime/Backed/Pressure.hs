@@ -34,7 +34,7 @@ data Caller
     Growth
   | -- | a retry releasing an extra a failed growth left pending: the release
     Release
-  | -- | an open of a new arena: its reservation, once compiled
+  | -- | an open of a new arena: its reservation, once its palette is prepared
     Open
   deriving stock (Eq, Show, Enum, Bounded)
 
@@ -82,7 +82,7 @@ internalAhead = do
           when first (atomically (readTVar holdOwner >>= check . not))
         _ → pure ()
   withServiceSeam quiet defaultConfig alwaysAdmitting owner (H.seamFor probe) $ \svc → do
-    (_, lease) ← openMain svc "main"
+    (_, lease) ← openGround svc "main"
     -- an extra left pending, as in the Release case
     reserve ← H.addGateOnce probe isReserve
     H.addRuleAfter probe 1 1 isSetLength (H.FailWith (Errno 5))
@@ -192,7 +192,7 @@ pressureCase caller = do
           PointGranted (Just _) _ → modifyTVar' grants (+ 1)
           _ → pure ()
   withServiceSeam quiet defaultConfig alwaysAdmitting owner (H.seamFor probe) $ \svc → do
-    (client, lease) ← openMain svc "main"
+    (client, lease) ← openGround svc "main"
     forM_ [(3, 4, 9), (5, 4, 9)] $ \(x, y, z) → removeCell' svc lease (tile x y z)
     waitDrain (backedQuiescentSTM svc >>= check)
     host ← newHost (caller /= Transaction)
@@ -258,7 +258,7 @@ pressureCase caller = do
         Transaction → grant host
         Growth → void (okOf (growWith svc (hostEndpoint svc Nothing host) lease (toInteger (128 * mib))))
         Release → void (okOf (retryWith svc (hostEndpoint svc Nothing host) lease))
-        Open → void (okOf (openArenaWith svc (hostEndpoint svc Nothing host) client "other" soilOverStone))
+        Open → void (okOf (openGeneratedArenaWith svc (hostEndpoint svc Nothing host) client "other" groundSpec))
       -- the caller was refused for the pressure, and the owner noted it; then an attach admitted after
       -- is answered (several turns of the owner, the grant's among them; an open's own attach would
       -- wait behind it, so an open is not followed by one)

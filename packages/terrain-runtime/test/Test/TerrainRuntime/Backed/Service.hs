@@ -16,7 +16,7 @@ import Hetoimasia.Terrain.Coordinate (decomposeTile, mkLocalCoord)
 import Hetoimasia.Terrain.Query (QueryLimits (..), defaultQueryLimits)
 import Hetoimasia.Terrain.Cell (Cell (..))
 import Hetoimasia.Terrain.Changes (gatheredColumnFoldBytes, gatheredOverheadBytes, gatheredStepBytes)
-import Hetoimasia.Terrain.Residency (ArenaId (..), RegionDemand (..), RegionInfo (..), Revision (..), coverageTile, modelRegions)
+import Hetoimasia.Terrain.Residency (ArenaId (..), RegionDemand (..), RegionInfo (..), Revision (..), coverageTile, modelJobs, modelRegions)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Settlement
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (parsedNodesBytes)
@@ -49,6 +49,12 @@ isSetLength = \case OpSetFileLength {} → True; _ → False
 atRest ∷ Service → IO ()
 atRest svc = waitDrain (backedQuiescentSTM svc >>= check)
 
+-- | Wait until the work an arena's reveal chain goes on with after a load or an edit has run out, the chunks it asks for included.
+chainIdle ∷ Service → ArenaLease → IO ()
+chainIdle svc lease = waitDrain $ do
+  heldStatusSTM svc lease >>= check . (== DiscoveryIdle) . statusDiscovery
+  inspectModelSTM svc >>= check . null . modelJobs
+
 -- | A failure an example injects.
 data Injected = Injected
   deriving stock (Show)
@@ -71,7 +77,7 @@ reclaimAfterRelease failInside = do
         _ → pure ()
       disarm = atomically (writeTVar armed False) >> void (tryPutMVar resume ())
   withServiceSeam quiet defaultConfig alwaysAdmitting owner (H.seamFor probe) $ \svc → flip finally disarm $ do
-    (client, lease) ← openMain svc "main"
+    (client, lease) ← openGround svc "main"
     -- the store holds history, so the view's load reads its pages (a fresh store has none to read)
     _ ← removeCell' svc lease (tile 3 4 4)
     waitDrain (backedQuiescentSTM svc >>= check)
@@ -145,7 +151,7 @@ spec = describe "The backed terrain service" $ do
             PointCommitted {} → readTVarIO holding >>= \h → when h (void (tryPutMVar reached ()) >> readMVar release)
             _ → pure ()
       withServiceSeam quiet defaultConfig alwaysAdmitting owner (H.seamFor probe) $ \svc → flip finally (atomically (writeTVar holding False) >> void (tryPutMVar release ())) $ do
-        (_, lease) ← openMain svc "main"
+        (_, lease) ← openGround svc "main"
         waitDrain (backedQuiescentSTM svc >>= check)
         let observed = do
               backed ← inspectBacked svc
@@ -178,7 +184,7 @@ spec = describe "The backed terrain service" $ do
 
     it "is false while a storage job is outstanding and true again when it has ended" $
       withProbedService defaultConfig $ \probe svc → do
-        (_, lease) ← openMain svc "main"
+        (_, lease) ← openGround svc "main"
         _ ← removeCell' svc lease (tile 3 4 5)
         waitDrain (backedQuiescentSTM svc >>= check)
         gate ← H.addGateOnce probe isRead
@@ -278,8 +284,8 @@ spec = describe "The backed terrain service" $ do
       Left (ConfigEditBankReads "control" needed have) → (needed, have) `shouldBe` (need, need - 1)
       other → expectationFailure ("expected the control account refused one byte short, got " <> either show (const "acceptance") other)
     withService (config need) $ \svc → do
-      (client, lease) ← openMain svc "main"
-      _ ← okOf (openArena svc client "other" soilOverStone) >>= await svc >>= expectSuccess
+      (client, lease) ← openGround svc "main"
+      _ ← okOf (openGeneratedArena svc client "other" groundSpec) >>= await svc >>= expectSuccess
       atRest svc
       done ← removeCell' svc lease (tile 3 4 5)
       removeChangedFlag done `shouldBe` True
@@ -385,7 +391,7 @@ spec = describe "The backed terrain service" $ do
   -- pressure keeps its job and reads again. When the reads are let go, everything completes.
   it "keeps a load demanded while the storage queue is full, and completes it once the queue drains" $
     withProbedService defaultConfig $ \probe svc → do
-      (client, lease) ← openMain svc "main"
+      (client, lease) ← openGround svc "main"
       forM_ [(3, 4, 9), (5, 4, 9)] $ \(x, y, z) → removeCell' svc lease (tile x y z)
       atRest svc
       gate ← H.addGate probe isRead
@@ -416,8 +422,8 @@ spec = describe "The backed terrain service" $ do
 
   it "answers reads of another arena while a removal's write is held, and answers a later read of the removal's arena after it, in admission order" $
     withProbedService defaultConfig $ \probe svc → do
-      (client, lease) ← openMain svc "main"
-      other ← okOf (openArena svc client "other" soilOverStone) >>= await svc >>= expectSuccess
+      (client, lease) ← openGround svc "main"
+      other ← okOf (openGeneratedArena svc client "other" groundSpec) >>= await svc >>= expectSuccess
       _ ← removeCell' svc lease (tile 3 4 9)
       _ ← removeCell' svc other (tile 3 4 9)
       -- nothing else holds the slot: the gate below holds the removal's own write
@@ -449,7 +455,7 @@ spec = describe "The backed terrain service" $ do
   -- it, in admission order (the example above).
   it "keeps a borrowed snapshot readable and completes a load of the same arena while a removal's write is held" $
     withProbedService defaultConfig $ \probe svc → do
-      (client, lease) ← openMain svc "main"
+      (client, lease) ← openGround svc "main"
       _ ← removeCell' svc lease (tile 3 4 9)
       _ ← readCell svc lease (tile 3 4 5)
       atRest svc
@@ -477,7 +483,7 @@ spec = describe "The backed terrain service" $ do
 
   it "keeps a read pending while its authoritative page is delayed, and answers it from the store, never from the source" $
     withProbedService defaultConfig $ \probe svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       _ ← removeCell' svc lease (tile 3 4 9)
       atRest svc
       gate ← H.addGate probe isRead
@@ -493,7 +499,7 @@ spec = describe "The backed terrain service" $ do
 
   it "refuses a removal that could need the last value of a revision before any work, and stops internal work whose next commit would wrap, with no defect and nothing wrapped" $
     withService defaultConfig {configFirstRevision = maxBound - 2} $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       first ← removeCell' svc lease (tile 3 4 5)
       (removeChangedFlag first, removeRevision first) `shouldBe` (True, Revision (maxBound - 1))
       -- the content revision could reach its last value: refused before admission, nothing created
@@ -512,7 +518,7 @@ spec = describe "The backed terrain service" $ do
     withProbedService defaultConfig $ \probe svc → do
       H.addRule probe (-1) (\case OpStatFilesystem → True; _ → False) (H.FilesystemIs "tmpfs")
       client ← okOf (registerClient svc)
-      outcome ← okOf (openArena svc client "main" soilOverStone) >>= await svc
+      outcome ← okOf (openGeneratedArena svc client "main" groundSpec) >>= await svc
       outcome `shouldSatisfy` \case Left (Failed (StorageFailed (FaultUnsupported _))) → True; _ → False
       atRest svc
       settleChecks svc
@@ -521,17 +527,17 @@ spec = describe "The backed terrain service" $ do
     withProbedService defaultConfig $ \probe svc → do
       H.addRule probe 1 isReserve (H.FailWith (Errno 28))
       client ← okOf (registerClient svc)
-      outcome ← okOf (openArena svc client "main" soilOverStone) >>= await svc
+      outcome ← okOf (openGeneratedArena svc client "main" groundSpec) >>= await svc
       outcome `shouldSatisfy` \case Left (Failed (StorageFailed (FaultReservation _))) → True; _ → False
       -- the name is free again, and the next open (the rule is spent) reserves and publishes
-      lease ← okOf (openArena svc client "main" soilOverStone) >>= await svc >>= expectSuccess
+      lease ← okOf (openGeneratedArena svc client "main" groundSpec) >>= await svc >>= expectSuccess
       _ ← readCell svc lease (tile 0 0 0)
       atRest svc
       settleChecks svc
 
   it "writes a removal to the arena's file before it publishes it, and reads it back from the store" $
     withProbedService defaultConfig $ \probe svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       answer ← removeCell' svc lease (tile 3 4 5)
       (removeChangedFlag answer, removeRevision answer) `shouldBe` (True, Revision 1)
       writes ← atomically (H.countEvents probe isWrite)
@@ -547,7 +553,7 @@ spec = describe "The backed terrain service" $ do
 
   it "lets a cancellation win while the writes are held, keeps the old root, and retires the claims only after the write returns" $
     withProbedService defaultConfig $ \probe svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       gate ← H.addGate probe isWrite
       host ← newHost True
       request ← okOf (removeWith svc (hostEndpoint svc Nothing host) lease (tile 3 4 5) Nothing)
@@ -563,7 +569,7 @@ spec = describe "The backed terrain service" $ do
 
   it "makes a later cancellation answer that the request was settled once the decision committed it" $
     withProbedService defaultConfig $ \_ svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       host ← newHost True
       request ← okOf (removeWith svc (hostEndpoint svc Nothing host) lease (tile 3 4 5) Nothing)
       _ ← waitFor (readTVar (hostSettled host) >>= \s → if null s then retry else pure s)
@@ -573,7 +579,7 @@ spec = describe "The backed terrain service" $ do
 
   it "pauses the arena with storage_io when a write fails, settles the removal with it, keeps the old terrain readable and settles a new removal at once" $
     withProbedService defaultConfig $ \probe svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       H.addRule probe (-1) isWrite (H.FailWith (Errno 5))
       first ← removeAt svc lease (tile 3 4 5) Nothing >>= expectRight >>= await svc
       first `shouldSatisfy` \case Left (Failed (StorageFailed (FaultIo _))) → True; _ → False
@@ -590,7 +596,7 @@ spec = describe "The backed terrain service" $ do
 
   it "keeps more than four accepted removals waiting with no transaction credit, then commits them all" $
     withProbedService defaultConfig $ \_ svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       atRest svc
       -- what the bank holds at rest: the storage service's record of the arena's backing
       rest ← atomically (inspectEditBankSTM svc)
@@ -600,6 +606,8 @@ spec = describe "The backed terrain service" $ do
         pure host
       -- every removal is staged and waits for its host; none holds the transaction's RAM
       forM_ hosts $ \host → waitFor (readTVar (hostReady host) >>= \n → check (n >= 1))
+      -- the reveal chain has staged the chunk the removals loaded
+      chainIdle svc lease
       bank ← atomically (inspectEditBankSTM svc)
       (lgStagingForeground bank, lgControlReserved bank) `shouldBe` (0, lgControlReserved rest)
       forM_ hosts grant
@@ -611,7 +619,7 @@ spec = describe "The backed terrain service" $ do
 
   it "grows the allowance: equal succeeds unchanged, smaller is storage_size_not_increased, larger commits with the cap" $
     withProbedService defaultConfig $ \_ svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       let mib = 1024 * 1024 ∷ Integer
       equal ← growArena svc lease (toInteger minAllowanceBytes) >>= expectRight >>= await svc
       fmap grownChanged equal `shouldBe` Right False
@@ -626,7 +634,7 @@ spec = describe "The backed terrain service" $ do
 
   it "settles a growth whose reservation is refused as reservation_failed, keeps the old cap, and grows on a later request" $
     withProbedService defaultConfig $ \probe svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       let mib = 1024 * 1024 ∷ Integer
       H.addRule probe 1 isReserve (H.FailWith (Errno 28))
       failed ← growArena svc lease (128 * mib) >>= expectRight >>= await svc
@@ -640,7 +648,7 @@ spec = describe "The backed terrain service" $ do
 
   it "cancels a growth while its reservation is held: it settles once, and the reservation's extra is given back when it returns" $
     withProbedService defaultConfig $ \probe svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       gate ← H.addGate probe isReserve
       host ← newHost True
       flip finally (H.openGate gate) $ do
@@ -656,7 +664,7 @@ spec = describe "The backed terrain service" $ do
 
   it "keeps an obtained extra pending, charged and visible when giving it back fails, and releases it before the growth goes on" $
     withProbedService defaultConfig $ \probe svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       let mib = 1024 * 1024 ∷ Integer
       gate ← H.addGate probe isReserve
       host ← newHost True
@@ -682,7 +690,7 @@ spec = describe "The backed terrain service" $ do
 
   it "releases a pending extra on an explicit retry, under the slot, and answers it" $
     withProbedService defaultConfig $ \probe svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       gate ← H.addGate probe isReserve
       host ← newHost True
       growth ← flip finally (H.openGate gate) $ do
@@ -706,7 +714,7 @@ spec = describe "The backed terrain service" $ do
 
   it "answers a retry of a ready arena idempotently, and refuses growth and retry to an attached lease" $
     withProbedService defaultConfig $ \_ svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       retried ← retryArena svc lease >>= expectRight >>= await svc
       fmap (\a → (retriedCleared a, retriedRemaining a)) retried `shouldBe` Right ([], [])
       other ← okOf (registerClient svc)
@@ -717,7 +725,7 @@ spec = describe "The backed terrain service" $ do
 
   it "closes an arena while its write is held: the request ends once, the write drains, then the file closes" $
     withProbedService defaultConfig $ \probe svc → do
-      (client, lease) ← openMain svc "main"
+      (client, lease) ← openGround svc "main"
       gate ← H.addGate probe isWrite
       host ← newHost True
       -- the gate is opened whatever happens: a held write would otherwise keep the service's drain waiting
@@ -735,7 +743,7 @@ spec = describe "The backed terrain service" $ do
 
   describe "an open's own allowance (openArenaWithOptions)" $ do
     let mib = 1024 * 1024 ∷ Integer
-        openWith svc client name bytes = openArenaOptions svc client name soilOverStone (OpenOptions bytes)
+        openWith svc client name bytes = openGeneratedArenaOptions svc client name groundSpec (OpenOptions bytes)
     it "takes the service's own allowance when none is named, and reserves a named minimum or larger one exactly" $
       withProbedService defaultConfig $ \probe svc → do
         -- the production configuration's own allowance is the 1 GiB default; this service's is its configured 64 MiB
@@ -767,7 +775,7 @@ spec = describe "The backed terrain service" $ do
 
   it "opens an arena of a configured larger allowance and reserves it" $
     withProbedService defaultConfig {configStore = defaultStoreSpec {specAllowanceBytes = 2 * toInteger minAllowanceBytes}} $ \_ svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       status ← arenaStatus svc lease >>= expectRight
       statusReservedBytes status `shouldBe` 2 * minAllowanceBytes
       settleChecks svc
