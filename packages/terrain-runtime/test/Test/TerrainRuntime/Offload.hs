@@ -2,32 +2,51 @@
 -- and an acknowledged removal leaves nothing of itself in RAM.
 module Test.TerrainRuntime.Offload (spec) where
 
+import Control.Concurrent.STM (check)
 import Control.Monad (foldM_, forM_)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Usage (..))
 import Hetoimasia.Terrain.Cell (zRangeHi, zRangeLo)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), decomposeTile)
+import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..))
 import Hetoimasia.Terrain.Query (Run (..))
 import Hetoimasia.Terrain.Residency
 import Hetoimasia.Terrain.Runtime
-import Hetoimasia.Terrain.Source (CellSpec (..), PatchSpec (..), SourceSpec)
 import Test.Hspec
 import Test.TerrainRuntime.Fixtures
 
--- | Two materials with a boundary on a region seam, an authored air gap, a buried
--- slope and a column deep below: stone under level 32, soil from 32 to 34.
-terrainSpec ∷ SourceSpec
+-- | Two materials with a boundary on a region seam, an air gap in one column, a buried
+-- slope and a column deep below: stone under level 32, soil from 32 to 34, the sky from there.
+terrainSpec ∷ GeneratorSpec Ground
 terrainSpec =
-  layered
-    [(Nothing, Just 32, "stone", 15), (Just 32, Just 34, "soil", 15)]
-    [ PatchSpec 1 0 0 2 SpecAir
-    , PatchSpec 0 0 (-64) (-62) (SpecCorner "stone" 5)
-    , PatchSpec 16 0 32 34 (SpecCorner "soil" 5)
-    ]
+  groundSpec
+    { genLowest = -64
+    , genHighest = 34
+    , genSkyLevel = const 34
+    , genChunk = \(RegionCoord rx ry rz) lx ly → case (rx, ry, rz, lx, ly) of
+        (0, 0, -2, 0, 0) → [SolidStretch 2 Stone SaddleNWSE, SolidStretch 30 Stone FullBlock]
+        (0, 0, 0, 1, 0) → [AirStretch 2, SolidStretch 30 Stone FullBlock]
+        (1, 0, 1, 0, 0) → [SolidStretch 2 Soil SaddleNWSE]
+        (_, _, 1, _, _) → [SolidStretch 2 Soil FullBlock]
+        _ | rz < 1 → [SolidStretch 32 Stone FullBlock]
+          | otherwise → []
+    }
+
+-- | What a cell of that ground should hold after the removals listed, worked out from the description above it and not from
+-- 'terrainSpec'. The slopes have corner mask 5.
+expectedTerrain ∷ [(Integer, Integer, Integer)] → (Integer, Integer, Integer) → Maybe (String, Int)
+expectedTerrain removed at'@(x, y, z)
+  | at' `elem` removed || z >= 34 = Nothing
+  | (x, y) == (1, 0) && z `elem` [0, 1] = Nothing
+  | (x, y) == (0, 0) && z `elem` [-64, -63] = Just ("stone", 5)
+  | (x, y) == (16, 0) && z `elem` [32, 33] = Just ("soil", 5)
+  | z < 32 = Just ("stone", 15)
+  | otherwise = Just ("soil", 15)
 
 -- | Every removal below sits in one of these regions; negative coordinates and a
--- deep shaft are among them.
+-- deep shaft are among them. All lie between the ground's stated levels, so each holds its
+-- chunk, and together they overfill the resident bank.
 touched ∷ [RegionCoord]
-touched = [region rx 0 rz | rx ← [-1, 0, 1], rz ← [-2, -1, 0, 1]] <> [region 0 (-1) 0]
+touched = [region rx 0 rz | rx ← [-3 .. 3], rz ← [-2 .. 1]] <> [region rx (-1) rz | rx ← [-1 .. 2], rz ← [-2 .. 1]]
 
 removals ∷ [(Integer, Integer, Integer)]
 removals =
@@ -37,12 +56,16 @@ removals =
   , (-16, 0, 1), (-15, 0, 0), (0, -16, 1), (1, 0, 33)
   ]
 
+-- | Wait until the work the arena's reveal chain goes on with after a load or an edit has run out, the loads it asks for included.
+chainEnded ∷ Service → IO ()
+chainEnded svc = waitDrain (backedQuiescentSTM svc >>= check >> inspectModelSTM svc >>= check . null . modelJobs)
+
 spec ∷ Spec
 spec = describe "Offload and reload" $ do
   it "keeps every retained removal across repeated eviction and reconstruction" $
-    withService (tightConfig (2, 1, 2) 2 4096) $ \svc → do
+    withService (tightGroundConfig (2, 1, 2) 2 4096) $ \svc → do
       client <- okOf (registerClient svc)
-      lease <- okOf (openArena svc client "deep" terrainSpec) >>= await svc >>= expectSuccess
+      lease <- okOf (openGeneratedArena svc client "deep" terrainSpec) >>= await svc >>= expectSuccess
       -- every cell of 'localCells' of a region (the tight extent's cells), read as two columns of two levels
       let checkRegion done revision (RegionCoord rx ry rz) = forM_ [toInteger rx * 16 + lx | lx ← [0, 1]] $ \cx → do
             let cy = toInteger ry * 16
@@ -50,16 +73,19 @@ spec = describe "Offload and reload" $ do
             found <- okOf (columnAt svc lease (column cx cy) (range lo (lo + 2))) >>= await svc >>= expectSuccess
             columnRevision found `shouldBe` Revision revision
             [ (cz, cellMaterial (runCell run)) | run ← columnAnswerRuns found, cz ← [zRangeLo (runRange run) .. zRangeHi (runRange run) - 1]]
-              `shouldBe` [(cz, expectedMaterial terrainSpec done (cx, cy, cz)) | cz ← [lo, lo + 1]]
+              `shouldBe` [(cz, expectedTerrain done (cx, cy, cz)) | cz ← [lo, lo + 1]]
           removeAndCheck revision (n, at) = do
             let (x, y, z) = at
                 earlier = take n removals
                 done = take (n + 1) removals
-                wasSolid = expectedMaterial terrainSpec earlier at /= Nothing
+                wasSolid = expectedTerrain earlier at /= Nothing
             answer <- removeCell' svc lease (tile x y z)
             -- Removing a cell that was air already (the authored gap) changes nothing.
             let revision' = if wasSolid then revision + 1 else revision
             (removeChangedFlag answer, removeRevision answer) `shouldBe` (wasSolid, Revision revision')
+            -- The chain loads the chunks across the faces a removal on a chunk's side opens; over a full bank that takes
+            -- regions, and a read of one being released is refused as busy.
+            chainEnded svc
             -- Every cell of every touched region agrees with the independent model (as on the baseline;
             -- every removal is one of these cells).
             forM_ touched (checkRegion done revision')
@@ -77,7 +103,7 @@ spec = describe "Offload and reload" $ do
   it "removes an air cell as a no-op and a slope as a whole cell, leaving neighbours alone" $
     withService defaultConfig $ \svc → do
       client <- okOf (registerClient svc)
-      lease <- okOf (openArena svc client "slopes" terrainSpec) >>= await svc >>= expectSuccess
+      lease <- okOf (openGeneratedArena svc client "slopes" terrainSpec) >>= await svc >>= expectSuccess
       -- Level 100 is air above the soil.
       air <- removeCell' svc lease (tile 0 0 100)
       air `shouldSatisfy` \a → not (removeChangedFlag a) && removeRevision a == Revision 0
@@ -89,16 +115,16 @@ spec = describe "Offload and reload" $ do
       above <- readCell svc lease (tile 16 0 33)
       cellMaterial (cellValue above) `shouldBe` Just ("soil", 5)
       beside <- readCell svc lease (tile 17 0 32)
-      cellMaterial (cellValue beside) `shouldBe` expectedMaterial terrainSpec [] (17, 0, 32)
+      cellMaterial (cellValue beside) `shouldBe` expectedTerrain [] (17, 0, 32)
       -- Removing it again is a no-op at the same revision.
       again <- removeCell' svc lease (tile 16 0 32)
       (removeChangedFlag again, removeRevision again) `shouldBe` (False, Revision 1)
       settleChecks svc
 
   it "keeps nothing of an acknowledged removal in RAM: its region is a cache again at once, and eviction and reload reconstruct it from the store" $
-    withService (tightConfig (2, 1, 2) 2 4096) $ \svc → do
+    withService (tightGroundConfig (2, 1, 2) 2 4096) $ \svc → do
       client <- okOf (registerClient svc)
-      lease <- okOf (openArena svc client "transfer" terrainSpec) >>= await svc >>= expectSuccess
+      lease <- okOf (openGeneratedArena svc client "transfer" terrainSpec) >>= await svc >>= expectSuccess
       let (held, _) = decomposeTile (tile 0 0 33)
       _ <- removeCell' svc lease (tile 0 0 33)
       -- The removal is backed when it is acknowledged: its region is not dirty and no transfer
@@ -106,10 +132,12 @@ spec = describe "Offload and reload" $ do
       model <- inspectModel svc
       [(regionDirty r, regionHandoff r) | r ← modelRegions model, regionCoord r == held] `shouldBe` [(False, Nothing)]
       [arenaRetainedBytes a | a ← modelArenas model] `shouldBe` [0]
+      -- The chunks the reveal chain loads across the faces the removal opened are in before the pressure begins.
+      chainEnded svc
       -- Pressure evicts the region; reading it again reconstructs the removal from the store. Nothing
       -- of a removal is retained in RAM, so a region holds only what its reads covered: reads of
       -- distinct regions continue until the bank must give it up (it is evicted within the bound).
-      let others = [(x, y, z) | z ← [0, -32, 64], y ← [0, 16, -16], x ← [16, 32, -16, 48, -32], (x, y, z) /= (0, 0, 32)]
+      let others = [(x, y, z) | z ← [0, -32, 32], y ← [0, 16, -16], x ← [16, 32, -16, 48, -32], (x, y, z) /= (0, 0, 32)]
           press [] = pure False
           press ((x, y, z) : rest) = do
             _ <- readCell svc lease (tile x y z)

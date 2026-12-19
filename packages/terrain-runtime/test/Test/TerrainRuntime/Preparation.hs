@@ -7,27 +7,31 @@
 -- transaction that makes the work visible to the chooser and the arbitration; 'PointBeforeCommit' before each arbitration.
 -- Every race is ordered by the host's eligibility or by a gate at 'PointBeforeCommit', never by a delay.
 --
--- THE LARGE DEFINITIONS ARE BUILT IN THE EXAMPLE THAT USES THEM AND ARE GARBAGE AFTER IT: a definition held at the top level
--- stays live for the rest of the process (several megabytes as 'String'), and every later example that forces major
--- collections (the storage backend's live-heap readings) copies it each time. Full laziness is off in this module so that
--- the compiler does not float a definition back to the top level.
+-- THE LARGE DEFINITIONS ARE BUILT IN THE EXAMPLE THAT USES THEM AND ARE GARBAGE AFTER IT: a definition whose names are held at the
+-- top level stays live for the rest of the process (several megabytes as 'String'), and every later example that forces major
+-- collections (the storage backend's live-heap readings) copies it each time. A definition here states its names by a function, and
+-- full laziness is off in this module so that the compiler does not float a name it makes to the top level.
 {-# OPTIONS_GHC -fno-full-laziness #-}
 module Test.TerrainRuntime.Preparation (spec, preparedHost) where
 
 import Control.Concurrent.MVar
 import Control.Concurrent.STM
 import Control.Exception (finally)
+import Control.DeepSeq (NFData (..))
 import Control.Monad (void, when)
 import Data.IORef
 import qualified Data.Map.Strict as Map
+import Data.Proxy (Proxy (..))
+import GHC.TypeNats (KnownNat, Nat, SomeNat (..), natVal, someNatVal)
 import Hetoimasia.Terrain.Cell (Cell (..), zRangeHi, zRangeLo)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..))
+import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..))
 import Hetoimasia.Terrain.Palette (Palette, PaletteError (..), emptyPalette, internMaterial, paletteMaterials)
 import Hetoimasia.Terrain.Query (Run (..))
 import Hetoimasia.Terrain.Residency (RequestId, Revision (..))
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Settlement
-import Hetoimasia.Terrain.Source (LayerSpec (..), SourceSpec (..), definitionHeaderBytes, layerRecordBytes, materialRecordBytes)
+import Hetoimasia.Terrain.Source (definitionHeaderBytes, materialRecordBytes)
 import System.IO.Unsafe (unsafePerformIO)
 import Test.Hspec
 import Test.Support.Bounded (bounded)
@@ -36,27 +40,54 @@ import Test.TerrainRuntime.Fixtures
 -- ---------------------------------------------------------------------------
 -- Definitions
 
--- | A definition of @n@ materials whose identifiers are @bytes@ long (at least the decimal index and a letter), with one
--- layer of the first.
-definitionOf ∷ Int → Int → SourceSpec
-definitionOf n bytes =
-  SourceSpec
-    { specMaterials = materials
-    , specLayers = [CornerLayerSpec {layerMin = Just 0, layerMax = Just 2, layerMaterial = first, layerCorner = 15} | first ← take 1 materials]
-    , specPatches = []
-    }
-  where
-    materials = [let s = 'm' : show i in s <> replicate (bytes - length s) 'x' | i ← [0 .. n - 1]]
+-- | A material type of @n@ values, each its index.
+newtype Wide (n ∷ Nat) = Wide Int
 
--- | The most materials named by 64 bytes that a definition of one layer may hold within the validator's 256 KiB, by its own
--- byte accounting.
+instance KnownNat n ⇒ Bounded (Wide n) where
+  minBound = Wide 0
+  maxBound = Wide (fromIntegral (natVal (Proxy ∷ Proxy n)) - 1)
+
+instance Enum (Wide n) where
+  toEnum = Wide
+  fromEnum (Wide i) = i
+
+instance NFData (Wide n) where
+  rnf (Wide i) = rnf i
+
+-- | A definition over a material type of its own.
+data WideGround = ∀ m. (Bounded m, Enum m, NFData m) ⇒ WideGround (GeneratorSpec m)
+
+-- | A definition of @n@ materials whose identifiers are @bytes@ long (at least the decimal index and a letter): two levels of the
+-- first from level 0, over the first.
+definitionOf ∷ Int → Int → WideGround
+definitionOf n bytes = case someNatVal (fromIntegral n) of
+  SomeNat (_ ∷ Proxy n) →
+    WideGround
+      GeneratorSpec
+        { genMaterialName = \(Wide i ∷ Wide n) → let s = 'm' : show i in s <> replicate (bytes - length s) 'x'
+        , genBelowMaterial = Wide 0
+        , genLowest = 0
+        , genHighest = 2
+        , genSkyLevel = const 2
+        , genChunk = \(RegionCoord _ _ z) _ _ → case compare z 0 of
+            LT → [SolidStretch 32 (Wide 0) FullBlock]
+            EQ → [SolidStretch 2 (Wide 0) FullBlock]
+            GT → []
+        }
+
+-- | Open a definition as an arena through an endpoint.
+openDefinition ∷ Service → Endpoint → Client → WideGround → IO (Either Refused Request)
+openDefinition svc endpoint client (WideGround definition) = openGeneratedArenaWith svc endpoint client "main" definition
+
+-- | The most materials named by 64 bytes that a definition may hold within the default limit of 256 KiB, by the byte accounting of
+-- a function arena's open.
 wideMaterials ∷ Int
 wideMaterials = last (takeWhile ((<= 256 * 1024) . accounted) [0 .. 4095])
   where
-    accounted n = definitionHeaderBytes + layerRecordBytes + n * (materialRecordBytes + 64)
+    accounted n = definitionHeaderBytes + n * (materialRecordBytes + 64)
 
--- | The 256 KiB definition's shape, built afresh for the example that calls it.
-wide ∷ () → SourceSpec
+-- | The 256 KiB definition, built afresh for the example that calls it.
+wide ∷ () → WideGround
 wide () = definitionOf wideMaterials 64
 
 -- ---------------------------------------------------------------------------
@@ -118,13 +149,12 @@ leaseOf host =
     [Succeeded (AOpened lease)] → pure lease
     other → expectationFailure ("expected one opened lease, got " <> show other) >> fail "unreachable"
 
--- | The open has given everything back: no request, no arena, and the compile account holds nothing of it.
+-- | The open has given everything back: no request and no arena. (An open over a function compiles nothing.)
 retired ∷ Service → IO ()
 retired svc = do
   waitDrain $ do
     census ← inspectCensusSTM svc
-    (use, _) ← inspectCompileSTM svc
-    check (null (censusRequests census) && null (censusArenas census) && use == 0)
+    check (null (censusRequests census) && null (censusArenas census))
   settleChecks svc
 
 -- ---------------------------------------------------------------------------
@@ -141,7 +171,7 @@ spec = describe "Preparation outside the arbitration" $ do
             (probe, seen) ← recording counter host (countingInterning counter)
             withServiceUsing defaultConfig alwaysAdmitting probe $ \svc → do
               client ← okOf (registerClient svc)
-              _ ← okOf (openArenaWith svc (hostEndpoint svc Nothing host) client "main" source)
+              _ ← okOf (openDefinition svc (hostEndpoint svc Nothing host) client source)
               waitFor (readTVar (hostSettled host) >>= check . not . null)
               _ ← leaseOf host
               s ← seen >>= onlyRequest
@@ -160,7 +190,7 @@ spec = describe "Preparation outside the arbitration" $ do
       host ← newHost True
       (probe, seen) ← recording counter host id
       withServiceUsing defaultConfig alwaysAdmitting probe $ \svc → do
-        (_, lease) ← openMain svc "main"
+        (_, lease) ← openGround svc "main"
         runs ← newTVarIO 0
         _ ← okOf (columnWith svc (preparedHost svc host counter runs) lease (column 0 0) (range (-10) 50))
         waitFor (readTVar (hostSettled host) >>= check . not . null)
@@ -181,7 +211,7 @@ spec = describe "Preparation outside the arbitration" $ do
       host ← newHost False
       (probe, seen) ← recording counter host id
       withServiceUsing defaultConfig alwaysAdmitting probe $ \svc → do
-        (_, lease) ← openMain svc "main"
+        (_, lease) ← openGround svc "main"
         runs ← newTVarIO 0
         let regions = [RegionCoord 0 0 0, RegionCoord 0 0 1]
         _ ← okOf (editedWith svc (preparedHost svc host counter runs) lease regions)
@@ -226,7 +256,7 @@ spec = describe "Preparation outside the arbitration" $ do
         client ← okOf (registerClient svc)
         let base = hostEndpoint svc Nothing host
             counted = base {endpointEligible = endpointEligible base >>= \e → e <$ when (not e) (modifyTVar' refusals (+ 1))}
-        _ ← okOf (openArenaWith svc counted client "main" (wide ()))
+        _ ← okOf (openDefinition svc counted client (wide ()))
         waitFor (readTVar arrivals >>= check . (>= 1))
         -- after the preparation, before the arbitration: the host withdraws its grant
         atomically (writeTVar (hostEligible host) False)
@@ -253,7 +283,7 @@ spec = describe "Preparation outside the arbitration" $ do
             let probe = ProbeWith (probePoint (gatedProbe (\case PointBeforeCommit _ → True; _ → False) gate)) (countingInterning counter) id
             withServiceUsing defaultConfig (SessionAdmission (readTVar open)) probe $ \svc → (do
               client ← okOf (registerClient svc)
-              request ← okOf (openArenaWith svc (hostEndpoint svc Nothing host) client "main" (wide ()))
+              request ← okOf (openDefinition svc (hostEndpoint svc Nothing host) client (wide ()))
               awaitReached gate
               readIORef counter `shouldReturn` wideMaterials
               _ ← end svc open request
@@ -272,7 +302,7 @@ spec = describe "Preparation outside the arbitration" $ do
       let probe = ProbeWith (\_ → pure ()) (const (Left PaletteFull)) id
       withServiceUsing defaultConfig alwaysAdmitting probe $ \svc → do
         client ← okOf (registerClient svc)
-        _ ← okOf (openArenaWith svc (hostEndpoint svc Nothing host) client "main" soilOverStone)
+        _ ← okOf (openGeneratedArenaWith svc (hostEndpoint svc Nothing host) client "main" groundSpec)
         waitFor (readTVar (hostSettled host) >>= check . not . null)
         settledOf host `shouldReturn` [Failed (SourceFailure "PaletteFull")]
         retired svc
@@ -280,7 +310,7 @@ spec = describe "Preparation outside the arbitration" $ do
   describe "the arbitration around a staged answer's prepared settlement" $ do
     -- the read is a second client's, on the arena the creator opened
     let staged svc host counter runs = do
-          (creator, lease) ← openMain svc "main"
+          (creator, lease) ← openGround svc "main"
           other ← okOf (registerClient svc)
           attached ← okOf (attachArena svc other "main") >>= await svc >>= expectSuccess
           request ← okOf (columnWith svc (preparedHost svc host counter runs) attached (column 0 0) (range (-10) 50))

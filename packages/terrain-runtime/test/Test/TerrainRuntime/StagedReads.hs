@@ -1,7 +1,7 @@
 -- | A read whose answer is staged and waits for its host's grant keeps only what it needs to be delivered: what a caller sees of it
 -- is unchanged. An answer the arena has moved past is computed again and delivered at the current revisions, for a host that settles
--- directly and one that prepares; a surface gone stale is admitted again with the tile of the top it found; a regional snapshot
--- settles at the version it pinned, its charge becoming its footprint; and a waiting read that is cancelled gives everything back.
+-- directly and one that prepares; a regional snapshot settles at the version it pinned, its charge becoming its footprint; and a
+-- waiting read that is cancelled gives everything back.
 --
 -- Every order here is set by the host's grant, a removal awaited before it, or a gate; how many times a preparing host's preparation
 -- ran is an outcome its host observes, and is counted.
@@ -11,30 +11,26 @@ import Control.Concurrent.STM
 import Control.Exception (finally)
 import Control.Monad (forM_, void, when)
 import Data.IORef (IORef, newIORef, readIORef)
+import Data.Text (Text)
 import Hetoimasia.Terrain.Cell (Cell (..), zRangeHi, zRangeLo)
-import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord, axisValue, decomposeTile)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, axisValue)
 import qualified Hetoimasia.Terrain.Discovery as D
+import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..))
 import Hetoimasia.Terrain.Query (Occupied (..), Run (..))
 import Hetoimasia.Terrain.Residency
   ( Bank (..)
-  , InterestInfo (..)
   , Ledger (..)
-  , Owner (..)
-  , RequestInfo (..)
   , Revision
   , Slot (..)
   , bankLedger
-  , coverageTile
   , limitHoldRegions
   , modelHolds
-  , modelInterests
-  , modelRequests
+  , modelJobs
   , slotInUse
   )
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Settlement
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (NativeOp (..))
-import Hetoimasia.Terrain.Source (CellSpec (..), PatchSpec (..), SourceSpec)
 import Test.Hspec
 import Test.TerrainRuntime.Fixtures
 import Test.TerrainRuntime.Preparation (preparedHost)
@@ -123,33 +119,44 @@ staleReads =
 unexpected ∷ Answer → Expectation
 unexpected other = expectationFailure ("an answer of another kind: " <> show other)
 
--- | A column of stone up to level 33: its top is at level 32, in the column's second region, until removals lower it.
-pillar ∷ SourceSpec
-pillar = layered [(Nothing, Just 33, "stone", 15)] []
-
 -- | Soil up to level 40 with a sealed gallery of air at level 36 ('Test.TerrainRuntime.Replacements'): digging down at x 20 opens it,
 -- and discovery of it then advances what is known, and nothing else.
-gallery ∷ SourceSpec
-gallery = layered [(Nothing, Just 40, "soil", 15)] [PatchSpec x 0 36 37 SpecAir | x ← [20 .. 24]]
+gallery ∷ GeneratorSpec Ground
+gallery =
+  groundSpec
+    { genBelowMaterial = Soil
+    , genLowest = 32
+    , genChunk = \(RegionCoord rx ry rz) lx ly → case compare rz 1 of
+        LT → [SolidStretch 32 Soil FullBlock]
+        EQ
+          | (rx, ry, ly) == (1, 0, 0) && lx >= 4 && lx <= 8 → [SolidStretch 4 Soil FullBlock, AirStretch 1, SolidStretch 3 Soil FullBlock]
+          | otherwise → [SolidStretch 8 Soil FullBlock]
+        GT → []
+    }
 
--- | One kind of waiting read to cancel: what it asks, and the regions the model charges it for while it waits (none for a snapshot).
-data Waiting = Waiting String (Service → Endpoint → ArenaLease → IO (Either Refused Request)) Int
+-- | One kind of waiting read to cancel: what it asks, the regions the model charges it for while it waits (none for a snapshot),
+-- how its arena is opened, and what it waits for, beside the drain, before its credits are compared with those before it.
+data Waiting = Waiting String (Service → Endpoint → ArenaLease → IO (Either Refused Request)) Int (Service → Text → IO (Client, ArenaLease)) (Service → IO ())
 
 waitingReads ∷ [Waiting]
 waitingReads =
-  [ Waiting "a cell" (\svc ep lease → cellWith svc ep lease (tile 3 3 0)) 1
-  , Waiting "a surface" (\svc ep lease → surfaceWith svc ep lease (column 3 3)) 1
-  , Waiting "what is known of a cell" (\svc ep lease → knowledgeWith svc ep lease (tile 3 3 0)) 1
-  , Waiting "a column over four regions" (\svc ep lease → columnWith svc ep lease (column 3 3) (range (-40) 40)) 4
-  , Waiting "a regional snapshot" (\svc ep lease → regionsWith svc ep lease [region 0 0 0 ∷ RegionCoord]) 0
+  [ Waiting "a cell" (\svc ep lease → cellWith svc ep lease (tile 3 3 0)) 1 openGround nothingMore
+  , -- it gave up the loads under the top it found; one a generation worker is making keeps its credits until the worker's call ends
+    Waiting "a surface" (\svc ep lease → surfaceWith svc ep lease (column 3 3)) 1 openGround (\svc → waitDrain (inspectModelSTM svc >>= check . null . modelJobs))
+  , -- a tile inside its chunk, away from its sides: one at a side is charged for the chunk across it too
+    Waiting "what is known of a cell" (\svc ep lease → knowledgeWith svc ep lease (tile 3 3 1)) 1 openGround nothingMore
+  , Waiting "a column over four regions" (\svc ep lease → columnWith svc ep lease (column 3 3) (range (-40) 40)) 4 openGround nothingMore
+  , Waiting "a regional snapshot" (\svc ep lease → regionsWith svc ep lease [region 0 0 0 ∷ RegionCoord]) 0 openMain nothingMore
   ]
+  where
+    nothingMore _ = pure ()
 
 spec ∷ Spec
 spec = describe "A staged read waiting for its grant" $ forM_ [False, True] $ \preparing → do
   forM_ staleReads $ \s →
     it ("is computed again at the new content when a removal commits before the grant, prepared once for each staging: " <> staleName s <> ", " <> hostOf preparing) $
       withService defaultConfig $ \svc → do
-        (_, lease) ← openMain svc "main"
+        (_, lease) ← openGround svc "main"
         r ← reader svc preparing
         _ ← okOf (staleSubmit s svc (readerEndpoint r) lease)
         staged r
@@ -167,7 +174,7 @@ spec = describe "A staged read waiting for its grant" $ forM_ [False, True] $ \p
     gate ← newDisarmedGate
     withServiceSeam quiet defaultConfig alwaysAdmitting (gatedProbe (\case PointDiscoveryGranted _ → True; _ → False) gate) (H.seamFor storage) $ \svc → flip finally (openGate gate) $ do
       client ← okOf (registerClient svc)
-      lease ← okOf (openArena svc client "main" gallery) >>= await svc >>= expectSuccess
+      lease ← okOf (openGeneratedArena svc client "main" gallery) >>= await svc >>= expectSuccess
       forM_ [tile 20 0 39, tile 20 0 38] (void . removeCell' svc lease)
       drained svc lease
       armGate gate
@@ -195,42 +202,6 @@ spec = describe "A staged read waiting for its grant" $ forM_ [False, True] $ \p
           Succeeded (AKnowledge a) → (knowledgeContent a, knowledgeRevision a, D.cellVoid (knowledgeValue a)) `shouldBe` (content, knowledge', D.VoidKnown)
           other → expectationFailure ("settled as " <> show other)
         preparedOncePerStaging r
-      settleChecks svc
-
-  it ("is admitted again, gone stale, with the tile of the top it found and nothing else, and delivers the top then: a surface, " <> hostOf preparing) $
-    withService defaultConfig $ \svc → do
-      client ← okOf (registerClient svc)
-      lease ← okOf (openArena svc client "main" pillar) >>= await svc >>= expectSuccess
-      -- the top lowered out of the region of the source's top before the read: from level 32 to 31, the region below
-      _ ← removeCell' svc lease (tile 3 3 32)
-      r ← reader svc preparing
-      _ ← okOf (surfaceWith svc (readerEndpoint r) lease (column 3 3))
-      staged r
-      inModel ← modelRequests <$> inspectModel svc
-      rid ← case inModel of
-        [one] → pure (requestId one)
-        other → expectationFailure ("expected the surface alone in the model, got " <> show other) >> fail "unreachable"
-      -- a further removal lowers the top within that region; in its commit, after the read is admitted again and before its next
-      -- gather, the removal's settlement reads what the model is asked for on the read's behalf
-      asked ← newTVarIO Nothing
-      remover ← newHost True
-      let base = hostEndpoint svc Nothing remover
-          watching =
-            base
-              { endpointSettle = \settlement → do
-                  model ← inspectModelSTM svc
-                  writeTVar asked (Just [(interestRegion i, interestCoverage i) | i ← modelInterests model, interestOwner i == OwnerRequest rid])
-                  endpointSettle base settlement
-              }
-      _ ← okOf (removeWith svc watching lease (tile 3 3 31) Nothing)
-      removal ← waitFor (readTVar (hostSettled remover) >>= \case [Succeeded (ARemoved a)] → pure a; [] → retry; other → error ("the removal settled as " <> show other))
-      let (at, local) = decomposeTile (tile 3 3 31)
-      readTVarIO asked >>= (`shouldBe` Just [(at, coverageTile local)])
-      drained svc lease
-      granted r >>= \case
-        Succeeded (ASurface a) → (surfaceRevision a, fmap (axisValue . occupiedLevel) (surfaceTop a)) `shouldBe` (removeRevision removal, Just 30)
-        other → expectationFailure ("settled as " <> show other)
-      preparedOncePerStaging r
       settleChecks svc
 
   it ("settles a regional snapshot staged before a commit at the version it pinned, its charge its footprint: " <> hostOf preparing) $
@@ -290,10 +261,10 @@ spec = describe "A staged read waiting for its grant" $ forM_ [False, True] $ \p
         atomically (usageSTM svc) >>= (`shouldBe` [])
         settleChecks svc
 
-  forM_ waitingReads $ \(Waiting name submit regions) →
+  forM_ waitingReads $ \(Waiting name submit regions open noLoad) →
     it ("gives back every credit, cancelled while it waits, charged meanwhile for its regions: " <> name <> ", " <> hostOf preparing) $
       withServiceUsing funded alwaysAdmitting noProbe $ \svc → do
-        (_, lease) ← openMain svc "main"
+        (_, lease) ← open svc "main"
         drained svc lease
         atStart ← atomically (held svc)
         r ← reader svc preparing
@@ -306,6 +277,7 @@ spec = describe "A staged read waiting for its grant" $ forM_ [False, True] $ \p
         readTVarIO (readerRan r) >>= (`shouldBe` 0)
         waitDrain (inspectCensusSTM svc >>= check . null . censusRequests)
         drained svc lease
+        noLoad svc
         atomically (held svc) >>= (`shouldBe` atStart)
         atomically (usageSTM svc) >>= (`shouldBe` [])
         settleChecks svc
