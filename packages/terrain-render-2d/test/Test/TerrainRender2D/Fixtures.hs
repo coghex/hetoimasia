@@ -3,8 +3,7 @@
 -- Every fixture is built from the public terrain interfaces. Nothing here calls
 -- the planner to produce an expectation.
 module Test.TerrainRender2D.Fixtures
-  ( source
-  , isolated
+  ( World (..)
   , flatWorld
   , versions
   , factsOf
@@ -19,6 +18,7 @@ module Test.TerrainRender2D.Fixtures
   , maskNo
   ) where
 
+import qualified Data.Map.Strict as Map
 import Hetoimasia.Math.Vector (V2 (..))
 import Hetoimasia.Render.TwoD.Metrics (PixelExtent (..), offscreenMetrics)
 import Hetoimasia.Render.TwoD.Settings (defaultViewSettings)
@@ -26,47 +26,36 @@ import Hetoimasia.Render.TwoD.Snapshot (Viewport (..))
 import Hetoimasia.Terrain.Cell (Column (..))
 import Hetoimasia.Terrain.Changes (Changes, emptyChanges)
 import Hetoimasia.Terrain.Coordinate (AxisCoord, TileCoord (..), axisFromInteger, tileCoord)
+import Hetoimasia.Terrain.Generated (HeldGround)
 import Hetoimasia.Terrain.Render2D.Camera
+import Hetoimasia.Terrain.Render2D.Evidence (flatGround)
 import Hetoimasia.Terrain.Render2D.Facts
 import Hetoimasia.Terrain.Render2D.Projection (ViewSetup (..))
 import Hetoimasia.Terrain.Shape (CornerMask, ViewFacing, allViewFacings, mkCornerMask)
-import Hetoimasia.Terrain.Source
 
-source ∷ SourceSpec → Source
-source spec = either (\e → error ("fixture source refused: " <> show e)) id (mkSource defaultSourceLimits spec)
-
--- | One cell of the given corner mask at the origin in an otherwise empty world.
-isolated ∷ Int → Source
-isolated mask =
-  source
-    SourceSpec
-      { specMaterials = ["stone"]
-      , specLayers = []
-      , specPatches = [PatchSpec 0 0 0 1 (SpecCorner "stone" mask)]
-      }
+-- | A fixture's ground: a function held with no chunk, and the changes stored on it.
+data World = World
+  { worldGround ∷ !HeldGround
+  , worldChanges ∷ !Changes
+  }
 
 -- | A checked corner mask, @0..15@.
 maskNo ∷ Int → CornerMask
 maskNo n = either (error . show) id (mkCornerMask n)
 
 -- | Stone below level 1 everywhere: every column's highest solid cell is 0.
-flatWorld ∷ Source
-flatWorld =
-  source
-    SourceSpec
-      { specMaterials = ["stone"]
-      , specLayers = [CornerLayerSpec Nothing (Just 1) "stone" 15]
-      , specPatches = []
-      }
+flatWorld ∷ World
+flatWorld = World flatGround emptyChanges
 
 versions ∷ Versions
 versions = Versions 1 1 1
 
-factsOf ∷ Source → TerrainFacts
-factsOf s = TerrainFacts versions (RecipeGround s) emptyChanges AllKnown
+factsOf ∷ World → TerrainFacts
+factsOf (World ground changes) = factsWith ground changes AllKnown
 
-factsWith ∷ Source → Changes → Availability → TerrainFacts
-factsWith s c a = TerrainFacts versions (RecipeGround s) c a
+-- | Facts over a ground and its stored changes, with no sky level stated.
+factsWith ∷ HeldGround → Changes → Availability → TerrainFacts
+factsWith ground = TerrainFacts versions (GeneratedGround ground Map.empty)
 
 -- | A target of the given logical size, equal to its framebuffer.
 setup ∷ Int → Int → ViewSetup

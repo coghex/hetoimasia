@@ -27,6 +27,7 @@ module Test.TerrainRender2D.CellFixtures
   , sceneOf
   , sceneOfAt
   , sourceOf
+  , sourceOfMaterials
   , stateOf
   , sceneFrom
   , knowledgeOf
@@ -66,7 +67,6 @@ import Hetoimasia.Terrain.Render2D.AtlasAssets (ParentAtlas (..), atlasAssetSnap
 import Hetoimasia.Math.Vector (V2 (..))
 import Hetoimasia.Render.TwoD.Mapping (targetToWorld)
 import Hetoimasia.Terrain.Cell (Column (..), MaterialId, mkMaterialId)
-import Hetoimasia.Terrain.Changes (emptyChanges)
 import Hetoimasia.Terrain.Coordinate (TileCoord)
 import Hetoimasia.Terrain.Geometry (V3 (..), castKeyRay, hitParameter, mkRay)
 import Hetoimasia.Terrain.MapBake.Catalog (catalogKeys, mapFileName)
@@ -74,6 +74,7 @@ import Hetoimasia.Terrain.Render2D.Assets
 import Hetoimasia.Terrain.Render2D.CellPick
 import Hetoimasia.Terrain.Render2D.Cells
 import Hetoimasia.Terrain.Render2D.Camera
+import qualified Hetoimasia.Terrain.Render2D.Evidence as Evidence
 import Hetoimasia.Terrain.Render2D.Facts
 import Hetoimasia.Terrain.Render2D.Knowledge
 import Hetoimasia.Terrain.Render2D.Projection (ViewSetup (..), rvMapping)
@@ -87,10 +88,9 @@ import Hetoimasia.Terrain.Shape
   , turns
   )
 import Hetoimasia.Terrain.MapGen.Png (decodeRgba)
-import Hetoimasia.Terrain.Source
 import System.FilePath ((</>))
 import Test.TerrainRender2D.Art (loadFile, texturesDirectory)
-import Test.TerrainRender2D.Fixtures (axis, factsOf, flatWorld, manualCamera, setup, source, tileAt)
+import Test.TerrainRender2D.Fixtures (World (..), axis, factsOf, factsWith, flatWorld, manualCamera, setup, tileAt)
 
 -- ---------------------------------------------------------------------------
 -- Assets
@@ -247,27 +247,25 @@ stateOf KnownAll = CellDiscovered
 stateOf KnownSolid = CellSolidKnown
 stateOf Undisc = CellUndiscovered
 
-sourceOf ∷ [OCell] → Source
-sourceOf cells =
-  source
-    SourceSpec
-      { specMaterials = ["stone"]
-      , specLayers = []
-      , specPatches = [PatchSpec x y z (z + 1) (SpecCorner "stone" shape) | OCell x y z shape _ ← cells]
-      }
+-- | An empty world that holds these cells, all stone.
+sourceOf ∷ [OCell] → World
+sourceOf cells = sourceOfMaterials [("stone", cell) | cell ← cells]
 
--- | A scene from a source, knowledge and availability, looking at a column.
-sceneFrom ∷ ViewFacing → Integer → Integer → Integer → Source → Knowledge → Availability → Scene
-sceneFrom facing cut x y src knowledge availability =
+-- | The same, each cell of its own material.
+sourceOfMaterials ∷ [(String, OCell)] → World
+sourceOfMaterials cells =
+  World Evidence.emptyGround (Evidence.storedCells [Evidence.Cell x y z (z + 1) shape material | (material, OCell x y z shape _) ← cells])
+
+-- | A scene from a world, knowledge and availability, looking at a column.
+sceneFrom ∷ ViewFacing → Integer → Integer → Integer → World → Knowledge → Availability → Scene
+sceneFrom facing cut x y world knowledge availability =
   Scene
-    { sceneFacts = factsWith' src availability
+    { sceneFacts = factsWith (worldGround world) (worldChanges world) availability
     , sceneKnowledge = knowledge
     , sceneCamera = camera0 facing x y cut
     , sceneSetup = setup 320 240
     , sceneConfig = defaultCellConfig
     }
-  where
-    factsWith' s a = TerrainFacts (Versions 1 1 1) (RecipeGround s) emptyChanges a
 
 inputsOf ∷ AssetSnapshot → Scene → CellInputs
 inputsOf assets scene =

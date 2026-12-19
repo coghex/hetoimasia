@@ -29,11 +29,10 @@ import Hetoimasia.Terrain.Render2D.Knowledge
 import Hetoimasia.Terrain.Render2D.Projection (ViewSetup (..))
 import Hetoimasia.Terrain.MapBake.Catalog (lookupFor, lookupOrdinary)
 import Hetoimasia.Terrain.Shape (ViewFacing (..), allViewFacings)
-import Hetoimasia.Terrain.Source
 import Hetoimasia.Render.TwoD.Snapshot (Viewport (..))
 import Test.Hspec
 import Test.TerrainRender2D.CellFixtures
-import Test.TerrainRender2D.Fixtures (axis, factsOf, flatWorld, followCamera, maskNo, setup, source, tileAt)
+import Test.TerrainRender2D.Fixtures (axis, factsOf, flatWorld, followCamera, maskNo, setup, tileAt)
 
 spec ∷ Spec
 spec = describe "Cell planning delivery (TRA-16)" $ beforeAll (loadAssets 5) $ do
@@ -527,7 +526,7 @@ refusals = describe "explicit refusals" $ do
     planSceneWith assets (sceneFrom FaceSouth 0 0 0 (sourceOf []) (knowledgeOf 1 CellDiscovered [(0, 0, 0, CellSolidKnown)]) AllKnown)
       `shouldSatisfy` (\r → case r of Left (CellInconsistentKnowledge _ _) → True; _ → False)
   it "refuses a material whose colour is not in the adopted assets" $ \assets → do
-    let ore = source SourceSpec {specMaterials = ["ore"], specLayers = [], specPatches = [PatchSpec 0 0 0 1 (SpecCorner "ore" 15)]}
+    let ore = sourceOfMaterials [("ore", OCell 0 0 0 15 KnownAll)]
     planSceneWith assets (sceneFrom FaceSouth 0 0 0 ore (knowledgeOf 1 CellDiscovered []) AllKnown)
       `shouldSatisfy` (\r → case r of Left (CellMissingMaterialColour _) → True; _ → False)
   it "refuses an unusable configuration and a snap view that would crack the quads" $ \assets → do

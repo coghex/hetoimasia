@@ -1,37 +1,36 @@
 -- | Camera follow, manual slices, zoom, rotation and jump transitions, over
 -- small authored terrain with hand-stated levels.
-module Test.TerrainRender2D.Camera (spec, variedSource, variedFacts) where
+module Test.TerrainRender2D.Camera (spec, variedSource, variedChanges, variedFacts) where
 
 import Control.Monad (forM_)
 import Hetoimasia.Terrain.Cell (ZRange, mkZRange)
-import Hetoimasia.Terrain.Changes (ChangeLimits (..), RemoveOutcome (..), emptyChanges, removeCell)
-import Hetoimasia.Terrain.Coordinate (AxisCoord, axisMaxValue, axisValue)
+import Hetoimasia.Terrain.Changes (ChangeLimits (..), ChangeRun (..), Changes, RemoveOutcome (..), Replacement (ReplaceAir), addChangeRuns, removeCell)
+import Hetoimasia.Terrain.Coordinate (AxisCoord, axisMaxValue, axisMinValue, axisValue)
+import Hetoimasia.Terrain.Generated (HeldGround)
 import Hetoimasia.Terrain.Render2D.Camera
+import Hetoimasia.Terrain.Render2D.Evidence (Cell (..), flatGround, storedCells)
 import Hetoimasia.Terrain.Render2D.Facts
 import Hetoimasia.Terrain.Shape (ViewFacing (..))
-import Hetoimasia.Terrain.Source
 import Test.Hspec (Spec, describe, it, shouldBe, shouldSatisfy)
 import Test.TerrainRender2D.Fixtures
 
 -- | Stone below level 1 everywhere, with authored differences by column:
 -- (1,0) rises to level 4, (2,0) to level 2, (3,0) has a hole from -5 up so its
--- highest solid cell is -6, and (4,0) is air throughout.
-variedSource ∷ Source
-variedSource =
-  source
-    SourceSpec
-      { specMaterials = ["stone", "soil"]
-      , specLayers = [CornerLayerSpec Nothing (Just 1) "stone" 15]
-      , specPatches =
-          [ PatchSpec 1 0 1 5 (SpecCorner "soil" 15)
-          , PatchSpec 2 0 1 3 (SpecCorner "soil" 15)
-          , PatchSpec 3 0 (-5) 1 SpecAir
-          , PatchSpec 4 0 (-4611686018427387904) 1 SpecAir
-          ]
-      }
+-- highest solid cell is -6, and (4,0) is air throughout. The differences are
+-- the stored changes.
+variedSource ∷ HeldGround
+variedSource = flatGround
+
+variedChanges ∷ Changes
+variedChanges =
+  addChangeRuns
+    (storedCells [Cell 1 0 1 5 15 "soil", Cell 2 0 1 3 15 "soil"])
+    [ (column 3 0, zr (-5) 1, Tagged ReplaceAir)
+    , (column 4 0, zr axisMinValue 1, Tagged ReplaceAir)
+    ]
 
 variedFacts ∷ TerrainFacts
-variedFacts = factsOf variedSource
+variedFacts = factsWith variedSource variedChanges AllKnown
 
 cfg ∷ CameraConfig
 cfg = defaultCameraConfig
@@ -76,7 +75,7 @@ spec = describe "Camera" $ do
             Left e → error (show e)
       level (camClip s) `shouldBe` 11
     it "follows an edited surface: a removed top cell lowers the followed level" $ do
-      let removal = either (error . show) removeResult (removeCell (ChangeLimits 8) variedSource (tileAt 1 0 4) emptyChanges)
+      let removal = either (error . show) removeResult (either (error . show) id (removeCell (ChangeLimits 8) variedSource (tileAt 1 0 4) variedChanges))
           edited = factsWith variedSource removal AllKnown
           s = followCamera edited 1 0
       (camSurface s, level (camClip s), camRef s) `shouldBe` (Just (axis 3), 28, 4)
@@ -87,7 +86,7 @@ spec = describe "Camera" $ do
       camSurface moved `shouldBe` Nothing
       (level (camClip moved), camRef moved) `shouldBe` (level (camClip at3), camRef at3)
     it "keeps the current slice over an unloaded anchor column, reports the demand and adopts the surface only when supplied" $ do
-      let partial = factsWith variedSource emptyChanges (mkAvailability [(ChunkKey 0 0, [zr (-100) 100])])
+      let partial = factsWith variedSource variedChanges (mkAvailability [(ChunkKey 0 0, [zr (-100) 100])])
           before = followCamera partial 0 0
           Step moved followed _ = step (Pan 16 0) partial before
       followed `shouldBe` FollowUnavailable (demandFrom [(ChunkKey 1 0, 0, 1)])
@@ -97,7 +96,7 @@ spec = describe "Camera" $ do
       outcome `shouldBe` FollowAdopted (axis 0)
       level (camClip adopted) `shouldBe` 25
     it "does not report a surface whose level is not ready, even in a published chunk" $ do
-      let notReady = factsWith variedSource emptyChanges (mkAvailability [(ChunkKey 0 0, [zr (-100) (-50)])])
+      let notReady = factsWith variedSource variedChanges (mkAvailability [(ChunkKey 0 0, [zr (-100) (-50)])])
       surfaceAt notReady (column 0 0) `shouldBe` SurfaceUnavailable (ChunkKey 0 0) (Just (axis 0))
       surfaceAt notReady (column 4 0) `shouldBe` SurfaceAbsent
       surfaceAt variedFacts (column 4 0) `shouldBe` SurfaceAbsent
@@ -173,7 +172,7 @@ spec = describe "Camera" $ do
       (camMode j, level (camClip j), camRef j) `shouldBe` (Manual (axis 7), 7, 8)
       (level (camAnchorX j), camZoom j, camFacing j) `shouldBe` (1, 1, FaceSouth)
     it "keeps the last coherent view while the destination is pending, and applies it when completed" $ do
-      let partial = factsWith variedSource emptyChanges (mkAvailability [(ChunkKey 0 0, [zr (-100) 100])])
+      let partial = factsWith variedSource variedChanges (mkAvailability [(ChunkKey 0 0, [zr (-100) 100])])
           Step waiting _ event = step (Jump (JumpTarget (axis 32) (axis 0) Nothing)) partial start
       event `shouldSatisfy` isPending
       (camAnchorX waiting, camClip waiting, camRef waiting, camMode waiting) `shouldBe` (camAnchorX start, camClip start, camRef start, camMode start)
@@ -184,7 +183,7 @@ spec = describe "Camera" $ do
       done `shouldBe` JumpApplied (JumpId 1)
       (level (camAnchorX landed), camPending landed) `shouldBe` (32, Nothing)
     it "refuses a late completion of a cancelled jump" $ do
-      let partial = factsWith variedSource emptyChanges (mkAvailability [(ChunkKey 0 0, [zr (-100) 100])])
+      let partial = factsWith variedSource variedChanges (mkAvailability [(ChunkKey 0 0, [zr (-100) 100])])
           waiting = stepCamera (step (Jump (JumpTarget (axis 32) (axis 0) Nothing)) partial start)
           cancelled = cancelJump (JumpId 1) waiting
           Step after _ event = ok (completeJump cfg variedFacts (JumpId 1) cancelled)
@@ -192,7 +191,7 @@ spec = describe "Camera" $ do
       event `shouldBe` JumpStale (JumpId 1)
       after `shouldBe` cancelled
     it "refuses a late completion of a superseded jump and applies the newer one" $ do
-      let partial = factsWith variedSource emptyChanges (mkAvailability [(ChunkKey 0 0, [zr (-100) 100])])
+      let partial = factsWith variedSource variedChanges (mkAvailability [(ChunkKey 0 0, [zr (-100) 100])])
           first = stepCamera (step (Jump (JumpTarget (axis 32) (axis 0) Nothing)) partial start)
           second = stepCamera (step (Jump (JumpTarget (axis 48) (axis 0) (Just (axis 5)))) partial first)
           Step unmoved _ stale = ok (completeJump cfg variedFacts (JumpId 1) second)
@@ -204,7 +203,7 @@ spec = describe "Camera" $ do
       -- And once the newer jump has landed the older identity still cannot move it.
       stepCamera (ok (completeJump cfg variedFacts (JumpId 1) landed)) `shouldBe` landed
     it "waits on a with-Z jump whose destination level is not ready" $ do
-      let partial = factsWith variedSource emptyChanges (mkAvailability [(ChunkKey 0 0, [zr (-100) 100])])
+      let partial = factsWith variedSource variedChanges (mkAvailability [(ChunkKey 0 0, [zr (-100) 100])])
           Step waiting _ event = step (Jump (JumpTarget (axis 0) (axis 0) (Just (axis 500)))) partial start
       event `shouldBe` JumpPending (JumpId 1) (demandFrom [(ChunkKey 0 0, 500, 501)])
       camMode waiting `shouldBe` camMode start
@@ -212,7 +211,7 @@ spec = describe "Camera" $ do
   describe "configuration" $ do
     it "refuses an invalid configuration in every transition, keeping the camera" $ do
       let bad = cfg {ccHeadroom = -1}
-          partial = factsWith variedSource emptyChanges (mkAvailability [(ChunkKey 0 0, [zr (-100) 100])])
+          partial = factsWith variedSource variedChanges (mkAvailability [(ChunkKey 0 0, [zr (-100) 100])])
           waiting = stepCamera (step (Jump (JumpTarget (axis 32) (axis 0) Nothing)) partial start)
       applyCommand bad variedFacts (Pan 1 0) start `shouldBe` Left InvalidConfig
       refollow bad variedFacts start `shouldBe` Left InvalidConfig
