@@ -58,7 +58,7 @@ concrete precondition
 - [x] WGS-39. Move the store's scene examples onto function ground — [#957]
 - [x] WGS-42. Read the 2D draw input and a regional copy's cells over either kind of ground — [#953]
 - [x] WGS-43. Let a regional copy ask for its regions' chunks in the residency model — [no-issue]: the model already admits a request's demand for a chunk with no cell; WGS-6's request asks as a read does
-- [ ] WGS-6. Copy and draw generated ground
+- [x] WGS-6. Copy and draw generated ground — [#962]
 - [x] WGS-44. Move the 2D terrain render examples onto function ground — [#960]
 - [ ] WGS-45. Plan regional knowledge by runs over function ground — [deferred]: a measured build of WGS-6 shows the cell-by-cell plan is too slow
 - [ ] WGS-40. Move the regional snapshot examples onto a function arena
@@ -2696,6 +2696,19 @@ for the manager's ordering:
 > frees it. This slice now depends on WGS-7 as well: the region reply from
 > Lua over a function arena moved here from WGS-7. Its draft is signed for
 > these answers and is filed after #953 and WGS-7 have merged.
+>
+> Filed as #962 (manager sign-off, 2026-12-19), after both merged. The
+> copy holds its regions' packed chunks, shared with what is loaded, and
+> answers its ground as a recipe or as `HeldGround`
+> (`regionSnapshotGround`, in place of `regionSnapshotSource`). The build
+> asks for chunks a part of one region at a time, at most four in a
+> query, and takes the request in hand for its analysed chunks, giving it
+> up no later than each region's end. The reread against the merged work
+> changed one thing of substance: WGS-7 added a Lua example of a region
+> call declined over a function arena, which asserts the refusal this
+> slice lifts, so the body deletes it and lists it; the region example
+> this slice adds to that module takes its place. The render package's
+> examples are #960. Nothing was run for the body.
 
 - **Outcome:** a regional snapshot of a function arena answers every cell
   and what is known of it, and its readers call neither of the game's
@@ -2856,6 +2869,15 @@ for the manager's ordering:
 > rejected: reusing `source_failure`. Said in the body, and no rule change:
 > the service asks a read's own column's sky level on its caller's thread,
 > which for a script is the adapter's hand-off.
+>
+> Revised after readiness round 1 and approved in round 2 (2026-12-19):
+> the body names the Matrix example's exact lists of codes as changed, and
+> claims no log line. Merged as PR #961 (`36d0013ba`, 2026-12-19) after one
+> review round with no findings. `generator_failure` is the nineteenth
+> code, declared last by the six calls. The service lost
+> `creatorRecipeLeaseSTM`, `attachRecipeArenaWith` and
+> `attachRecipeArenaFromWith`. A region call over a function arena needed
+> no code: it is the service's refusal until WGS-6 (#962).
 
 - **Outcome:** a Lua instance attached to an arena its host opened over a
   generator reads and edits it through `api.terrain` unchanged.
