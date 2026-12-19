@@ -92,7 +92,7 @@ withArenaPaths columns body = do
         point@PointGatherPage {} → atomically (modifyTVar' ref (point :))
         _ → pure ()
   withServiceSeam quiet defaultConfig alwaysAdmitting points (H.seamFor probe) $ \svc → do
-    (_, lease) ← openMain svc "main"
+    (_, lease) ← openGround svc "main"
     mapM_ (\(x, y) → removeCell' svc lease (tile x y 5)) columns
     waitDrain (backedQuiescentSTM svc >>= check)
     body probe (Paths ref) svc lease
@@ -262,7 +262,7 @@ spec = describe "Recovery decided like publication" $ do
     hold ← preparationHold snd
     withServiceSeam quiet defaultConfig alwaysAdmitting (holdProbe hold) (H.seamFor probe) $ \svc → do
       holdService hold svc
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       _ ← removeCell' svc lease (tile 3 4 5)
       waitDrain (backedQuiescentSTM svc >>= check)
       _ ← failWrite probe svc lease

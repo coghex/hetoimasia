@@ -87,8 +87,8 @@ withPausedArena body = do
   points ← newTVarIO []
   let owner = Probe (\point → atomically (modifyTVar' points (point :)))
   withServiceSeam quiet defaultConfig alwaysAdmitting owner (H.seamFor probe) $ \svc → do
-    (_, lease) ← openMain svc "main"
-    (_, otherLease) ← openMain svc "other"
+    (_, lease) ← openGround svc "main"
+    (_, otherLease) ← openGround svc "other"
     grown ← growArena svc lease (toInteger (128 * mib)) >>= expectRight >>= await svc
     fmap grownAllowance grown `shouldBe` Right (128 * mib)
     -- the column has history in the store, so a read of it reads a page
@@ -202,8 +202,8 @@ creatorCase ∷ InFlight → Command → IO ()
 creatorCase inFlight command = do
   probe ← H.newProbe
   withServiceSeam quiet defaultConfig alwaysAdmitting noProbe (H.seamFor probe) $ \svc → do
-    (_, lease) ← openMain svc "main"
-    (_, otherLease) ← openMain svc "other"
+    (_, lease) ← openGround svc "main"
+    (_, otherLease) ← openGround svc "other"
     first ← growArena svc lease (toInteger (128 * mib)) >>= expectRight >>= await svc
     fmap grownAllowance first `shouldBe` Right (128 * mib)
     waitDrain (backedQuiescentSTM svc >>= check)

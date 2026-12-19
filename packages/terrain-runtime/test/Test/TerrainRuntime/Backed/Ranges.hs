@@ -9,7 +9,7 @@
 --   keeps at most its range's levels / 2 + 1 runs (coalesced runs are a level apart), its window pins
 --   the pin credit less those runs' bytes, and keeping more is a defect at any step.
 --
--- * A SURFACE READS A WINDOW OF AT MOST 'limitRangeLevels' LEVELS AT A TIME: while the levels read hold
+-- * OVER A RECIPE, A SURFACE READS A WINDOW OF AT MOST 'limitRangeLevels' LEVELS AT A TIME: while the levels read hold
 --   no occupied cell, the next read is the window below, and nothing of the one above is kept.
 module Test.TerrainRuntime.Backed.Ranges (spec) where
 
@@ -21,11 +21,12 @@ import Data.Maybe (isJust)
 import qualified Data.Map.Strict as Map
 import Hetoimasia.Terrain.Changes (changeColumnBytes, replacementRunBytes)
 import Hetoimasia.Terrain.Cell (Cell (..))
-import Hetoimasia.Terrain.Coordinate (axisValue, decomposeTile)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..), axisValue, decomposeTile)
+import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..), maxPackedChunkBytes)
 import Hetoimasia.Terrain.Cell (zRangeHi, zRangeLo)
 import Hetoimasia.Terrain.Query (Occupied (..), QueryLimits (..), Run (..), defaultQueryLimits)
 import Hetoimasia.Terrain.Residency (JobInfo (..), LimitsSpec (..), RegionDemand (..), coverageBox, coverageCells, coverageUnion, mkLimits, modelJobs)
-import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), SourceSpec (..))
+import Hetoimasia.Terrain.Source (CellSpec (..), PatchSpec (..))
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Backed.Gather (gatherPinLimit)
 import Test.TerrainRuntime.Heap (Retained (..), retainedBy)
@@ -39,6 +40,34 @@ import Test.TerrainRuntime.Fixtures
 -- | The range of a surface's first read: the topmost level, whose floor lookup finds the column's last run.
 firstRead ∷ Num a ⇒ [(a, a)]
 firstRead = [(4611686018427387903, 4611686018427387904)]
+
+-- | Wait until the work an arena's reveal chain goes on with after a load or an edit has run out, the chunks it asks for included.
+chainIdle ∷ Service → ArenaLease → IO ()
+chainIdle svc lease = waitDrain $ do
+  heldStatusSTM svc lease >>= check . (== DiscoveryIdle) . statusDiscovery
+  inspectModelSTM svc >>= check . null . modelJobs
+
+-- | Soil from level 0 to 39 under a sky at 40, air from -10 to -1, and stone, the named material, below the lowest stated level, -10.
+caved ∷ GeneratorSpec Ground
+caved =
+  groundSpec
+    { genLowest = -10
+    , genChunk = \(RegionCoord _ _ z) _ _ → case z of
+        -1 → [SolidStretch 22 Stone FullBlock, AirStretch 10]
+        0 → [SolidStretch 32 Soil FullBlock]
+        1 → [SolidStretch 8 Soil FullBlock]
+        _ → []
+    }
+
+-- | Stone at every level below a sky at 8, stated from level 0.
+smallStone ∷ GeneratorSpec Ground
+smallStone =
+  groundSpec
+    { genLowest = 0
+    , genHighest = 8
+    , genSkyLevel = const 8
+    , genChunk = \(RegionCoord _ _ z) _ _ → [SolidStretch 8 Stone FullBlock | z == 0]
+    }
 
 spec ∷ Spec
 spec = describe "What a request keeps of a column" $ do
@@ -61,7 +90,7 @@ spec = describe "What a request keeps of a column" $ do
           _ → pure ()
     withServiceUsing defaultConfig alwaysAdmitting probe $ \svc → do
       atomically (writeTVar svcRef (Just svc))
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       mapM_ (\z → removeCell' svc lease (tile 5 5 z)) [-100, -98 .. 18]
       -- the removals have all ended: only the read that follows is looked at, and it is the service's only work
       -- (quiescent, not only at rest: no internal transaction is left to take the slot while the read is delivered)
@@ -89,7 +118,7 @@ spec = describe "What a request keeps of a column" $ do
           PointGatherWindow _ peak pin _ _ _ → atomically (modifyTVar' windows ((peak, pin) :))
           _ → pure ()
     withServiceUsing defaultConfig alwaysAdmitting probe $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       -- sixty separate runs: every other level from -100 to 18
       mapM_ (\z → removeCell' svc lease (tile 5 5 z)) [-100, -98 .. 18]
       atomically (writeTVar gathered Map.empty)
@@ -119,9 +148,8 @@ spec = describe "What a request keeps of a column" $ do
     withService defaultConfig $ \svc → do
       client ← okOf (registerClient svc)
       -- stone below -10, air from -10 to 0, soil from 0 to 40
-      lease ← okOf (openArena svc client "caved" caved) >>= await svc >>= expectSuccess
-      -- the soil is removed (one run from 0, reaching into the first window), and the stone from -20 to -11
-      -- (another run, below the air: no window that ends at the first run's floor reaches it)
+      lease ← okOf (openGeneratedArena svc client "caved" caved) >>= await svc >>= expectSuccess
+      -- the soil is removed (one run from 0), and the stone from -20 to -11 (another run, below the air and the lowest stated level)
       mapM_ (\z → removeCell' svc lease (tile 7 7 z)) ([0 .. 39] <> [-20 .. -11])
       answer ← okOf (surfaceAt svc lease (column 7 7)) >>= bounded . await svc >>= expectSuccess
       fmap (axisValue . occupiedLevel) (surfaceTop answer) `shouldBe` Just (-21)
@@ -226,7 +254,7 @@ spec = describe "What a request keeps of a column" $ do
   -- third in the second
   it "patches resident detail at the removed cell only: after removals in two segments of one column, every cell of both segments is what the store answers" $
     withService defaultConfig $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       _ ← okOf (columnAt svc lease (column 3 4) (range 0 64)) >>= await svc >>= expectSuccess
       mapM_ (\z → removeCell' svc lease (tile 3 4 z)) [9, 5, 35]
       let levels = [0 .. 63]
@@ -240,13 +268,12 @@ spec = describe "What a request keeps of a column" $ do
   -- the smallest edit bank the model allows bounds what an edit may stage and retain, never what a read may rebuild: the
   -- replacements the store holds are all funded by the read that gathers them
   it "rebuilds every run a column read gathers whatever the edit bank is" $ do
-    let spec' = LimitsSpec {specResidentBytes = 256 * 1048576, specEditBytes = 72, specStagingBytes = 128 * 1048576, specLoadJobs = 128, specQueuedCommands = 256, specPinsPerView = 2, specAgingQuanta = 8, specQueryRegions = 257, specExtentX = 16, specExtentY = 16, specExtentZ = 32, specHoldRegions = 256, specCameraRegions = 16384, specChunkBytes = 0}
+    let spec' = LimitsSpec {specResidentBytes = 256 * 1048576, specEditBytes = 72, specStagingBytes = 128 * 1048576, specLoadJobs = 128, specQueuedCommands = 256, specPinsPerView = 2, specAgingQuanta = 8, specQueryRegions = 257, specExtentX = 16, specExtentY = 16, specExtentZ = 32, specHoldRegions = 256, specCameraRegions = 16384, specChunkBytes = toInteger maxPackedChunkBytes}
         config = defaultConfig {configLimits = either (error . show) id (mkLimits spec')}
-        -- solid stone at every level 0 to 7, so each removal below changes a cell
-        source = layered [(Just 0, Just 8, "stone", 15)] []
     withServiceUsing config alwaysAdmitting (Probe (const (pure ()))) $ \svc → do
       client ← okOf (registerClient svc)
-      lease ← okOf (openArena svc client "small" source) >>= await svc >>= expectSuccess
+      -- solid stone at every level 0 to 7, so each removal below changes a cell
+      lease ← okOf (openGeneratedArena svc client "small" smallStone) >>= await svc >>= expectSuccess
       changed ← mapM (\z → removeChangedFlag <$> removeCell' svc lease (tile 3 3 z)) [0, 2, 4, 6]
       changed `shouldBe` [True, True, True, True]
       -- the four removed runs are read back whole, with the stone between them
@@ -267,12 +294,15 @@ spec = describe "What a request keeps of a column" $ do
           _ → pure ()
     withServiceUsing defaultConfig alwaysAdmitting points $ \svc → do
       atomically (writeTVar named (Just svc))
-      (client, lease) ← openMain svc "main"
+      (client, lease) ← openGround svc "main"
       mapM_ (\z → removeCell' svc lease (tile 3 4 z)) [0, 2 .. 30]
+      -- the chunk the reveal chain loads below the region's floor is in, so each load recorded below is the example's own
+      chainIdle svc lease
       -- a one-cell load: (3, 4, 1) was never loaded
       atomically (writeTVar loads [])
       _ ← readCell svc lease (tile 3 4 1)
       oneCell ← readTVarIO loads
+      chainIdle svc lease
       -- a fragmented cover of the same column, levels 9 and 21 (never loaded), as one view's demand
       atomically (writeTVar loads [])
       view ← okOf (openView svc client)
@@ -328,12 +358,3 @@ spec = describe "What a request keeps of a column" $ do
     -- the pages a read may pin and the runs it may keep fit its one pin credit together
     contained pin cap columns =
       pin * windowPageBytes + cap * replacementRunBytes + columns * changeColumnBytes `shouldSatisfy` (<= fromIntegral A.readerPinnedCacheBytes)
-    caved =
-      SourceSpec
-        { specMaterials = ["soil", "stone"]
-        , specLayers =
-            [ CornerLayerSpec {layerMin = Nothing, layerMax = Just (-10), layerMaterial = "stone", layerCorner = 15}
-            , CornerLayerSpec {layerMin = Just 0, layerMax = Just 40, layerMaterial = "soil", layerCorner = 15}
-            ]
-        , specPatches = []
-        }
