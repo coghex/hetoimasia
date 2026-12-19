@@ -52,7 +52,7 @@ concrete precondition
 - [x] WGS-34. Replace cells of generated ground — [#929]
 - [x] WGS-10. Delete the terrain service's examples whose subject is the recipe — [#944]
 - [x] WGS-35. Put the terrain service's test fixture on a function arena, with its open, close, authority and budget examples — [#946]
-- [ ] WGS-36. Move the terrain service's read examples onto a function arena
+- [x] WGS-36. Move the terrain service's read examples onto a function arena — [#948]
 - [ ] WGS-37. Move the terrain service's edit and receipt examples onto a function arena
 - [ ] WGS-38. Move the backed service's examples onto a function arena
 - [ ] WGS-39. Move the store's scene examples onto function ground
@@ -2284,6 +2284,23 @@ for the manager's ordering:
   imports and names; each is settled example by example at processing.
 
 ### WGS-36. Move the terrain service's read examples onto a function arena
+
+> Filed as #948 (manager sign-off, 2026-12-19), after WGS-35 merged and
+> every moving example was read again for the worker cause WGS-35's runs
+> found. Of the ten modules' 229 examples, 191 move (twelve of `Oracle`
+> read below the lowest stated level so that the amounts they pin stay,
+> and four more change one step), 14 are deleted (six duplicates and
+> eight that hold only because of the recipe), 6 open no arena, and 18
+> stay on a recipe: fourteen that take a regional snapshot, for WGS-40,
+> and four rows of `WaitingFootprint` whose bound only a recipe arena's
+> record meets, for WGS-41. A bound for a function arena's waiting surface
+> and knowledge records is a measured threshold, left to WGS-41 with a
+> figure from the owner. The fixture gains one form, of the micro
+> configuration. An example may gain a wait for the reveal chain's work
+> or for a load a read gave up; none was found that such a wait cannot
+> cover. Four sets of examples that stand on a small bank may be restated
+> for pressure as WGS-35's were. Nothing was run: an example that does not
+> hold stays on the recipe side unchanged and named, for WGS-41.
 
 - **Outcome:** the service's examples of reads and their charges stand on a
   function arena.
