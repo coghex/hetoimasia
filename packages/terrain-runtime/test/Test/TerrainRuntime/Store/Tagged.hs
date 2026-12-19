@@ -11,11 +11,10 @@ import Control.Monad (foldM, forM_, unless)
 import Data.Int (Int64)
 import Hetoimasia.Terrain.Cell (Column, mkZRange)
 import Hetoimasia.Terrain.Changes (ChangeLimits (..), Changes, Replacement (..), changesFromReplacements, emptyChanges, narrowedCell)
-import Hetoimasia.Terrain.Coordinate (TileCoord)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord)
 import Hetoimasia.Terrain.Discovery
-import Hetoimasia.Terrain.Query (cellAt)
+import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..))
 import Hetoimasia.Terrain.Shape (CornerMask, mkCornerMask)
-import Hetoimasia.Terrain.Source (LayerSpec (..), Source, SourceSpec (..), defaultSourceLimits, mkSource)
 import Hetoimasia.Terrain.Residency (ArenaId (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo (..), StoreIdentity (..), TreeId (..), maxTxnPages)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records (decodeKey)
@@ -31,19 +30,32 @@ import Test.TerrainRuntime.Store.Scenes
 must ∷ Either String a → IO a
 must = either (\e → expectationFailure e >> fail e) pure
 
--- | Full cubes of stone below level 10 and of slab from 10 up to 300, open to the sky: one column's levels change source material
--- at 10, and a column can hold a run for every level.
-tagged ∷ Scene
-tagged = Scene "tagged" (SourceSpec ["stone", "slab"] [CornerLayerSpec Nothing (Just 10) "stone" 15, CornerLayerSpec (Just 10) (Just 1000) "slab" 15] [])
+-- | Full cubes of stone below level 10 and of slab from 10 up to 'taggedTop', open to the sky: one column's levels change source
+-- material at 10, and a column can hold a run for every level. The chunks of column (0, 0) and of those beside it are supplied.
+tagged ∷ GroundScene
+tagged = groundScene "tagged" levels [(x, y, z) | (x, y) ← [(0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)], z ← [0 .. taggedTop `div` 32 - 1]]
+  where
+    levels =
+      GeneratorSpec
+        { genMaterialName = \case
+            Stone → "stone"
+            Slab → "slab"
+        , genBelowMaterial = Stone
+        , genLowest = 0
+        , genHighest = taggedTop
+        , genSkyLevel = const taggedTop
+        , genChunk = \(RegionCoord _ _ z) _ _ → if z == 0 then [SolidStretch 10 Stone FullBlock, SolidStretch 22 Slab FullBlock] else [SolidStretch 32 Slab FullBlock]
+        }
 
-sourceOf ∷ Scene → Source
-sourceOf scene = either (error . show) id (mkSource defaultSourceLimits (sceneSpec scene))
+-- | The sky of the ground, a chunk's side above every level the examples narrow.
+taggedTop ∷ Integer
+taggedTop = 416
 
 mask ∷ Int → CornerMask
 mask n = either (error . show) id (mkCornerMask n)
 
 start ∷ Run
-start = newRun smallSpec tagged 64
+start = newGroundRun smallSpec tagged 64
 
 at ∷ Integer → TileCoord
 at = tileAt 0 0
@@ -97,8 +109,8 @@ through h tok f = either (const (Left "stale reader")) go (readerWindow (hStore 
       other → Left (show other)
 
 -- | The cell each level holds, from the source and a set of changes.
-cellsOf ∷ Source → Changes → [Integer] → [String]
-cellsOf src changes zs = [show (cellAt src changes (at z)) | z ← zs]
+cellsOf ∷ Changes → [Integer] → [String]
+cellsOf changes zs = [show (groundCell tagged changes (at z)) | z ← zs]
 
 spec ∷ Spec
 spec = describe "tagged replacements through the page-resident store" $ do
@@ -179,19 +191,18 @@ spec = describe "tagged replacements through the page-resident store" $ do
     length runs3 `shouldBe` 131
     checkH' (runH r3)
   it "answers every level with the cell the pure overlay gives, source material included, across a change of material" $ do
-    let src = sourceOf tagged
-        edits = [(8, 12), (9, 12), (10, 12), (11, 8), (12, 0), (14, 4)]
+    let edits = [(8, 12), (9, 12), (10, 12), (11, 8), (12, 0), (14, 4)]
     r ← must (narrowAll start edits)
     changes ← must (storeChanges r)
     forM_ edits $ \(z, m) → do
-      let expected = narrowedCell (cellAt src emptyChanges (at z)) (mask m)
-      Just (cellAt src changes (at z)) `shouldBe` expected
+      let expected = narrowedCell (groundCell tagged emptyChanges (at z)) (mask m)
+      Just (groundCell tagged changes (at z)) `shouldBe` expected
     -- a level beside the edits is still the source's, and the two sides of the change of material differ
-    cellAt src changes (at 7) `shouldBe` cellAt src emptyChanges (at 7)
-    cellAt src changes (at 15) `shouldBe` cellAt src emptyChanges (at 15)
-    cellAt src changes (at 9) `shouldNotBe` cellAt src changes (at 10)
+    groundCell tagged changes (at 7) `shouldBe` groundCell tagged emptyChanges (at 7)
+    groundCell tagged changes (at 15) `shouldBe` groundCell tagged emptyChanges (at 15)
+    groundCell tagged changes (at 9) `shouldNotBe` groundCell tagged changes (at 10)
     -- and it is what the reference holds
-    cellsOf src changes [0 .. 20] `shouldBe` cellsOf src (reference r) [0 .. 20]
+    cellsOf changes [0 .. 20] `shouldBe` cellsOf (reference r) [0 .. 20]
   it "keeps an older pinned root readable over a later edit, and reads the new one as the reference does" $ do
     r1 ← must (narrowAll start [(z, 12) | z ← [0 .. 9]])
     (tok, s1) ← must (either (Left . show) Right (acquireReader (hStore (runH r1))))
