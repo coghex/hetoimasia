@@ -4,7 +4,6 @@
 -- faces, order them or intersect polygons.
 module Test.TerrainRender2D.Oracle
   ( Cell3
-  , sceneSource
   , sceneHit
   , lattice
   , scenePlanTiles
@@ -16,21 +15,10 @@ import Hetoimasia.Terrain.Coordinate (TileCoord)
 import Hetoimasia.Terrain.Geometry
 import Hetoimasia.Terrain.Render2D.Projection (viewOffset)
 import Hetoimasia.Terrain.Shape (ViewFacing, facingTurns, mkCornerMask, resolveCorner, rotateKey)
-import Hetoimasia.Terrain.Source
-import Test.TerrainRender2D.Fixtures (source, tileAt)
+import Test.TerrainRender2D.Fixtures (tileAt)
 
 -- | A world cell: tile coordinates and a world corner mask (1 to 15).
 type Cell3 = (Integer, Integer, Integer, Int)
-
--- | A source holding exactly these cells, one patch each.
-sceneSource ∷ [Cell3] → Source
-sceneSource cells =
-  source
-    SourceSpec
-      { specMaterials = ["stone"]
-      , specLayers = []
-      , specPatches = [PatchSpec x y z (z + 1) (SpecCorner "stone" shape) | (x, y, z, shape) ← cells]
-      }
 
 -- | The world tile of every cell of a scene.
 scenePlanTiles ∷ [Cell3] → [TileCoord]

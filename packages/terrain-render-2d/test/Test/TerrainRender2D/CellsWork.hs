@@ -7,7 +7,7 @@
 -- bytes a step allocates, which a walk over off-band input would grow.
 --
 -- For every input dimension (unused materials, knowledge runs, columns and
--- regions, readiness intervals and chunks, terrain patches, retained removals,
+-- regions, readiness intervals and chunks, retained removals,
 -- viewport and margin) the same scene is built with the dimension grown by 1,
 -- 10 and 100 (its content placed far from the viewing band and, where it can be,
 -- in the very column the first step examines) and one step under tiny limits is
@@ -19,17 +19,17 @@ import Control.Exception (evaluate)
 import Control.Monad (forM_)
 import Data.Int (Int64)
 import Hetoimasia.Terrain.Cell (Column (..), mkZRange)
-import Hetoimasia.Terrain.Changes (ChangeLimits (..), changesFromIntervals)
+import Hetoimasia.Terrain.Changes (ChangeRun (..), Replacement (ReplaceAir), addChangeRuns)
 import Hetoimasia.Terrain.Render2D.Assets
 import Hetoimasia.Terrain.Render2D.Cells
+import qualified Hetoimasia.Terrain.Render2D.Evidence as Evidence
 import Hetoimasia.Terrain.Render2D.Facts
 import Hetoimasia.Terrain.Render2D.Knowledge
 import Hetoimasia.Terrain.Shape (ViewFacing (..))
-import Hetoimasia.Terrain.Source
 import System.Mem (getAllocationCounter)
 import Test.Hspec
 import Test.TerrainRender2D.CellFixtures
-import Test.TerrainRender2D.Fixtures (axis, setup, source)
+import Test.TerrainRender2D.Fixtures (axis, setup)
 
 spec ∷ Spec
 spec = describe "Cell planning work meter (TRA-16)" $ beforeAll (loadAssets 5) $ do
@@ -110,44 +110,30 @@ data Dimension = Dimension
 far ∷ Int → Integer
 far i = negate 1000000 - 4 * toInteger i
 
--- The scene every dimension starts from: a shallow band over an empty source.
+-- The scene every dimension starts from: a shallow band over an empty world.
 base ∷ Scene
 base = (sceneFrom FaceSouth 0 0 0 (sourceOf []) (knowledgeOf 1 CellDiscovered []) AllKnown) {sceneConfig = defaultCellConfig {ccDepth = 8}}
 
--- The source with a solid column through the whole band at the first examined
--- column, so that the step draws from it, and some further patches.
-markedSource ∷ (Integer, Integer) → [PatchSpec] → Source
-markedSource (x, y) extra =
-  source
-    SourceSpec
-      { specMaterials = ["stone"]
-      , specLayers = []
-      , specPatches = PatchSpec x y (-8) 1 (SpecCorner "stone" 15) : extra
-      }
-
--- A scene with a solid column where the first step looks, over the given facts.
-markedScene ∷ AssetSnapshot → (Source → Scene → Scene) → [PatchSpec] → Scene
-markedScene assets adjust extra = adjust (markedSource column extra) base
+-- That scene with a solid column stored through the whole band at the first
+-- examined column, so that the step draws from it.
+markedScene ∷ AssetSnapshot → Scene
+markedScene assets = base {sceneFacts = (sceneFacts base) {factsChanges = Evidence.storedCells [Evidence.Cell x y (-8) 1 15 "stone"]}}
   where
-    column = firstColumn assets base
-
-withSource ∷ Source → Scene → Scene
-withSource src scene = scene {sceneFacts = (sceneFacts scene) {factsGround = RecipeGround src}}
+    (x, y) = firstColumn assets base
 
 dimensions ∷ [Dimension]
 dimensions =
   [ Dimension "unused materials" materialsDimension True
   , Dimension "knowledge runs, columns and regions" knowledgeDimension True
   , Dimension "readiness intervals and chunks" availabilityDimension True
-  , Dimension "terrain patches" patchesDimension True
   , Dimension "retained removals" removalsDimension True
   , Dimension "viewport and margin" viewportDimension False
   ]
 
-materialsDimension, knowledgeDimension, availabilityDimension, patchesDimension, removalsDimension, viewportDimension ∷ AssetSnapshot → Int → IO (AssetSnapshot, Scene)
+materialsDimension, knowledgeDimension, availabilityDimension, removalsDimension, viewportDimension ∷ AssetSnapshot → Int → IO (AssetSnapshot, Scene)
 materialsDimension _ g = do
   assets ← loadAssetsExtra 5 (40 * g)
-  pure (assets, markedScene assets withSource [])
+  pure (assets, markedScene assets)
 
 knowledgeDimension assets g = pure (assets, scene)
   where
@@ -164,7 +150,7 @@ knowledgeDimension assets g = pure (assets, scene)
             , specRegions = [(ChunkKey (fromIntegral (50 + i)) 0, 0, CellUndiscovered) | i ← [0 .. n - 1]]
             , specColumns = (column, runs) : [(Column (axis (100 + toInteger i)) (axis (100 + toInteger i)), [(0, 1, CellPending)]) | i ← [0 .. n - 1]]
             }
-    scene = (markedScene assets withSource []) {sceneKnowledge = knowledge}
+    scene = (markedScene assets) {sceneKnowledge = knowledge}
 
 availabilityDimension assets g = pure (assets, scene)
   where
@@ -177,32 +163,17 @@ availabilityDimension assets g = pure (assets, scene)
         ( (key, ready (-300) 300 : [ready (far i) (far i + 2) | i ← [0 .. n - 1]])
             : [(ChunkKey (fromIntegral (50 + i)) 0, [ready 0 5]) | i ← [0 .. n - 1]]
         )
-    scene = let s = markedScene assets withSource [] in s {sceneFacts = (sceneFacts s) {factsAvailability = availability}}
-
-patchesDimension assets g = pure (assets, scene)
-  where
-    -- The source refuses a definition of more than 262,144 bytes, so this dimension
-    -- stops at 5,000 patches (2,500 in the examined column and 2,500 elsewhere).
-    n = 25 * g
-    (x, y) = firstColumn assets base
-    patches =
-      [PatchSpec x y (far i) (far i + 2) (SpecCorner "stone" 15) | i ← [0 .. n - 1]]
-        <> [PatchSpec (100 + toInteger i) (100 + toInteger i) 0 1 (SpecCorner "stone" 15) | i ← [0 .. n - 1]]
-    scene = markedScene assets withSource patches
+    scene = let s = markedScene assets in s {sceneFacts = (sceneFacts s) {factsAvailability = availability}}
 
 removalsDimension assets g = pure (assets, scene)
   where
     n = 100 * g
     (x, y) = firstColumn assets base
     ready lo hi = either (error . show) id (mkZRange lo hi)
-    changes =
-      either (error . show) id $
-        changesFromIntervals
-          (ChangeLimits 100000000)
-          ( [(Column (axis x) (axis y), ready (far i) (far i + 2)) | i ← [0 .. n - 1]]
-              <> [(Column (axis (100 + toInteger i)) (axis (100 + toInteger i)), ready 0 1) | i ← [0 .. n - 1]]
-          )
-    scene = let s = markedScene assets withSource [] in s {sceneFacts = (sceneFacts s) {factsChanges = changes}}
+    removals =
+      [(Column (axis x) (axis y), ready (far i) (far i + 2), Tagged ReplaceAir) | i ← [0 .. n - 1]]
+        <> [(Column (axis (100 + toInteger i)) (axis (100 + toInteger i)), ready 0 1, Tagged ReplaceAir) | i ← [0 .. n - 1]]
+    scene = let s = markedScene assets in s {sceneFacts = (sceneFacts s) {factsChanges = addChangeRuns (factsChanges (sceneFacts s)) removals}}
 
 viewportDimension assets g = pure (assets, scene)
   where

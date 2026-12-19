@@ -30,12 +30,11 @@ import Hetoimasia.Terrain.Shape (ViewFacing (..))
 import qualified Data.Set as Set
 import Data.Bits (shiftR)
 import Data.Word (Word64)
-import Hetoimasia.Terrain.Source
 import System.FilePath ((</>))
 import Test.Hspec
 import Test.TerrainRender2D.Art (texturesDirectory)
 import Test.TerrainRender2D.CellFixtures
-import Test.TerrainRender2D.Fixtures (factsOf, flatWorld, maskNo, source, tileAt)
+import Test.TerrainRender2D.Fixtures (factsOf, flatWorld, maskNo, tileAt)
 
 spec ∷ Spec
 spec = describe "Cell picking coverage conventions (TRA-16)" $ do
@@ -134,13 +133,7 @@ texelClassification = describe "colour and map coverage are independent and mult
 
 rearCandidates ∷ Spec
 rearCandidates = describe "a hole lets a rearward candidate be considered" $ do
-  let twoMaterials =
-        source
-          SourceSpec
-            { specMaterials = ["stone", "soil"]
-            , specLayers = []
-            , specPatches = [PatchSpec 0 0 0 1 (SpecCorner "stone" 15), PatchSpec 1 1 3 4 (SpecCorner "soil" 15)]
-            }
+  let twoMaterials = sourceOfMaterials [("stone", OCell 0 0 0 15 KnownAll), ("soil", OCell 1 1 3 15 KnownAll)]
       scene = sceneFrom FaceSouth 3 0 0 twoMaterials (knowledgeOf 1 CellDiscovered []) AllKnown
       inHole x y = x >= 30 && x < 60 && y >= 20 && y < 40
   it "picks the cell behind a transparent colour hole and the front cell elsewhere" $ do
@@ -170,7 +163,7 @@ rearCandidates = describe "a hole lets a rearward candidate be considered" $ do
     assets ← loadAssets 5
     full ← catalogPlane (texturesDirectory </> "facemap" </> mapFileName fullShape)
     ramp ← catalogPlane (texturesDirectory </> "facemap" </> mapFileName (MapKey Ordinary (maskNo 1)))
-    let rampOver = source SourceSpec {specMaterials = ["stone"], specLayers = [], specPatches = [PatchSpec 0 0 0 1 (SpecCorner "stone" 15), PatchSpec 1 1 3 4 (SpecCorner "stone" 1)]}
+    let rampOver = sourceOf [OCell 0 0 0 15 KnownAll, OCell 1 1 3 1 KnownAll]
         plan = planScene assets (sceneFrom FaceSouth 3 0 0 rampOver (knowledgeOf 1 CellDiscovered []) AllKnown)
         quadOf tile = case [q | q ← cellPlanQuads plan, quadCell q == Just tile] of
           q : _ → q
@@ -343,7 +336,7 @@ viewportAndScale = describe "viewport, scale, snapping and extents" $ do
     pickCells full (CellPickQuery (cellPlanIdentity plan) (V2 10 10)) `shouldBe` Left CellPickStale
   where
     setupZero s = s {setupViewport = Viewport (V2 0 0) (V2 0 0)}
-    _unused = (emptyChanges, factsOf flatWorld, ViewSettings, source, Versions, mkKnowledge, MapKey, knowledgeRuns)
+    _unused = (emptyChanges, factsOf flatWorld, ViewSettings, Versions, mkKnowledge, MapKey, knowledgeRuns)
 
 -- ---------------------------------------------------------------------------
 

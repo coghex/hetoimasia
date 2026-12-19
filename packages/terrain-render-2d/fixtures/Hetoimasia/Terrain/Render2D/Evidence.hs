@@ -43,7 +43,6 @@ module Hetoimasia.Terrain.Render2D.Evidence
   , Mode (..)
   , Know (..)
   , newScene
-  , sceneSource
   , sceneFacts
   , sceneKnowledge
   , sceneCamera
@@ -51,7 +50,11 @@ module Hetoimasia.Terrain.Render2D.Evidence
   , sceneSetup
   , sceneInputs
   , scenePlan
-  , sceneMaterials
+
+    -- * Ground
+  , emptyGround
+  , flatGround
+  , storedCells
 
     -- * Art
   , Rgba
@@ -83,6 +86,7 @@ module Hetoimasia.Terrain.Render2D.Evidence
   , shadedByte
   ) where
 
+import Control.DeepSeq (NFData (..))
 import qualified Data.Map.Strict as Map
 import Data.List (nub, sortOn)
 import Data.Maybe (mapMaybe)
@@ -94,17 +98,18 @@ import Hetoimasia.Render.TwoD.Mapping (targetToWorld, viewportContains)
 import Hetoimasia.Render.TwoD.Metrics (PixelExtent (..), TargetMetrics (..))
 import Hetoimasia.Render.TwoD.Settings (ViewSettings (..), defaultViewSettings)
 import Hetoimasia.Render.TwoD.Snapshot (Viewport (..))
-import Hetoimasia.Terrain.Cell (Column (..))
-import Hetoimasia.Terrain.Changes (emptyChanges)
-import Hetoimasia.Terrain.Coordinate (axisFromInteger, axisValue)
+import Hetoimasia.Terrain.Cell (Column (..), mkMaterialId, mkZRange)
+import qualified Hetoimasia.Terrain.Cell as Terrain
+import Hetoimasia.Terrain.Changes (ChangeLimits (..), ChangeRun (..), Changes, changesFromRuns)
+import Hetoimasia.Terrain.Coordinate (axisFromInteger, axisMinValue, axisValue)
+import Hetoimasia.Terrain.Generated
 import Hetoimasia.Terrain.Render2D.Assets (AssetSnapshot)
 import Hetoimasia.Terrain.Render2D.Camera
 import Hetoimasia.Terrain.Render2D.Cells
 import Hetoimasia.Terrain.Render2D.Facts
 import Hetoimasia.Terrain.Render2D.Knowledge
 import Hetoimasia.Terrain.Render2D.Projection (ViewSetup (..), rvMapping, rvSetup, viewScale)
-import Hetoimasia.Terrain.Shape (ViewFacing (..))
-import Hetoimasia.Terrain.Source
+import Hetoimasia.Terrain.Shape (ViewFacing (..), mkCornerMask)
 
 -- ---------------------------------------------------------------------------
 -- Scenes
@@ -179,24 +184,61 @@ newScene name cells (w, h) =
     , sceneFogOnly = []
     }
 
--- | The authored materials of a scene's cells, each once.
-sceneMaterials ∷ Scene → [String]
-sceneMaterials = nub . map cellMaterial . sceneCells
+-- | The materials a fixture's cells may name: what the fixtures' ground declares.
+data Material = Stone | Soil | Ore | Loam | Granite
+  deriving stock (Eq, Show, Bounded, Enum)
 
--- | The source holding exactly a scene's cells.
-sceneSource ∷ Scene → Source
-sceneSource sc =
-  either (\e → error ("scene source refused: " <> show e)) id $
-    mkSource
-      defaultSourceLimits
-      SourceSpec
-        { specMaterials = sceneMaterials sc
-        , specLayers = []
-        , specPatches = [PatchSpec (cellX c) (cellY c) (cellZ0 c) (cellZ1 c) (SpecCorner (cellMaterial c) (cellShape c)) | c ← sceneCells sc]
-        }
+instance NFData Material where
+  rnf material = material `seq` ()
 
+materialName ∷ Material → String
+materialName = \case
+  Stone → "stone"
+  Soil → "soil"
+  Ore → "ore"
+  Loam → "loam"
+  Granite → "granite"
+
+-- | Function ground that is stone below a level and air from it up, held with no chunk: nothing lies
+-- between its lowest and highest levels, so no read asks for one.
+groundBelow ∷ Integer → HeldGround
+groundBelow level =
+  withGenerated
+    GeneratorSpec
+      { genMaterialName = materialName
+      , genBelowMaterial = Stone
+      , genLowest = level
+      , genHighest = level
+      , genSkyLevel = const level
+      , genChunk = \region _ _ → error ("fixture ground was asked for the chunk " <> show region)
+      }
+    (\e → error ("fixture ground refused: " <> show e))
+    (\source → heldGround source noChunks)
+
+-- | A world of air.
+emptyGround ∷ HeldGround
+emptyGround = groundBelow axisMinValue
+
+-- | Stone below level 1 everywhere: every column's highest solid cell is 0.
+flatGround ∷ HeldGround
+flatGround = groundBelow 1
+
+-- | Stored changes that hold exactly these cells, whatever the ground holds there. Mask zero is air.
+storedCells ∷ [Cell] → Changes
+storedCells cells = checked "changes" (changesFromRuns (ChangeLimits 1000000) (map stored cells))
+  where
+    stored c = (Column (axis (cellX c)) (axis (cellY c)), checked "levels" (mkZRange (cellZ0 c) (cellZ1 c)), Exact (solid c))
+    solid c = Terrain.CornerSolid (material (cellMaterial c)) (checked "mask" (mkCornerMask (cellShape c)))
+    material name
+      | name `elem` map materialName [minBound .. maxBound] = checked "material" (mkMaterialId name)
+      | otherwise = error ("fixture ground declares no material " <> show name)
+    axis n = checked "axis" (axisFromInteger n)
+    checked ∷ Show e ⇒ String → Either e a → a
+    checked what = either (\e → error ("fixture " <> what <> " refused: " <> show e)) id
+
+-- | Facts over an empty world that holds exactly a scene's cells.
 sceneFacts ∷ Scene → TerrainFacts
-sceneFacts sc = TerrainFacts (Versions 1 1 1) (RecipeGround (sceneSource sc)) emptyChanges AllKnown
+sceneFacts sc = TerrainFacts (Versions 1 1 1) (GeneratedGround emptyGround Map.empty) (storedCells (sceneCells sc)) AllKnown
 
 -- | The camera of a scene: its anchor, the slice and reference or the follow,
 -- the facing, the zoom and the pan.
