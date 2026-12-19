@@ -8,7 +8,7 @@ import Control.Concurrent.STM (atomically, check, readTVar, retry)
 import Control.Exception (finally)
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Hetoimasia.Terrain.Coordinate (decomposeTile, mkLocalCoord)
-import Hetoimasia.Terrain.Residency (RegionDemand (..), coverageTile, modelJobs)
+import Hetoimasia.Terrain.Residency (RegionDemand (..), coverageTile)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Settlement
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (NativeOp (..))
@@ -25,12 +25,6 @@ import qualified Test.TerrainRuntime.Storage.Harness as H
 isRead ∷ NativeOp → Bool
 isRead = \case OpReadAt {} → True; _ → False
 
--- | Wait until the work an arena's reveal chain goes on with after a load or an edit has run out, the chunks it asks for included.
-chainIdle ∷ Service → ArenaLease → IO ()
-chainIdle svc lease = waitDrain $ do
-  heldStatusSTM svc lease >>= check . (== DiscoveryIdle) . statusDiscovery
-  inspectModelSTM svc >>= check . null . modelJobs
-
 spec ∷ Spec
 spec = describe "A paused arena" $ do
   it "pauses only the arena whose page read back short, keeps its committed terrain readable, and lets another arena commit" $ do
@@ -41,8 +35,9 @@ spec = describe "A paused arena" $ do
       second ← okOf (openGeneratedArena svc client "second" groundSpec) >>= await svc >>= expectSuccess
       -- history in the first arena's store: its next staging read reads a page
       _ ← removeCell' svc first (tile 3 4 9)
-      -- the reveal chain's work after that commit has run out, so the fault below is the next removal's
-      chainIdle svc first
+      -- the internal work after that commit (the reveal chain's, and reclamation) has run out, so the fault below is the next
+      -- removal's
+      waitDrain (backedQuiescentSTM svc >>= check)
       -- that read comes back short: a page that ended inside itself is storage_integrity
       H.addRule probe 1 isRead H.ZeroBytes
       failed ← removeAt svc first (tile 3 4 5) Nothing >>= expectRight >>= await svc

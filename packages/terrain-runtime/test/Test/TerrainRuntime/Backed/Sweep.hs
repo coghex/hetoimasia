@@ -23,7 +23,6 @@ module Test.TerrainRuntime.Backed.Sweep (spec) where
 import Control.Concurrent.STM
 import Control.Exception (finally)
 import Control.Monad (forM_, when)
-import Hetoimasia.Terrain.Residency (modelJobs)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Settlement
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (NativeOp (..))
@@ -46,12 +45,6 @@ isRead = \case OpReadAt {} → True; _ → False
 -- storage service's own records, with no task of the owner and no job of the backend.
 bankAtRest ∷ Service → IO ()
 bankAtRest svc = waitDrain (backedQuiescentSTM svc >>= check)
-
--- | Wait until the work an arena's reveal chain goes on with after a load or an edit has run out, the chunks it asks for included.
-chainIdle ∷ Service → ArenaLease → IO ()
-chainIdle svc lease = waitDrain $ do
-  heldStatusSTM svc lease >>= check . (== DiscoveryIdle) . statusDiscovery
-  inspectModelSTM svc >>= check . null . modelJobs
 
 oracle ∷ Service → IO ()
 oracle svc = do
@@ -205,8 +198,9 @@ sweepCase step exit = do
     (client, lease) ← openGround svc "main"
     -- history in the cell's column, so that its staging read has a page to read
     _ ← removeCell' svc lease (tile 3 4 9)
-    -- the reveal chain's work after that commit has run out, so the call held or failed below is the next removal's
-    chainIdle svc lease
+    -- the internal work after that commit (the reveal chain's, and reclamation) has run out, so the call held or failed below is
+    -- the next removal's
+    bankAtRest svc
     let target = tile 3 4 5
         held = case step of
           Staged → Nothing
