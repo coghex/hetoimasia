@@ -2485,7 +2485,7 @@ for the manager's ordering:
 > still uses. Of the thirteen modules' 107 examples, 71 are predicted to
 > move, 2 move with a named change (the two of the closure module, with
 > their closure parts cut and the builder's closure half removed), 1 is
-> deleted as a duplicate, 3 stay on a recipe, 24 build no ground and 6
+> deleted as a duplicate, 3 stay on a recipe, 25 build no ground and 5
 > stand on function ground already. The reread after WGS-38 merged
 > changed one prediction: the two examples of `Fairness` stay on their
 > recipe by name, untried, for WGS-41. Each makes nine or twelve removals
@@ -2497,6 +2497,16 @@ for the manager's ordering:
 > and an example that passes but would pass whether or not what its name
 > states took place. Nothing was run: the predictions most in need of a
 > run are named in the body.
+>
+> Revised after readiness round 1 (2026-12-19). The body let an example
+> stay on its recipe and yet removed, restated and renamed what such an
+> example uses, whatever happened. It now has one rule: an example that
+> stays is unchanged, so everything it uses stays as it uses it. A helper
+> goes only if nothing at the final head uses it, a restated fixture
+> keeps its recipe form beside the new one where an example that stays
+> uses it, a group is renamed only if every example of it moved, and the
+> acceptance is read from the final head. The counts were corrected: the
+> first example of `FunctionRecords` builds no ground.
 
 - **Outcome:** the store's examples that replay discovery scenes stand on
   function ground.
