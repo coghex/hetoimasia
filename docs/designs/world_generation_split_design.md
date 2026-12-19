@@ -2709,6 +2709,28 @@ for the manager's ordering:
 > slice lifts, so the body deletes it and lists it; the region example
 > this slice adds to that module takes its place. The render package's
 > examples are #960. Nothing was run for the body.
+>
+> Revised after readiness round 1 and approved in round 2 (2026-12-19).
+> Round 1 found two ways a build could never end under valid limits, and
+> the manager signed one rule for each. Limits that can never serve a
+> copy: a function arena serves copies only under a query cap of at least
+> 4 regions (what is known of a corner cell reads four chunks, and a
+> knowledge read of one is refused the same way) and at least 2 reader
+> pins an arena; otherwise every copy through its lease is refused as
+> invalid before admission, from the configuration alone. One pin always
+> left: builds of a function arena's copies never hold all of their
+> arena's reader pins, because what a pinned build waits for, a load's
+> read or the read of the request in hand, needs a pin itself. No limit,
+> default or figure moves. Rejected: asking chunk after chunk while
+> analysed chunks wait in hand; loads without a pin; giving the pin up at
+> each wait. The stop is 233 bytes to hold a chunk, not 245: the retained
+> bank also holds the arena's receipt table (2,048 bytes) and the
+> request's record (384), so 158 regions is stated for one arena open
+> and nothing else charged. The owner's 16 MiB and 158 regions stand; the
+> manager told the owner. Also from round 1: the examples that compare
+> what is known do it on warm ground, an ended request is held to what
+> it owned and its loaded chunks may stay cached, and a recipe arena's
+> order of refusals is stated as the code has it.
 
 - **Outcome:** a regional snapshot of a function arena answers every cell
   and what is known of it, and its readers call neither of the game's
@@ -2753,6 +2775,14 @@ for the manager's ordering:
 > that pack chunks, which would guard nothing WGS-42's examples do not.
 > Nothing was run: an example that does not hold stops the slice and
 > comes to the manager.
+>
+> Merged as PR #963 (`271d58440`, 2026-12-19) after two review rounds.
+> Every example held: 555 remain of 556, the one deletion as planned, the
+> six named examples changed only where they name a ground, and no
+> measured figure moved. The fixtures library lost `sceneSource` and
+> gained a `deepseq` dependency for the ground's material type. One
+> difference in the fixtures: stored cells let a later cell win where a
+> recipe refused an overlap, and no fixture has one.
 
 - **Outcome:** the examples of `terrain-render-2d` stand on function ground.
 - **Scope:** the package's fixtures and examples that build a recipe, moved
