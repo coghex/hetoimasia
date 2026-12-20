@@ -63,7 +63,7 @@ spec = describe "A paused arena" $ do
   storageFull Routine
 
 -- | The storage_full trace at its whole size: the default overhead, so buried removals fill the
--- whole 64 MiB allowance (about 2,945 of them when it was last measured, over a recipe arena).
+-- whole 64 MiB allowance (about 2,945 of them when it was last measured, before this suite's arenas were stated by functions).
 fullSpec ∷ Spec
 fullSpec = describe "A paused arena (full depth)" (storageFull Full)
 

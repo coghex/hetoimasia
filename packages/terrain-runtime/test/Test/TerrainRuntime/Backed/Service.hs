@@ -740,7 +740,7 @@ spec = describe "The backed terrain service" $ do
       inspectBacked svc >>= (`shouldBe` [])
       settleChecks svc
 
-  describe "an open's own allowance (openArenaWithOptions)" $ do
+  describe "an open's own allowance (openGeneratedArenaOptions)" $ do
     let mib = 1024 * 1024 ∷ Integer
         openWith svc client name bytes = openGeneratedArenaOptions svc client name groundSpec (OpenOptions bytes)
     it "takes the service's own allowance when none is named, and reserves a named minimum or larger one exactly" $

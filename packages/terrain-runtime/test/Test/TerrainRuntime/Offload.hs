@@ -66,7 +66,7 @@ spec = describe "Offload and reload" $ do
     withService (tightGroundConfig (2, 1, 2) 2 4096) $ \svc → do
       client <- okOf (registerClient svc)
       lease <- okOf (openGeneratedArena svc client "deep" terrainSpec) >>= await svc >>= expectSuccess
-      -- every cell of 'localCells' of a region (the tight extent's cells), read as two columns of two levels
+      -- every cell of a region of the tight extent, read as two columns of two levels
       let checkRegion done revision (RegionCoord rx ry rz) = forM_ [toInteger rx * 16 + lx | lx ← [0, 1]] $ \cx → do
             let cy = toInteger ry * 16
                 lo = toInteger rz * 32

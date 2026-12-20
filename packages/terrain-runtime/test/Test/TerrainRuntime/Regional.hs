@@ -509,7 +509,7 @@ convertibilitySpec =
       changes ← either (fail . show) pure (changesFromRuns (ChangeLimits maxBound) replacements)
       held ← case regionSnapshotGround snapshot of
         RegionHeld held → pure held
-        RegionRecipe _ → fail "a snapshot of a function arena is over a recipe"
+        _ → fail "the snapshot holds no ground of a function arena"
       -- every read of the held ground answers: one that lacked a chunk would end this
       cells ← forM (concatMap cellsOf regions) $ \c@(x, y, z) → either (\missing → fail (show c <> ": " <> show missing)) (pure . (c,)) (Q.cellAt held changes (tile x y z))
       take 10 [(c, cellMaterial got, terrain c) | (c, got) ← cells, cellMaterial got /= terrain c] `shouldBe` []
@@ -939,7 +939,7 @@ retentionSpec = describe "what a regional build retains" $ do
       _ ← pure (endBuild pinned b')
       copied ← either fail pure done
       boundaries ← reverse <$> readIORef seen
-      [(r, isJust (rcTerrain c), isJust (rcKnowledge c)) | (r, c) ← copied] `shouldBe` [(r, True, True) | r ← sort regions]
+      sort [(r, isJust (rcTerrain c), isJust (rcKnowledge c)) | (r, c) ← copied] `shouldBe` [(r, True, True) | r ← sort regions]
       -- the first region is the complex one: its plan and answers are what a lazy copy would keep
       fmap (\(_, c) → workOf (rcWork c)) (listToMaybe copied) `shouldSatisfy` maybe False (\(_, _, classes, _, evaluations, _) → classes > 1 && evaluations > 100)
       map (\(n, _, _, _, _) → n) boundaries `shouldBe` [1, 2, 3]

@@ -1,5 +1,5 @@
 -- | Edits of a function arena: removal and narrowing over generated ground. An edit asks for its cell's chunk between the stated
--- levels, is staged from the held chunk, plans in hand over that chunk analysed, and commits as over a recipe arena; the reads
+-- levels, is staged from the held chunk, plans in hand over that chunk analysed, and commits; the reads
 -- that follow, discovery after an edit, and the hand the edit shares with the knowledge reads. Over the labelled generator of
 -- "Test.TerrainRuntime.FunctionArena.Rig" and the worlds the examples state; they assert outcomes against stated values, never
 -- order, timing or step counts.
