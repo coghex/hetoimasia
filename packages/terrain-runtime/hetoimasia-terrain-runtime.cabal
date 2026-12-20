@@ -152,6 +152,7 @@ library backed
         Hetoimasia.Terrain.Runtime.Backed.Mark
         Hetoimasia.Terrain.Runtime.Backed.Probe
         Hetoimasia.Terrain.Runtime.Backed.Query
+        Hetoimasia.Terrain.Runtime.Backed.Reads
         Hetoimasia.Terrain.Runtime.Backed.RegionCopy
         Hetoimasia.Terrain.Runtime.Backed.Surface
         Hetoimasia.Terrain.Runtime.Backed.Regional
@@ -235,6 +236,7 @@ test-suite terrain-runtime-tests
         Test.TerrainRuntime.FunctionEdits
         Test.TerrainRuntime.FunctionGround
         Test.TerrainRuntime.FunctionKnowledge
+        Test.TerrainRuntime.FunctionRegional
         Test.TerrainRuntime.FunctionReplacements
         Test.TerrainRuntime.RevealChain
         Test.TerrainRuntime.Narrowing

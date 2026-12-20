@@ -115,16 +115,17 @@ import Hetoimasia.Terrain.Runtime.Backed.Surface (changesOfGathered, editableCha
 import Hetoimasia.Terrain.Runtime.Backed.Query
 import Hetoimasia.Terrain.Runtime.Backed.Probe
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (RegionCopy)
-import Hetoimasia.Terrain.Runtime.Backed.Regional (BProgress (..), buildDraining, buildRegionsDone, cancelBuild, endBuild, startBuild, startEditedBuild, stepBuild)
+import Hetoimasia.Terrain.Runtime.Backed.Regional (BProgress (..), CopiedChunks, buildChunks, buildDraining, buildProbing, buildRegionsDone, cancelBuild, endBuild, startBuild, startEditedBuild, startGeneratedBuild, stepBuildWith)
+import Hetoimasia.Terrain.Runtime.Backed.Reads (CopyMove (..), ReadFacts (..), ReadStart (..), copyMayStart, copyMove, pinToSpare, readStartOf)
 import qualified Hetoimasia.Terrain.Runtime.Backed.Growth as Growth
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Done (..), Io (..), Progress (..))
 import qualified Hetoimasia.Terrain.Runtime.Backed.Txn as Txn
 import qualified Hetoimasia.Terrain.Runtime.Backed.WriteProbe as WriteProbe
 import Hetoimasia.Terrain.Palette (Palette, PaletteError, emptyPalette, internMaterial, internSourceMaterials)
-import Hetoimasia.Terrain.Generated (generatedMaterials)
+import Hetoimasia.Terrain.Generated (generatedMaterials, heldChunk)
 import Hetoimasia.Terrain.Runtime.Internal.Chain (chainPlanValid, chainPlanner, chainReadAlive, chainReadOver, chainReads, chainReady, wantedPageSize)
 import Hetoimasia.Terrain.Runtime.Internal.Core
-import Hetoimasia.Terrain.Runtime.Internal.Hand (HandNeed (..), editEnv, groundedRun, handNeed, knowledgeRun)
+import Hetoimasia.Terrain.Runtime.Internal.Hand (HandNeed (..), copyGround, copyStandingOf, editEnv, groundedRun, handNeed, knowledgeRun)
 import Hetoimasia.Terrain.Runtime.Receipt (maxReceiptEntries)
 import Hetoimasia.Terrain.Runtime.Internal.Types hiding (OwnerPhase (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Service
@@ -662,13 +663,13 @@ data Gathered
     GatheredChanges !Changes !Int !Revision
   | -- | What is known of the cell, read from one committed version, with its content and knowledge revisions.
     GatheredKnowledge !D.CellKnowledge !Revision !Revision
-  | -- | A knowledge read over a function arena named a chunk it was not given.
+  | -- | A knowledge read or a regional copy over a function arena named a chunk it was not given.
     GatheredNeedsChunk !RegionCoord
   | -- | A retry's probe: the conditions it was for, and whether every recorded page read back as it must.
     GatheredProbe ![Condition] !Bool !CreatorBasis
   | -- | A regional snapshot's copied regions, read from one committed version, with that version's content
-    -- and knowledge revisions and the residency generation read when it was pinned.
-    GatheredRegions ![(RegionCoord, RegionCopy)] !Revision !Revision !Word64
+    -- and knowledge revisions and the residency generation read when it was pinned; and, of a function arena, the chunks copied.
+    GatheredRegions ![(RegionCoord, RegionCopy)] !(Maybe CopiedChunks) !Revision !Revision !Word64
   | -- | Whether each region was edited, read from one committed version, with how many regions that is, as the build counted them,
     -- and that version's content and knowledge revisions.
     GatheredEdited {-# UNPACK #-} !Int ![(RegionCoord, Bool)] !Revision !Revision
@@ -678,43 +679,60 @@ data Gathered
   | -- | Cancelled and drained: nothing to deliver.
     GatheredNothing
 
--- | Whether a pinned read of the arena would start at once if no other read waited: the arena open, one of its reader pins
--- to spare and the pin's credit in the edit bank.
-readFits ∷ Int → St → Admission → ArenaId → Bool
-readFits cap st adm aid =
-  Map.member aid (stateArenas st)
-    && length [() | t ← Map.elems (stateGathers st), gatherArena t == aid] < cap
-    && either (const False) (const True) (A.reserve A.Foreground (pinCredits aid) adm)
+-- | What a read's start is decided from ('readStartOf'): whether it is still to start ('readLive'), whether its arena has a reader
+-- pin to spare for it ('pinToSpare'), and whether the edit bank has the pin's credit.
+--
+-- A FUNCTION ARENA'S PINS ARE NEVER ALL HELD BY BUILDS OF ITS COPIES: such a build keeps its pin while it waits for chunks and for
+-- the hand, and what it waits for can need a pin of the arena (a load of the chunk's region, the read in hand). So a build takes its
+-- pin only where one is left that no such build holds. It waits in the line as any read, and holds back none that can start.
+readFacts ∷ Int → St → Admission → ReadKey → ArenaId → ReadFacts
+readFacts cap st adm key aid =
+  ReadFacts
+    { readIsLive = readLive st key aid
+    , readHasPin = pinToSpare cap (length pinned) (if copies then Just (length (filter isCopy pinned)) else Nothing)
+    , readHasCredit = either (const False) (const True) (A.reserve A.Foreground (pinCredits aid) adm)
+    }
+  where
+    pinned = [t | t ← Map.elems (stateGathers st), gatherArena t == aid]
+    isCopy task = case gatherRun task of
+      RegionalRead b → not (buildProbing b)
+      _ → False
+    copies = maybe False functionArena (Map.lookup aid (stateArenas st)) && case key of
+      ReadOfRequest rid | Just (CRegions {}) ← reqCmd <$> Map.lookup rid (stateRequests st) → True
+      _ → False
 
 -- | WHETHER A PINNED READ STARTS: the one decision for every kind of read and every arena (recipe arenas too), made by the
 -- owner's choice when it proposes a read and again by the transaction that takes the pin ('startGatherFor'), neither testing a
 -- condition of its own. A read is GONE when its arena is not live or its work has ended (its request no longer held, its load
 -- forgotten, a chain's read once the service stops running, or its read already in flight). It WAITS, its work kept, while
 -- reads are held (@held@: the slot's grant first, a full storage queue, pressure, a parent session that no longer admits work),
--- while it does not fit ('readFits': a reader pin of its arena, the pin's credit), or while a read waiting in the line ahead of
+-- while it does not fit ('readFacts': a reader pin of its arena, the pin's credit), or while a read waiting in the line ahead of
 -- it fits: READS START FIRST COME, FIRST SERVED (requirement 6 of #905). Of the reads that can start now, the one with the
 -- oldest place starts first, and a read with no place starts only when no read with a place can; a read that cannot start now
 -- holds back none that can. So a freed pin goes to the read of its arena that has waited longest, and freed credit to the read
--- that has waited longest in any arena with a pin to spare. Otherwise it starts NOW.
-data ReadStart = StartNow | StartWait | StartGone
-  deriving stock (Eq, Show)
-
+-- that has waited longest in any arena with a pin to spare. Otherwise it starts NOW. The decision itself is 'readStartOf'.
 readStart ∷ Int → St → Admission → Bool → ReadKey → ArenaId → ReadStart
-readStart cap st adm held key aid
-  | not (readLive st key aid) = StartGone
-  | held || not (readFits cap st adm aid) || any ahead (Map.toList (stateReadLine st)) = StartWait
-  | otherwise = StartNow
+readStart cap st adm held key aid = readStartOf held (readFacts cap st adm key aid) ahead
   where
     mine = Map.lookup key (stateReadLine st)
-    -- an older read that is gone or cannot start holds back none
-    ahead (other, place) = other /= key && maybe True (place <) mine && maybe False (\a → readLive st other a && readFits cap st adm a) (lineArena st other)
+    ahead =
+      [ readFacts cap st adm other a
+      | (other, place) ← Map.toList (stateReadLine st)
+      , other /= key
+      , maybe True (place <) mine
+      , Just a ← [lineArena st other]
+      ]
 
 -- | Whether a read is still to start, the one liveness 'readStart' asks of a read and of each read ahead of it: its arena live
 -- and its work not ended (its request held; its load dispatched, remembered and running, not being cancelled; a chain's read
--- while the service runs) nor its read already in flight.
+-- while the service runs) nor its read already in flight. A regional copy's is, while its request waits with no build in flight
+-- ('copyMove'): so is one whose build let go, whatever its arena owes and whatever it is paused for.
 readLive ∷ St → ReadKey → ArenaId → Bool
 readLive st key aid = Map.member aid (stateArenas st) && case key of
-  ReadOfRequest rid → Map.member rid (stateRequests st) && Map.notMember (GatherRequest rid) (stateGathers st)
+  ReadOfRequest rid → case reqCmd <$> Map.lookup rid (stateRequests st) of
+    Nothing → False
+    Just (CRegions {}) → copyMayStart (copyStandingOf st rid)
+    Just _ → Map.notMember (GatherRequest rid) (stateGathers st)
   ReadOfJob jid →
     Map.member jid (stateLoadJobs st)
       && any (\j → R.jobId j == jid && R.jobPhase j == R.JobRunningPhase) (R.modelJobs (stateModel st))
@@ -804,7 +822,9 @@ startGatherFor svc held st adm key aid what =
       ReadPages pages conds basis → Right (arenaStore arena, ProbeRead (startProbe pages) conds basis)
       -- ONE ROOT: the build's pin, and the revisions and the generation its snapshot is labelled with, are
       -- taken in this one transaction
-      ReadRegions regions → fmap RegionalRead <$> startBuild (arenaStore arena) (arenaEnv arena) regions
+      ReadRegions regions → case arenaGenerator arena of
+        Nothing → fmap RegionalRead <$> startBuild (arenaStore arena) (arenaEnv arena) regions
+        Just (GenSource source _ chunks) → fmap RegionalRead <$> startGeneratedBuild (arenaStore arena) (D.envLimits (arenaEnv arena)) source (\region → heldChunk region . genHeld <$> readTVar chunks) regions
       ReadEdited _ _ regions → fmap RegionalRead <$> startEditedBuild gatherPinLimit (arenaStore arena) regions
       -- one wanted chunk is enough: the chain stages one at a time, and status asks only whether there is any
       ReadWanted after → fmap WantedRead <$> startQuery (arenaStore arena) (\provider → D.queryWanted (arenaEnv arena) provider after wantedPageSize)
@@ -854,17 +874,49 @@ queryKeepChecked config
     delivered = deliveryBytesI levels 1 (toInteger (Q.limitReturnedRuns (configQueryLimits config)))
     allowed = toInteger A.readerPinnedCacheBytes - toInteger readStepPages * toInteger windowPageBytes
 
+-- | What a copy's build that waits ('BWaits') waits for: that its one decision says anything else.
+copyWake ∷ Service → RequestId → STM ()
+copyWake svc rid = do
+  st ← readSt svc
+  when (copyMove (copyStandingOf st rid) == CopyWaits) retry
+
+-- | A COPY'S BUILD LETS GO of its pin ('CopyLetsGo'), all in this transaction: the build ends, with what it copied; its ask, the hand,
+-- its pin and the pin's credit are given up. No read of it is in flight: a build waits for chunks between two evaluations. Its
+-- request stays as it was admitted, with its record, its copied hold and its reservation, and is an ordinary read waiting to start:
+-- only its last build supplies the copy and what labels it.
+letGoSTM ∷ Service → RequestId → STM ()
+letGoSTM svc rid = do
+  s ← readSt svc
+  forM_ (Map.lookup (GatherRequest rid) (stateGathers s)) $ \task → do
+    let aid = gatherArena task
+    forM_ (storeOfArena s aid) $ \(current, _) → do
+      let ended = case gatherRun task of
+            RegionalRead b → endBuild current b
+            _ → current
+      sameCommittedSTM aid s ended
+      writeTVar (serviceState svc) (putStore aid ended s) {stateGathers = Map.delete (GatherRequest rid) (stateGathers s)}
+    modifyTVar' (serviceEditBank svc) (releaseCredit (gatherGrant task))
+    endCopyAskSTM svc rid
+    markFreed svc
+
 -- | One step of a pinned read. When it ends, its pin and credit are released in the transaction
 -- that removes it, and then its owner is given the result.
 stepGatherTask ∷ Service → GatherFor → (Gathered → IO ()) → IO ()
 stepGatherTask svc key deliver = do
   -- the analysed chunks of a knowledge read in hand are read with the state that says it is still wanted, and held for this step only
-  (st, grounded) ← atomically $ do
+  -- A COPY'S BUILD IS STEPPED ONLY WHERE ITS ONE DECISION SAYS IT GOES ON ('copyMove'), or to be drained once its request has ended; one
+  -- that lets go does so in the transaction that decides it
+  (st, grounded, ground, waits) ← atomically $ do
     now ← readSt svc
-    (,) now <$> case key of
-      GatherRequest rid → groundedRun now rid
-      _ → pure Nothing
-  forM_ (Map.lookup key (stateGathers st)) $ \task →
+    case key of
+      GatherRequest rid → case copyBuildOf now rid of
+        Just _ → case copyMove (copyStandingOf now rid) of
+          CopyLetsGo → (now, Nothing, Nothing, True) <$ letGoSTM svc rid
+          CopyWaits → (now, Nothing, Nothing, True) <$ modifySt svc (\s → s {stateGathers = Map.adjust (\t → t {gatherWake = WakeOn (copyWake svc rid)}) key (stateGathers s)})
+          _ → (\env → (now, Nothing, env, False)) <$> copyGround now rid
+        Nothing → (\run → (now, run, Nothing, False)) <$> groundedRun now rid
+      _ → pure (now, Nothing, Nothing, False)
+  unless waits . forM_ (Map.lookup key (stateGathers st)) $ \task →
     forM_ (storeOfArena st (gatherArena task)) $ \(store, backing) → do
       let aid = gatherArena task
           io = Io (serviceStorage svc) backing ExplicitWork
@@ -906,7 +958,7 @@ stepGatherTask svc key deliver = do
           case key of
             GatherRequest rid | wanted, not (buildDraining b) → probePoint (serviceProbe svc) (PointRegionStep rid (buildRegionsDone b))
             _ → pure ()
-          (b', p) ← if wanted then stepBuild io closing store b else cancelBuild io b
+          (b', p) ← if wanted then stepBuildWith ground io closing store b else cancelBuild io b
           progress ← case p of
             BMore → pure (Left WakeNow)
             -- a page the build could not read: its parts are unavailable, and the arena records the failure
@@ -922,7 +974,10 @@ stepGatherTask svc key deliver = do
             BPressed _ → do
               mark ← atomically (notePressure svc >> stateStoragePressure <$> readSt svc)
               pure (Left (WakeOn (maybe (pure ()) (pressureChanged svc) mark)))
-            BDone copies → pure (Right (GatheredRegions copies (gatherRevision task) (gatherKnowledge task) (gatherGeneration task)))
+            -- the build is stepped again once it has what its part needs, or is to let go ('copyMove')
+            BWaits → pure (Left (WakeOn (case key of GatherRequest rid → copyWake svc rid; _ → pure ())))
+            BNeedsChunk region → pure (Right (GatheredNeedsChunk region))
+            BDone copies → pure (Right (GatheredRegions copies (buildChunks b') (gatherRevision task) (gatherKnowledge task) (gatherGeneration task)))
             BEdited regions edited → pure (Right (GatheredEdited regions edited (gatherRevision task) (gatherKnowledge task)))
             BFailed handling → pure (Right (GatheredFailed handling))
             BDrained → pure (Right GatheredNothing)
@@ -953,7 +1008,12 @@ stepGatherTask svc key deliver = do
                 QDrained → Right GatheredNothing
             )
       case progress of
-        Left wake → atomically (modifySt svc (\s → s {stateGathers = Map.adjust (\t → t {gatherRun = run, gatherWake = wake}) key (stateGathers s)}))
+        Left wake → atomically $ do
+          modifySt svc (\s → s {stateGathers = Map.adjust (\t → t {gatherRun = run, gatherWake = wake}) key (stateGathers s)})
+          -- a copy's ask and its hand are those of the part its build is in now
+          case (key, run) of
+            (GatherRequest rid, RegionalRead b) | wanted, isJust (buildChunks b) → followCopySTM svc rid b
+            _ → pure ()
         Right result → do
           -- a build's copies stay the request's until their delivery ends: the owner still holds and computes
           -- with them while it builds the snapshot, so a request that ends meanwhile leaves its borrow charged
@@ -973,6 +1033,10 @@ stepGatherTask svc key deliver = do
             forM_ (storeOfArena s aid) $ \(current, _) → do
               sameCommittedSTM aid s (release' current run)
               writeTVar (serviceState svc) (putStore aid (release' current run) s) {stateGathers = Map.delete key (stateGathers s)}
+            -- a copy's ask and its hand end with its build
+            case (key, run) of
+              (GatherRequest rid, RegionalRead b) | isJust (buildChunks b) → endCopyAskSTM svc rid
+              _ → pure ()
             -- the runs a read kept are delivered under the credit it held (their delivery holds them packed and as an overlay, which the credit is checked to
             -- cover): it is released when the delivery ends. Any other result releases it now.
             if holdsGrant
@@ -1293,16 +1357,6 @@ editHandLost host st = case stateReadHand st of
     planned rid = case stateSlot st of
       Just task | SlotRemoval srid ← slotWork task → srid == rid
       _ → False
-
--- | Whether a function arena holds a region's chunk and is not letting it go, as the model charges it.
-chunkHeld ∷ St → ArenaId → RegionCoord → Bool
-chunkHeld st aid region =
-  or
-    [ isJust (R.regionChunkBytes r) && not (R.regionEvicting r) && not (R.regionChunkEvicting r)
-    | r ← R.modelRegions (stateModel st)
-    , R.regionArena r == aid
-    , R.regionCoord r == region
-    ]
 
 -- | Grant the slot: the transaction's worst-case credits are reserved first (Foreground: the
 -- protected staging is its own; the cache it needs beside every reader pin is what the edit

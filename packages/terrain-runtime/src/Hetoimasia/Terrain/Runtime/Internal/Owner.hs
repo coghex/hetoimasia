@@ -66,7 +66,7 @@ import Hetoimasia.Terrain.Runtime.Backed.Query (queryDraining)
 import Hetoimasia.Terrain.Runtime.Backed.Probe (probeDraining)
 import Hetoimasia.Terrain.Runtime.Backed.Growth (growthDraining)
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (RegionSnapshot (..), snapshotFootprint)
-import Hetoimasia.Terrain.Runtime.Backed.Regional (buildDraining)
+import Hetoimasia.Terrain.Runtime.Backed.Regional (CopiedChunks (..), buildDraining)
 import Hetoimasia.Terrain.Runtime.Internal.Backed
 import Hetoimasia.Terrain.Runtime.Internal.Chain
 import Hetoimasia.Terrain.Runtime.Internal.Content
@@ -657,7 +657,7 @@ grantable host st adm = do
 retryUseful ∷ St → Bool
 retryUseful st =
   any (not . null . R.viewPending) (R.modelViews (stateModel st))
-    || any needsResubmit (Map.elems (stateRequests st))
+    || any (\req → needsResubmit req || copyAskWaits req) (Map.elems (stateRequests st))
 
 isDataCmd ∷ Cmd → Bool
 isDataCmd = \case
@@ -747,15 +747,14 @@ handWork svc host st = do
         _ → False
   pure (not (null ready) || inHand)
 
--- | The knowledge reads that need the hand and do not have it, in admission order: each asks for a chunk and has no pinned read in
--- flight. Whether its preparation is ready is the one rule's ('readyForHand').
+-- | The knowledge reads and the regional copies that need the hand and do not have it, in admission order: each read asks for a
+-- chunk and has no pinned read in flight; each copy's build is at a part that needs its chunks analysed ('copyChunks'). Whether its preparation is ready is the one rule's ('readyForHand').
 readsForHand ∷ St → [RequestId]
 readsForHand st =
   [ rid
   | (rid, req) ← sortOn (reqSeq . snd) (Map.toList (stateRequests st))
-  , not (null (knowledgeChunks st req))
+  , (not (null (knowledgeChunks st req)) && Map.notMember (GatherRequest rid) (stateGathers st)) || not (null (copyChunks st rid))
   , fmap handRequest (stateReadHand st) /= Just rid
-  , Map.notMember (GatherRequest rid) (stateGathers st)
   ]
 
 -- | Whether a request is prepared now: its preparation is ready and not started, its read (if it starts one) allowed by the line
@@ -787,6 +786,8 @@ requestReadNeed _ st _ rid req = case reqCmd req of
         Just (aid, arena) | RetryReread {} ← retryStep st rid arena → Just (Just aid)
         _ → Just Nothing
   _
+    -- a regional copy's next step in hand, its build in flight, starts no read
+    | not (null (copyChunks st rid)) → if handNeed st rid req == HandStep then Just Nothing else Nothing
     | Map.member (GatherRequest rid) (stateGathers st) → Nothing
     -- a knowledge read that waits for the hand, or in hand for an analysis, has nothing to prepare now
     | CGeneratedKnowledge {} ← reqCmd req → case handNeed st rid req of
@@ -836,7 +837,8 @@ requestPreparesWith _ st notStarted = needsPrepare
       CAttachFrom {} → True
       CGrow {} → True
       CRetry → True
-      CRegions {} → True
+      -- a copy's build starts at once; its next step in hand, only with every chunk of its part in memory
+      CRegions {} → null (copyChunks st rid) || (reqModel req && maybe False (\aid → all (regionOk aid) (reqDemand req)) (reqArena req))
       CEdited {} → True
       -- A SURFACE'S WALK over a function arena takes its next step when that step's region's part of its demand is resident (and its
       -- chunk held, where the demand asks for it), whatever the regions below it hold; one with no demand settles in its turn
@@ -1215,12 +1217,18 @@ forgetLoad svc jid = modifySt svc (\st → st {stateLoadJobs = Map.delete jid (s
 -- | Report a job's outcome and keep its detail if it was published; a failed job settles the
 -- requests it serves with its failure, as typed (a storage pause is the storage fault, never a
 -- source failure). Returns an accounting defect when the model refuses what a valid job reported.
+--
+-- A REGIONAL COPY ASKS FOR CHUNKS AND NO CELL, and its ask may wait on a job another request made to load cells with the chunk. Where
+-- such a job fails for its cells (a page that could not be read, not the generator), the failure is none of the copy's: its ask is made
+-- again in this transaction, and its own reads decide what of it is unavailable. The job its ask makes then loads no cell and
+-- reads no page, so it cannot fail so again.
 finishJob ∷ Service → R.JobId → Either Failure (Palette, Resident, R.Cost) → STM (Maybe Text)
 finishJob svc jid result = do
   -- The job's report ends its record, in the same transaction as the report.
   endJobWork svc jid
   st <- readSt svc
   let aid = maybe Nothing (\(a, _, _) → Just a) (Map.lookup jid (stateLoadJobs st))
+      loadedCells = maybe False (\(_, _, cover) → R.coverageColumns cover > 0) (Map.lookup jid (stateLoadJobs st))
       cancelling = not (null [() | j <- R.modelJobs (stateModel st), R.jobId j == jid, R.jobPhase j == R.JobCancellingPhase])
       -- the arrived chunk this job took, if it took one
       taken = listToMaybe [key | (key, jobs) <- Map.toList (stateTakers st), Set.member jid jobs]
@@ -1236,8 +1244,10 @@ finishJob svc jid result = do
         Left why → do
           applyEvent svc (R.JobFailed jid) >>= \case
             Right report | R.JobFailedFor _ owners _ _ <- R.reportDecision report →
-              forM_ [rid | R.OwnerRequest rid <- owners] $ \rid →
-                terminate svc rid (Failed why)
+              forM_ [rid | R.OwnerRequest rid <- owners] $ \rid → do
+                let copies = case reqCmd <$> Map.lookup rid (stateRequests st) of Just (CRegions {}) → True; _ → False
+                    ofCells = loadedCells && (case why of Generator _ → False; _ → True)
+                if copies && ofCells then askCopyAgainSTM svc rid else terminate svc rid (Failed why)
             _ → pure ()
           pure Nothing
         Right (palette, resident, cost) →
@@ -1303,10 +1313,11 @@ delivered svc key gathered = (case key of GatherRequest rid → probe svc (Point
     st <- atomically (readSt svc)
     forM_ (Map.lookup rid (stateRequests st) >>= reqArena) $ \aid →
       void $ stageWith svc rid (Just aid) content knowledge Nothing (StagedAnswer (AKnowledge (KnowledgeAnswer aid content knowledge known)))
-  -- THE ONE EVALUATION NAMED A CHUNK ITS DEMAND DOES NOT ASK FOR: the demand is fixed at admission, so this is the owner's defect. The
+  -- THE ONE EVALUATION NAMED A CHUNK ITS DEMAND DOES NOT ASK FOR: the demand is fixed at admission (a regional copy's part names every
+  -- chunk its tiles read), so this is the owner's defect. The
   -- read settles with it and the defect is recorded.
   (GatherRequest rid, GatheredNeedsChunk region) → do
-    let why = Text.pack ("a knowledge read needed a chunk its demand does not ask for: " <> show region)
+    let why = Text.pack ("a read needed a chunk its demand does not ask for: " <> show region)
     atomically (terminate svc rid (Failed (HostFailure why)))
     failWith svc (OwnerDefect why) [("request", Text.pack (show rid))]
   (GatherJob jid, GatheredNeedsChunk {}) → failWith svc (OwnerDefect (Text.pack ("a load job's read named a chunk: " <> show jid))) []
@@ -1317,11 +1328,10 @@ delivered svc key gathered = (case key of GatherRequest rid → probe svc (Point
   -- copied value, fully evaluated so it keeps no page, window or reader alive, is staged labelled with
   -- the identities of the version it read. It is never recomputed: a root committed since it was pinned
   -- is wholly excluded, and staleness is its consumer's to judge.
-  (GatherRequest rid, GatheredRegions copies content knowledge generation) → do
+  (GatherRequest rid, GatheredRegions copies chunks content knowledge generation) → do
     st <- atomically (readSt svc)
     forM_ (Map.lookup rid (stateRequests st)) $ \req → case (reqCmd req, reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st)) of
-      (CRegions _ hid, Just (aid, arena)) | Just source <- arenaRecipe arena → do
-        let snapshot = RegionSnapshot aid content knowledge generation source (arenaPalette arena) (Map.fromList copies)
+      (CRegions _ hid, Just (aid, arena)) | Just snapshot <- snapshotOver aid arena → do
         footprint <- evaluate (snapshotFootprint snapshot)
         case Map.lookup hid (stateRegional st) of
           Just rec
@@ -1332,6 +1342,12 @@ delivered svc key gathered = (case key of GatherRequest rid → probe svc (Point
             atomically (terminate svc rid (Failed (HostFailure why)))
             failWith svc (AccountingDefect why) [("request", Text.pack (show rid))]
       _ → pure ()
+    where
+      -- over the recipe, or over the function's source with the chunks the build copied: the arena's own, shared
+      snapshotOver aid arena = case (arenaRecipe arena, chunks) of
+        (Just source, _) → Just (RegionSnapshot aid content knowledge generation source (arenaPalette arena) (Map.fromList copies))
+        (Nothing, Just (CopiedChunks source held)) → Just (GeneratedSnapshot aid content knowledge generation source held (arenaPalette arena) (Map.fromList copies))
+        _ → Nothing
   (GatherJob jid, GatheredRegions {}) → failWith svc (OwnerDefect (Text.pack ("a load job's read answered a regional snapshot: " <> show jid))) []
   -- WHETHER SOME REGIONS WERE EDITED: the pin is released; the answer, labelled with the content revision of the version it read,
   -- decides the request whatever has committed since, like a regional snapshot's. Its host's preparation of the answer
@@ -1779,6 +1795,8 @@ prepareReq svc rid = do
         _ → started aid (ReadGeneratedKnowledge tile skies)
     -- an edit's next step in hand: it takes the hand, has its chunk analysed, or settles a failed analysis
     _ | editHandStep st rid req → handStep
+    -- a copy's next step in hand, its build in flight: it takes the hand, has a chunk analysed, or settles a failed analysis
+    CRegions {} | Map.member (GatherRequest rid) (stateGathers st) → if handNeed st rid req == HandStep then handStep else pure False
     CRegions regions _ → maybe (pure False) (\aid → started aid (ReadRegions regions)) (reqArena req)
     CEdited units regions →
       let prepares = isJust (endpointPrepare (reqEndpoint req))
@@ -1823,7 +1841,7 @@ prepareReq svc rid = do
           EditInHand → void (editHandLost host now)
           ReadInHand → pure ()
 
--- | What a step in hand is: taking the hand, or going on in it as an edit or as a knowledge read.
+-- | What a step in hand is: taking the hand, or going on in it as an edit or as a read (a knowledge read or a regional copy).
 data HandTake = Taking | EditInHand | ReadInHand
 
 -- | Tell the host of a request whose command decides its outcome ('isDecided') that it is ready. A readiness callback that
@@ -2273,7 +2291,9 @@ retryPass svc = atomically $ do
   void (applyEvent svc R.Service)
   modifySt svc (\st → st {stateDispatchIdle = False})
   st <- readSt svc
-  forM_ [rid | (rid, req) <- sortOn (reqSeq . snd) (Map.toList (stateRequests st)), needsResubmit req] (readmitSTM svc)
+  -- each request that waits for room in admission order, a regional copy's ask for a part's chunks among them
+  forM_ (sortOn (reqSeq . snd) (Map.toList (stateRequests st))) $ \(rid, req) →
+    if copyAskWaits req then askCopyAgainSTM svc rid else when (needsResubmit req) (readmitSTM svc rid)
 
 -- ---------------------------------------------------------------------------
 -- The slot

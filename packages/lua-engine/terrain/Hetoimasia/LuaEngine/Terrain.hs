@@ -185,6 +185,7 @@ import Hetoimasia.Terrain.Runtime
   , ReplaceAnswer (..)
   , Refused (..)
   , RegionBorrow
+  , RegionGround (..)
   , RegionPart (..)
   , RegionSnapshot
   , Request
@@ -199,7 +200,7 @@ import Hetoimasia.Terrain.Runtime
   , regionSnapshotContentRevision
   , regionSnapshotKnowledgeRevision
   , regionSnapshotRegions
-  , regionSnapshotSource
+  , regionSnapshotGround
   , regionChanges
   , registerClient
   , releaseRegionBorrowSTM
@@ -439,9 +440,10 @@ terrainCodesFor name
   | name == statusName = ["arena_closed"]
   | name == growName = ["arena_closed", "storage_unsupported", "reservation_failed", "storage_io", "storage_size_not_increased"]
   | name == retryName = ["arena_closed", "storage_io"]
-  -- A regional read has one expected failure. A page that fails or reads back invalid during the build is not a failure of the request: it
+  -- A regional read has two expected failures: its arena closed, and, over an arena whose ground is a function, the generator failed for a
+  -- chunk the copy needs. A page that fails or reads back invalid during the build is not a failure of the request: it
   -- settles with the affected part unavailable, so no storage code is declared.
-  | name == regionName = ["arena_closed"]
+  | name == regionName = ["arena_closed", "generator_failure"]
   | otherwise = []
   where
     base = take 7 terrainCodes
@@ -1495,8 +1497,10 @@ regionReply ceiling' snapshot = maybe (ProviderFailure "terrain: a regional snap
   knowledge ← revisionOf ceiling' (regionSnapshotKnowledgeRevision snapshot)
   tiles ← traverse (\(x, y, z) → either (const Nothing) Just (mkLocalCoord x y z >>= composeTile region)) locals
   terrain ← case regionChanges snapshot region of
-    PartReady changes →
-      Just (readyPart [VRecord (cellFields (cellAt (regionSnapshotSource snapshot) changes tile)) | tile ← tiles])
+    PartReady changes → case regionSnapshotGround snapshot of
+      RegionRecipe source → Just (readyPart [VRecord (cellFields (cellAt source changes tile)) | tile ← tiles])
+      -- over a function's ground every cell is in the copy's own chunks; one that were not would be the host's defect, never part of a reply
+      RegionHeld held → readyPart <$> traverse (either (const Nothing) (Just . VRecord . cellFields) . cellAt held changes) tiles
     PartUnavailable → Just unavailablePart
     PartNotHeld → Nothing
   known ← case regionKnowledge snapshot region of

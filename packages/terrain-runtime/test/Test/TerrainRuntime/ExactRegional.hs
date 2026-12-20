@@ -217,6 +217,8 @@ finishBuild io pinned b = do
     BBlocked wait → atomically wait >> finishBuild io pinned b'
     BDone copies → pure copies
     BEdited {} → fail "an edited probe"
+    BWaits → fail "a build over a recipe waited for chunks"
+    BNeedsChunk _ → fail "a build over a recipe named a chunk"
     BPressed busy → fail ("pressed " <> show busy)
     BFailed handling → fail ("failed " <> show handling)
     BDrained → fail "drained"

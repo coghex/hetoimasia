@@ -2,9 +2,14 @@
 -- version of an arena's store, for a consumer that builds view data from it alone.
 --
 -- It holds the identities of that version (the arena incarnation, its content and knowledge
--- revisions, and the residency generation read in the same transaction that pinned it), the
--- incarnation's immutable source (shared, never copied: an incarnation's source never changes, so
--- the incarnation is its identity) and, for each held region, two independent parts:
+-- revisions, and the residency generation read in the same transaction that pinned it), its ground, and, for
+-- each held region, two independent parts.
+--
+-- THE GROUND ('regionSnapshotGround') is the incarnation's immutable recipe (shared, never copied: an incarnation's
+-- source never changes, so the incarnation is its identity); or, of an arena whose ground is a function, the source with
+-- the packed chunk of each region copied that has a level between the stated levels: the very chunk the arena held when
+-- the region was copied, shared with it, never packed again. A read of a copy calls neither of the game's functions, and
+-- a chunk the arena lets go of stays alive in the copy.
 --
 -- * /terrain/: the replacement runs of the region's 256 columns, clipped to its 32 levels, each air, the
 --   nonzero corner mask its levels keep, or one exact solid cell. With the source they answer every cell (a
@@ -29,6 +34,7 @@
 module Hetoimasia.Terrain.Runtime.Backed.RegionCopy
   ( -- * The value
     RegionSnapshot (..)
+  , RegionGround (..)
   , RegionCopy (..)
   , RegionWork (..)
   , RegionPart (..)
@@ -36,7 +42,7 @@ module Hetoimasia.Terrain.Runtime.Backed.RegionCopy
   , regionSnapshotContentRevision
   , regionSnapshotKnowledgeRevision
   , regionSnapshotGeneration
-  , regionSnapshotSource
+  , regionSnapshotGround
   , regionSnapshotRegions
   , regionTerrain
   , regionKnowledge
@@ -74,6 +80,10 @@ module Hetoimasia.Terrain.Runtime.Backed.RegionCopy
   , worstRegionBytes
   , buildScratchBytes
   , regionReservation
+  , generatedHeaderBytes
+  , heldChunkBytes
+  , worstGeneratedRegionBytes
+  , generatedReservation
   ) where
 
 import Control.Monad (guard)
@@ -93,6 +103,7 @@ import Hetoimasia.Terrain.Changes (ChangeRun (..), Changes, Replacement (..), ap
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord (..), axisFromInteger, axisValue, decomposeTile)
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Discovery (bodyRetained)
+import Hetoimasia.Terrain.Generated (Chunks, GeneratedSource, HeldGround, heldChunk, heldGround, heldRegions, maxPackedChunkBytes, packedChunkBytes)
 import Hetoimasia.Terrain.Query (cellAt)
 import Hetoimasia.Terrain.Residency (ArenaId, Revision)
 import Hetoimasia.Terrain.Palette (Palette, mkPackedBits, packCell, packedBits, unpackCell)
@@ -103,17 +114,37 @@ import Hetoimasia.Terrain.Source (Source)
 -- ---------------------------------------------------------------------------
 -- The value
 
--- | An immutable regional snapshot. The constructor is private to the package: a client reads it
--- through the functions below, which are never field labels, so it cannot be rewritten.
-data RegionSnapshot = RegionSnapshot
-  { rsArena ∷ !ArenaId
-  , rsContent ∷ !Revision
-  , rsKnowledge ∷ !Revision
-  , rsGeneration ∷ !Word64
-  , rsSource ∷ !Source
-  , rsPalette ∷ !Palette
-  , rsRegions ∷ !(Map RegionCoord RegionCopy)
-  }
+-- | An immutable regional snapshot, of a recipe's arena or of one whose ground is a function. The constructors are private
+-- to the package: a client reads it through the functions below, which are never field labels, so it cannot be rewritten.
+data RegionSnapshot
+  = RegionSnapshot
+      { rsArena ∷ !ArenaId
+      , rsContent ∷ !Revision
+      , rsKnowledge ∷ !Revision
+      , rsGeneration ∷ !Word64
+      , rsSource ∷ !Source
+      , rsPalette ∷ !Palette
+      , rsRegions ∷ !(Map RegionCoord RegionCopy)
+      }
+  | -- | The same of a function arena: its source, and the chunks of the copied regions under the source's one brand.
+    ∀ s. GeneratedSnapshot
+      { rsArena ∷ !ArenaId
+      , rsContent ∷ !Revision
+      , rsKnowledge ∷ !Revision
+      , rsGeneration ∷ !Word64
+      , rsGenerator ∷ !(GeneratedSource s)
+      , rsChunks ∷ !(Chunks s)
+      , rsPalette ∷ !Palette
+      , rsRegions ∷ !(Map RegionCoord RegionCopy)
+      }
+
+-- | The ground a snapshot's regions are read over, with their changes ('regionChanges'): what a consumer gives
+-- 'Hetoimasia.Terrain.Query.cellAt', or builds a draw input's ground from.
+data RegionGround
+  = -- | A recipe arena's immutable source, shared.
+    RegionRecipe !Source
+  | -- | A function arena's ground, held by the copy's own chunks. No read of it calls a function of the game.
+    RegionHeld !HeldGround
 
 -- | One held region's copied parts ('Nothing': unavailable) and the work its build did.
 data RegionCopy = RegionCopy
@@ -153,9 +184,12 @@ regionSnapshotKnowledgeRevision = rsKnowledge
 regionSnapshotGeneration ∷ RegionSnapshot → Word64
 regionSnapshotGeneration = rsGeneration
 
--- | The incarnation's immutable source (shared, not copied; the incarnation is its identity).
-regionSnapshotSource ∷ RegionSnapshot → Source
-regionSnapshotSource = rsSource
+-- | The ground of the snapshot's regions: the incarnation's immutable recipe (shared, not copied; the incarnation is its
+-- identity), or a function arena's ground held with the chunks of the copied regions.
+regionSnapshotGround ∷ RegionSnapshot → RegionGround
+regionSnapshotGround = \case
+  RegionSnapshot {rsSource = source} → RegionRecipe source
+  GeneratedSnapshot {rsGenerator = source, rsChunks = chunks} → RegionHeld (heldGround source chunks)
 
 -- | The regions the snapshot holds, ascending.
 regionSnapshotRegions ∷ RegionSnapshot → [RegionCoord]
@@ -181,19 +215,22 @@ regionKnowledge snapshot region = case Map.lookup region (rsRegions snapshot) of
     Just packed → maybe PartUnavailable PartReady (unpackKnowledge region packed)
 
 -- | A held region's replacement runs as changes in their packed form: what a consumer of many of its cells reads them
--- from, with 'Hetoimasia.Terrain.Query.cellAt' and the snapshot's source: 16 bytes an air run, 24 another and 32 a
+-- from, with 'Hetoimasia.Terrain.Query.cellAt' and the snapshot's ground: 16 bytes an air run, 24 another and 32 a
 -- column, and no node for either. They are written straight from the snapshot's packed bytes, one run decoded at a
 -- time.
 regionChanges ∷ RegionSnapshot → RegionCoord → RegionPart Changes
 regionChanges snapshot region = terrainChanges snapshot region (const True)
 
--- | What a cell holds as of the snapshot: the source's cell with the replacement run its level lies in
+-- | What a cell holds as of the snapshot: the ground's cell with the replacement run its level lies in
 -- applied (air for an air run, the cell limited to its mask for a mask run, the run's own cell for an exact run), as
--- 'cellAt' answers at the copy's content revision. Only the cell's column is decoded to answer it.
+-- 'cellAt' answers at the copy's content revision. Only the cell's column is decoded to answer it. A copy of a function arena
+-- holds every chunk its ready terrain parts need, so the read lacks none.
 regionCell ∷ RegionSnapshot → TileCoord → RegionPart Cell
 regionCell snapshot tile@(TileCoord x y _) =
   case terrainChanges snapshot (fst (decomposeTile tile)) (\(Column cx cy) → cx == x && cy == y) of
-    PartReady changes → PartReady (cellAt (rsSource snapshot) changes tile)
+    PartReady changes → case regionSnapshotGround snapshot of
+      RegionRecipe source → PartReady (cellAt source changes tile)
+      RegionHeld held → either (const PartUnavailable) PartReady (cellAt held changes tile)
     PartUnavailable → PartUnavailable
     PartNotHeld → PartNotHeld
 
@@ -415,7 +452,8 @@ decode c
 -- What it holds
 
 -- | The accounted bytes a snapshot holds: its record and, for each held region, its entry and its
--- packed parts. The source is the incarnation's, shared, and not counted.
+-- packed parts; and, of a function arena, the accounted bytes of each chunk it holds ('packedChunkBytes') and the bytes that
+-- hold it ('heldChunkBytes'). The source (a recipe, or the generator's own value) is the incarnation's, shared, and not counted.
 --
 -- The figure names every heap object of the copied value as GHC 9.14.1 lays it out on a 64-bit
 -- machine, optimised as every local package is built (strict fields of one word unpacked): an object
@@ -425,8 +463,13 @@ decode c
 -- identity fields are charged as boxes of their own as well as the record's words.
 snapshotFootprint ∷ RegionSnapshot → Word64
 snapshotFootprint snapshot =
-  snapshotHeaderBytes
+  groundBytes
     + sum [regionEntryBytes + maybe 0 (shortBytes . SBS.length) (rcTerrain c) + maybe 0 (shortBytes . SBS.length) (rcKnowledge c) | c ← Map.elems (rsRegions snapshot)]
+  where
+    groundBytes = case snapshot of
+      RegionSnapshot {} → snapshotHeaderBytes
+      GeneratedSnapshot {rsChunks = chunks} →
+        generatedHeaderBytes + sum [heldChunkBytes + maybe 0 (fromIntegral . packedChunkBytes) (heldChunk region chunks) | region ← heldRegions chunks]
 
 -- | One word.
 wordBytes ∷ Word64
@@ -441,6 +484,16 @@ objectBytes n = wordBytes * (1 + n)
 -- own (16 each: 64) and the map's empty leaf, a static object of a header alone (8).
 snapshotHeaderBytes ∷ Word64
 snapshotHeaderBytes = objectBytes 6 + 4 * objectBytes 1 + objectBytes 0
+
+-- | The same of a function arena's: its record (the generator and the chunks' map as pointers in the source's place: 8 more) and
+-- the empty leaf of the chunks' map, a static object (8). The map itself has no object of its own: its name is a type's alone.
+generatedHeaderBytes ∷ Word64
+generatedHeaderBytes = snapshotHeaderBytes + wordBytes + objectBytes 0
+
+-- | What holds one chunk in a copy, the chunk apart: its node in the chunks' map (the size as a word, the key, the chunk and the two
+-- subtrees: 48) and its key (three coordinates as a word each: 32). The chunk's own record and array are in its accounted bytes.
+heldChunkBytes ∷ Word64
+heldChunkBytes = objectBytes 5 + objectBytes 3
 
 -- | One held region's entry, its parts' contents apart: its node in the map (the size as a word, the
 -- key, the value and the two subtrees: 48), its key (three coordinates as a word each: 32), its copy
@@ -482,6 +535,15 @@ buildScratchBytes = runsBytes + pieceBytes + tileBytes
 -- and one region's build scratch. At settlement the charge becomes the snapshot's exact footprint.
 regionReservation ∷ Int → Word64
 regionReservation n = snapshotHeaderBytes + fromIntegral n * worstRegionBytes + buildScratchBytes
+
+-- | The most one copied region of a function arena can hold: 'worstRegionBytes', the largest chunk and what holds it.
+worstGeneratedRegionBytes ∷ Word64
+worstGeneratedRegionBytes = worstRegionBytes + fromIntegral maxPackedChunkBytes + heldChunkBytes
+
+-- | 'regionReservation' for a snapshot of @n@ regions of a function arena: its record, the most each region can hold with its chunk, and
+-- one region's build scratch.
+generatedReservation ∷ Int → Word64
+generatedReservation n = generatedHeaderBytes + fromIntegral n * worstGeneratedRegionBytes + buildScratchBytes
 
 -- ---------------------------------------------------------------------------
 -- Helpers

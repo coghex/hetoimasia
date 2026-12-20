@@ -17,6 +17,7 @@ module Test.TerrainRuntime.RevealChain
   , evict
   , chunksGenerated
   , onOwner
+  , threadOf
   , knowledgeOf
   , restIdle
   ) where
