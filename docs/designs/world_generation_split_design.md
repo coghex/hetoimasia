@@ -2731,6 +2731,40 @@ for the manager's ordering:
 > what is known do it on warm ground, an ended request is held to what
 > it owned and its loaded chunks may stay cached, and a recipe arena's
 > order of refusals is stated as the code has it.
+>
+> Revision 3 of #962 was approved in readiness round 4 (Gemini Class S,
+> 2026-12-20 UTC). Requirement 5 now makes one exception to holding the
+> pin. A build can block reclamation while it waits for room that only
+> the requests behind a blocked edit can free. It lets go exactly when
+> its ask for chunks is refused for room, its arena owes maintenance
+> first and its pin is older than the committed store version. This
+> also applies if the build is already waiting for room.
+>
+> The build drops its partial copy, query interest, hand, pin and reader
+> credit. The request keeps its record, copied hold and reservation. It
+> waits in the ordinary line of reads and can start again even if a
+> pause prevents maintenance. It copies from the first region on the
+> version it pins then. That version supplies every region and label.
+> If room is still short, the build keeps the new pin. Only a later
+> commit can make it old enough to let go again.
+>
+> Two amendments to #962 changed only the cost and coverage of the
+> “Untouched ground” and “Edited ground” examples. Gemini Class S approved
+> revision 4 (T) in readiness round 5 and revision 5 (U) in round 6
+> (2026-12-20 UTC). T checked every cell's knowledge against the kernel's
+> `queryCell` over a separate store built by the test. It also compared
+> live `knowledgeAt` answers on every face and sampled interior columns,
+> and live `cellAt` answers for every cell on edited ground.
+>
+> U keeps the kernel check for every cell and checks every copied cell
+> against the described ground with any edits applied. It limits live
+> comparisons to eight whole columns per region, including both edits'
+> columns, the opposite corner, side faces and the interior. In both
+> examples `knowledgeAt` must match the copy at its content and knowledge
+> revisions. On edited ground `cellAt` must also match at the content
+> revision. This gives up live checks on most face cells. The solver
+> measured about 203 seconds for T and 18 seconds for U on one Mac,
+> counting both examples across both passes. Neither time is a condition.
 
 - **Outcome:** a regional snapshot of a function arena answers every cell
   and what is known of it, and its readers call neither of the game's
