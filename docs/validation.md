@@ -27,7 +27,7 @@ the same order, from the candidate once it has proven it; see
 [Receipts](#receipts).
 
 The selection policy is the one settled in
-[the CI validation design](ci_validation_design.md):
+[the CI validation design](https://github.com/coghex/hetoimasia/blob/14d1f5751f213c6ea6b08e10c573d04b67b5bc5e/docs/ci_validation_design.md):
 
 ```text
 required work = the mandatory floor
@@ -1020,7 +1020,7 @@ D-11 decided: any change that selects `test.glfw-native` selects it too. The
 [display worker](#the-display-worker) runs it under `tools/display/wayland.sh`
 rather than `x11.sh`, which is what gives it a Wayland session to select. The
 retained evidence of the run that promoted it is
-[the Wayland qualification record](archive/wayland_qualification_record.md).
+[the Wayland qualification record](https://github.com/coghex/hetoimasia/blob/19bc8adea4325c1271f09a37d1efb65bbc5f9621/docs/archive/wayland_qualification_record.md).
 
 The local-only probes are `test.x11-helper`, `test.wayland-helper`,
 `test.lua-hazard`, `test.lua-confinement-linux`, `test.macos-confinement`, and
@@ -1036,7 +1036,7 @@ helper's denied filesystem, network, process, and native-module accesses before
 and after its mod source loads, two-instance process and storage isolation, the
 enforced whole-process memory limit and the execution bound, and the three
 lifetime endings. Its verdict is
-[docs/archive/macos_confinement_verdict.md](archive/macos_confinement_verdict.md).
+[inconclusive](https://github.com/coghex/hetoimasia/blob/19bc8adea4325c1271f09a37d1efb65bbc5f9621/docs/archive/macos_confinement_verdict.md).
 
 ```bash
 cabal test hetoimasia-scripting-lua:macos-confinement-probe --test-show-details=direct
@@ -2961,7 +2961,7 @@ passed. A Linux plan also leaves the local-only optional group
 `optional-unrequested` when its inputs change. No CI worker routes it; a
 local Linux run must explicitly request the group and assign it to a local
 `cpu` worker. The retained Linux receipt, rather than a later CI run, supports
-the [inconclusive verdict](archive/lua_linux_confinement_verdict.md).
+the [inconclusive verdict](https://github.com/coghex/hetoimasia/blob/19bc8adea4325c1271f09a37d1efb65bbc5f9621/docs/archive/lua_linux_confinement_verdict.md).
 
 On macOS a local worker provides the `display` class through Cocoa, so the same
 plan executes the native group directly — no display helper, since Cocoa is the
@@ -3056,7 +3056,7 @@ documentation-only change may reuse it.
 (`vulkan: repository revision …`, `vulkan: source digest …`) and exports for the executable to record (`HETOIMASIA_VULKAN_REVISION`,
 `HETOIMASIA_VULKAN_SOURCE_DIGEST`, which the three native evidence records copy) must describe that executable and not the tree it
 happens to run in. [#585](https://github.com/coghex/hetoimasia/issues/585) closed the gap that
-[the #535 diagnosis](evidence/lfe20-native-retention-diagnosis.md) found: a mutated executable run under a clean header.
+[the #535 diagnosis](https://github.com/coghex/hetoimasia/blob/f4e65f495f1ebb076542386d00f1b23d8e117e13/docs/evidence/lfe20-native-retention-diagnosis.md) found: a mutated executable run under a clean header.
 
 - **Recording.** `run.sh build` records, for every named target that resolves to exactly one executable, the identity of the tree the
   build started from: the source digest over the same roots and files as before, and the repository revision (` (dirty)` when tracked

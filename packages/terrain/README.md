@@ -407,7 +407,8 @@ mistaken for air.
 
 ## Layered source
 
-The layered source is frozen legacy: it gains no feature, is unsupported, and is kept so that existing content runs; its own examples still run until the slices that move fixtures onto a function source replace them.
+The layered source is frozen and unsupported. It remains available to existing content.
+The terrain suite uses function sources and no longer tests layered recipes.
 
 A `SourceSpec` is plain data: a list of unique authored material identifiers, a
 sorted list of non-overlapping half-open `[z_min, z_max)` layers shared by every
@@ -875,7 +876,8 @@ arbitration around a commit belong to the service that owns the overlay.
 
 ## Source connectivity
 
-The source connectivity compile is frozen legacy with the layered source it compiles: it gains no feature, is unsupported, and is kept so that existing content runs; its own examples still run until the slices that move fixtures onto a function source replace them.
+The connectivity compiler for layered sources is frozen and unsupported. It remains available
+to existing content. The terrain suite no longer tests it.
 
 `Hetoimasia.Terrain.Connectivity` compiles a validated `Source` into the exact
 connectivity of its empty space: which air spaces connect, which are initially

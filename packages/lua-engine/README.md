@@ -1,7 +1,7 @@
 # hetoimasia-lua-engine
 
 The Lua-first engine's **configuration boundary and role policy** (LFE-3, LFE-6 and LFE-8 of
-[the design](../../docs/archive/designs/lua_first_engine_design.md)): a strict parser for
+[the design](https://github.com/coghex/hetoimasia/blob/19bc8adea4325c1271f09a37d1efb65bbc5f9621/docs/archive/designs/lua_first_engine_design.md)): a strict parser for
 the format-1 launch manifest `hetoimasia.json`, from supplied bytes to a
 resolved role, entry and tick configuration, the **fixed M1 profile** of
 limits with validated, smaller test profiles, the **M1 behavior selection**: which
@@ -1368,7 +1368,8 @@ module. Every call is a dot call with exactly its declared arguments; a request-
 | `api.terrain.retry_storage(arena)` | creator lease only: one explicit, bounded re-test of what paused the arena; a ready arena is an idempotent success |
 | `api.terrain.release(arena)` | non-waiting release of this instance's lease through the host's release path: `done`, `retiring` or `already_released`, repeatable |
 
-`api.terrain.open` and the definition record it decodes (see **Definitions** below) are frozen legacy: they gain no feature, are unsupported, and are kept so that existing content runs; their own examples still run until the slices that move fixtures onto a function source replace them.
+`api.terrain.open` and the definition record it decodes (see **Definitions** below) are frozen and unsupported.
+Existing content can still use them. The Lua terrain suite now attaches to function arenas opened by the host.
 
 <a id="an-arena-over-a-generator"></a>
 **An arena over the game's generator.** Only the host's Haskell code supplies a generator and opens an arena over one; a script reads and
@@ -1886,7 +1887,7 @@ admits the roots, runs the roots' `init`s and the clocks over the Lua host's own
 down through one protected protocol that ends in actual retirement. It adds no scheduling, no world, no progress channel and no event API; it installs no signal handler,
 exits no process and writes nothing to a standard stream. The Lua status, quit and unavailable-state bindings are [LFE-26's](#the-session-controls-lfe-26), which
 consume the endpoints below (`sessionEndpoints` hands a facade exactly three of them); the launcher that opens the content root, makes the checkpoint and maps an outcome to an exit status is LFE-22's.
-[D-82](../../docs/archive/designs/lua_first_engine_design.md) (the teardown protocol), D-83 (the first two host seams), D-84 (the third), D-85 (the fourth), D-86 (the fifth) and D-87 (diagnostics go through a session-owned writer that the session abandons, without waiting for it, once every role has retired) are normative for this section.
+[D-82](https://github.com/coghex/hetoimasia/blob/19bc8adea4325c1271f09a37d1efb65bbc5f9621/docs/archive/designs/lua_first_engine_design.md) (the teardown protocol), D-83 (the first two host seams), D-84 (the third), D-85 (the fourth), D-86 (the fifth) and D-87 (diagnostics go through a session-owned writer that the session abandons, without waiting for it, once every role has retired) are normative for this section.
 
 ```haskell
 runSession           ∷ SessionSpec → (Session → IO ()) → IO SessionOutcome   -- on the thread that owns the supervision control
@@ -2247,7 +2248,7 @@ and role boundaries, with real Lua on the production composition and only the cl
 add no production code, no command, no provider switch and no public Lua capability; they use the public composition points
 (`declareInstance`, `admitBehaviorInstance`, `requestInstanceControl`, `runSession`) and, for the session's second instance of a
 role, the harness of this package's own suite. The acceptance map, what each example injects and the windows that are not
-reachable at this boundary are in [the evidence record](../../docs/evidence/lfe23-integrated-qualification.md).
+reachable at this boundary are in [the evidence record](https://github.com/coghex/hetoimasia/blob/f4e65f495f1ebb076542386d00f1b23d8e117e13/docs/evidence/lfe23-integrated-qualification.md).
 
 | Family | What it proves |
 | --- | --- |
