@@ -1111,11 +1111,11 @@ its work (a load, a read's capture, staging, the commit boundary, the slot's gra
 victim's release), after which nothing may remain reserved, running or retiring.
 
 `Test.TerrainRuntime.Interleaving` runs a randomized interleaving of submit, cancel,
-grant, release, end, edit, borrow and view demand (24 seeds of 300 steps each, the
+grant, release, end, edit, borrow and view demand (four seeds a family, 300 steps each, the
 sequence a function of the seed) beside the running owner, checking after every step
 that the structural invariants and the model's charge rules hold and that no defect
 was recorded, and at the end that every accepted request reached exactly one terminal
-outcome and every bank is empty. A fourth group of 24 seeds runs under tight
+outcome and every bank is empty. The fourth family, of four seeds, runs under tight
 service-wide limits (two arenas, five leases, two views, three clients) and, after
 every step including those taken inside a held borrow, requires each limit's count to
 equal the entities of every state that hold it (a closed arena whose snapshot is still
@@ -3170,8 +3170,8 @@ run anywhere else. The storage examples hold the class of defect, not the instan
 * **A reporting record is charged** (`Lifecycle`): the control account narrowed to three backing records, the log "Backing
   closed" held, repeated open, take and close until a typed `BusyNow (AccountPressure _)`, then released: the records end and the
   account returns to what the test holds.
-* **The property** (`Classes`): 40 seeds by 36 operations over submit, cancel, discard, take, close and shutdown,
-  the invariants checked after every step, the admission exactly zero at the end.
+* **The property** (`Classes`): four sequences (seeds 1 to 4) of 36 operations each over submit in every work class, cancel, discard,
+  take, open, close and shutdown, the invariants checked after every step, the admission exactly zero at the end.
 * **Waits are observed, not timed.** A negative ("the close has not returned") is shown by observing the waiting
   thread blocked in its transaction (`awaitBlockedInStm`), never by sampling early or by a timeout. The only
   timers in the storage examples are the two bounded polls (50 ms, at most 200) in the probe's `ProbeSpec` for
