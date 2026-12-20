@@ -14,7 +14,7 @@
 module Test.TerrainRuntime.Backed.Txn (spec) where
 
 import Control.Concurrent.STM (atomically)
-import Control.Exception (mask_)
+import Control.Exception (finally, mask_)
 import Control.Monad (foldM, forM, forM_)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (isJust)
@@ -29,10 +29,11 @@ import Hetoimasia.Terrain.Runtime.Backed.Fault
 import Hetoimasia.Terrain.Runtime.Backed.Gather
 import Hetoimasia.Terrain.Runtime.Backed.Txn
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (NativeOp (..))
-import Hetoimasia.Terrain.Runtime.Storage.Internal.Service (ReadMode (..))
+import Hetoimasia.Terrain.Runtime.Backed.Growth (GrowthEnd (..), GrowthRun, GrowthStep (..), abandonGrowth, advanceGrowth, growthDraining, startGrowth)
+import Hetoimasia.Terrain.Runtime.Storage.Internal.Service (BackingView (..), ReadMode (..), backingView, submitRead)
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (Errno (..), WorkClass (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo (..), TreeId (..))
-import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Condition (..), Store, acquireReader, publish, storeConfig, storeRoots, storeVersion, upkeepOwed)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Condition (..), GrowthDecision (..), Store, acquireReader, proposeGrowth, publish, storeConfig, storeRoots, storeVersion, upkeepOwed)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (plPages)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Protocol (maintenancePlanner, narrowingPlanner, removalPlanner)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (maxEditWrites, maxPendingEntries, maxReaders, rHeld, rHw)
@@ -41,6 +42,7 @@ import Test.TerrainRuntime.Storage.Harness
   ( Act (..)
   , Env (..)
   , addGate
+  , awaitOutcome
   , addRule
   , awaitReached
   , countEvents
@@ -70,6 +72,28 @@ settle io store run = do
     Blocked wait → atomically wait >> settle io store' run'
     ReadyToPublish {} → pure (store', run', progress)
     Finished _ → pure (store', run', progress)
+
+-- | Take a growth's steps, waiting for each job it names, until its extra is obtained. Called masked, as the owner calls it.
+grownTo ∷ Io → Store → GrowthRun → IO (Store, GrowthRun)
+grownTo io store run = do
+  (store', run', step) ← mask_ (advanceGrowth io OwnerRunning store run)
+  case step of
+    GrowthMore → grownTo io store' run'
+    GrowthBlocked wait → atomically wait >> grownTo io store' run'
+    GrowthReady _ → pure (store', run')
+    GrowthOver end → fail ("the growth ended before its extra was obtained: " <> show end)
+    GrowthPressed → fail "the growth was refused for pressure with nothing in flight"
+
+-- | Take the steps of a growth the owner decided against, waiting for each job it names, until it ends.
+givenUp ∷ Io → Store → GrowthRun → IO (Store, GrowthEnd)
+givenUp io store run = do
+  (store', run', step) ← mask_ (abandonGrowth io store run)
+  case step of
+    GrowthBlocked wait → atomically wait >> givenUp io store' run'
+    GrowthMore → givenUp io store' run'
+    GrowthOver end → pure (store', end)
+    GrowthReady _ → fail "a growth the owner decided against was ready to commit"
+    GrowthPressed → fail "the give-back was refused for pressure with nothing in flight"
 
 -- | What an owner opens: a backing over the arena's reserved file, for a store of the 64 MiB
 -- allowance, and the runner's view of both.
@@ -341,6 +365,37 @@ spec = describe "the owner's transaction runner, through the production storage 
         other → expectationFailure ("expected an abort: " <> show (finishedOf other))
       isJust (runTxnId run) `shouldBe` False
       storeVersion storeAfter `shouldBe` storeVersion store
+  it "keeps a prepared growth the owner decided against, whose give-back the full storage queue refused, waiting for capacity with its extra, and gives the extra back once capacity changed" $
+    withArena $ \env io store → do
+      proposal ← case proposeGrowth store (128 * 1024 * 1024) of
+        GrowthProposed p → pure p
+        other → fail ("a growth to 128 MiB was not proposed: " <> show other)
+      let view = atomically (backingView (ioService io) (ioBacking io))
+          -- one page of the arena's file, read raw: the cheapest job the queue takes
+          readJob n = submitRead (ioService io) (ioBacking io) ExplicitWork (storeConfig store) (PageNo n) 1 ReadProbe >>= either (fail . show) pure
+      committed ← view
+      (ready, run) ← grownTo io store (startGrowth proposal)
+      -- both workers held in a read, and eight more reads queued: the service takes no further job
+      held ← addGate (envProbe env) isRead
+      (decided, waiting, jobs) ← flip finally (openGate held) $ do
+        running ← forM [100, 101] readJob
+        awaitReached held 2
+        queued ← forM [102 .. 109] readJob
+        -- the owner decides against the growth: its give-back is refused for that pressure
+        (decided, waiting, step) ← mask_ (abandonGrowth io ready run)
+        case step of
+          GrowthPressed → pure ()
+          _ → expectationFailure "the give-back met the full queue and was not refused for pressure"
+        -- the run waits for capacity to change, as the owner waits for a draining run; the extra is still the run's to give back
+        growthDraining waiting `shouldBe` True
+        fmap (\v → (bvGrowthPrepared v, bvPendingReservation v)) <$> view `shouldReturn` Just (True, Nothing)
+        pure (decided, waiting, running <> queued)
+      forM_ jobs (awaitOutcome env)
+      -- capacity changed: the extra is given back
+      (_, end) ← givenUp io decided waiting
+      end `shouldBe` GrowthWithdrawn
+      fmap (\v → (bvReservedBytes v, bvGrowthPrepared v, bvPendingReservation v)) <$> view `shouldReturn` fmap (\v → (bvReservedBytes v, False, Nothing)) committed
+
   describe "reading the removed runs of columns from a pinned committed version through the backend" $ do
     it "gathers exactly the reference's runs, ascending, through reads the backend really made, and releases its pin" $
       withArena $ \env io store0 → do

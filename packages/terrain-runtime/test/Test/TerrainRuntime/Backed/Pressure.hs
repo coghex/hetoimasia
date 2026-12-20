@@ -6,13 +6,11 @@
 -- so its two workers hold two reads and eight more wait in its queue (it takes no more). Then one
 -- caller of the service acts, and its first job is refused for that pressure. While the reads are
 -- held nothing of the caller settles, no defect is recorded and a transaction is granted at most
--- once; when they are let go, the caller completes. A growth whose host stops being eligible once
--- its extra is obtained is a caller too: its give-back is refused, and the growth keeps the extra
--- until it can give it back.
+-- once; when they are let go, the caller completes.
 module Test.TerrainRuntime.Backed.Pressure (spec) where
 
 import Control.Concurrent.STM
-import Control.Exception (finally, onException)
+import Control.Exception (finally)
 import Control.Monad (forM, forM_, void, when)
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Runtime hiding (Snapshot)
@@ -38,8 +36,6 @@ data Caller
     Release
   | -- | an open of a new arena: its reservation, once its palette is prepared
     Open
-  | -- | a growth whose host is no longer eligible when its reservation finishes: the give-back of its extra
-    Abandon
   deriving stock (Eq, Show, Enum, Bounded)
 
 mib ∷ Word64
@@ -247,24 +243,14 @@ pressureCase caller = do
       backedAtRestSTM svc >>= check
       heldStatusSTM svc lease >>= \st →
         check (statusDiscovery st == DiscoveryIdle && statusPendingReclaimBytes st == 0)
-    -- a growth whose reservation is held while the queue fills; it finishes only once the caller acts
-    abandoning ← case caller of
-      Abandon → do
-        reserve ← H.addGateOnce probe isReserve
-        (`onException` H.openGate reserve) $ do
-          _ ← okOf (growWith svc (hostEndpoint svc Nothing host) lease (toInteger (128 * mib)))
-          named "the growth's reservation at the seam" (readTVar (H.gReached reserve) >>= check . (>= 1))
-        pure (Just reserve)
-      _ → pure Nothing
     gate ← H.addGate probe isRead
-    fillers ← flip finally (H.openGate gate >> mapM_ H.openGate abandoning) $ do
+    fillers ← flip finally (H.openGate gate) $ do
       fillers ← forM [0 .. 13] $ \x → do
         h ← newHost True
         _ ← okOf (removeWith svc (hostEndpoint svc Nothing h) lease (tile x 4 3) Nothing)
         atomically (modifyTVar' others (h :))
         pure h
-      -- the held reservation keeps one of the two workers
-      named "the reads at the seam" (readTVar (H.gReached gate) >>= check . (>= if caller == Abandon then 1 else 2))
+      named "two reads at the seam" (readTVar (H.gReached gate) >>= check . (>= 2))
       named "the queue full" (inspectStorageQueuedSTM svc >>= check . (>= 8))
       atomically (writeTVar grants 0)
       -- the caller acts while the queue is full
@@ -273,8 +259,6 @@ pressureCase caller = do
         Growth → void (okOf (growWith svc (hostEndpoint svc Nothing host) lease (toInteger (128 * mib))))
         Release → void (okOf (retryWith svc (hostEndpoint svc Nothing host) lease))
         Open → void (okOf (openGeneratedArenaWith svc (hostEndpoint svc Nothing host) client "other" groundSpec))
-        -- the host is no longer eligible when the growth's extra is obtained: the owner gives it back
-        Abandon → atomically (writeTVar (hostEligible host) False) >> mapM_ H.openGate abandoning
       -- the caller was refused for the pressure, and the owner noted it; then an attach admitted after
       -- is answered (several turns of the owner, the grant's among them; an open's own attach would
       -- wait behind it, so an open is not followed by one)
@@ -288,12 +272,9 @@ pressureCase caller = do
       -- nothing of it settled, nothing ended the owner, and nothing was granted again at once
       readTVarIO (hostSettled host) `shouldReturn` []
       inspectDefects svc `shouldReturn` []
-      -- exactly the one grant that met the full queue; an open is never granted, and the growth whose
-      -- extra is given back was granted before the queue filled
-      readTVarIO grants `shouldReturn` (if caller `elem` [Open, Abandon] then 0 else 1)
+      -- exactly the one grant that met the full queue; an open is never granted
+      readTVarIO grants `shouldReturn` (if caller == Open then 0 else 1)
       pure fillers
-    -- the growth's host is eligible again: once its extra is given back, it grows
-    when (caller == Abandon) (grant host)
     -- the reads are let go: the caller completes
     forM_ (host : fillers) $ \h → named "every caller settled once the reads are let go" (readTVar (hostSettled h) >>= \s → check (not (null s)))
     settledOf host >>= \outcome → case (caller, outcome) of
@@ -301,7 +282,6 @@ pressureCase caller = do
       (Growth, [Succeeded (AGrown a)]) → grownAllowance a `shouldBe` 128 * mib
       (Release, [Succeeded (ARetried a)]) → retriedRemaining a `shouldBe` []
       (Open, [Succeeded _]) → pure ()
-      (Abandon, [Succeeded (AGrown a)]) → grownAllowance a `shouldBe` 128 * mib
       _ → expectationFailure ("the caller settled " <> show outcome)
     -- the growth that left its extra pending still waits for its host: it is cancelled
     readTVarIO pendingGrowth >>= mapM_ (\g → cancel svc g `shouldReturn` CancelWon)
