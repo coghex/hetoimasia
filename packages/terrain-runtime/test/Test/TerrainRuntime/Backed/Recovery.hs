@@ -24,7 +24,7 @@ import Hetoimasia.Terrain.Residency (RegionDemand (..), coverageTile, modelJobs)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Settlement
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (NativeOp (..))
-import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (Errno (..), IoFailure (..))
+import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (Errno (..), IoFailure (..), IoKind (..), IoOp (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo (..), pageSizeW)
 import Test.Hspec
 import Test.Support.Bounded (bounded)
@@ -226,8 +226,12 @@ spec = describe "Recovery decided like publication" $ do
       settledOf host >>= (`shouldSatisfy` \case [Succeeded (ARetried _)] → False; _ → True)
 
   it "keeps a view load failure's original storage fault for its tracked demand, as the failed read typed it, once a retry has cleared the arena's pause" $
-    withArenaClient [(3, 4)] $ \probe _ svc client lease → do
-      -- the view's load reads the store's one page, and that read fails
+    withArenaClient [(3, 4)] $ \probe paths svc client lease → do
+      -- the store's one page, where any read of it reads; the view's load reads it, and that read fails
+      offset ← pagesRead paths svc lease (tile 3 4 6) >>= \case
+        [o] → pure o
+        other → expectationFailure ("expected the store's one page, got " <> show other) >> fail "unreachable"
+      revision ← inspectArena svc lease >>= maybe (fail "the arena is not live") (pure . viewRevision)
       H.addRule probe 1 isRead (H.FailWith (Errno 5))
       view ← okOf (openView svc client)
       let (home, local) = decomposeTile (tile 9 9 5)
@@ -235,8 +239,9 @@ spec = describe "Recovery decided like publication" $ do
       (arena, failures) ← waitDrain (viewLoadFailuresSTM svc demand >>= \case Right (a, f) | not (Map.null f) → pure (a, f); Right _ → retry; Left refused → error (show refused))
       pausedOn svc lease `shouldReturn` [CondIo]
       Map.keys failures `shouldBe` [home]
+      -- the read, its errno and the page it was reading, at the content revision the load had
       case Map.elems failures of
-        [(_, StorageFailed (FaultIo io))] | Just _ ← ioOffset io → pure ()
+        [(at, StorageFailed (FaultIo io))] → (at, ioOp io, ioKind io, ioOffset io) `shouldBe` (revision, IoRead, IoErrno (Errno 5), Just offset)
         other → expectationFailure ("expected a read's storage_io, got " <> show other)
       -- the pause is cleared; the failure the demand recorded is the one its read met
       fmap retriedCleared <$> retryAnswer svc lease `shouldReturn` Right [CondIo]

@@ -795,7 +795,8 @@ setViewDemand svc view lease demands = atomically (setViewDemandSTM svc view lea
 -- description (pending regions included), even when the description is the one already set. A description left empty by
 -- normalization and truncation withdraws the view's demand and gives no handle. A refusal leaves the current demand, its handle
 -- and its recorded failures as they were. Any successful replacement, through this or 'setViewDemand', ends the previous
--- handle.
+-- handle. Its one refusal beyond 'setViewDemand''s is 'RefusedExhausted', for a description the model would store once the
+-- service has issued its last handle identity; a description that withdraws the demand needs none and is never refused so.
 setViewDemandTracked ∷ Service → View → ArenaLease → [RegionDemand] → IO (Either Refused (DemandReceipt, Maybe ViewDemand))
 setViewDemandTracked svc view lease demands = atomically (setViewDemandTrackedSTM svc view lease demands)
 

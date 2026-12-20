@@ -287,6 +287,7 @@ views = do
       (client, lease) ← openGeneratedWith svc ((generator rig) {genLowest = 1})
       (arena, revision) ← identityOf svc lease
       setFault rig (region 1 0 0) (Just SolidAbove)
+      setFault rig (region 3 0 0) (Just Throws)
       view ← okOf (openView svc client)
       let failures handle = atomically (viewLoadFailuresSTM svc handle)
           tracked demand = okOf (setViewDemandTracked svc view lease demand) >>= maybe (fail "no handle for a stored description") pure . snd
@@ -294,15 +295,17 @@ views = do
             m ← inspectModelSTM svc
             check (null (modelJobs m) && and [not (null (viewFailed v)) && all (`elem` viewFailed v) (viewPending v) | v ← modelViews m])
           one = [RegionDemand (region 1 0 0) (cover 0 1) False]
-      first ← tracked [RegionDemand (region x 0 0) (cover 0 1) False | x ← [0 .. 2]]
+      first ← tracked [RegionDemand (region x 0 0) (cover 0 1) False | x ← [0 .. 3]]
       failedOnce
       m ← inspectModel svc
-      map viewFailed (modelViews m) `shouldBe` [[region 1 0 0]]
+      map viewFailed (modelViews m) `shouldBe` [[region 1 0 0, region 3 0 0]]
       [regionCoord i | i ← modelRegions m, coverageSubset (cover 0 1) (regionCoverage i)] `shouldMatchList` [region 0 0 0, region 2 0 0]
-      -- the view's demand alone tells the generator's refusal, at its column, from a throw at the same region below
+      -- the view's demand alone tells the generator's refusal, at its column, from a throw at the same region below; both of its
+      -- failed regions keep their own cause together
       let refused = Generator (ChunkRefused (region 1 0 0) (G.ContradictsLevels (column 16 0)))
-      failures first `shouldReturn` Right (arena, Map.singleton (region 1 0 0) (revision, refused))
-      failures first `shouldReturn` Right (arena, Map.singleton (region 1 0 0) (revision, refused))
+          both = Map.fromList [(region 1 0 0, (revision, refused)), (region 3 0 0, (revision, Generator (ChunkThrew (region 3 0 0))))]
+      failures first `shouldReturn` Right (arena, both)
+      failures first `shouldReturn` Right (arena, both)
       -- a separate demand at the same region, whose chunk throws once: the fault is gone, the failure stays observable
       setFault rig (region 1 0 0) (Just ThrowsOnce)
       second ← tracked one
@@ -368,7 +371,10 @@ views = do
       withRigService rigO defaultConfig $ \svcO → do
         (clientO, leaseO) ← openGenerated svcO rigO "main"
         viewO ← okOf (openView svcO clientO)
+        -- two tracked demands there, so the second has this one's view and identity: only the service tells them apart
+        _ ← okOf (setViewDemandTracked svcO viewO leaseO held)
         abroad ← okOf (setViewDemandTracked svcO viewO leaseO held) >>= maybe (fail "no handle") pure . snd
+        show abroad `shouldBe` show mine
         atomically (viewLoadFailuresSTM svcO mine) `shouldReturn` Left RefusedAuthority
         failures abroad `shouldReturn` Left RefusedAuthority
         settleChecks svcO

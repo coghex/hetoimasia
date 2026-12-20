@@ -6,6 +6,7 @@ import Control.Concurrent.STM
 import Control.Monad (forM, forM_)
 import Data.Text (pack)
 import Hetoimasia.Terrain.Cell (Cell (..), cellOccupant)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..), mkLocalCoord)
 import qualified Hetoimasia.Terrain.Query as Q
 import Hetoimasia.Terrain.Shape (mkCornerMask)
 import Hetoimasia.Terrain.Residency
@@ -126,6 +127,18 @@ spec = describe "Closure and authority" $ do
         _ <- readCell svc lease (tile 0 0 0)
         _ <- readCell svc lease (tile 0 0 0)
         cellAt svc lease (tile 0 0 0) >>= (\r → refusedWith r `shouldBe` Just RefusedExhausted)
+        -- A tracked view demand's identities: four are issued, then a stored description is refused and the last handle stays;
+        -- an empty description needs no identity, so it withdraws the demand and ends that handle.
+        view <- okOf (openView svc client)
+        let demand = [RegionDemand (RegionCoord 0 0 0) (either (error . show) coverageTile (mkLocalCoord 0 0 0)) False]
+        handles <- forM [1 .. 4 ∷ Int] $ \_ → okOf (setViewDemandTracked svc view lease demand) >>= maybe (fail "no handle") pure . snd
+        let current = last handles
+        refusedWith <$> setViewDemandTracked svc view lease demand `shouldReturn` Just RefusedExhausted
+        arena <- inspectArena svc lease >>= maybe (fail "the arena is not live") (pure . viewIncarnation)
+        fmap fst <$> atomically (viewLoadFailuresSTM svc current) `shouldReturn` Right arena
+        fmap snd <$> setViewDemandTracked svc view lease [] `shouldReturn` Right Nothing
+        refusedWith <$> atomically (viewLoadFailuresSTM svc current) `shouldReturn` Just RefusedAuthority
+        modelViews <$> inspectModel svc `shouldReturn` []
         -- Reads of what exists are not disturbed, and nothing was left behind.
         inspectInvariants svc >>= (`shouldBe` [])
 

@@ -2508,15 +2508,11 @@ setViewDemandWith tracked svc (View tag vid) lease demands =
           (Just viewRec, Right (_, ls))
             | viewClient viewRec /= leaseClient ls → pure (Left RefusedAuthority)
             | not (leaseLive ls) → pure (Left RefusedAuthority)
-            | tracked, Left refused ← allocate (stateNextDemand st) → pure (Left refused)
+            | tracked && storesDescription st ls, Left refused ← allocate (stateNextDemand st) →
+                -- a fresh identity is needed only for a description the model would store: refused before anything is written
+                pure (Left refused)
             | otherwise → do
-                -- A view never says which chunks: whatever the caller's demands say, over a recipe none is asked for, and over a function
-                -- a region's chunk is asked for exactly when one of its levels lies between the stated lowest and highest. No function
-                -- of the game is called here.
-                let asks = case Map.lookup (leaseArena ls) (stateArenas st) >>= arenaGenerator of
-                      Just (GenSource source _ _) → \region → regionMeetsLevels source region
-                      Nothing → const False
-                outcome <- applyEvent svc (R.SetCameraDemand vid (leaseArena ls) [d {R.demandChunk = asks (R.demandRegion d)} | d <- demands])
+                outcome <- applyEvent svc (cameraEvent st ls)
                 modifySt svc (\cur → cur {stateDispatchIdle = False})
                 case outcome of
                   Right report → do
@@ -2536,6 +2532,19 @@ setViewDemandWith tracked svc (View tag vid) lease demands =
                   Left refusal → pure (Left (either id (const RefusedAuthority) (shortRefused refusal)))
           _ → pure (Left RefusedAuthority)
   where
+    -- A view never says which chunks: whatever the caller's demands say, over a recipe none is asked for, and over a function
+    -- a region's chunk is asked for exactly when one of its levels lies between the stated lowest and highest. No function
+    -- of the game is called here.
+    cameraEvent st ls =
+      let asks = case Map.lookup (leaseArena ls) (stateArenas st) >>= arenaGenerator of
+            Just (GenSource source _ _) → \region → regionMeetsLevels source region
+            Nothing → const False
+       in R.SetCameraDemand vid (leaseArena ls) [d {R.demandChunk = asks (R.demandRegion d)} | d <- demands]
+    -- whether the model, given the event now, accepts it and keeps the view's description: the model is a pure value, so this
+    -- previews exactly the step 'applyEvent' then takes in this transaction
+    storesDescription st ls = case R.step (stateModel st) (cameraEvent st ls) of
+      (model, Right _) → any ((== vid) . R.viewId) (R.modelViews model)
+      (_, Left _) → False
     receipt = \case
       R.CameraSet adm pending withdrawn _ _ excluded truncated →
         Just
