@@ -134,6 +134,7 @@ constructors =
   , ("ArenaLease", ["import Hetoimasia.Terrain.Runtime (ArenaLease (ArenaLease))"])
   , ("Request", ["import Hetoimasia.Terrain.Runtime (Request (Request))"])
   , ("View", ["import Hetoimasia.Terrain.Runtime (View (View))"])
+  , ("ViewDemand", ["import Hetoimasia.Terrain.Runtime (ViewDemand (ViewDemand))"])
   , ("Snapshot", ["import Hetoimasia.Terrain.Runtime (Snapshot (Snapshot))"])
   , ("Service", ["import Hetoimasia.Terrain.Runtime (Service (Service))"])
   , ("Pending", ["import Hetoimasia.Terrain.Runtime (Pending (Pending))"])
