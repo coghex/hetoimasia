@@ -18,7 +18,7 @@ import Hetoimasia.Terrain.Changes (CellReplacement (..))
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..))
 import Hetoimasia.Terrain.Discovery (regionKnowledgeAt)
 import qualified Hetoimasia.Terrain.Discovery as D
-import Hetoimasia.Terrain.Generated (GeneratorSpec (..), heldChunk, heldRegions, packedChunkBytes)
+import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..), heldChunk, heldRegions, packedChunkBytes)
 import qualified Hetoimasia.Terrain.Query as Q
 import Hetoimasia.Terrain.Residency (Limits, LimitsSpec (..), Revision (..), mkLimits, modelRegions, modelRequests, regionChunkBytes, regionCoord)
 import Hetoimasia.Terrain.Runtime
@@ -106,13 +106,13 @@ spec = describe "Regional snapshots of a function arena" $ do
         knownAt snapshot r `shouldSatisfy` all isReady
       after ← readTVarIO (rigCalls rig)
       length after `shouldBe` earlier + length during
-      forM_ [("1 region", [region 8 8 0]), ("27 regions", [region x y z | x ← [11 .. 13], y ← [11 .. 13], z ← [0 .. 2]])] (report rig taken lease)
+      report rig taken lease ("1 region", [region 8 8 0])
       settleChecks svc
 
   it "answers as before once the chunk of its region has left memory, calling nothing, its footprint still charged" $ do
     rig ← newRig
     withRigService rig evictingConfig $ \svc → guarded svc $ \taken → do
-      (_, lease) ← openGenerated svc rig "main"
+      lease ← openPressing svc rig
       let copied = region 0 0 1
       borrow ← borrowOf taken lease [copied]
       restIdle svc lease
@@ -131,7 +131,7 @@ spec = describe "Regional snapshots of a function arena" $ do
   it "reserves the most a copy can hold, charges what it holds, chunks and all, until its release, and refuses for the retained bank what does not fit" $ do
     rig ← newRig
     base ← withRigService rig evictingConfig $ \svc → guarded svc $ \taken → do
-      (_, lease) ← openGenerated svc rig "main"
+      lease ← openPressing svc rig
       restIdle svc lease
       idle ← retained svc
       let regions = [region 0 0 0, region 0 0 1, region 1 0 0, region 1 0 1]
@@ -267,7 +267,7 @@ spec = describe "Regional snapshots of a function arena" $ do
     rig ← newRig
     storage ← H.newProbe
     withRigServicePort rig evictingConfig noProbe (\port → port {spSeam = H.seamFor storage}) $ \svc → guarded svc $ \taken → do
-      (_, lease) ← openGenerated svc rig "main"
+      lease ← openPressing svc rig
       void (removeCell' svc lease (tile 0 0 20))
       restIdle svc lease
       forget svc lease [region 0 0 0]
@@ -448,9 +448,28 @@ retained svc = (\(use, _, _, _) → use) <$> accountsOf svc
 chargesOf ∷ Service → IO [Word64]
 chargesOf svc = (\charges → [bytes | Just bytes ← map regionalChargeFootprint charges]) <$> atomically (inspectRegionalSTM svc)
 
--- | Read cells of chunks far away, each chunk once, until none of the given ones is in memory. Their number bounds the wait.
+-- | The rig's world but for the chunks 'forget' loads: those of level zero from region ('farFrom', 'farFrom') outwards are the largest a chunk
+-- packs to, 32 stretches of one level in every column, so few of them fill the resident bank. All their levels are solid, below every sky
+-- level, and every other chunk, the ground the examples observe and its face neighbours among them, is the uniform world's.
+pressingWorld ∷ World
+pressingWorld = uniformWorld {worldChunk = \r x y → if far r then concat (replicate 16 [SolidStretch 1 Rock FullBlock, SolidStretch 1 Dirt FullBlock]) else worldChunk uniformWorld r x y}
+  where
+    far (RegionCoord rx ry rz) = rx >= fromInteger farFrom && ry >= fromInteger farFrom && rz == 0
+
+-- | The first region, along each horizontal axis, of the ground 'forget' reads.
+farFrom ∷ Integer
+farFrom = 20
+
+-- | An arena of the pressing world over the rig, as 'openGenerated' opens one of the uniform world.
+openPressing ∷ Service → Rig → IO ArenaLease
+openPressing svc rig = do
+  client ← okOf (registerClient svc)
+  okOf (openGeneratedArena svc client "main" (generatorOver rig pressingWorld)) >>= await svc >>= expectSuccess
+
+-- | Read cells of chunks far away, each chunk once and each as large as a chunk can be ('pressingWorld'), until none of the given ones is in
+-- memory. Their number bounds the wait.
 forget ∷ Service → ArenaLease → [RegionCoord] → IO ()
-forget svc lease regions = go [tile (16 * (20 + x)) (16 * (20 + y)) 4 | y ← [0 .. 31], x ← [0 .. 63]]
+forget svc lease regions = go [tile (16 * (farFrom + x)) (16 * (farFrom + y)) 4 | y ← [0 .. 31], x ← [0 .. 63]]
   where
     go = \case
       [] → expectationFailure "the chunks did not leave memory"

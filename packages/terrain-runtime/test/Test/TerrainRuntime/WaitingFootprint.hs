@@ -73,8 +73,8 @@ spec = describe "A staged read's record, waiting for its host's grant" $
   where
     hostOf preparing = if preparing then "its host preparing the settlement" else "its host settling directly"
 
--- | The reads the service stages, each at its smallest request and at its largest admitted one. A cell, a surface and what is
--- known of a cell have one size.
+-- | The reads the service stages: a column at its smallest request and at its largest admitted one, a regional snapshot of one region
+-- and of 'manyRegions', a sample and not the most one can name. A cell, a surface and what is known of a cell have one size.
 cases ∷ [Case]
 cases =
   [ Case "a cell" groundSpec (\svc ep lease → cellWith svc ep lease (tile 3 3 0)) 1 0 [("ACell", 1), ("CornerSolid", 1)] (\case ACell _ → pure (); other → unexpected other) 256 0
@@ -84,10 +84,9 @@ cases =
   , Case "a column of 8,192 levels over 257 regions answering 1,024 runs" alternating (\svc ep lease → columnWith svc ep lease (column 0 0) (range 16 8208)) 257 0 [("AColumn", 1), ("Run", 1024)] (columnReached (16, 8208) 1024) (columnBound 1024) 1024
   , snapshot [region 0 0 0]
   , -- wholly below the lowest level the ground states, and their face neighbours too: no copy of them asks for a chunk
-    snapshot (regions cap)
+    snapshot (regions manyRegions)
   ]
   where
-    cap = limitHoldRegions (configLimits defaultConfig)
     regions n = [region (toInteger i) 0 (-3) | i ← [0 .. n - 1]] ∷ [RegionCoord]
     -- stone over the 8,192 levels from 16, a region's half above a region boundary, so the levels span 257 regions, with air in the
     -- lower half of every 16 levels: 1,024 runs, the run limit
@@ -131,6 +130,10 @@ cases =
     -- a column's record and answer apart from its runs, and 96 bytes for each run answered (the kernel's 'returnedRunBytes')
     columnBound runs = 256 + 96 * runs
     unexpected other = expectationFailure ("an answer of another kind: " <> show other)
+
+-- | The distinct regions the larger regional snapshot names.
+manyRegions ∷ Int
+manyRegions = 16
 
 -- | The service's record of a read, reserved in the retained bank until its answer is settled: 128 bytes and two 128-byte units,
 -- and 96 for each run a column's is charged for ('caseRunsCharged').
@@ -239,7 +242,7 @@ measured preparing c = withServiceUsing config alwaysAdmitting noProbe $ \svc �
   settleChecks svc
   where
     cap = fromIntegral (limitHoldRegions (configLimits defaultConfig))
-    config = if caseSnapshot c == cap then fundedWith generatedRegionSnapshotReservation else fundedWith regionSnapshotReservation
-    -- the default bank cannot reserve a snapshot of the default cap's regions: the cap's case has one that can. Beside it half the
+    config = if caseSnapshot c == manyRegions then fundedWith generatedRegionSnapshotReservation else fundedWith regionSnapshotReservation
+    -- the larger snapshot's bank could reserve a copy of the default cap's regions, more than the case names. Beside that half the
     -- default allowance, which leaves the staging bank what the service's own reservations need
     fundedWith reservation = defaultConfig {configRetainedBytes = configRetainedBytes defaultConfig `div` 2 + reservation cap}

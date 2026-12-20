@@ -26,7 +26,7 @@ import Hetoimasia.Terrain.Residency (ArenaId (..))
 import Hetoimasia.Terrain.Runtime.Store.Admission (Class (..), EditBankSpec (..), defaultEditBankSpec, mkEditBankConfig, newAdmission, reserve, transactionCredits)
 import Test.TerrainRuntime.Output (printLine)
 import Test.Hspec
-import Test.TerrainRuntime.Store.Depth (Depth (..), atDepth)
+import Test.TerrainRuntime.Store.Depth (Depth (..), atDepth, newFixture, readFixture)
 import Test.TerrainRuntime.Store.Harness
 import Test.TerrainRuntime.Store.Reference
 import Test.TerrainRuntime.Store.Scattered (fragmented)
@@ -506,6 +506,11 @@ drainThrough h0 limit planner = go h0 (0 ∷ Int) noCounts
 
 readPhaseSpec ∷ Spec
 readPhaseSpec = describe "the read phase: records are facts, a window never holds more than the plan's bounds, the edit starts from what it needs" $ do
+  -- the three starting stores the examples below read, each built by the first that reads it and only then: immutable values, from which
+  -- every example plans, commits and drains on its own
+  chained12 ← runIO (newFixture "Protocol.chainStore 12 8192" (must (chainStore 12 8192)))
+  chained64 ← runIO (newFixture "Protocol.chainStore 64 8192" (must (chainStore 64 8192)))
+  discovery40 ← runIO (newFixture "Protocol.chainedDiscovery 40 8192" (must (chainedDiscovery 40 8192)))
   it "the bounds hold one whole read, fit the window and its bytes, and the residue is derived from them: at every height 1..8 and 0..16 pinned versions" $ do
     let hs = [1 .. maxLevel + 1]
         grid = [(hf, hrec, pins) | hf ← hs, hrec ← hs, pins ← [0 .. maxReaders]]
@@ -536,8 +541,8 @@ readPhaseSpec = describe "the read phase: records are facts, a window never hold
     (maxEditReads * recordFactBytes <= maxReadFactBytes, worstEdgeReads * recordFactBytes <= maxReadFactBytes) `shouldBe` (True, True)
     printLine ("READPHASE bounds: residue " <> show readResiduePages <> " pages; promised removal at (8,8,16) = " <> show (removalWindowPages maxRetireInternals 8 8 16) <> ", discovery unit = " <> show (discoveryUnitWindowPages maxRetireInternals 8 8 16) <> ", one read at 8 levels = " <> show (readPathPages 8) <> "; facts: removal " <> show (maxEditReads * recordFactBytes) <> " B, discovery unit " <> show (worstEdgeReads * recordFactBytes) <> " B, ceiling " <> show maxReadFactBytes)
   it "removes the cell between two runs whose chains are 12 and 64 links long at EXACTLY the promised bound, and plans what the standard bounds plan" $ do
-    forM_ [12, 64] $ \hops → do
-      (h, env, tile) ← must (chainStore hops 8192)
+    forM_ [(12 ∷ Int, chained12), (64, chained64)] $ \(hops, fixture) → do
+      (h, env, tile) ← readFixture fixture
       let promise = removalPromise h
           planner bounds hh w = planRemovalWith bounds env (hStore hh) w tile
       std ← must (runThrough h 64 (planner standardBounds))
@@ -680,7 +685,7 @@ readPhaseSpec = describe "the read phase: records are facts, a window never hold
     -- what a plan or a lookup holds parsed is within the charge: the nodes kept, one of each level above the leaf and the two a write joins
     (hotNodes + maxLevel + 2) * hotNodeBytes `shouldSatisfy` (<= parsedNodesBytes)
     -- a removal at EXACTLY its worst read count plans what the standard bounds plan
-    (h, env, tile) ← must (chainStore 64 8192)
+    (h, env, tile) ← readFixture chained64
     let planner bounds hh w = planRemovalWith bounds env (hStore hh) w tile
     std ← must (runThrough h 64 (planner standardBounds))
     capped ← must (runThrough h 64 (planner (standardBounds {bdMaxReads = maxEditReads})))
@@ -688,7 +693,7 @@ readPhaseSpec = describe "the read phase: records are facts, a window never hold
     -- a discovery over chains of 40 links (an inspection reads up to 132 records) with the cap at ONE inspection's worst read count and
     -- above it: every batch is planned (never a refusal), a lower cap ends a batch earlier with fewer updates, and every cap drains to
     -- the same records as the standard bounds
-    (hd, envd) ← must (chainedDiscovery 40 8192)
+    (hd, envd) ← readFixture discovery40
     let caps = [worstEdgeReads, 2 * worstEdgeReads, 4 * worstEdgeReads, maxTypedReads]
         batchPlanner cap hh w = planDiscoveryWith (standardBounds {bdMaxReads = cap}) envd (hStore hh) w
     updates ← forM caps $ \cap → do
@@ -735,12 +740,12 @@ readPhaseSpec = describe "the read phase: records are facts, a window never hold
     case (pFull, pCap) of
       (Planned a, Planned b) → (mUpdates (plMeasure b) < mUpdates (plMeasure a), mUpdates (plMeasure b) >= 1) `shouldBe` (True, True)
       other → expectationFailure ("expected two planned batches: " <> take 200 (show other))
-    (hr, envr, tile) ← must (chainStore 64 8192)
+    (hr, envr, tile) ← readFixture chained64
     case runThrough hr 64 (\hh w → planRemovalWith (standardBounds {bdMaxReads = 1}) envr (hStore hh) w tile) of
       Left _ → pure ()
       Right _ → expectationFailure "a removal under a read cap of 1 should be refused"
   it "a checkpoint is never taken with no new fact: a window that cannot hold one read is the typed window result, never a loop" $ do
-    (h, env, tile) ← must (chainStore 12 8192)
+    (h, env, tile) ← readFixture chained12
     -- a bound of two pages cannot hold the three pages of one read of the links tree
     let tiny = tightBounds 2
         loop w n
@@ -755,7 +760,7 @@ readPhaseSpec = describe "the read phase: records are facts, a window never hold
     r ← loop (storeWindow (hStore h)) 0
     r `shouldSatisfy` (\c → case c of Just (WindowExceeded _ _) → True; Just (WindowBytesExceeded _ _) → True; _ → False)
   it "discovers through chains of 40 links at EXACTLY the promised bound of a unit, and drains to the same records as the standard bounds" $ do
-    (h, env) ← must (chainedDiscovery 40 8192)
+    (h, env) ← readFixture discovery40
     let promise = discoveryPromise h
         planner bounds hh w = planDiscoveryWith bounds env (hStore hh) w
     -- the unit (limit 3): the same plan at the tight bound as at the standard bounds
@@ -787,7 +792,7 @@ readPhaseSpec = describe "the read phase: records are facts, a window never hold
     pendingObligations (storeHeader (hStore hTight)) `shouldBe` 0
     printLine ("READPHASE discovery 40 links: promised " <> show promise <> ", unit: read peak " <> show (cReadPeak (cOf tight)) <> ", edit window " <> show (mWindowPages (plMeasure (runPlan tight))) <> ", checkpoints " <> show (cCheckpoints (cOf tight)) <> ", facts " <> show (cFacts (cOf tight)) <> "; drained: standard " <> show nStd <> " batches / " <> show (cCheckpoints cStd) <> " checkpoints, tight " <> show nTight <> " batches / " <> show (cCheckpoints cTight) <> " checkpoints")
   it "counts the read facts a plan holds in its RAM, and the feasibility proofs count the most a removal and a discovery unit read" $ do
-    (h, env, tile) ← must (chainStore 64 8192)
+    (h, env, tile) ← readFixture chained64
     pl ← must (runThrough h 64 (\hh w → planRemovalWith (tightBounds (removalPromise h)) env (hStore hh) w tile))
     -- the plan was made through windows that carried facts: its continuation charge holds them
     -- the continuation holds the facts as they are packed (their real lengths and the entry around them), never more than the worst per fact
@@ -798,7 +803,7 @@ readPhaseSpec = describe "the read phase: records are facts, a window never hold
     (minimumRemovalRam <= txnRamLimit, minimumDiscoveryUnitRam <= txnRamLimit) `shouldBe` (True, True)
     printLine ("READPHASE RAM: facts held " <> show (cFacts (cOf pl)) <> " x " <> show recordFactBytes <> " B; minimum removal " <> show minimumRemovalRam <> " B, discovery unit " <> show minimumDiscoveryUnitRam <> " B of " <> show txnRamLimit)
   it "facts are for one state only: facts a plan took are ignored by a plan at another version, which plans what a clean window plans" $ do
-    (h, env, tile) ← must (chainStore 12 8192)
+    (h, env, tile) ← readFixture chained12
     let planner bounds hh w = planRemovalWith bounds env (hStore hh) w tile
         firstCheckpoint w n
           | n > (4000 ∷ Int) = expectationFailure "no checkpoint" >> fail "cp"
@@ -828,9 +833,9 @@ readPhaseSpec = describe "the read phase: records are facts, a window never hold
       Planned pl → samePlan pl (runPlan clean) `shouldBe` True
       other → expectationFailure ("the stale-facts window did not plan: " <> take 200 (show other))
   it "funds the ACTUAL credits of a removal, of a discovery unit and of a 64-update batch against the tightest configuration mkEditBankConfig accepts" $ do
-    (h, env, tile) ← must (chainStore 64 8192)
+    (h, env, tile) ← readFixture chained64
     removal ← must (runThrough h 64 (\hh w → planRemovalWith standardBounds env (hStore hh) w tile))
-    (hd, envd) ← must (chainedDiscovery 40 8192)
+    (hd, envd) ← readFixture discovery40
     unit ← must (runThrough hd 3 (\hh w → planDiscoveryWith standardBounds envd (hStore hh) w))
     batch ← must (runThrough hd 64 (\hh w → planDiscoveryWith standardBounds envd (hStore hh) w))
     let plans = [("removal", runPlan removal), ("discovery unit", runPlan unit), ("64-update batch", runPlan batch)]

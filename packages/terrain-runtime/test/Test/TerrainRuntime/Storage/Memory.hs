@@ -183,7 +183,7 @@ settleFloor ∷ SpecWith a → SpecWith a
 settleFloor = beforeAll_ (void (evaluate theMeasurement))
 
 -- | Prints the floor ('theMeasurement', taken before this example's body) and observes what an open and close leaves. Nothing here is asserted.
--- The observation is 100 file-backed open and close cycles between live readings: its total cost follows the host (disk, scheduler, collector) and
+-- The observation is eight file-backed open and close cycles, each between live readings: its total cost follows the host (disk, scheduler, collector) and
 -- is not something a bound should cap. Each open's reply is bounded, as every 'openBacking' is; a close that never returns is stopped by the
 -- validation group's command timeout.
 floorSpec ∷ Spec
@@ -192,7 +192,7 @@ floorSpec = describe "Storage backend: the live-heap reading's noise floor" $ se
     withEnv $ \env → do
       let (fl, worst, aaMedian) = theMeasurement
       discarded ← readIORef discardedReadings
-      oc ← replicateM 100 $ do
+      oc ← replicateM 8 $ do
         a ← live
         openBacking env ident (hCfg h0) >>= void . closeBacking (envSvc env)
         c ← live
