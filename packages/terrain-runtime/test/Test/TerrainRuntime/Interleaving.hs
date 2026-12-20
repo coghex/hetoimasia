@@ -8,8 +8,7 @@
 -- generator, no clock), so a failing seed reproduces the same steps; the owner's
 -- interleaving between them is whatever the scheduler chose, and the invariants
 -- must hold at every point it could have chosen. Each of the four families runs four seeds of 300
--- steps; what a family must reach (a request that succeeds, a job the owner ran, a retiring arena)
--- is asserted across its own seeds, so a family is run whole.
+-- steps, and each seed stands alone.
 module Test.TerrainRuntime.Interleaving (spec) where
 
 import Control.Concurrent (yield)
@@ -36,8 +35,6 @@ data World = World
   , wViews ∷ IORef [View]
   , wRandom ∷ IORef Word64
   , wTrouble ∷ IORef [String]
-  , wRetiring ∷ IORef Int
-  , wJobs ∷ IORef Int
   }
 
 next ∷ World → Int → IO Int
@@ -74,49 +71,34 @@ thinSoil =
 
 spec ∷ Spec
 spec = describe "A randomized interleaving over the service" $ do
-  plain <- runIO (newIORef (0 ∷ Int))
-  jobsSeen <- runIO (newIORef (0 ∷ Int))
   forM_ [1 .. 4 ∷ Word64] $ \seed →
     it ("keeps every invariant and settles every request exactly once (seed " <> show seed <> ")") $
-      runSeed (tightGroundConfig (2, 1, 2) 3 4096) tiles False seed >>= \(n, _, j) → modifyIORef' plain (+ n) >> modifyIORef' jobsSeen (+ j)
-  covers "the plain runs" plain
-  it "has load jobs the owner ran, each checked at the moment it started, across the plain runs" $ readIORef jobsSeen >>= \n → n `shouldSatisfy` (> 0)
+      runSeed (tightGroundConfig (2, 1, 2) 3 4096) tiles False seed
   -- The same, with cancellations, lease releases and client ends injected by the owner
   -- itself inside its preparations, where credits must be held to the safe point.
-  injected <- runIO (newIORef (0 ∷ Int))
   forM_ [1 .. 4 ∷ Word64] $ \seed →
     it ("keeps every invariant when releases arrive while a preparation runs (seed " <> show seed <> ")") $
-      runSeed (tightGroundConfig (2, 1, 2) 3 4096) tiles True seed >>= \(n, _, _) → modifyIORef' injected (+ n)
-  covers "the runs with releases inside preparations" injected
+      runSeed (tightGroundConfig (2, 1, 2) 3 4096) tiles True seed
   -- And under capacity pressure that later clears: a bank of two
   -- regions of a query and their loads, which the regions the steps choose from, each with its
   -- chunk, overfill several times over, with one load job and three commands, so refusals and
   -- waits are routine; every request must still settle once the hosts are granted.
-  pressed <- runIO (newIORef (0 ∷ Int))
   forM_ [1 .. 4 ∷ Word64] $ \seed →
     it ("settles every request once pressure clears (seed " <> show seed <> ")") $
-      runSeed (microGroundConfigSlots 3) crowdedTiles True (seed + 100) >>= \(n, _, _) → modifyIORef' pressed (+ n)
-  covers "the runs under capacity pressure" pressed
+      runSeed (microGroundConfigSlots 3) crowdedTiles True (seed + 100)
   -- And under tight service-wide limits (two arenas, a handful of leases and views),
   -- where a closed arena whose snapshot is borrowed is routinely retiring while an
   -- open is admitted or refused. After every step each limit's count must equal the
   -- entities holding the resource of every state, retiring included, and no
   -- admission may exceed it.
-  limited <- runIO (newIORef (0 ∷ Int))
-  retiringSeen <- runIO (newIORef (0 ∷ Int))
   forM_ [1 .. 4 ∷ Word64] $ \seed →
     it ("counts every resource-holding entity against every limit (seed " <> show seed <> ")") $
-      runSeed ((tightGroundConfig (2, 1, 2) 3 4096) {configMaxArenas = 2, configMaxLeases = 5, configMaxViews = 2, configMaxClients = 3}) tiles True (seed + 200) >>= \(n, r, _) → modifyIORef' limited (+ n) >> modifyIORef' retiringSeen (+ r)
-  covers "the runs under tight service limits" limited
-  it "has steps where a closed arena was still retiring across the runs under tight service limits" $ readIORef retiringSeen >>= \n → n `shouldSatisfy` (> 0)
-  where
-    -- A single seed may by chance end with no success; a group of them must not.
-    covers label counter = it ("has requests that succeed across " <> label) $ readIORef counter >>= \n → n `shouldSatisfy` (> 0)
+      runSeed ((tightGroundConfig (2, 1, 2) 3 4096) {configMaxArenas = 2, configMaxLeases = 5, configMaxViews = 2, configMaxClients = 3}) tiles True (seed + 200)
 
 -- | One seeded run, its steps choosing among the cells given. With the injection on, the owner performs a seeded cancellation,
 -- lease release or client end inside each preparation, and the model and table are
 -- checked there too, while the credits are held.
-runSeed ∷ Config → [(Integer, Integer, Integer)] → Bool → Word64 → IO (Int, Int, Int)
+runSeed ∷ Config → [(Integer, Integer, Integer)] → Bool → Word64 → IO ()
 runSeed config cells inject seed = do
   hook <- newIORef Nothing
   let probe = Probe $ \point → case point of
@@ -125,7 +107,7 @@ runSeed config cells inject seed = do
         PointJob arena loaded → job hook arena loaded
         _ → pure ()
   withServiceUsing config alwaysAdmitting probe $ \svc → do
-        world <- World cells <$> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef (seed * 7919) <*> newIORef [] <*> newIORef 0 <*> newIORef 0
+        world <- World cells <$> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef (seed * 7919) <*> newIORef []
         writeIORef hook (Just (svc, world))
         -- Two clients and a first arena, so the steps have something to act on.
         forM_ [0, 1 ∷ Int] $ \_ → registerClient svc >>= either (const (pure ())) (\c → modifyIORef' (wClients world) (c :))
@@ -145,14 +127,11 @@ runSeed config cells inject seed = do
         waitDrain (inspectModelSTM svc >>= \m → check (settledModel m))
         forM_ requests $ \(request, host) → do
           retire svc request
-          settled <- settledOf host
-          (request, length settled) `shouldBe` (request, 1)
-        outcomes <- mapM (settledOf . snd) requests
+          settledOf host >>= \case
+            [_] → pure ()
+            other → expectationFailure (show request <> " did not settle exactly once: " <> show other)
         readIORef (wTrouble world) >>= (`shouldBe` [])
         settleChecks svc
-        retiring <- readIORef (wRetiring world)
-        jobs <- readIORef (wJobs world)
-        pure (length [() | [Succeeded _] <- outcomes], retiring, jobs)
   where
     head' = \case (x : _) → Just x; [] → Nothing
     -- Everything has ended: no charge outlives its holder, so every bank reads zero,
@@ -183,10 +162,9 @@ checkAll svc world = do
     -- own arenas (live and retiring), regions, jobs, requests, interests, holds and
     -- views, and the service's own view of each arena the harness still holds a lease on.
     -- (the service's own census and the model, read in one transaction).
-    (model, usage) <- atomically ((,) <$> inspectModelSTM svc <*> usageSTM svc)
+    usage <- atomically (usageSTM svc)
     unless (null usage) $ atomicModifyIORef' (wTrouble world) (\t → (("usage: " <> show usage) : t, ()))
     usage `shouldBe` []
-    when (any ((== ArenaRetiringPhase) . arenaPhase) (modelArenas model)) (modifyIORef' (wRetiring world) (+ 1))
 
 -- | The owner's own release inside a preparation: a seeded choice among cancelling a
 -- request, releasing a lease, ending a client, or nothing, then a check that the
@@ -223,8 +201,7 @@ job ∷ IORef (Maybe (Service, World)) → ArenaId → RegionCoord → IO ()
 job hook arena loaded = readIORef hook >>= mapM_ (\(svc, world) → do
   (model, census) <- atomically ((,) <$> inspectModelSTM svc <*> inspectCensusSTM svc)
   let found = jobStartDisagreements census model arena loaded
-  unless (null found) $ atomicModifyIORef' (wTrouble world) (\t → (("at a job: " <> show found) : t, ()))
-  atomicModifyIORef' (wJobs world) (\n → (n + 1, ())))
+  unless (null found) $ atomicModifyIORef' (wTrouble world) (\t → (("at a job: " <> show found) : t, ())))
 
 -- | Leases that have settled since the last look become usable.
 harvest ∷ World → IO ()

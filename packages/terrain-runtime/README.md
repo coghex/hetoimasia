@@ -262,6 +262,8 @@ A view's region is failed exactly when the model's `viewFailed` lists it.
 `DemandReceipt`) that also gives an opaque `ViewDemand` exactly when the model stores a nonempty description, pending regions
 included, and a fresh one on every such replacement, identical input too. A description left empty by normalization and truncation
 withdraws the demand and gives none; a refused replacement leaves the current demand, its handle and its failures as they were.
+Its one refusal beyond `setViewDemand`'s is `RefusedExhausted`, for a description the model would store after the last handle
+identity was issued; a withdrawal needs no identity.
 `viewLoadFailuresSTM` reads, in one transaction and without consuming anything, calling the game or asking for work, the arena
 incarnation the demand is over and, for each failed region, the content revision its load had and the original `Failure` the job
 failed with: a generator's `ChunkThrew` or `ChunkRefused` with its reason and coordinates, a page read's `StorageFailed` with its

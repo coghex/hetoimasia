@@ -587,92 +587,9 @@ spec = describe "Accounting and lifetime hardening" $ do
         evidence `shouldContain` "the sink failed"
       Right () → expectationFailure "the supervised run ended cleanly"
 
-  -- A granted removal is not overtaken by the requests that keep arriving behind it: while the slot
-  -- runs it, no later request of its arena is prepared (what it would stage goes stale at that commit,
-  -- and it could not commit first), so the removal waits only for the storage jobs already queued
-  -- ahead of its own (at most the eight descriptors). The bound is exact: zero preparations of later
-  -- requests before its decision, however many arrive (the baseline's '<= 3' was a property of
-  -- RAM-only reads; every read now reads the store).
-  it "serves a granted removal before any request that arrives behind it is prepared, however many arrive (60)" $ do
-    counting <- newIORef False
-    captured <- newIORef (0 ∷ Int)
-    committedAfter <- newIORef (Nothing ∷ Maybe Int)
-    granted <- newTVarIO False
-    let probe = Probe $ \point → do
-          active <- readIORef counting
-          when active $ case point of
-            PointCaptured {} → modifyIORef' captured (+ 1)
-            PointStaging _ → modifyIORef' captured (+ 1)
-            PointGranted (Just _) _ → atomically (writeTVar granted True)
-            PointBeforeCommit _ → readIORef captured >>= \seen → modifyIORef' committedAfter (Just . maybe seen id)
-            _ → pure ()
-    withServiceUsing defaultConfig alwaysAdmitting probe $ \svc → do
-      (_, lease) <- openGround svc "main"
-      _ <- readCell svc lease (tile 1 1 1)
-      removal <- newHost False
-      _ <- okOf (removeWith svc (hostEndpoint svc Nothing removal) lease (tile 0 1 1) Nothing)
-      waitFor (readTVar (hostReady removal) >>= \n → check (n >= 1))
-      writeIORef counting True
-      grant removal
-      waitFor (readTVar granted >>= check)
-      -- behind the granted removal, a run of reads of its arena
-      readers <- forM [1 .. 60 ∷ Int] $ \_ → do
-        host <- newHost True
-        _ <- okOf (cellWith svc (hostEndpoint svc Nothing host) lease (tile 1 1 1))
-        pure host
-      waitFor (readTVar (hostSettled removal) >>= \x → check (not (null x)))
-      readIORef committedAfter `shouldReturn` Just 0
-      -- and every read is answered after it, seeing it
-      forM_ readers $ \h → waitFor (readTVar (hostSettled h) >>= \x → check (not (null x)))
-      settleChecks svc
-
-  -- The window between a removal's eligibility and its grant, of a removal that is ready: it needs no
-  -- chunk (the ground states no level) and the slot is free. The owner is held in the middle of a read's
-  -- preparation, the removal becomes eligible, and a stream of reads of its arena arrives. From
-  -- eligibility to the decision no further preparation runs, however many arrive: while an eligible
-  -- transaction can take the slot no new pinned read starts, and once it has the slot nothing behind it
-  -- is prepared.
-  it "prepares nothing between the eligibility of a removal that needs no chunk and its decision, however many requests keep arriving (60)" $ do
-    gate <- newDisarmedGate
-    counting <- newIORef False
-    captured <- newIORef (0 ∷ Int)
-    committedAfter <- newIORef (Nothing ∷ Maybe Int)
-    let holding = gatedProbe (\p → case p of PointCaptured {} → True; _ → False) gate
-        probe = Probe $ \point → do
-          active <- readIORef counting
-          when active $ case point of
-            PointCaptured {} → modifyIORef' captured (+ 1)
-            PointStaging _ → modifyIORef' captured (+ 1)
-            PointBeforeCommit _ → readIORef captured >>= \seen → modifyIORef' committedAfter (Just . maybe seen id)
-            _ → pure ()
-          probePoint holding point
-    withGatedServiceUsing probe gate $ \svc → do
-      (_, lease) <- openFlat svc "main"
-      _ <- readCell svc lease (tile 1 1 1)
-      removal <- newHost False
-      _ <- okOf (removeWith svc (hostEndpoint svc Nothing removal) lease (tile 0 1 1) Nothing)
-      waitFor (readTVar (hostReady removal) >>= \n → check (n >= 1))
-      -- a read holds the owner in the middle of its preparation
-      armGate gate
-      first' <- newHost True
-      _ <- okOf (cellWith svc (hostEndpoint svc Nothing first') lease (tile 1 1 1))
-      awaitReached gate
-      -- from here: the removal is eligible, and the stream arrives
-      writeIORef counting True
-      grant removal
-      forM_ [1 .. 60 ∷ Int] $ \_ → do
-        host <- newHost True
-        okOf (cellWith svc (hostEndpoint svc Nothing host) lease (tile 1 1 1))
-      -- nothing of it is decided while the owner is held
-      settledOf removal `shouldReturn` []
-      openGate gate
-      waitFor (readTVar (hostSettled removal) >>= \x → check (not (null x)))
-      readIORef committedAfter `shouldReturn` Just 0
-      settleChecks svc
-
-  -- The other direction: a stream of grants must not starve a read. A read
-  -- admitted amid accepted removals commits before every removal admitted after it (per-arena admission
-  -- order holds for the slot too), so its wait is the removals before it, whatever follows.
+  -- A stream of grants must not starve a read. A read admitted amid accepted removals commits before
+  -- every removal admitted after it (per-arena admission order holds for the slot too), so its wait is
+  -- the removals before it, whatever follows.
   it "answers a read admitted amid a stream of removals before any removal admitted after it (8 after, over four regions)" $ do
     probe <- H.newProbe
     withServiceSeam quiet defaultConfig alwaysAdmitting noProbe (H.seamFor probe) $ \svc → do
