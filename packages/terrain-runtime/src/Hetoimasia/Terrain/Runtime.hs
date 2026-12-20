@@ -548,9 +548,17 @@ openArena svc client name spec = arrival (\case AOpened lease → Just lease; _ 
 openArenaOptions ∷ Service → Client → Text → SourceSpec → OpenOptions → IO (Either Refused (Pending ArenaLease))
 openArenaOptions svc client name spec options = arrival (\case AOpened lease → Just lease; _ → Nothing) (\ep → openArenaWithOptions svc ep client name spec options)
 
--- | Open a named arena over the game's generator ('openGeneratedArenaWithOptions'): its ground is made by the game's functions,
--- called only on the service's generation workers (the chunk function) and on the thread of a caller that forms a read (the
--- sky-level function, for that read's column).
+-- | Open a named arena over the game's generator ('openGeneratedArenaWithOptions'): its ground is made by the game's chunk and
+-- sky-level functions. Opening the arena calls neither, and neither ever runs on the service's owner.
+--
+-- * The service's generation workers alone call the chunk function. They also evaluate sky levels, when they pack a chunk and when
+--   they analyse one the arena holds.
+-- * A read can evaluate sky levels too, on its caller's thread and outside STM, after the preliminary checks and before admission:
+--   only when admission would take the read and its answer can depend on the sky level. A cell, column or surface read can ask for its
+--   own column; a knowledge read for its own and up to four horizontally adjacent columns, those within the supported coordinates.
+--   The caller asks at most once for each such column.
+--
+-- See [Function arenas in the package README](https://github.com/coghex/hetoimasia/blob/master/packages/terrain-runtime/README.md#function-arenas).
 openGeneratedArena ∷ (Bounded m, Enum m, NFData m) ⇒ Service → Client → Text → GeneratorSpec m → IO (Either Refused (Pending ArenaLease))
 openGeneratedArena svc client name spec = arrival (\case AOpened lease → Just lease; _ → Nothing) (\ep → openGeneratedArenaWith svc ep client name spec)
 
