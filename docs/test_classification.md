@@ -151,9 +151,16 @@ The concurrent examples of `terrain-runtime-tests`, and the terrain set of `lua-
 threads interleave and never execute at the same instant. A routine run now runs them a second time, last, on **2 capabilities** (the repository's `-N2` convention), beside
 nothing and after every other example, under the label `The multi-capability pass`: the same examples, the same assertions, no
 manual step, and in the same executable, so the lab selects them by exact path and the one-capability pass keeps its gated orders
-unchanged. The set is named in one place, `Test.TerrainRuntime.Concurrent`, with the reason each module is in it or out of it: an
-example is in when it starts a thread, drives the production service (its owner thread) or the storage workers, or waits on a
-gate. **Nothing that measures the process may join it** (a live-heap, allocation or runtime-statistic reading is valid on one
+unchanged.
+
+In `terrain-runtime-tests` the pass repeats an example when its guarantee depends on concurrency (owner decision of 2026-12-20,
+#975): independent progress, contention, an in-flight state, overlapping authority or lifetimes, thread ownership, scheduling, a
+held gate, cancellation, faults or cleanup races. A check of a completed value, a stable refusal, a delivered footprint
+or the state after everything is at rest runs in the first pass only, even where it drives the real service and its workers; the
+incidental stress of repeating it is given up. The selection is made in one place, `Test.TerrainRuntime.Concurrent`, by
+construction: a module is whole in the pass or whole out of it, or it exports named fragments and each is declared repeated or
+first-pass-only there, with a reason for both parts. Never select by a name's text, a position, a time or a number of examples.
+`Test.TerrainRuntime.Pass` compares the pass's paths with the declared ones. **Nothing that measures the process may join it** (a live-heap, allocation or runtime-statistic reading is valid on one
 capability only, and asserts it), and the pure families (no thread; the parallel group) and the examples that compile an external
 client stay out. The suite fails by itself if fewer capabilities are in force than the pass claims.
 
