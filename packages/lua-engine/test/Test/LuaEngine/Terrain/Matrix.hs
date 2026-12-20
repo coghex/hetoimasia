@@ -6,7 +6,9 @@
 module Test.LuaEngine.Terrain.Matrix (spec) where
 
 import Control.Exception (finally)
-import Data.IORef (atomicModifyIORef', newIORef, readIORef)
+import Control.Concurrent.STM (readTVar)
+import Data.IORef (modifyIORef', newIORef, readIORef)
+import qualified Data.Set as Set
 import Control.Monad (forM_, replicateM_, void)
 import Data.Maybe (isJust)
 import qualified Hetoimasia.Scripting.Lua.Instance as Instance
@@ -21,48 +23,37 @@ import Hetoimasia.Scripting.Lua.Provider (ProviderReply (..))
 import Hetoimasia.Terrain.Cell (mkColumn)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..))
 import Hetoimasia.Terrain.Discovery (Capacity (CapacityObligations))
-import Hetoimasia.Terrain.Generated (ChunkFailure (SkyOutsideLevels))
+import Hetoimasia.Terrain.Generated (ChunkFailure (SkyOutsideLevels), GeneratedShape (FullBlock), GeneratorSpec, maxPackedChunkBytes)
 import Hetoimasia.Terrain.Query (QueryError (TooManyRuns), QueryLimits (..), defaultQueryLimits)
-import Hetoimasia.Terrain.Residency (ArenaId (..), LimitsSpec (..), Revision (..), mkLimits)
+import Hetoimasia.Terrain.Residency (ArenaId (..), LimitsSpec (..), RequestId, Revision (..), mkLimits)
 import Hetoimasia.Terrain.Runtime (Config (..), Failure (..), FullWhy (..), GeneratorFailure (..), StorageFault (..), Point (PointCaptured), Precondition (..), Probe (..), censusRequests, closeService, defaultConfig, inspectCensusSTM)
-import Hetoimasia.Terrain.Source (SourceError (TooManyMaterials), SourceLimits (..), defaultSourceLimits, definitionHeaderBytes, materialRecordBytes)
+import Hetoimasia.Terrain.Source (SourceError (TooManyMaterials))
 import Test.Hspec
 import Test.LuaEngine.Facade.Support
 import Test.LuaEngine.Request.Profiles (counts)
 import Test.LuaEngine.Terrain.Support
 
--- | An arena whose column (0, 0) alternates solid and air from level 0 for a thousand levels: a column answer over two thousand levels
--- has more than the 1,024 runs the service returns.
-altPrelude ∷ [Text]
-altPrelude =
-  [ "local PATCHES = {}"
-  -- 1,024 one-level runs of alternating materials (the air-and-soil form of 2,048 levels compiles to 8 bytes over
-  -- #660's 16 MiB result bound, a source_complexity since #665)
-  , "for k = 0, 1023 do PATCHES[#PATCHES + 1] = { x = 0, y = 0, z_min = k, z_max = k + 1, value = { material = (k % 2 == 0) and 'soil' or 'stone', corner_mask = 15 } } end"
-  , "local ALT = { materials = { 'soil', 'stone' }, layers = {}, patches = PATCHES }"
-  ]
+-- | Ground of 1,024 one-level runs, soil and stone by turns, from level 0 under open air: a column answer over two thousand levels has
+-- more than the 1,024 runs the service returns.
+alternating ∷ GeneratorSpec Ground
+alternating = cellGround groundName Stone (0, 1024) (\_ _ → 1024) (\_ _ z → Just (if even z then Soil else Stone, FullBlock))
 
 -- | Every expected failure a script can reach, read and then the same call unread, each followed by the next step: the instance runs on.
 failures ∷ Script
 failures =
   stepsScript
-    "DEF"
-    altPrelude
-    [ Step "alt opened" "return api.terrain.open('alt', ALT)" "return 'ok'"
-    , Step "attached" "return api.terrain.attach('main')" "return 'ok'"
+    (attachNamed "main")
+    []
+    [ Step "alt" "return api.terrain.attach('alt')" "return 'ok'"
     , Step "not_found read" "return api.terrain.attach('nope')" "return 'ok'"
     , Step "not_found unread" "api.terrain.attach('nope') return nil" "return 'ok'"
-    , Step "name_in_use read" "return api.terrain.open('main', DEF)" "return 'ok'"
-    , Step "name_in_use unread" "api.terrain.open('main', DEF) return nil" "return 'ok'"
-    , Step "definition read" "return api.terrain.open('bad', { materials = { 'a', 'a' }, layers = {} })" "return 'ok'"
-    , Step "definition unread" "api.terrain.open('bad', { materials = { 'a', 'a' }, layers = {} }) return nil" "return 'ok'"
-    , Step "too_large read" "return api.terrain.column(V['alt opened'], {x = 0, y = 0, z_min = 0, z_max = 2048})" "return 'ok'"
-    , Step "too_large unread" "api.terrain.column(V['alt opened'], {x = 0, y = 0, z_min = 0, z_max = 2048}) return nil" "return 'ok'"
+    , Step "too_large read" "return api.terrain.column(V['alt'], {x = 0, y = 0, z_min = 0, z_max = 2048})" "return 'ok'"
+    , Step "too_large unread" "api.terrain.column(V['alt'], {x = 0, y = 0, z_min = 0, z_max = 2048}) return nil" "return 'ok'"
     , Step "stale_view read" "return api.terrain.remove(A, {x = 0, y = 0, z = 0}, TEST_PICK(1))" "return 'ok'"
     , Step "stale_view unread" "api.terrain.remove(A, {x = 0, y = 0, z = 0}, TEST_PICK(1)) return nil" "return 'ok'"
-    , Step "released" "api.terrain.release(A) return nil" "return 'ok'"
-    , Step "arena_closed read" "return api.terrain.cell(V['attached'], {x = 0, y = 0, z = 0})" "return 'ok'"
-    , Step "arena_closed unread" "api.terrain.cell(V['attached'], {x = 0, y = 0, z = 0}) return nil" "return 'ok'"
+    , Step "closing" "TEST_WAIT('closed') return nil" "return 'ok'"
+    , Step "arena_closed read" "return api.terrain.cell(A, {x = 0, y = 0, z = 0})" "return 'ok'"
+    , Step "arena_closed unread" "api.terrain.cell(A, {x = 0, y = 0, z = 0}) return nil" "return 'ok'"
     , Step "alive" "return api.terrain.attach('still')" "return 'ok'"
     ]
 
@@ -77,7 +68,7 @@ fullBank =
              , "  print(label, res.n, res[1] == nil, res[2] and res[2].code)"
              , "end"
              ]
-    , scInit = ["self.s = 0", "self.q = api.terrain.open('main', DEF)"]
+    , scInit = ["self.s = 0", "self.q = api.terrain.attach('main')"]
     , scUpdate =
         [ "if self.s == 0 then"
         , "  local t = settle(api, self.q)"
@@ -89,7 +80,6 @@ fullBank =
         , "    busy('column', api.terrain.column(A, {x = 0, y = 0, z_min = 0, z_max = 3}))"
         , "    busy('surface', api.terrain.surface(A, {x = 0, y = 0}))"
         , "    busy('remove', api.terrain.remove(A, {x = 0, y = 0, z = 0}))"
-        , "    busy('open', api.terrain.open('second', DEF))"
         , "    busy('attach', api.terrain.attach('main'))"
         , "    print('done') self.s = 1"
         , "  end"
@@ -97,19 +87,17 @@ fullBank =
         ]
     }
 
--- | The first instance opens @shared@ and shares its handle; the second attaches to it, fills its request bank of two, and then uses the
--- first's handle.
+-- | Both instances attach and the first shares its handle; the second fills its request bank of two, and then uses the first's handle.
 foreignUnderPressure ∷ Script
 foreignUnderPressure =
   script
     { scPrelude = terrainPrelude <> ["SHARED = SHARED or {}"]
-    , scInit = ["self.s = 0", "if api.instance_id == 'inst-1' then self.q = api.terrain.open('shared', DEF) end"]
+    , scInit = ["self.s = 0", "self.q = api.terrain.attach('main')"]
     , scUpdate =
         [ "if api.instance_id == 'inst-1' then"
         , "  if self.s == 0 then local t = settle(api, self.q) if t then SHARED.h = t.value self.s = 1 end end"
         , "else"
-        , "  if self.s == 0 and SHARED.h then self.q = api.terrain.attach('shared') self.s = 1"
-        , "  elseif self.s == 1 then"
+        , "  if self.s == 0 and SHARED.h then"
         , "    local t = settle(api, self.q)"
         , "    if t then"
         , "      self.b = t.value"
@@ -119,7 +107,7 @@ foreignUnderPressure =
         , "      print('bank full', full)"
         , "      local ok, e = pcall(api.terrain.cell, SHARED.h, {x = 0, y = 0, z = 0})"
         , "      print('foreign under pressure', ok, string.find(tostring(e), 'another instance', 1, true) ~= nil, string.find(tostring(e), 'busy', 1, true) ~= nil)"
-        , "      print('done') self.s = 2"
+        , "      print('done') self.s = 1"
         , "    end"
         , "  end"
         , "end"
@@ -131,7 +119,7 @@ stoppedUnderPressure ∷ Script
 stoppedUnderPressure =
   script
     { scPrelude = terrainPrelude
-    , scInit = ["self.s = 0", "self.q = api.terrain.open('main', DEF)"]
+    , scInit = ["self.s = 0", "self.q = api.terrain.attach('main')"]
     , scUpdate =
         [ "if self.s == 0 then"
         , "  local t = settle(api, self.q)"
@@ -155,7 +143,7 @@ closedUnderPressure ∷ Script
 closedUnderPressure =
   script
     { scPrelude = terrainPrelude
-    , scInit = ["self.s = 0", "self.q = api.terrain.open('main', DEF)"]
+    , scInit = ["self.s = 0", "self.q = api.terrain.attach('main')"]
     , scUpdate =
         [ "if self.s == 0 then"
         , "  local t = settle(api, self.q)"
@@ -179,7 +167,7 @@ cancelledStayCharged ∷ Script
 cancelledStayCharged =
   script
     { scPrelude = terrainPrelude
-    , scInit = ["self.s = 0", "self.q = api.terrain.open('main', DEF)"]
+    , scInit = ["self.s = 0", "self.q = api.terrain.attach('main')"]
     , scUpdate =
         [ "if self.s == 0 then"
         , "  local t = settle(api, self.q)"
@@ -203,7 +191,7 @@ takenInTheSameInvocation ∷ Script
 takenInTheSameInvocation =
   script
     { scPrelude = terrainPrelude
-    , scInit = ["self.s = 0", "self.q = api.terrain.open('main', DEF)"]
+    , scInit = ["self.s = 0", "self.q = api.terrain.attach('main')"]
     , scUpdate =
         [ "if self.s == 0 then"
         , "  local t = settle(api, self.q)"
@@ -236,7 +224,7 @@ permanentUnderPressure calls =
              ]
           <> ["  refusal(" <> Text.pack (show (Text.unpack label)) <> " .. ' ' .. phase, " <> call <> ")" | call ← calls, let label = last (Text.splitOn "." (Text.takeWhile (/= ',') call))]
           <> ["end"]
-    , scInit = ["self.s = 0", "self.q = api.terrain.open('main', DEF)"]
+    , scInit = ["self.s = 0", "self.q = api.terrain.attach('main')"]
     , scUpdate =
         [ "if self.s == 0 then"
         , "  local t = settle(api, self.q)"
@@ -253,25 +241,13 @@ permanentUnderPressure calls =
         ]
     }
 
--- | The creator opens @shared@ and, when the example says so, releases it.
-closedCreator ∷ Script
-closedCreator =
-  script
-    { scPrelude = terrainPrelude
-    , scInit = ["self.s = 0", "self.q = api.terrain.open('shared', DEF)"]
-    , scUpdate =
-        [ "if self.s == 0 then local t = settle(api, self.q) if t then self.a = t.value print('creator ready') self.s = 1 end"
-        , "elseif self.s == 1 then TEST_WAIT('close') print('release', api.terrain.release(self.a)) self.s = 2 end"
-        ]
-    }
-
 -- | The attached instance (a request bank of one) attaches, reads a cell (the owner is held where the read has captured its answer),
 -- takes whatever the read settles as once the arena has been closed under it, and asks again until a place is free.
 closedAttached ∷ Script
 closedAttached =
   script
     { scPrelude = terrainPrelude
-    , scInit = ["self.s = 0", "self.q = api.terrain.attach('shared')"]
+    , scInit = ["self.s = 0", "self.q = api.terrain.attach('main')"]
     , scUpdate =
         [ "if self.s == 0 then"
         , "  local t = settle(api, self.q)"
@@ -292,12 +268,12 @@ closedAttached =
         ]
     }
 
--- | An instance that opens an arena and reads a cell: the owner is held where the read has captured its answer.
+-- | An instance that attaches and reads a cell: the owner is held where the read has captured its answer.
 heldRead ∷ Script
 heldRead =
   script
     { scPrelude = terrainPrelude
-    , scInit = ["self.s = 0", "self.q = api.terrain.open('main', DEF)"]
+    , scInit = ["self.s = 0", "self.q = api.terrain.attach('main')"]
     , scUpdate =
         [ "if self.s == 0 then"
         , "  local t = settle(api, self.q)"
@@ -326,14 +302,14 @@ fewRegions = defaultConfig {configLimits = either (error . show) id (mkLimits ap
         , specExtentZ = 32
         , specHoldRegions = 2
         , specCameraRegions = 16
-        , specChunkBytes = 0
+        , specChunkBytes = toInteger maxPackedChunkBytes
         }
 
 -- | Calls at the edges of the supported coordinate range: the highest and lowest cells, columns and surfaces the facade accepts.
 edges ∷ Script
 edges =
   stepsScript
-    "DEF"
+    (attachNamed "main")
     []
     [ Step "column at the top" "return api.terrain.column(A, {x = 0, y = 0, z_min = (1 << 62) - 4, z_max = 1 << 62})" "return 'ok'"
     , Step "cell at the top" "return api.terrain.cell(A, {x = 0, y = 0, z = (1 << 62) - 1})" "return 'ok'"
@@ -343,13 +319,13 @@ edges =
     , Step "remove at the top" "return api.terrain.remove(A, {x = (1 << 62) - 1, y = 0, z = (1 << 62) - 1})" "return 'ok'"
     ]
 
--- | A gameplay instance (a request bank of one) that attaches to @shared@ and, at tick 1, reads a cell, due at tick 2; at tick 2 it takes what
+-- | A gameplay instance (a request bank of one) that attaches and, at tick 1, reads a cell, due at tick 2; at tick 2 it takes what
 -- the read settled as, and asks again at every tick until a place is free.
 closedAttachedLogical ∷ Script
 closedAttachedLogical =
   script
     { scPrelude = terrainPrelude
-    , scInit = ["self.s = 0", "self.q = api.terrain.attach('shared')"]
+    , scInit = ["self.s = 0", "self.q = api.terrain.attach('main')"]
     , scUpdate =
         [ "local tick = api.time.tick()"
         , "if self.s == 0 then"
@@ -370,12 +346,12 @@ closedAttachedLogical =
         ]
     }
 
--- | A gameplay instance that opens an arena (due tick 1) and, at tick 1, reads a cell, due at tick 2.
+-- | A gameplay instance that attaches (due tick 1) and, at tick 1, reads a cell, due at tick 2.
 heldReadLogical ∷ Script
 heldReadLogical =
   script
     { scPrelude = terrainPrelude
-    , scInit = ["self.s = 0", "self.q = api.terrain.open('main', DEF)"]
+    , scInit = ["self.s = 0", "self.q = api.terrain.attach('main')"]
     , scUpdate =
         [ "if self.s == 0 then"
         , "  local t = settle(api, self.q)"
@@ -384,12 +360,12 @@ heldReadLogical =
         ]
     }
 
--- | An instance that releases its arena twice at once, and once more after the release has retired.
+-- | An instance that releases its attachment twice at once, and then again until the release has retired.
 releasesTwice ∷ Script
 releasesTwice =
   script
     { scPrelude = terrainPrelude
-    , scInit = ["self.s = 0", "self.n = 0", "self.q = api.terrain.open('main', DEF)"]
+    , scInit = ["self.s = 0", "self.q = api.terrain.attach('main')"]
     , scUpdate =
         [ "if self.s == 0 then"
         , "  local t = settle(api, self.q)"
@@ -400,79 +376,18 @@ releasesTwice =
         , "    self.s = 1"
         , "  end"
         , "elseif self.s == 1 then"
-        , "  self.n = self.n + 1"
-        , "  if self.n >= 4 then print('late release', api.terrain.release(self.a)) print('done') self.s = 2 end"
+        , "  local late = api.terrain.release(self.a)"
+        , "  if late == 'already_released' then print('late release', late) print('done') self.s = 2 end"
         , "end"
         ]
     }
 
--- | Definitions whose decode and whose validator could both reject: the decode layer rejects first, as an ordinary error, and a definition
--- only the validator rejects is the expected failure.
-precedence ∷ Script
-precedence =
-  stepsScript
-    "DEF"
-    []
-    [ Step "both" "local ok, e = pcall(api.terrain.open, 'p', { materials = { 'a', 'a' }, layers = { { material = 'a', corner_mask = 1.0 } } }) print('both layers', ok, string.find(tostring(e), 'float', 1, true) ~= nil) return nil" "return 'ok'"
-    , Step "validator only" "return api.terrain.open('q', { materials = { 'a', 'a' }, layers = {} })" "return 'ok'"
-    ]
-
--- | The accounted bytes of a definition of this many materials, each named by 64 bytes: the validator's byte accounting.
-accounted ∷ Int → Int
-accounted materials = fromIntegral definitionHeaderBytes + materials * (fromIntegral materialRecordBytes + 64)
-
--- | The most materials, of 64 bytes each, a definition may name within the validator's 256 KiB.
-mostWithin256KiB ∷ Int
-mostWithin256KiB = last (takeWhile ((<= 256 * 1024) . accounted) [0 .. 4095])
-
--- | A definition of exactly the most materials the 256 KiB bound allows, and of one more.
-bounded256 ∷ Script
-bounded256 =
-  stepsScript
-    "DEF"
-    [ "local function mats(n) local m = {} for i = 1, n do m[i] = 'm' .. string.format('%063d', i) end return m end" ]
-    [ Step "at the bound" ("return api.terrain.open('at', { materials = mats(" <> Text.pack (show mostWithin256KiB) <> "), layers = {} })") "return 'ok'"
-    , Step "past the bound" ("return api.terrain.open('past', { materials = mats(" <> Text.pack (show (mostWithin256KiB + 1)) <> "), layers = {} })") "return 'ok'"
-    ]
-
--- | A definition of exactly the validator's 4,095 materials (short identifiers, well within the byte bound), and of one more.
-bounded4095 ∷ Script
-bounded4095 =
-  stepsScript
-    "DEF"
-    [ "local function mats(n) local m = {} for i = 1, n do m[i] = 'm' .. i end return m end" ]
-    [ Step "at the cap" "return api.terrain.open('at', { materials = mats(4095), layers = {} })" "return 'ok'"
-    , Step "past the cap" "return api.terrain.open('past', { materials = mats(4096), layers = {} })" "return 'ok'"
-    ]
-
--- | The creator opens an arena and reads it on every update; the second instance attaches and says so, and is stopped by the example.
-sharedCreator ∷ Script
-sharedCreator =
-  script
-    { scPrelude = terrainPrelude <> ["SHARED = SHARED or {}"]
-    , scInit = ["self.s = 0", "if api.instance_id == 'inst-1' then self.q = api.terrain.open('shared', DEF) end"]
-    , scUpdate =
-        [ "if api.instance_id == 'inst-1' then"
-        , "  if self.s == 0 then"
-        , "    local t = settle(api, self.q)"
-        , "    if t then self.a = t.value SHARED.opened = true self.s = 1 self.q = api.terrain.cell(self.a, {x = 0, y = 0, z = 0}) end"
-        , "  else"
-        , "    local t = settle(api, self.q)"
-        , "    if t then print('creator read', t.status) self.q = api.terrain.cell(self.a, {x = 0, y = 0, z = 0}) end"
-        , "  end"
-        , "else"
-        , "  if self.s == 0 and SHARED.opened then self.q = api.terrain.attach('shared') self.s = 1"
-        , "  elseif self.s == 1 then local t = settle(api, self.q) if t then print('attached', t.status) self.s = 2 end end"
-        , "end"
-        ]
-    }
-
--- | The first instance opens an arena and shares its @api.terrain@; the second calls that captured table with the first's handle.
+-- | Both instances attach; the first shares its @api.terrain@; the second calls that captured table with the first's handle.
 capturedFacade ∷ Script
 capturedFacade =
   script
     { scPrelude = terrainPrelude <> ["SHARED = SHARED or {}"]
-    , scInit = ["self.s = 0", "if api.instance_id == 'inst-1' then self.q = api.terrain.open('captured', DEF) end"]
+    , scInit = ["self.s = 0", "self.q = api.terrain.attach('main')"]
     , scUpdate =
         [ "if api.instance_id == 'inst-1' then"
         , "  if self.s == 0 then local t = settle(api, self.q) if t then SHARED.terrain = api.terrain SHARED.h = t.value self.s = 1 end end"
@@ -485,12 +400,12 @@ capturedFacade =
         ]
     }
 
--- | An instance with a request bank of two, full of results nobody has taken, that cancels, releases its arena and goes on.
+-- | An instance with a request bank of two, full of results nobody has taken, that cancels, releases its attachment and goes on.
 fullQueue ∷ Script
 fullQueue =
   script
     { scPrelude = terrainPrelude
-    , scInit = ["self.s = 0", "self.q = api.terrain.open('main', DEF)"]
+    , scInit = ["self.s = 0", "self.q = api.terrain.attach('main')"]
     , scUpdate =
         [ "if self.s == 0 then"
         , "  local t = settle(api, self.q)"
@@ -524,17 +439,22 @@ spec ∷ Spec
 spec = describe "Terrain matrices" $ do
   it "reads, and leaves unread, each expected failure a script can reach, and the instance runs its next update after each" $
     withRig $ \rig → do
+      host ← openHost rig "main" yardGround
+      _ ← openWith rig (hostClient host) (arenaName rig "modules-test" "alt") alternating
       -- the one authority this example issues is for the first arena of a fresh service at a revision it never has: a stale view
       _ ← issuePick (rgPicks rig) "inst-1" (Precondition (ArenaId 0) (Revision 5))
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource failures)]) $ \world _ runtime →
-        withFvm world runtime (presentationOver rig) $ \fvm → do
+        withFvm world runtime (presentationOver rig) $ \fvm → (`finally` signalRig rig "closed") $ do
           spawned ← spawn world fvm "modules-test" mainPath
+          stepUntil world (elem "entered closed" <$> readTVar (rgTrace rig))
+          closeHost rig host
+          signalRig rig "closed"
           untilPrintedBy world spawned "done"
           printed ← outLines world
-          forM_ [("not_found", "not_found read"), ("name_in_use", "name_in_use read"), ("definition", "definition read"), ("too_large", "too_large read"), ("stale_view", "stale_view read"), ("arena_closed", "arena_closed read")] $ \(code, label) →
+          forM_ [("not_found", "not_found read"), ("too_large", "too_large read"), ("stale_view", "stale_view read"), ("arena_closed", "arena_closed read")] $ \(code, label) →
             printed `shouldContain` [label <> "\tfailure\t" <> code]
           -- an unread failure prints nothing and fails nothing: the instance went on to its next step, and the last one
-          forM_ ["not_found unread", "name_in_use unread", "definition unread", "too_large unread", "stale_view unread", "arena_closed unread"] $ \label →
+          forM_ ["not_found unread", "too_large unread", "stale_view unread", "arena_closed unread"] $ \label →
             printed `shouldNotSatisfy` any ((label <> "\t") `Text.isPrefixOf`)
           printed `shouldContain` ["alive\tfailure\tnot_found"]
 
@@ -588,21 +508,22 @@ spec = describe "Terrain matrices" $ do
         other → expectationFailure (show failure <> " must be a defect, found " <> take 80 (show other))
 
   it "reaches each request bank of a smaller validated profile with exactly two values, and no call that was refused busy reached the service" $
-    withRig $ \rig →
+    withRig $ \rig → do
+      _ ← openHost rig "main" yardGround
       withWorld (counts [(RequestsPerInstance, 2), (RequestsPerVm, 2)]) (Layout [("lua/main.lua", scriptSource fullBank)]) $ \world _ runtime →
         withFvm world runtime (presentationOver rig) $ \fvm → do
           spawned ← spawn world fvm "modules-test" mainPath
           untilPrintedBy world spawned "done"
           printed ← outLines world
-          forM_ ["cell", "column", "surface", "remove", "open", "attach"] $ \label →
+          forM_ ["cell", "column", "surface", "remove", "attach"] $ \label →
             printed `shouldContain` [label <> "\t2\ttrue\tbusy"]
-          -- the refused opens made no arena and no lease, and the refused attach holds no client: only the one arena, its lease and the owner client
-          limitHeld (rgService rig) "arenas" `shouldReturn` 1
-          limitHeld (rgService rig) "leases" `shouldReturn` 1
-          limitHeld (rgService rig) "clients" `shouldReturn` 1
+          -- the refused attach made no lease and no client: the host's client and lease, the instance's two clients and its one lease
+          limitHeld (rgService rig) "leases" `shouldReturn` 2
+          limitHeld (rgService rig) "clients" `shouldReturn` 3
 
   it "refuses another instance's handle as an ordinary error, never busy, while the caller's request bank is full" $
-    withRig $ \rig →
+    withRig $ \rig → do
+      _ ← openHost rig "main" yardGround
       withWorld (counts [(RequestsPerInstance, 2), (RequestsPerVm, 4)]) (Layout [("lua/main.lua", scriptSource foreignUnderPressure)]) $ \world _ runtime →
         withFvm world runtime (presentationOver rig) $ \fvm → do
           _ ← spawn world fvm "modules-test" mainPath
@@ -613,7 +534,8 @@ spec = describe "Terrain matrices" $ do
           printed `shouldContain` ["foreign under pressure\tfalse\ttrue\tfalse"]
 
   it "refuses a call of a stopping session as an ordinary error, never busy, while the request bank is full" $
-    withRig $ \rig →
+    withRig $ \rig → do
+      _ ← openHost rig "main" yardGround
       withWorld (counts [(RequestsPerInstance, 2), (RequestsPerVm, 2)]) (Layout [("lua/main.lua", scriptSource stoppedUnderPressure)]) $ \world _ runtime →
         withFvm world runtime (presentationOver rig) $ \fvm → do
           _ ← spawn world fvm "modules-test" mainPath
@@ -625,7 +547,8 @@ spec = describe "Terrain matrices" $ do
           setAdmission world AdmissionOpen
 
   it "refuses a call of a closed service as an ordinary error, never busy, while the request bank is full" $
-    withRig $ \rig →
+    withRig $ \rig → do
+      _ ← openHost rig "main" yardGround
       withWorld (counts [(RequestsPerInstance, 2), (RequestsPerVm, 2)]) (Layout [("lua/main.lua", scriptSource closedUnderPressure)]) $ \world _ runtime →
         withFvm world runtime (presentationOver rig) $ \fvm → do
           _ ← spawn world fvm "modules-test" mainPath
@@ -636,7 +559,8 @@ spec = describe "Terrain matrices" $ do
   it "keeps the place of a cancelled and taken request charged until the owner has finished preparing it" $ do
     gate ← newGate
     -- the owner is held where the read has captured its answer: it is running the read's preparation when the script cancels it
-    withRigProbe defaultConfigForRaces (gatedProbe (\p → case p of PointCaptured {} → True; _ → False) gate) $ \rig →
+    withRigProbe defaultConfigForRaces (gatedProbe (\p → case p of PointCaptured {} → True; _ → False) gate) $ \rig → do
+      _ ← openHost rig "main" yardGround
       withWorld (counts [(RequestsPerInstance, 1), (RequestsPerVm, 1)]) (Layout [("lua/main.lua", scriptSource cancelledStayCharged)]) $ \world _ runtime →
         withFvm world runtime (presentationOver rig) $ \fvm → (`finally` openGate gate) $ do
           spawned ← spawn world fvm "modules-test" mainPath
@@ -652,7 +576,8 @@ spec = describe "Terrain matrices" $ do
           untilPrintedBy world spawned "free"
 
   it "gives the service back the result of a read a script started, saw complete and took within one invocation, with no further terrain call from that VM" $
-    withRig $ \rig →
+    withRig $ \rig → do
+      _ ← openHost rig "main" yardGround
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource takenInTheSameInvocation)]) $ \world _ runtime →
         withFvm world runtime (presentationOver rig) $ \fvm → do
           spawned ← spawn world fvm "modules-test" mainPath
@@ -663,12 +588,13 @@ spec = describe "Terrain matrices" $ do
           limitHeld (rgService rig) "command slots" `shouldReturn` 0
 
   it "refuses a call whose largest answer the VM's limits could never carry as an ordinary error before any bank, with the bank full or free, and no work reaches the service" $ do
-    captured ← newIORef (0 ∷ Int)
+    captured ← newIORef (Set.empty ∷ Set.Set RequestId)
     let probe = Probe $ \point → case point of
-          PointCaptured {} → atomicModifyIORef' captured (\seen → (seen + 1, ()))
+          PointCaptured rid _ _ → modifyIORef' captured (Set.insert rid)
           _ → pure ()
         calls = ["api.terrain.column, A, {x = 0, y = 0, z_min = 0, z_max = 9}", "api.terrain.column, A, {x = 0, y = 0, z_min = 0, z_max = 2}"]
-    withRigProbe defaultConfigForRaces probe $ \rig →
+    withRigProbe defaultConfigForRaces probe $ \rig → do
+      _ ← openHost rig "main" yardGround
       withWorld (counts [(CopiedValueDepth, 3), (SceneDepth, 3), (RequestsPerInstance, 1), (RequestsPerVm, 1)]) (Layout [("lua/main.lua", scriptSource (permanentUnderPressure calls))]) $ \world _ runtime →
         withFvm world runtime (presentationOver rig) $ \fvm → do
           spawned ← spawn world fvm "modules-test" mainPath
@@ -677,15 +603,16 @@ spec = describe "Terrain matrices" $ do
           forM_ ["full", "free"] $ \phase →
             printed `shouldContain` ["column " <> phase <> "\trefused\ttrue"]
           -- only the one read the example itself made reached the owner
-          readIORef captured `shouldReturn` 1
+          (Set.size <$> readIORef captured) `shouldReturn` 1
 
   it "refuses a cell beyond the service's extent as an ordinary error before any bank, with the bank full or free, and a cell inside it as busy or served" $ do
-    captured ← newIORef (0 ∷ Int)
+    captured ← newIORef (Set.empty ∷ Set.Set RequestId)
     let probe = Probe $ \point → case point of
-          PointCaptured {} → atomicModifyIORef' captured (\seen → (seen + 1, ()))
+          PointCaptured rid _ _ → modifyIORef' captured (Set.insert rid)
           _ → pure ()
         calls = ["api.terrain.cell, A, {x = 2, y = 0, z = 0}", "api.terrain.remove, A, {x = 0, y = 1, z = 0}", "api.terrain.column, A, {x = 0, y = 0, z_min = 0, z_max = 3}"]
-    withRigProbe tightRigConfig probe $ \rig →
+    withRigProbe tightRigConfig probe $ \rig → do
+      _ ← openHost rig "main" yardGround
       withWorld (counts [(RequestsPerInstance, 1), (RequestsPerVm, 1)]) (Layout [("lua/main.lua", scriptSource (permanentUnderPressure calls))]) $ \world _ runtime →
         withFvm world runtime (presentationOver rig) $ \fvm → do
           spawned ← spawn world fvm "modules-test" mainPath
@@ -694,22 +621,19 @@ spec = describe "Terrain matrices" $ do
           forM_ ["cell", "remove", "column"] $ \label →
             forM_ ["full", "free"] $ \phase →
               printed `shouldContain` [label <> " " <> phase <> "\trefused\ttrue"]
-          readIORef captured `shouldReturn` 1
+          (Set.size <$> readIORef captured) `shouldReturn` 1
 
   it "keeps the place of a read that an arena's closure failed charged until the owner has finished preparing it" $ do
     gate ← newGate
-    withRigProbe defaultConfigForRaces (gatedProbe (\p → case p of PointCaptured {} → True; _ → False) gate) $ \rig →
-      withWorld (counts [(RequestsPerInstance, 1), (RequestsPerVm, 2)]) (Layout [("lua/main.lua", scriptSource closedCreator), ("lua/attached.lua", scriptSource closedAttached)]) $ \world _ runtime →
-        withFvm world runtime (presentationOver rig) $ \creatorVm →
-         withFvm world runtime (presentationOver rig) $ \attachedVm → (`finally` openGate gate) $ do
-          creatorSpawn ← spawn world creatorVm "modules-test" mainPath
-          -- the creator's arena is published: the attached instance's attach finds it
-          untilPrintedBy world creatorSpawn "creator ready"
-          attachedSpawn ← spawn world attachedVm "modules-test" "lua/attached.lua"
-          -- it reads, and its read is being prepared (the owner is held where it captured its answer) when the creator releases the arena
-          untilPrintedBy world attachedSpawn "read issued"
+    withRigProbe defaultConfigForRaces (gatedProbe (\p → case p of PointCaptured {} → True; _ → False) gate) $ \rig → do
+      host ← openHost rig "main" yardGround
+      withWorld (counts [(RequestsPerInstance, 1), (RequestsPerVm, 2)]) (Layout [("lua/main.lua", scriptSource closedAttached)]) $ \world _ runtime →
+        withFvm world runtime (presentationOver rig) $ \fvm → (`finally` openGate gate) $ do
+          spawned ← spawn world fvm "modules-test" mainPath
+          -- it reads, and its read is being prepared (the owner is held where it captured its answer) when the host closes the arena
+          untilPrintedBy world spawned "read issued"
           awaitReached gate
-          signalRig rig "close"
+          closeHost rig host
           -- the read settles arena_closed; taken, its place is still charged: the owner has not finished with what the read borrowed
           untilPrinted world "after taking\tbusy"
           outLines world >>= \printed → printed `shouldContain` ["settled\tfailure\tarena_closed"]
@@ -726,7 +650,8 @@ spec = describe "Terrain matrices" $ do
     $ \(how, event) →
       it ("does not let an instance end while the owner is still preparing a read that " <> how) $ do
         gate ← newGate
-        withRigProbe defaultConfigForRaces (gatedProbe (\p → case p of PointCaptured {} → True; _ → False) gate) $ \rig →
+        withRigProbe defaultConfigForRaces (gatedProbe (\p → case p of PointCaptured {} → True; _ → False) gate) $ \rig → do
+          _ ← openHost rig "main" yardGround
           withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource heldRead)]) $ \world _ runtime →
             withFvm world runtime (presentationOver rig) $ \fvm → (`finally` openGate gate) $ do
               spawned ← spawn world fvm "modules-test" mainPath
@@ -743,37 +668,40 @@ spec = describe "Terrain matrices" $ do
               stepUntil world ((/= Just Instance.Stopping) <$> phaseOfSTM spawned)
 
   it "refuses a column range over the service's configured level limit as an ordinary error before any bank, with the bank full or free" $ do
-    captured ← newIORef (0 ∷ Int)
+    captured ← newIORef (Set.empty ∷ Set.Set RequestId)
     let probe = Probe $ \point → case point of
-          PointCaptured {} → atomicModifyIORef' captured (\seen → (seen + 1, ()))
+          PointCaptured rid _ _ → modifyIORef' captured (Set.insert rid)
           _ → pure ()
         calls = ["api.terrain.column, A, {x = 0, y = 0, z_min = 0, z_max = 2}"]
-    withRigProbe defaultConfig {configQueryLimits = defaultQueryLimits {limitRangeLevels = 1}} probe $ \rig →
+    withRigProbe defaultConfig {configQueryLimits = defaultQueryLimits {limitRangeLevels = 1}} probe $ \rig → do
+      _ ← openHost rig "main" yardGround
       withWorld (counts [(RequestsPerInstance, 1), (RequestsPerVm, 1)]) (Layout [("lua/main.lua", scriptSource (permanentUnderPressure calls))]) $ \world _ runtime →
         withFvm world runtime (presentationOver rig) $ \fvm → do
           spawned ← spawn world fvm "modules-test" mainPath
           untilPrintedBy world spawned "done"
           printed ← outLines world
           forM_ ["full", "free"] $ \phase → printed `shouldContain` ["column " <> phase <> "\trefused\ttrue"]
-          readIORef captured `shouldReturn` 1
+          (Set.size <$> readIORef captured) `shouldReturn` 1
 
   it "refuses a column range over the service's per-request region limit as an ordinary error before any bank, with the bank full or free" $ do
-    captured ← newIORef (0 ∷ Int)
+    captured ← newIORef (Set.empty ∷ Set.Set RequestId)
     let probe = Probe $ \point → case point of
-          PointCaptured {} → atomicModifyIORef' captured (\seen → (seen + 1, ()))
+          PointCaptured rid _ _ → modifyIORef' captured (Set.insert rid)
           _ → pure ()
         calls = ["api.terrain.column, A, {x = 0, y = 0, z_min = 0, z_max = 96}"]
-    withRigProbe fewRegions probe $ \rig →
+    withRigProbe fewRegions probe $ \rig → do
+      _ ← openHost rig "main" yardGround
       withWorld (counts [(RequestsPerInstance, 1), (RequestsPerVm, 1)]) (Layout [("lua/main.lua", scriptSource (permanentUnderPressure calls))]) $ \world _ runtime →
         withFvm world runtime (presentationOver rig) $ \fvm → do
           spawned ← spawn world fvm "modules-test" mainPath
           untilPrintedBy world spawned "done"
           printed ← outLines world
           forM_ ["full", "free"] $ \phase → printed `shouldContain` ["column " <> phase <> "\trefused\ttrue"]
-          readIORef captured `shouldReturn` 1
+          (Set.size <$> readIORef captured) `shouldReturn` 1
 
   it "accepts the cells, columns and surfaces at the edges of the supported coordinate range, so that no region the service would call unsupported is ever demanded" $
-    withRig $ \rig →
+    withRig $ \rig → do
+      _ ← openHost rig "main" yardGround
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource edges)]) $ \world _ runtime →
         withFvm world runtime (presentationOver rig) $ \fvm → do
           spawned ← spawn world fvm "modules-test" mainPath
@@ -784,19 +712,16 @@ spec = describe "Terrain matrices" $ do
 
   it "keeps the place of a read that an arena's closure failed before its logical position charged, through the tick that serves it, until the owner has finished preparing it" $ do
     gate ← newGate
-    withRigProbe defaultConfigForRaces (gatedProbe (\p → case p of PointCaptured {} → True; _ → False) gate) $ \rig →
-      withWorld (counts [(RequestsPerInstance, 1), (RequestsPerVm, 2)]) (Layout [("lua/main.lua", scriptSource closedCreator), ("lua/attached.lua", scriptSource closedAttachedLogical)]) $ \world _ runtime →
-        withFvm world runtime (presentationOver rig) $ \creatorVm →
+    withRigProbe defaultConfigForRaces (gatedProbe (\p → case p of PointCaptured {} → True; _ → False) gate) $ \rig → do
+      host ← openHost rig "main" yardGround
+      withWorld (counts [(RequestsPerInstance, 1), (RequestsPerVm, 2)]) (Layout [("lua/main.lua", scriptSource closedAttachedLogical)]) $ \world _ runtime →
           withFvm world runtime (gameplayOver rig) $ \gameplayVm → (`finally` openGate gate) $ do
-            creatorSpawn ← spawn world creatorVm "modules-test" mainPath
-            untilPrintedBy world creatorSpawn "creator ready"
-            _ ← spawn world gameplayVm "modules-test" "lua/attached.lua"
+            _ ← spawn world gameplayVm "modules-test" mainPath
             -- tick 1 settles the attach and issues the read, due at tick 2: the owner is held where the read captured its answer
             tickUntil gameplayVm (elem "read issued at\t1" <$> outLinesSTM world)
             awaitReached gate
             -- the arena is closed under the read before its tick: it fails arena_closed, and its failure waits for its position
-            signalRig rig "close"
-            stepUntil world (elem "release\tdone" <$> outLinesSTM world)
+            closeHost rig host
             -- tick 2 serves it: the instance takes it, and the place is still charged, however many ticks pass, while the owner is held
             tickUntil gameplayVm (elem "after taking at\t2\tbusy" <$> outLinesSTM world)
             outLines world >>= \printed → printed `shouldContain` ["settled at\t2\tfailure\tarena_closed"]
@@ -813,7 +738,8 @@ spec = describe "Terrain matrices" $ do
     $ \(how, event) →
       it ("does not let a gameplay instance end while the owner is still preparing a read, made at a logical position, that " <> how) $ do
         gate ← newGate
-        withRigProbe defaultConfigForRaces (gatedProbe (\p → case p of PointCaptured {} → True; _ → False) gate) $ \rig →
+        withRigProbe defaultConfigForRaces (gatedProbe (\p → case p of PointCaptured {} → True; _ → False) gate) $ \rig → do
+          _ ← openHost rig "main" yardGround
           withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource heldReadLogical)]) $ \world control runtime →
             withFvm world runtime (gameplayOver rig) $ \fvm → (`finally` openGate gate) $ do
               spawned ← spawn world fvm "modules-test" mainPath
@@ -834,18 +760,15 @@ spec = describe "Terrain matrices" $ do
     $ \(how, event) →
       it ("does not let a gameplay instance end while the owner is still preparing a read, made at a logical position, that an arena's closure failed before its position and " <> how) $ do
         gate ← newGate
-        withRigProbe defaultConfigForRaces (gatedProbe (\p → case p of PointCaptured {} → True; _ → False) gate) $ \rig →
-          withWorld (counts [(RequestsPerInstance, 1), (RequestsPerVm, 2)]) (Layout [("lua/main.lua", scriptSource closedCreator), ("lua/attached.lua", scriptSource closedAttachedLogical)]) $ \world control runtime →
-            withFvm world runtime (presentationOver rig) $ \creatorVm →
+        withRigProbe defaultConfigForRaces (gatedProbe (\p → case p of PointCaptured {} → True; _ → False) gate) $ \rig → do
+          host ← openHost rig "main" yardGround
+          withWorld (counts [(RequestsPerInstance, 1), (RequestsPerVm, 2)]) (Layout [("lua/main.lua", scriptSource closedAttachedLogical)]) $ \world control runtime →
               withFvm world runtime (gameplayOver rig) $ \fvm → (`finally` openGate gate) $ do
-                creatorSpawn ← spawn world creatorVm "modules-test" mainPath
-                untilPrintedBy world creatorSpawn "creator ready"
-                spawned ← spawn world fvm "modules-test" "lua/attached.lua"
+                spawned ← spawn world fvm "modules-test" mainPath
                 tickUntil fvm (elem "read issued at\t1" <$> outLinesSTM world)
                 awaitReached gate
                 -- the closure fails the read before its position: its failure is held for the tick, and it leaves the provider's work owed
-                signalRig rig "close"
-                stepUntil world (elem "release\tdone" <$> outLinesSTM world)
+                closeHost rig host
                 event fvm
                 stopSpawned spawned
                 tickUntil fvm ((== Just Instance.Stopping) <$> phaseOfSTM spawned)
@@ -854,8 +777,9 @@ spec = describe "Terrain matrices" $ do
                 openGate gate
                 tickUntil fvm ((/= Just Instance.Stopping) <$> phaseOfSTM spawned)
 
-  it "answers a second release of one's own arena without error, before and after the first has retired" $
-    withRig $ \rig →
+  it "answers a second release of one's own attachment without error, before and after the first has retired" $
+    withRig $ \rig → do
+      _ ← openHost rig "main" yardGround
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource releasesTwice)]) $ \world _ runtime →
         withFvm world runtime (presentationOver rig) $ \fvm → do
           spawned ← spawn world fvm "modules-test" mainPath
@@ -865,65 +789,14 @@ spec = describe "Terrain matrices" $ do
           printed `shouldSatisfy` any (\line → "second release\t" `Text.isPrefixOf` line && any (`Text.isSuffixOf` line) ["retiring", "already_released"])
           printed `shouldContain` ["late release\talready_released"]
 
-  it "refuses, as an ordinary error before anything is admitted, a definition both layers could reject, and settles a definition only the validator rejects" $
-    withRig $ \rig →
-      withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource precedence)]) $ \world _ runtime →
-        withFvm world runtime (presentationOver rig) $ \fvm → do
-          spawned ← spawn world fvm "modules-test" mainPath
-          untilPrintedBy world spawned "done"
-          printed ← outLines world
-          printed `shouldContain` ["both layers\tfalse\ttrue", "validator only\tfailure\tdefinition"]
-          -- the refused call reached no request: only the validator-only open did, and it left no arena
-          limitHeld (rgService rig) "arenas" `shouldReturn` 1
-
-  it "accepts a definition of exactly the validator's 256 KiB and settles one byte-accounted past it as a definition failure" $ do
-    mostWithin256KiB `shouldSatisfy` (< 4095)
-    withRig $ \rig →
-      withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource bounded256)]) $ \world _ runtime →
-        withFvm world runtime (presentationOver rig) $ \fvm → do
-          spawned ← spawn world fvm "modules-test" mainPath
-          untilPrintedBy world spawned "done"
-          printed ← outLines world
-          printed `shouldContain` ["at the bound\tsuccess\tok", "past the bound\tfailure\tdefinition"]
-
-  it "accepts a definition of exactly the validator's 4,095 materials and settles one more as a definition failure, a cap no configuration reaches" $
-    withRig $ \rig →
-      withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource bounded4095)]) $ \world _ runtime →
-        withFvm world runtime (presentationOver rig) $ \fvm → do
-          spawned ← spawn world fvm "modules-test" mainPath
-          untilPrintedBy world spawned "done"
-          printed ← outLines world
-          printed `shouldContain` ["at the cap\tsuccess\tok", "past the cap\tfailure\tdefinition"]
-
-  it "refuses at composition a service configured above 256 KiB of definition, and above 8,192 levels of range, so that no larger definition or range can be accepted" $ do
-    refusesComposition defaultConfig {configSourceLimits = defaultSourceLimits {limitDefinitionBytes = 512 * 1024}} "limitDefinitionBytes"
+  it "refuses at composition a service configured above 8,192 levels of range, so that no larger range can be accepted" $ do
     -- (past 9,631 levels the service itself refuses the configuration: a read of that range would hold
     -- more than its pin credit)
     refusesComposition defaultConfig {configQueryLimits = defaultQueryLimits {limitRangeLevels = 9000}} "limitRangeLevels"
 
-  it "enforces a service's smaller definition limit through Lua: a definition within 256 KiB but over the service's limit is a definition failure" $
-    withRigConfig defaultConfig {configSourceLimits = defaultSourceLimits {limitDefinitionBytes = 128 * 1024}} $ \rig →
-      withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource bounded256)]) $ \world _ runtime →
-        withFvm world runtime (presentationOver rig) $ \fvm → do
-          spawned ← spawn world fvm "modules-test" mainPath
-          untilPrintedBy world spawned "done"
-          printed ← outLines world
-          printed `shouldContain` ["at the bound\tfailure\tdefinition", "past the bound\tfailure\tdefinition"]
-
-  it "leaves the creator alive and its arena served when an attached instance ends" $
-    withRig $ \rig →
-      withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource sharedCreator)]) $ \world _ runtime →
-        withFvm world runtime (presentationOver rig) $ \fvm → do
-          _ ← spawn world fvm "modules-test" mainPath
-          attached ← spawn world fvm "modules-test" mainPath
-          untilPrinted world "attached\tsuccess"
-          stopSpawned attached
-          seen ← length . filter (== "creator read\tsuccess") <$> outLines world
-          stepUntil world ((> seen + 2) . length . filter (== "creator read\tsuccess") <$> outLinesSTM world)
-          limitHeld (rgService rig) "arenas" `shouldReturn` 1
-
   it "refuses another instance's captured api.terrain table as an ordinary error" $
-    withRig $ \rig →
+    withRig $ \rig → do
+      _ ← openHost rig "main" yardGround
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource capturedFacade)]) $ \world _ runtime →
         withFvm world runtime (presentationOver rig) $ \fvm → do
           _ ← spawn world fvm "modules-test" mainPath
@@ -932,7 +805,8 @@ spec = describe "Terrain matrices" $ do
           outLines world >>= \printed → printed `shouldSatisfy` any (\line → "captured facade\tfalse\t" `Text.isPrefixOf` line)
 
   it "still permits cancel, release and an orderly end with the request queue full" $
-    withRig $ \rig →
+    withRig $ \rig → do
+      _ ← openHost rig "main" yardGround
       withWorld (counts [(RequestsPerInstance, 2), (RequestsPerVm, 2)]) (Layout [("lua/main.lua", scriptSource fullQueue)]) $ \world _ runtime →
         withFvm world runtime (presentationOver rig) $ \fvm → do
           spawned ← spawn world fvm "modules-test" mainPath
@@ -943,7 +817,9 @@ spec = describe "Terrain matrices" $ do
           printed `shouldContain` ["release\tdone"]
           stopSpawned spawned
           settledFailure spawned >>= \failure → isJust failure `shouldBe` False
-          limitHeld (rgService rig) "arenas" `shouldReturn` 0
+          -- the instance's lease went with its end; the host's arena stays
+          limitHeld (rgService rig) "leases" `shouldReturn` 1
+          limitHeld (rgService rig) "arenas" `shouldReturn` 1
 
   it "does not weaken the failure of an unrelated required request: an unread terrain failure fails nothing, and the required one still fails the instance" $
     withRig $ \rig →

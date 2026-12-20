@@ -265,7 +265,7 @@ spec = describe "the package and import boundary" $ do
     -- the arbitration of an open's name is the one implementation module the adapter imports: from a private sub-library of its own
     [file <> ": " <> name | (file, name) ← imported, ".Internal" `isInfixOf` name, name /= "Hetoimasia.LuaEngine.Terrain.Internal.Arbitration"] `shouldBe` []
 
-  it "keeps the arbitration of an open's name in a private sub-library that imports base libraries only, and that only the terrain sublibrary and this suite depend on" $ do
+  it "keeps the arbitration of an open's name in a private sub-library that imports base libraries only, and that only the terrain sublibrary depends on" $ do
     (sort <$> fieldEntries "library terrain-names" "build-depends:") `shouldReturn` ["base", "containers", "stm", "text"]
     fieldEntries "library terrain-names" "exposed-modules:" `shouldReturn` ["Hetoimasia.LuaEngine.Terrain.Internal.Arbitration"]
     root ← above "cabal.project"
@@ -390,9 +390,8 @@ spec = describe "the package and import boundary" $ do
       , not (permittedSuite name)
       ]
       `shouldBe` []
-    -- no implementation module of the package is imported, but the arbitration of an open's name, which the suite decides with threads (a
-    -- private sub-library of the package, reached by nothing else)
-    [file <> ": " <> name | (file, name) ← imported, ".Internal" `isInfixOf` name, name /= "Hetoimasia.LuaEngine.Terrain.Internal.Arbitration"] `shouldBe` []
+    -- no implementation module of the package is imported
+    [file <> ": " <> name | (file, name) ← imported, ".Internal" `isInfixOf` name] `shouldBe` []
 
   it "is listed by the ordinary and CPU projects, held to -Werror, and by the Vulkan project only as the graphics adapter's CPU closure" $ do
     root ← above "cabal.project"
@@ -613,7 +612,6 @@ spec = describe "the package and import boundary" $ do
                , "Hetoimasia.Terrain.Runtime.Store"
                , -- the terrain runtime's test-only seam library: the storage examples (TRA-23) inject native faults through it
                  "Hetoimasia.Terrain.Runtime.Testing"
-               , "Hetoimasia.LuaEngine.Terrain.Internal.Arbitration"
                , "Hetoimasia.Terrain.Source"
                , "Hetoimasia.Asset.Image"
                , "Hetoimasia.Asset.Image.DataMap"

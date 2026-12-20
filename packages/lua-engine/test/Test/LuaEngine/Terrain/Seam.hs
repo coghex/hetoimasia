@@ -23,12 +23,13 @@ module Test.LuaEngine.Terrain.Seam
   , isRead
   , isWrite
   , isSetLength
+  , lastLength
   , isCreate
-  , isStatFs
   ) where
 
 import Control.Concurrent.STM
 import Data.ByteString (ByteString)
+import Data.Word (Word64)
 import Hetoimasia.Foundation.Worker (WorkerGroup)
 import Hetoimasia.Terrain.Runtime (StoragePort)
 import Hetoimasia.Terrain.Runtime.Storage (StorageConfig)
@@ -41,8 +42,6 @@ data Act
     FailWith !Int
   | -- | Answer zero bytes without making the call: a page that ended inside itself.
     ZeroBytes
-  | -- | Answer this filesystem name from a filesystem query (the call is made).
-    FilesystemIs !ByteString
 
 -- | A rule: what it matches, what it does, and how many more times (negative: every time).
 data Rule = Rule (NativeOp → Bool) Act Int
@@ -103,13 +102,22 @@ openSeamGate gate = atomically (writeTVar (sgOpen gate) True)
 nativeOps ∷ Faults → IO [NativeOp]
 nativeOps faults = reverse <$> readTVarIO (fLog faults)
 
-isReserve, isRead, isWrite, isSetLength, isCreate, isStatFs ∷ NativeOp → Bool
+isReserve, isRead, isWrite, isCreate ∷ NativeOp → Bool
 isReserve = \case OpReserveRange {} → True; _ → False
 isRead = \case OpReadAt {} → True; _ → False
 isWrite = \case OpWriteAt {} → True; _ → False
-isSetLength = \case OpSetFileLength {} → True; _ → False
 isCreate = \case OpCreateFile → True; _ → False
-isStatFs = \case OpStatFilesystem → True; _ → False
+
+-- | A file's length set to this one. A growth sets its own length once it has its extra, and then, if it is given up, its give-back sets
+-- the length from before: a rule for the give-back names that length, so it never meets the growth's own.
+isSetLength ∷ Word64 → NativeOp → Bool
+isSetLength bytes = \case OpSetFileLength n → n == bytes; _ → False
+
+-- | The length the file was last set to.
+lastLength ∷ Faults → IO Word64
+lastLength faults = nativeOps faults >>= \ops → case reverse [n | OpSetFileLength n ← ops] of
+  n : _ → pure n
+  [] → fail "no file's length was ever set"
 
 -- | Take the first rule matching the call, counting it down.
 takeRule ∷ Faults → NativeOp → IO (Maybe Act)
@@ -158,7 +166,6 @@ seamOf faults = Seam native (\op → atomically (modifyTVar' (fLog faults) (op :
               _ → nativePwrite real fd ptr n off
         , nativeStatFs = \fd →
             takeRule faults OpStatFilesystem >>= \case
-              Just (FilesystemIs name) → fmap (\fs → fs {nfTypeName = name}) <$> nativeStatFs real fd
               Just (FailWith e) → pure (Left (Errno e))
               _ → nativeStatFs real fd
         }

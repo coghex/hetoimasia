@@ -482,17 +482,13 @@ test-suite lua-engine-tests
         Test.LuaEngine.Texture.Ownership
         Test.LuaEngine.Texture.Publication
         Test.LuaEngine.Texture.Png
-        Test.LuaEngine.Terrain.Basics
         Test.LuaEngine.Terrain.Composition
-        Test.LuaEngine.Terrain.Corners
-        Test.LuaEngine.Terrain.Domain
         Test.LuaEngine.Terrain.Fixture
         Test.LuaEngine.Terrain.HostPublished
         Test.LuaEngine.Terrain.Isolation
         Test.LuaEngine.Terrain.Limits
         Test.LuaEngine.Terrain.Matrix
         Test.LuaEngine.Terrain.Model
-        Test.LuaEngine.Terrain.Names
         Test.LuaEngine.Terrain.Narrowing
         Test.LuaEngine.Terrain.Ownership
         Test.LuaEngine.Terrain.Picks
@@ -519,6 +515,7 @@ test-suite lua-engine-tests
         array >=0.5 && <0.6,
         bytestring >=0.12 && <0.13,
         containers >=0.8 && <0.9,
+        deepseq >=1.5.1 && <1.6,
         directory >=1.3 && <1.4,
         filepath >=1.5 && <1.6,
         ghc-heap >=9.14 && <9.15,
@@ -535,7 +532,6 @@ test-suite lua-engine-tests
         hetoimasia-lua-engine:session,
         hetoimasia-lua-engine:session-harness,
         hetoimasia-lua-engine:terrain,
-        hetoimasia-lua-engine:terrain-names,
         hetoimasia-lua-engine:texture,
         hetoimasia-math ==0.1.0.0,
         hetoimasia-render-2d ==0.1.0.0,

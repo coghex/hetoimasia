@@ -4,7 +4,7 @@
 module Test.LuaEngine.TerrainPass (spec) where
 
 import Control.Monad (forM_)
-import Data.List (nub, (\\))
+import Data.List (nub, sort, (\\))
 import Test.Hspec
 import Test.Hspec.Core.Spec (Item (..), SpecTree, Tree (..), runSpecM)
 import Test.Support.Capabilities (PassSetting (..), PassSource (FromDefault))
@@ -30,7 +30,8 @@ spec = describe "The terrain set's multi-capability pass" $ do
     inPlace ← examplePaths Terrain.spec
     forM_ settings $ \setting → do
       passPaths ← examplePaths (Terrain.passSpec setting)
-      passPaths `shouldBe` map (Terrain.passLabel :) inPlace
+      -- the same examples as often, in whatever order either runs them
+      sort passPaths `shouldBe` sort (map (Terrain.passLabel :) inPlace)
       nub passPaths `shouldBe` passPaths
       length passPaths `shouldSatisfy` (> 0)
   it "gives the pass's examples identities no example of the set in its place has" $ do
