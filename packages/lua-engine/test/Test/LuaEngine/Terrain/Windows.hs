@@ -16,6 +16,7 @@ import Data.Maybe (isJust)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import qualified Data.Text as Text
+import qualified Hetoimasia.Scripting.Lua.Instance as Instance
 import Hetoimasia.LuaEngine.Profile (fixedM1Profile)
 import Hetoimasia.LuaEngine.Profile (CountLimit (CopiedValueDepth, CopiedValueElements, LuaIntegerMaximum, SceneDepth, SceneSprites))
 import Hetoimasia.LuaEngine.Terrain (TerrainHooks (..), noTerrainHooks)
@@ -448,7 +449,9 @@ spec = describe "Terrain windows and banks" $ do
           issuer ← spawn world fvm "modules-test" mainPath
           _ ← spawn world fvm "modules-test" mainPath
           untilPrinted world "B ready"
+          -- the issuer is over, not only asked to stop, before the closure lets the peer try its handle
           stopSpawned issuer
+          stepUntil world ((== Just Instance.Stopped) <$> phaseOfSTM issuer)
           closeHost rig host
           untilPrinted world "done"
           outLines world >>= \printed →
