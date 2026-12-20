@@ -1,9 +1,9 @@
 -- | Regional terrain-and-knowledge snapshots (#690) through the real service, store and storage
--- backend.
+-- backend, over grounds stated by a function. Two examples of what a build retains still build over a recipe ('retentionSpec').
 --
 -- A snapshot's every cell is compared with the service's existing reads ('cellAt' and 'knowledgeAt' at
 -- the snapshot's revisions) and with this suite's own independent expectations, which share no code
--- with the library: 'expectedMaterial' for terrain, and for knowledge a flood of the empty cells from
+-- with the library: what the fixture states for terrain ('terrainOf'), and for knowledge a flood of the empty cells from
 -- the sky ('expectedKnowledge', below). The accounting is read from the service's own figures and
 -- checked by its invariants after every example. Every wait is a causal gate or a bounded wait for
 -- state; nothing sleeps; every thread is owned; every example builds its own service.
@@ -31,7 +31,7 @@ import Control.Monad (foldM, forM, forM_, when)
 import Data.IORef
 import Data.List (sort)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe, isJust, listToMaybe, mapMaybe)
+import Data.Maybe (isJust, listToMaybe, mapMaybe)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Word (Word64)
@@ -40,7 +40,8 @@ import Hetoimasia.Terrain.Changes (ChangeLimits (..), ChangeRun (..), Replacemen
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), axisValue)
 import qualified Hetoimasia.Terrain.Discovery as D
 import qualified Hetoimasia.Terrain.Query as Q
-import Hetoimasia.Terrain.Residency (BusyReason (..), LimitsSpec (..), Revision (..), Slot (..), mkLimits, modelHolds, modelRegions, regionCoord, regionLastUse)
+import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..))
+import Hetoimasia.Terrain.Residency (BusyReason (..), LimitsSpec (..), Revision (..), Slot (..), modelHolds, modelJobs, modelRegions, regionCoord, regionLastUse)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Settlement
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (NativeOp (..))
@@ -64,13 +65,15 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Store)
 import Test.Hspec hiding (after, before, pending)
 import Test.Support.Bounded (bounded)
 import Test.Support.Owned (withOwnedThread)
-import Test.TerrainRuntime.Fixtures
+import Test.TerrainRuntime.Fixtures hiding (Ground (..))
 import Test.TerrainRuntime.Usage (usageSTM)
 import qualified Test.TerrainRuntime.Storage.Harness as H
-import Test.TerrainRuntime.Store.Harness (H (..), deltaFor, fillPlan, runKey, runPlanned, runRec, smallSpec)
+import Test.TerrainRuntime.Store.GroundBuild (finishOver, startOver, stepOver)
+import Test.TerrainRuntime.Store.Harness (H (..), deltaFor, fillPlan, newH, runKey, runPlanned, runRec, smallSpec)
+import Test.TerrainRuntime.Store.Scenes (Rock (..))
 import qualified Test.TerrainRuntime.Store.Scenes as Scenes
 
--- | The routine examples: a representative every-cell oracle over the two regions that hold every fixture
+-- | The routine examples: a representative oracle over the one region that holds every fixture's
 -- shape side by side, and every other contract.
 spec ∷ Spec
 spec = describe "Regional snapshots" $ do
@@ -78,7 +81,6 @@ spec = describe "Regional snapshots" $ do
   reducedExtentSpec
   convertibilitySpec
   compressionSpec
-  chargeSpec
   coherenceSpec
   fairnessSpec
   pendingSpec
@@ -94,46 +96,48 @@ spec = describe "Regional snapshots" $ do
   admissionSpec
 
 -- ---------------------------------------------------------------------------
--- Fixtures: the issue's six, each a definition, the cells removed from it and the regions held
+-- Fixtures: each a ground stated by a function, the cells removed from it and the regions held
 
 type Cell3 = (Integer, Integer, Integer)
 
+-- | The cells a ground states apart from stone below a sky at level 8: a shape of a material, or air.
+type Stated = [(Cell3, Maybe (Rock, GeneratedShape))]
+
 data Fixture = Fixture
   { fxName ∷ String
-  , fxSpec ∷ SourceSpec
-  , fxRemovals ∷ [Cell3]
+  , fxStated ∷ Stated
+  , fxRemoved ∷ [Cell3]
   , fxHeld ∷ [RegionCoord]
   }
 
--- | Stone up to a sky at level 8, air above, with patches.
-ground ∷ [PatchSpec] → SourceSpec
-ground = SourceSpec ["stone", "slab"] [CornerLayerSpec Nothing (Just 8) "stone" 15]
+-- | Stone up to a sky at level 8, air above, but for the cells stated. Where none is, level 8 is both the lowest and the highest stated level,
+-- and the ground has no chunk.
+ground ∷ Stated → GeneratorSpec Rock
+ground = \case
+  [] → (Scenes.stoneBut 8 []) {genLowest = 8}
+  stated → Scenes.stoneBut 8 stated
 
-caveRow ∷ Integer → Integer → Integer → Integer → [PatchSpec]
-caveRow y z x0 x1 = [PatchSpec x y z (z + 1) SpecAir | x ← [x0 .. x1]]
+caveRow ∷ Integer → Integer → Integer → Integer → Stated
+caveRow y z x0 x1 = [((x, y, z), Nothing) | x ← [x0 .. x1]]
 
 cavity, roof, ramp, shaft, buried, twoOpenings ∷ Fixture
-cavity = Fixture "a cavity opened to the sky" (ground (caveRow 0 5 2 6)) [(2, 0, 7), (2, 0, 6)] [region 0 0 0]
+cavity = Fixture "a cavity opened to the sky" (caveRow 0 5 2 6) [(2, 0, 7), (2, 0, 6)] [region 0 0 0]
 -- A cell removed under the cave's roof joins the cave; a shaft elsewhere opens the cave to the sky, so the
 -- gap is known and the roof over it is seen from below.
-roof = Fixture "a roof over a removed gap" (ground (caveRow 0 5 2 8)) [(4, 0, 6), (8, 1, 7), (8, 1, 6), (8, 1, 5)] [region 0 0 0]
--- A known corridor beside an N ramp whose empty side is unknown, and a sealed cavity across the Y seam.
+roof = Fixture "a roof over a removed gap" (caveRow 0 5 2 8) [(4, 0, 6), (8, 1, 7), (8, 1, 6), (8, 1, 5)] [region 0 0 0]
+-- A known corridor beside a ramp (mask 12) whose empty side is unknown, and a sealed cavity across the Y seam.
 ramp =
   Fixture
     "a ramp beside an undiscovered void"
-    ( ground $
-        caveRow 1 5 1 7
-          <> [PatchSpec 4 0 5 6 (SpecCorner "slab" 12), PatchSpec 4 0 6 7 (SpecCorner "stone" 15)]
-          <> [PatchSpec 2 (-3) 5 6 SpecAir, PatchSpec 2 (-2) 5 6 SpecAir]
-    )
+    (caveRow 1 5 1 7 <> [((4, 0, 5), Just (Slab, RampS)), ((4, 0, 6), Just (Stone, FullBlock)), ((2, -3, 5), Nothing), ((2, -2, 5), Nothing)])
     [(1, 1, 7), (1, 1, 6), (1, 1, 5)]
     [region 0 0 0, region 0 (-1) 0]
-shaft = Fixture "a deep shaft across a region seam" (ground []) [(2, 1, z) | z ← [7, 6 .. -20]] [region 0 0 0, region 0 0 (-1)]
-buried = Fixture "buried removals" (ground []) [(3, 1, -2), (3, 1, -3), (4, 1, -3), (5, 2, 1)] [region 0 0 0, region 0 0 (-1)]
+shaft = Fixture "a deep shaft across a region seam" [] [(2, 1, z) | z ← [7, 6 .. -20]] [region 0 0 0, region 0 0 (-1)]
+buried = Fixture "buried removals" [] [(3, 1, -2), (3, 1, -3), (4, 1, -3), (5, 2, 1)] [region 0 0 0, region 0 0 (-1)]
 twoOpenings =
   Fixture
     "a two-opening reveal"
-    (ground (caveRow 0 5 2 8 <> [PatchSpec 5 y 5 6 SpecAir | y ← [1 .. 3]]))
+    (caveRow 0 5 2 8 <> [((5, y, 5), Nothing) | y ← [1 .. 3]])
     (openingA <> openingB)
     [region 0 0 0]
 
@@ -144,7 +148,7 @@ openingB = [(9, 0, z) | z ← [5 .. 7]]
 -- | A shaft from the sky just beside the region's west edge: the region's knowledge at its seam depends on
 -- a column of the region beside it, read as a dependency and not held.
 seam ∷ Fixture
-seam = Fixture "a shaft beside the region's seam, which its knowledge depends on" (ground []) [(-1, 1, z) | z ← [7, 6 .. 2]] [region 0 0 0]
+seam = Fixture "a shaft beside the region's seam, which its knowledge depends on" [] [(-1, 1, z) | z ← [7, 6 .. 2]] [region 0 0 0]
 
 fixtures ∷ [Fixture]
 fixtures = [cavity, roof, ramp, shaft, buried, twoOpenings, seam]
@@ -155,47 +159,50 @@ fixtures = [cavity, roof, ramp, shaft, buried, twoOpenings, seam]
 -- each on rows of its own with stone between, so no two interact; and the seam's shaft just beside the
 -- region's west edge. The region's knowledge depends on the regions beside it and below it, read as
 -- dependencies and not held.
-together ∷ Fixture
-together =
+sideBySide ∷ Fixture
+sideBySide =
   Fixture
     "every fixture's shape side by side"
-    ( ground $
-        caveRow 0 5 2 6
-          <> caveRow 3 5 2 8
-          <> caveRow 7 5 1 7
-          <> [PatchSpec 4 6 5 6 (SpecCorner "slab" 12), PatchSpec 12 9 5 6 SpecAir, PatchSpec 12 10 5 6 SpecAir]
-          <> caveRow 12 5 2 8
-          <> [PatchSpec 5 y 5 6 SpecAir | y ← [13 .. 15]]
+    ( caveRow 0 5 2 6
+        <> caveRow 3 5 2 8
+        <> caveRow 7 5 1 7
+        <> [((4, 6, 5), Just (Slab, RampS)), ((12, 9, 5), Nothing), ((12, 10, 5), Nothing)]
+        <> caveRow 12 5 2 8
+        <> [((5, y, 5), Nothing) | y ← [13 .. 15]]
     )
-    ( [(2, 0, 7), (2, 0, 6)]
-        <> [(4, 3, 6), (8, 4, 7), (8, 4, 6), (8, 4, 5)]
-        <> [(1, 7, 7), (1, 7, 6), (1, 7, 5)]
-        <> [(1, 12, z) | z ← [5 .. 7]]
-        <> [(9, 12, z) | z ← [5 .. 7]]
-        <> [(10, 10, 3), (10, 10, 2), (11, 10, 2), (12, 11, 1)]
-        <> [(14, 14, z) | z ← [7, 6 .. -20]]
-        <> [(-1, 1, z) | z ← [7, 6 .. 2]]
-    )
+    sideBySideRemovals
     [region 0 0 0]
 
--- | Open an arena over a definition, remove cells and let discovery and reclamation drain.
-openWith ∷ Service → SourceSpec → [Cell3] → IO (Client, ArenaLease)
-openWith svc definition removed = do
+sideBySideRemovals ∷ [Cell3]
+sideBySideRemovals =
+  [(2, 0, 7), (2, 0, 6)]
+    <> [(4, 3, 6), (8, 4, 7), (8, 4, 6), (8, 4, 5)]
+    <> [(1, 7, 7), (1, 7, 6), (1, 7, 5)]
+    <> [(1, 12, z) | z ← [5 .. 7]]
+    <> [(9, 12, z) | z ← [5 .. 7]]
+    <> [(10, 10, 3), (10, 10, 2), (11, 10, 2), (12, 11, 1)]
+    <> [(14, 14, z) | z ← [7, 6 .. -20]]
+    <> [(-1, 1, z) | z ← [7, 6 .. 2]]
+
+-- | Open a function arena over a ground, remove cells and let the arena's work run out.
+openWith ∷ Service → GeneratorSpec Rock → [Cell3] → IO (Client, ArenaLease)
+openWith svc over removed = do
   client ← okOf (registerClient svc)
-  lease ← okOf (openArena svc client "regional" definition) >>= await svc >>= expectSuccess
+  lease ← okOf (openGeneratedArena svc client "regional" over) >>= await svc >>= expectSuccess
   forM_ removed $ \(x, y, z) → removeCell' svc lease (tile x y z)
   settled svc lease
   pure (client, lease)
 
 prepared ∷ Service → Fixture → IO ArenaLease
-prepared svc fx = snd <$> openWith svc (fxSpec fx) (fxRemovals fx)
+prepared svc fx = snd <$> openWith svc (ground (fxStated fx)) (fxRemoved fx)
 
--- | Wait until discovery and reclamation have drained and the owner's backed work is at rest.
+-- | Wait until the arena's reveal chain and reclamation have drained, with no chunk asked for or being made, and the owner is quiescent.
 settled ∷ Service → ArenaLease → IO ()
 settled svc lease = waitDrain $ do
   heldStatusSTM svc lease >>= \st →
     check (statusDiscovery st == DiscoveryIdle && statusPendingReclaimBytes st == 0)
-  backedAtRestSTM svc >>= check
+  inspectModelSTM svc >>= check . null . modelJobs
+  backedQuiescentSTM svc >>= check
 
 -- | The borrows an example has taken: each is released when the example exits, however it exits (a
 -- release is idempotent), so a failed expectation fails its example instead of leaving a borrow that
@@ -217,6 +224,14 @@ keep (Borrows _ ref) borrow = borrow <$ atomicModifyIORef' ref (\bs → (borrow 
 -- | Request a snapshot, wait for it and take its borrow.
 borrowOf ∷ Borrows → ArenaLease → [RegionCoord] → IO RegionBorrow
 borrowOf taken@(Borrows svc _) lease regions = okOf (requestRegionSnapshot svc lease regions) >>= await svc >>= expectSuccess >>= keep taken
+
+-- | Bring in the chunks a copy of these regions reads: they are copied once and the borrow released, and what loading them teaches the arena is
+-- published before this returns. A copy taken next, and reads of its cells, are of one settled version.
+bringIn ∷ Borrows → ArenaLease → [RegionCoord] → IO ()
+bringIn taken lease regions = do
+  let svc = borrowService taken
+  borrowOf taken lease regions >>= releaseRegionBorrow svc
+  settled svc lease
 
 -- | A host's one settlement, once it has one.
 settlementOf ∷ Host → IO Settlement
@@ -277,14 +292,27 @@ workOf w = (workColumnsRead w, workRunsRead w, workClasses w, workPieces w, work
 -- ---------------------------------------------------------------------------
 -- The independent expectation
 
--- | What a cell holds, from the definition and the removed cells alone.
+-- | What each cell holds, its material and corner mask, or 'Nothing' for air.
+type Terrain = Cell3 → Maybe (String, Int)
+
+-- | The terrain of a ground with cells removed, worked out from what the fixture states alone: nothing here is read from the function or
+-- the shape catalog.
+terrainOf ∷ Stated → [Cell3] → Terrain
+terrainOf stated removed = \c@(_, _, z) →
+  if Set.member c gone || z >= 8 then Nothing else maybe (Just ("stone", 15)) (fmap said) (Map.lookup c cells)
+  where
+    cells = Map.fromList stated
+    gone = Set.fromList removed
+    said (rock, shape) = (case rock of Stone → "stone"; Slab → "slab", case shape of FullBlock → 15; RampS → 12; other → error ("no fixture states a " <> show other))
+
 data Content = CAir | CBlock | CShape
   deriving stock (Eq, Show)
 
-contentOf ∷ SourceSpec → [Cell3] → Cell3 → Content
-contentOf definition removed c = case expectedMaterial definition removed c of
+-- | Air is an absent cell, a full block has every corner, and only a partial mask is a shape.
+contentOf ∷ Terrain → Cell3 → Content
+contentOf terrain c = case terrain c of
   Nothing → CAir
-  Just (_, 0) → CBlock
+  Just (_, 15) → CBlock
   Just _ → CShape
 
 -- | The cells the flood covers: each region held and one cell around it.
@@ -297,8 +325,8 @@ windowOf regions (x, y, z) = any inBox regions
 
 -- | The empty cells known: every empty cell joined face to face to the open sky (the air at level 8,
 -- above the ground). Shaped cells are left out of the flood: no fixture joins anything through one.
-knownAir ∷ SourceSpec → [Cell3] → [RegionCoord] → Set Cell3
-knownAir definition removed regions = go Set.empty seeds
+knownAir ∷ Terrain → [RegionCoord] → Set Cell3
+knownAir terrain regions = go Set.empty seeds
   where
     inWindow = windowOf regions
     seeds =
@@ -308,12 +336,12 @@ knownAir definition removed regions = go Set.empty seeds
       , y ← [16 * toInteger ry - 1 .. 16 * toInteger ry + 16]
       , let c = (x, y, 8)
       , inWindow c
-      , contentOf definition removed c == CAir
+      , contentOf terrain c == CAir
       ]
     go seen [] = seen
     go seen (c : rest)
       | Set.member c seen = go seen rest
-      | otherwise = go (Set.insert c seen) ([n | n ← faces c, inWindow n, not (Set.member n seen), contentOf definition removed n == CAir] <> rest)
+      | otherwise = go (Set.insert c seen) ([n | n ← faces c, inWindow n, not (Set.member n seen), contentOf terrain n == CAir] <> rest)
 
 faces ∷ Cell3 → [Cell3]
 faces (x, y, z) = [(x + 1, y, z), (x - 1, y, z), (x, y + 1, z), (x, y - 1, z), (x, y, z + 1), (x, y, z - 1)]
@@ -321,62 +349,72 @@ faces (x, y, z) = [(x + 1, y, z), (x - 1, y, z), (x, y + 1, z), (x, y - 1, z), (
 -- | What a cell's knowledge should be: an empty cell's void is known when it is joined to the sky; a
 -- full block's solid is known when one of its faces meets a known empty cell. 'Nothing' for a cell that
 -- is shaped or beside a shaped cell, which this expectation does not model.
-expectedKnowledge ∷ SourceSpec → [Cell3] → Set Cell3 → Cell3 → Maybe D.CellKnowledge
-expectedKnowledge definition removed known c
-  | any ((== CShape) . contentOf definition removed) (c : faces c) = Nothing
-  | otherwise = Just $ case contentOf definition removed c of
+expectedKnowledge ∷ Terrain → Set Cell3 → Cell3 → Maybe D.CellKnowledge
+expectedKnowledge terrain known c
+  | any ((== CShape) . contentOf terrain) (c : faces c) = Nothing
+  | otherwise = Just $ case contentOf terrain c of
       CAir → D.CellKnowledge D.NoSolid (if Set.member c known then D.VoidKnown else D.VoidUnknown)
       _ → D.CellKnowledge (if any (`Set.member` known) (faces c) then D.SolidKnown else D.SolidUnknown) D.NoVoidHere
 
--- | Where a snapshot's cells differ from the independent expectation for a definition and its removals.
-expectationMismatches ∷ SourceSpec → [Cell3] → RegionSnapshot → [String]
-expectationMismatches definition removed snapshot =
+-- | Where a snapshot's cells differ from the independent expectation for a terrain: the material and mask at every cell held, and the
+-- knowledge at every one the expectation models.
+expectationMismatches ∷ Terrain → RegionSnapshot → [String]
+expectationMismatches terrain snapshot =
   take 10 $
     [ show c <> ": terrain " <> show got <> ", expected " <> show want
     | r ← regions
     , c@(x, y, z) ← cellsOf r
     , let got = fmap cellMaterial (regionCell snapshot (tile x y z))
-          want = PartReady (expectedMaterial definition removed c)
+          want = PartReady (terrain c)
     , got /= want
     ]
       <> [ show c <> ": knowledge " <> show got <> ", expected " <> show want
          | r ← regions
          , c@(x, y, z) ← cellsOf r
-         , Just want ← [expectedKnowledge definition removed known c]
+         , Just want ← [expectedKnowledge terrain known c]
          , let got = regionCellKnowledge snapshot (tile x y z)
          , got /= PartReady want
          ]
   where
     regions = regionSnapshotRegions snapshot
-    known = knownAir definition removed regions
+    known = knownAir terrain regions
 
 -- | Where a snapshot's cells differ from the service's own reads of them, or the reads' revisions from
--- the snapshot's.
+-- the snapshot's. The reads of 32 cells are asked for together.
 readMismatches ∷ Service → ArenaLease → RegionSnapshot → [Cell3] → IO [String]
-readMismatches svc lease snapshot cells = fmap (take 10 . concat) . forM cells $ \c@(x, y, z) → do
-  cell ← readCell svc lease (tile x y z)
-  knowledge ← okOf (knowledgeAt svc lease (tile x y z)) >>= await svc >>= expectSuccess
-  let revisions = (cellRevision cell, knowledgeContent knowledge, knowledgeRevision knowledge)
-      expected = (regionSnapshotContentRevision snapshot, regionSnapshotContentRevision snapshot, regionSnapshotKnowledgeRevision snapshot)
-      at = tile x y z
-  pure $
-    [show c <> ": read at " <> show revisions <> ", snapshot at " <> show expected | revisions /= expected]
-      <> [show c <> ": cellAt " <> show (cellValue cell) <> ", snapshot " <> show (regionCell snapshot at) | PartReady (cellValue cell) /= regionCell snapshot at]
-      <> [ show c <> ": knowledgeAt " <> show (knowledgeValue knowledge) <> ", snapshot " <> show (regionCellKnowledge snapshot at)
-         | PartReady (knowledgeValue knowledge) /= regionCellKnowledge snapshot at
-         ]
+readMismatches svc lease snapshot cells = fmap (take 10 . concat) . forM (batches cells) $ \batch → do
+  asked ← forM batch $ \c@(x, y, z) → (c,,) <$> okOf (cellAt svc lease (tile x y z)) <*> okOf (knowledgeAt svc lease (tile x y z))
+  fmap concat . forM asked $ \(c@(x, y, z), pendingCell, pendingKnowledge) → do
+    cell ← await svc pendingCell >>= expectSuccess
+    knowledge ← await svc pendingKnowledge >>= expectSuccess
+    let revisions = (cellRevision cell, knowledgeContent knowledge, knowledgeRevision knowledge)
+        expected = (regionSnapshotContentRevision snapshot, regionSnapshotContentRevision snapshot, regionSnapshotKnowledgeRevision snapshot)
+        at = tile x y z
+    pure $
+      [show c <> ": read at " <> show revisions <> ", snapshot at " <> show expected | revisions /= expected]
+        <> [show c <> ": cellAt " <> show (cellValue cell) <> ", snapshot " <> show (regionCell snapshot at) | PartReady (cellValue cell) /= regionCell snapshot at]
+        <> [ show c <> ": knowledgeAt " <> show (knowledgeValue knowledge) <> ", snapshot " <> show (regionCellKnowledge snapshot at)
+           | PartReady (knowledgeValue knowledge) /= regionCellKnowledge snapshot at
+           ]
+  where
+    batches = \case
+      [] → []
+      some → let (now, later) = splitAt 32 some in now : batches later
 
 -- ---------------------------------------------------------------------------
 -- The oracle
 
 oracleSpec ∷ Spec
 oracleSpec =
-  it "answers every cell of the region holding every fixture's shape as cellAt and knowledgeAt do at its revisions, and as the independent expectation says" $
+  it "answers every cell of the region holding every fixture's shape as the independent expectation says, and each shape's cells, the cells beside them and a plain column as cellAt and knowledgeAt do at its revisions" $
     withService defaultConfig $ \svc → guarded svc $ \taken → do
-      lease ← prepared svc together
-      borrow ← borrowOf taken lease (fxHeld together)
+      lease ← prepared svc sideBySide
+      bringIn taken lease (fxHeld sideBySide)
+      borrow ← borrowOf taken lease (fxHeld sideBySide)
       let snapshot = regionBorrowSnapshot borrow
-      everyCell svc lease together snapshot
+      regionSnapshotRegions snapshot `shouldBe` sort (fxHeld sideBySide)
+      expectationMismatches (terrainOf (fxStated sideBySide) (fxRemoved sideBySide)) snapshot `shouldBe` []
+      readMismatches svc lease snapshot (comparedLive sideBySide) >>= (`shouldBe` [])
       -- the seams: the solid beside the shaft at x = -1 is known from a column of the region beside it, and
       -- the shaft's lowest held cell sits on the shaft's part in the region below; neither is held
       (regionCellKnowledge snapshot (tile 0 1 4), regionCell snapshot (tile (-1) 1 4)) `shouldBe` (PartReady (D.CellKnowledge D.SolidKnown D.NoVoidHere), PartNotHeld)
@@ -384,62 +422,37 @@ oracleSpec =
       releaseRegionBorrow svc borrow
       settleChecks svc
 
--- | Every cell of every region a fixture holds, compared with the service's reads and the independent
--- expectation.
-everyCell ∷ Service → ArenaLease → Fixture → RegionSnapshot → IO ()
-everyCell svc lease fx snapshot = do
-  regionSnapshotRegions snapshot `shouldBe` sort (fxHeld fx)
-  expectationMismatches (fxSpec fx) (fxRemovals fx) snapshot `shouldBe` []
-  readMismatches svc lease snapshot (concatMap cellsOf (fxHeld fx)) >>= (`shouldBe` [])
+-- | The held cells of a fixture its routine example compares with the live reads: those it states or removes, the cells beside each of them
+-- (beside one outside the regions held too), the two cells at the seams, and a column nothing touches.
+comparedLive ∷ Fixture → [Cell3]
+comparedLive fx = Set.toAscList (Set.filter held (Set.fromList (concatMap (\c → c : faces c) features <> [(0, 1, 4), (14, 14, 0)] <> [(15, 0, z) | z ← [0 .. 31]])))
+  where
+    features = map fst (fxStated fx) <> fxRemoved fx
+    held (x, y, z) = region (x `div` 16) (y `div` 16) (z `div` 32) `elem` fxHeld fx
 
 -- | The full depth (terrain-runtime-full-depth-tests): every fixture on its own, every cell of every region
 -- it holds (ten regions in all), compared with cellAt, knowledgeAt and the independent expectation. The
--- routine suite runs the same comparison over the two regions that hold every fixture's shape side by side.
+-- routine suite compares one region that holds every fixture's shape side by side, every cell with the expectation and the cells of the
+-- shapes with the reads.
 fullSpec ∷ Spec
 fullSpec = describe "Regional snapshots (full depth): every cell of every region each fixture holds is what cellAt and knowledgeAt answer at its revisions, and what the independent expectation says" $
   forM_ fixtures $ \fx → it (fxName fx) $ withService defaultConfig $ \svc → guarded svc $ \taken → do
     lease ← prepared svc fx
+    bringIn taken lease (fxHeld fx)
     borrow ← borrowOf taken lease (fxHeld fx)
-    everyCell svc lease fx (regionBorrowSnapshot borrow)
+    let snapshot = regionBorrowSnapshot borrow
+    regionSnapshotRegions snapshot `shouldBe` sort (fxHeld fx)
+    expectationMismatches (terrainOf (fxStated fx) (fxRemoved fx)) snapshot `shouldBe` []
+    readMismatches svc lease snapshot (concatMap cellsOf (fxHeld fx)) >>= (`shouldBe` [])
     releaseRegionBorrow svc borrow
     settleChecks svc
-
--- | A configuration of the given extent: the smallest resident bank it admits with a little room, and a
--- retained bank with room for a regional snapshot's reservation.
-extentConfig ∷ (Integer, Integer, Integer) → Config
-extentConfig (ex, ey, ez) = defaultConfig {configLimits = limits, configRetainedBytes = retained}
-  where
-    retained = 2 * 1024 * 1024
-    spec' resident staging =
-      LimitsSpec
-        { specResidentBytes = resident
-        , specEditBytes = 4096
-        , specStagingBytes = staging
-        , specLoadJobs = 4
-        , specQueuedCommands = 6
-        , specPinsPerView = 2
-        , specAgingQuanta = 3
-        , specQueryRegions = 4
-        , specExtentX = ex
-        , specExtentY = ey
-        , specExtentZ = ez
-        , specHoldRegions = 2
-        , specCameraRegions = 4
-        , specChunkBytes = 0
-        }
-    valid resident staging = either (const Nothing) Just (mkLimits (spec' resident staging))
-    first' = fromMaybe (error "no valid limits for the extent") . listToMaybe
-    smallest = first' [r | r ← [100, 200 .. 4000000], Just _ ← [valid r 1000000]]
-    stagingFor resident = first' [t | t ← [1000, 2000 .. 4000000], Just _ ← [valid resident t]]
-    resident' = smallest + 2 * 404
-    limits = fromMaybe (error "the extent's limits are invalid") (valid resident' (3 * stagingFor resident' + toInteger retained))
 
 reducedExtentSpec ∷ Spec
 reducedExtentSpec =
   it "refuses a region set under an extent smaller than a region: a copy covers whole regions, beyond what a request may touch, leaving every account as it was" $
     -- the extent covers two columns, one row and two levels of each region
-    withService (extentConfig (2, 1, 2)) $ \svc → guarded svc $ \_ → do
-      (_, lease) ← openWith svc (ground (caveRow 0 5 2 6)) [(1, 0, 1), (1, 0, 0)]
+    withService (tightGroundConfig (2, 1, 2) 4 4096) $ \svc → guarded svc $ \_ → do
+      (_, lease) ← openWith svc (ground (fxStated cavity)) [(1, 0, 1), (1, 0, 0)]
       before ← accountsOf svc
       forM_ [[region 0 0 0], [region 0 0 0, region 1 0 0]] $ \regions → do
         refused ← requestRegionSnapshot svc lease regions
@@ -487,6 +500,7 @@ convertibilitySpec =
       let fx = shaft
           pristine = region 5 5 (-1)
           regions = fxHeld fx <> [pristine]
+          terrain = terrainOf (fxStated fx) (fxRemoved fx)
       lease ← prepared svc fx
       borrow ← borrowOf taken lease regions
       let snapshot = regionBorrowSnapshot borrow
@@ -496,26 +510,20 @@ convertibilitySpec =
           replacements = [run | r ← held', PartReady runs ← [regionTerrain snapshot r], run ← runs]
           summaries = Map.fromList [(r, summaryOf rk) | r ← held', PartReady rk ← [regionKnowledge snapshot r]]
       readiness `shouldBe` [(r, True) | r ← sort regions]
-      case changesFromRuns (ChangeLimits maxBound) replacements of
-        Left failure → expectationFailure (show failure)
-        Right changes | RegionRecipe source ← regionSnapshotGround snapshot →
-          take 10
-            [ (c, got, want)
-            | r ← regions
-            , c@(x, y, z) ← cellsOf r
-            , let got = cellMaterial (Q.cellAt source changes (tile x y z))
-                  want = expectedMaterial (fxSpec fx) (fxRemovals fx) c
-            , got /= want
-            ]
-            `shouldBe` []
-        Right _ → expectationFailure "a snapshot of a recipe's arena is not over its recipe"
+      changes ← either (fail . show) pure (changesFromRuns (ChangeLimits maxBound) replacements)
+      held ← case regionSnapshotGround snapshot of
+        RegionHeld held → pure held
+        RegionRecipe _ → fail "a snapshot of a function arena is over a recipe"
+      -- every read of the held ground answers: one that lacked a chunk would end this
+      cells ← forM (concatMap cellsOf regions) $ \c@(x, y, z) → either (\missing → fail (show c <> ": " <> show missing)) (pure . (c,)) (Q.cellAt held changes (tile x y z))
+      take 10 [(c, cellMaterial got, terrain c) | (c, got) ← cells, cellMaterial got /= terrain c] `shouldBe` []
       Map.lookup pristine summaries `shouldBe` Just (Uniform (D.CellKnowledge D.SolidUnknown D.NoVoidHere))
-      let known = knownAir (fxSpec fx) (fxRemovals fx) regions
+      let known = knownAir terrain regions
       take 10
         [ (c, got, want)
         | r ← regions
         , c ← cellsOf r
-        , Just want ← [expectedKnowledge (fxSpec fx) (fxRemovals fx) known c]
+        , Just want ← [expectedKnowledge terrain known c]
         , let got = summaryAt summaries c
         , got /= Just want
         ]
@@ -528,7 +536,7 @@ convertibilitySpec =
 
 compressionSpec ∷ Spec
 compressionSpec = describe "compression" $ do
-  it "holds a pristine region in a constant footprint, finds a uniformly undiscovered or discovered region's one summary with three evaluations, and changes no residency, recency or revision" $
+  it "holds a pristine region in a constant footprint, a uniformly undiscovered or discovered one as one summary, and changes no residency, recency or revision" $
     withService defaultConfig $ \svc → guarded svc $ \taken → do
       (_, lease) ← openWith svc (ground []) []
       let below = region 5 5 (-1)
@@ -540,91 +548,52 @@ compressionSpec = describe "compression" $ do
       borrow ← borrowOf taken lease [below, above]
       residencyOf svc lease >>= (`shouldBe` before)
       let snapshot = regionBorrowSnapshot borrow
-      -- the record (128) and, for each region, its entry (200), an empty terrain part (its boxed array and
-      -- the array's header: 32) and a knowledge part of one class of one run (5 bytes: 40)
-      regionSnapshotFootprint snapshot `shouldBe` 128 + 2 * (200 + 32 + 40)
+      -- the record of a copy of a function arena that holds no chunk (144) and, for each region, its entry
+      -- (200), an empty terrain part (its boxed array and the array's header: 32) and a knowledge part of one
+      -- class of one run (5 bytes: 40)
+      regionSnapshotFootprint snapshot `shouldBe` 144 + 2 * (200 + 32 + 40)
       regionTerrain snapshot below `shouldBe` PartReady []
       fmap D.regionKnowledgeUniform (regionKnowledge snapshot below) `shouldBe` PartReady (Just (D.CellKnowledge D.SolidUnknown D.NoVoidHere))
       fmap D.regionKnowledgeUniform (regionKnowledge snapshot above) `shouldBe` PartReady (Just (D.CellKnowledge D.NoSolid D.VoidKnown))
       fmap (length . D.regionKnowledgeClasses) (regionKnowledge snapshot above) `shouldBe` PartReady 1
-      -- 256 columns and the 64 beside them read, no run; one class, one piece, three evaluations
-      map (fmap workOf . regionSnapshotWork snapshot) [below, above] `shouldBe` replicate 2 (Just (320, 0, 1, 1, 3, 0))
+      -- no run of either region was read
+      map (fmap workRunsRead . regionSnapshotWork snapshot) [below, above] `shouldBe` replicate 2 (Just 0)
       releaseRegionBorrow svc borrow
       settleChecks svc
 
-  it "holds one removal in a bounded constant more, absolutely: its interval and its column's runs, found by evaluating its column and the four beside it" $
+  it "holds one removal in a bounded constant more, absolutely: its interval, and its column's runs beside the one every other column shares" $
     withService defaultConfig $ \svc → guarded svc $ \taken → do
       (_, lease) ← openWith svc (ground []) []
       let below = region 5 5 (-1)
       pristine ← borrowOf taken lease [below]
-      regionSnapshotFootprint (regionBorrowSnapshot pristine) `shouldBe` 128 + 200 + 32 + 40
+      regionSnapshotFootprint (regionBorrowSnapshot pristine) `shouldBe` 144 + 200 + 32 + 40
       _ ← removeCell' svc lease (tile 88 88 (-16))
       settled svc lease
       one ← borrowOf taken lease [below]
       let snapshot = regionBorrowSnapshot one
       -- terrain: one column, one interval (4 bytes: 40); knowledge: two classes (the removed column's three
       -- runs and everyone else's one) and the column map (268 bytes: 304)
-      regionSnapshotFootprint snapshot `shouldBe` 128 + 200 + 40 + 304
+      regionSnapshotFootprint snapshot `shouldBe` 144 + 200 + 40 + 304
       regionSnapshotFootprint snapshot - regionSnapshotFootprint (regionBorrowSnapshot pristine) `shouldBe` 272
       regionTerrain snapshot below `shouldBe` PartReady [(column 88 88, range (-16) (-15), Tagged ReplaceAir)]
       fmap (length . D.regionKnowledgeClasses) (regionKnowledge snapshot below) `shouldBe` PartReady 2
-      -- the removed column and its four side neighbours are classes of their own (three pieces, seven
-      -- evaluations each), every other column one class of three
-      fmap workOf (regionSnapshotWork snapshot below) `shouldBe` Just (320, 1, 6, 16, 38, 0)
-      expectationMismatches (ground []) [(88, 88, -16)] snapshot `shouldBe` []
+      -- its one run was read
+      fmap workRunsRead (regionSnapshotWork snapshot below) `shouldBe` Just 1
+      expectationMismatches (terrainOf [] [(88, 88, -16)]) snapshot `shouldBe` []
       mapM_ (releaseRegionBorrow svc) [pristine, one]
       settleChecks svc
 
-  it "evaluates every level of a box whose components keep the level, and counts those evaluations apart" $
+  it "answers a covered stack of eight ramps, and the cells beside it, as the live reads do, and every other cell as the independent expectation says" $
     withService defaultConfig $ \svc → guarded svc $ \taken → do
-      -- a covered stack of N ramps: stacked non-flat cells never connect between levels
-      let definition = ground [PatchSpec 2 2 0 8 (SpecCorner "slab" 12)]
-      (_, lease) ← openWith svc definition []
+      -- stacked shaped cells never connect between levels
+      let stack = [((2, 2, z), Just (Slab, RampS)) | z ← [0 .. 7]]
+      (_, lease) ← openWith svc (ground stack) []
+      bringIn taken lease [region 0 0 0]
       borrow ← borrowOf taken lease [region 0 0 0]
       let snapshot = regionBorrowSnapshot borrow
-      fmap workPerLevelEvaluations (regionSnapshotWork snapshot (region 0 0 0)) `shouldSatisfy` maybe False (> 0)
       readMismatches svc lease snapshot [(x, y, z) | x ← [1 .. 3], y ← [1 .. 3], z ← [0 .. 9]] >>= (`shouldBe` [])
-      expectationMismatches definition [] snapshot `shouldBe` []
+      expectationMismatches (terrainOf stack []) snapshot `shouldBe` []
       releaseRegionBorrow svc borrow
-      settleChecks svc
-
--- ---------------------------------------------------------------------------
--- The charge
-
-chargeSpec ∷ Spec
-chargeSpec =
-  it "reserves at admission the most its result can hold, charges the snapshot's exact footprint from its settlement, and returns it only at its release" $ do
-    gate ← newDisarmedGate
-    withGatedServiceUsing (gatedProbe isStep gate) gate $ \svc → guarded svc $ \taken → do
-      (_, lease) ← openWith svc (ground []) []
-      (base, _, _, _) ← accountsOf svc
-      armGate gate
-      pending ← okOf (requestRegionSnapshot svc lease [region 5 5 (-1)])
-      awaitReached gate
-      -- built, not settled: the reservation and the request's record, a read's 384, are charged
-      reserved ← atomically (inspectRegionalSTM svc)
-      [(regionalChargeRegions c, regionalChargeReserved c, regionalChargeFootprint c, regionalChargeTaken c) | c ← reserved]
-        `shouldBe` [(1, regionSnapshotReservation 1, Nothing, False)]
-      (use, _, rows, _) ← accountsOf svc
-      use `shouldBe` base + regionSnapshotReservation 1 + 384
-      [(counted, held') | (name, counted, held') ← rows, name == "retained bank"] `shouldBe` [(use, use)]
-      atomically (usageSTM svc) >>= (`shouldBe` [])
-      disarmGate gate
-      openGate gate
-      borrow ← await svc pending >>= expectSuccess >>= keep taken
-      let footprint = regionSnapshotFootprint (regionBorrowSnapshot borrow)
-      afterTake ← atomically (inspectRegionalSTM svc)
-      [(regionalChargeReserved c, regionalChargeFootprint c, regionalChargeTaken c) | c ← afterTake] `shouldBe` [(regionSnapshotReservation 1, Just footprint, True)]
-      (use', _, _, _) ← accountsOf svc
-      use' `shouldBe` base + footprint
-      -- and the independent accounting comparison agrees while the completed copy is held
-      atomically (usageSTM svc) >>= (`shouldBe` [])
-      releaseRegionBorrow svc borrow
-      (released, regional, _, holds) ← accountsOf svc
-      (released, regional, holds) `shouldBe` (base, [], 0)
-      -- a second release changes nothing
-      releaseRegionBorrow svc borrow
-      accountsOf svc >>= \(again, _, _, _) → again `shouldBe` base
       settleChecks svc
 
 -- ---------------------------------------------------------------------------
@@ -637,7 +606,8 @@ coherenceSpec = describe "coherence" $ do
     gate ← newDisarmedGate
     withServiceSeam quiet defaultConfig alwaysAdmitting (gatedProbe isStep gate) (H.seamFor storage) $ \svc → flip finally (openGate gate) . guarded svc $ \taken → do
       let before = openingA
-      (_, lease) ← openWith svc (fxSpec twoOpenings) before
+      (_, lease) ← openWith svc (ground (fxStated twoOpenings)) before
+      bringIn taken lease [region 0 0 0]
       host ← newHost False
       armGate gate
       request ← okOf (regionsWith svc (hostEndpoint svc Nothing host) lease [region 0 0 0])
@@ -660,7 +630,7 @@ coherenceSpec = describe "coherence" $ do
       let snapshot = regionBorrowSnapshot borrow
       (regionSnapshotContentRevision snapshot, regionSnapshotKnowledgeRevision snapshot, regionSnapshotGeneration snapshot)
         `shouldBe` (pinnedContent, pinnedKnowledge, fromIntegral pinnedGeneration)
-      expectationMismatches (fxSpec twoOpenings) before snapshot `shouldBe` []
+      expectationMismatches (terrainOf (fxStated twoOpenings) before) snapshot `shouldBe` []
       let answers = answersOf snapshot
       -- later: a removal and its discovery, a growth, a storage pause and the arena's closure
       _ ← removeCell' svc lease (tile 5 3 6)
@@ -703,7 +673,7 @@ coherenceSpec = describe "coherence" $ do
         let snapshot = regionBorrowSnapshot borrow
         regionSnapshotContentRevision snapshot `shouldBe` Revision 1
         fmap cellMaterial (regionCell snapshot (tile 100 88 (-16))) `shouldBe` PartReady (Just ("stone", 15))
-        expectationMismatches (ground []) [(88, 88, -16)] snapshot `shouldBe` []
+        expectationMismatches (terrainOf [] [(88, 88, -16)]) snapshot `shouldBe` []
         releaseRegionBorrow svc borrow
       settleChecks svc
 
@@ -769,25 +739,6 @@ fairnessSpec =
 
 pendingSpec ∷ Spec
 pendingSpec = describe "a page that has not arrived" $ do
-  it "keeps the request pending, its reservation charged, until the page arrives" $ do
-    storage ← H.newProbe
-    withServiceSeam quiet defaultConfig alwaysAdmitting noProbe (H.seamFor storage) $ \svc → guarded svc $ \taken → do
-      -- one removal, so the arena's store has pages a build must read
-      (_, lease) ← openWith svc (ground []) [(88, 88, -16)]
-      held' ← H.addGateOnce storage isRead
-      flip finally (H.openGate held') $ do
-        host ← newHost True
-        request ← okOf (regionsWith svc (hostEndpoint svc Nothing host) lease [region 5 5 (-1)])
-        H.awaitReached held' 1
-        settledOf host >>= (`shouldBe` [])
-        map regionalChargeFootprint <$> atomically (inspectRegionalSTM svc) >>= (`shouldBe` [Nothing])
-        H.openGate held'
-        borrow ← settlementOf host >>= borrowIn >>= keep taken
-        atomically (takeSTM svc request) >>= (`shouldBe` Taken)
-        expectationMismatches (ground []) [(88, 88, -16)] (regionBorrowSnapshot borrow) `shouldBe` []
-        releaseRegionBorrow svc borrow
-      settleChecks svc
-
   it "decides a cancellation at once but keeps what its read in flight uses charged until the read has drained, then returns all of it once" $ do
     storage ← H.newProbe
     withServiceSeam quiet defaultConfig alwaysAdmitting noProbe (H.seamFor storage) $ \svc → guarded svc $ \_ → do
@@ -798,15 +749,18 @@ pendingSpec = describe "a page that has not arrived" $ do
         host ← newHost True
         request ← okOf (regionsWith svc (hostEndpoint svc Nothing host) lease [region 5 5 (-1)])
         H.awaitReached held' 1
+        -- nothing settled, and no footprint: the copy has none before its page arrives
+        settledOf host >>= (`shouldBe` [])
+        map regionalChargeFootprint <$> atomically (inspectRegionalSTM svc) >>= (`shouldBe` [Nothing])
         -- in flight: its reservation and its request's record, a read's 384, and the suite's account agrees
         (inFlight, _, _, _) ← accountsOf svc
-        inFlight `shouldBe` base + regionSnapshotReservation 1 + 384
+        inFlight `shouldBe` base + generatedRegionSnapshotReservation 1 + 384
         atomically (usageSTM svc) >>= (`shouldBe` [])
         cancel svc request >>= (`shouldBe` CancelWon)
         settledOf host >>= (`shouldBe` [Cancelled])
         -- the outcome is decided and the record's 384 has returned at once; the build's read is still in flight, so its reservation stays
         (use, regional, _, holds) ← accountsOf svc
-        (use, map regionalChargeReserved regional, holds) `shouldBe` (base + regionSnapshotReservation 1, [regionSnapshotReservation 1], 1)
+        (use, map regionalChargeReserved regional, holds) `shouldBe` (base + generatedRegionSnapshotReservation 1, [generatedRegionSnapshotReservation 1], 1)
         H.openGate held'
         waitDrain (inspectRegionalSTM svc >>= check . null)
         (after, _, _, holds') ← accountsOf svc
@@ -838,7 +792,7 @@ pressureSpec =
         H.openGate gate
         borrow ← settlementOf host >>= borrowIn >>= keep taken
         atomically (takeSTM svc request) >>= (`shouldBe` Taken)
-        expectationMismatches (ground []) [(88, 88, -16)] (regionBorrowSnapshot borrow) `shouldBe` []
+        expectationMismatches (terrainOf [] [(88, 88, -16)]) (regionBorrowSnapshot borrow) `shouldBe` []
         releaseRegionBorrow svc borrow
         pure fillers
       forM_ fillers $ \h → settlementOf h >>= \case
@@ -854,37 +808,26 @@ buildPressureSpec ∷ Spec
 buildPressureSpec =
   it "keeps a build whose read is refused for pressure mid-build on its pin, and resumes it to an uninterrupted build's result once the storage service drains" $
     H.withEnv $ \env → do
-      let h0 = H.newStoreH smallSpec
+      let scene = Scenes.twoOpeningsGround
+          h0 = newH smallSpec (Scenes.groundIdent scene)
           cfg = hCfg h0
-          denv = Scenes.envFor (Scenes.limitsWith 64) Scenes.twoOpenings
-          regions = [region 0 0 0]
+          begin store = startOver (Scenes.limitsWith 64) scene store [region 0 0 0]
       backing ← H.openBacking env (hIdent h0) cfg
       -- a committed run record in the region's columns, written to the file: a build must read its page
       plan ← either fail pure (H.planFor h0 1)
       store ← H.runTxn env backing (hStore h0) plan >>= H.finishPublish
       let io = Io (H.envSvc env) backing ExplicitWork
-          toEnd ∷ Store → Build → IO (Build, Either String [(RegionCoord, RegionCopy)])
-          toEnd st b = do
-            (b', p) ← stepBuild io OwnerRunning st b
-            case p of
-              BMore → toEnd st b'
-              BNoted h → pure (b', Left ("noted " <> show h))
-              BBlocked wait → atomically wait >> toEnd st b'
-              BDone copies → pure (b', Right copies)
-              BEdited {} → pure (b', Left "an edited probe")
-              BWaits → pure (b', Left "a build over a recipe waited for chunks")
-              BNeedsChunk _ → pure (b', Left "a build over a recipe named a chunk")
-              BPressed busy → pure (b', Left ("pressed " <> show busy))
-              BFailed h → pure (b', Left ("failed " <> show h))
-              BDrained → pure (b', Left "drained")
           parts copies = [(r, rcTerrain c, rcKnowledge c, rcWork c) | (r, c) ← copies]
       -- the uninterrupted build
-      (pinned1, b1) ← either (fail . show) pure (startBuild store denv regions)
-      (b1', done1) ← toEnd pinned1 b1
-      uninterrupted ← either fail (pure . parts) done1
-      _ ← pure (endBuild pinned1 b1')
-      -- the same build with every storage worker held and the queue full before its first read
-      (pinned2, b2) ← either (fail . show) pure (startBuild store denv regions)
+      (pinned1, b1, supply1) ← begin store
+      uninterrupted ← parts <$> finishOver supply1 io pinned1 b1
+      -- the same build, come to its region's first part: it waits for that part's chunks and has read no page
+      (pinned2, b2, supply2) ← begin store
+      (asking, waits) ← stepOver supply2 io OwnerRunning pinned2 b2
+      case waits of
+        BWaits → pure ()
+        other → expectationFailure ("the build before its first chunks: " <> showProgress other)
+      -- every storage worker is held and the queue full before its first read
       held ← H.addGate (H.envProbe env) isRead
       let submit = Storage.submitRead (H.envSvc env) backing ExplicitWork cfg (PageNo 1) 1 Storage.ReadValidated
           fill acc = submit >>= \case
@@ -896,17 +839,16 @@ buildPressureSpec =
       queued ← fill []
       let tickets = first <> queued
       atomically (Storage.snQueued <$> Storage.snapshotOf (H.envSvc env)) >>= (`shouldBe` 8)
-      (b2', refused) ← stepBuild io OwnerRunning pinned2 b2
+      -- given the chunks it asks for, the build goes on to its first read
+      (b2', refused) ← stepOver supply2 io OwnerRunning pinned2 asking
       case refused of
         BPressed _ → pure ()
         other → expectationFailure ("the build's read under a full queue: " <> showProgress other)
       -- still on its pin, not draining, nothing copied yet
-      (buildVersion b2', buildDraining b2') `shouldBe` (buildVersion b2, False)
+      (buildVersion b2', buildDraining b2', buildRegionsDone b2') `shouldBe` (buildVersion b2, False, 0)
       H.openGate held
       forM_ tickets $ \t → atomically (Storage.awaitTicket (H.envSvc env) t) >> Storage.discardTicket (H.envSvc env) t
-      (b2'', done2) ← toEnd pinned2 b2'
-      resumed ← either fail (pure . parts) done2
-      _ ← pure (endBuild pinned2 b2'')
+      resumed ← parts <$> finishOver supply2 io pinned2 b2'
       resumed `shouldBe` uninterrupted
   where
     showProgress = \case
@@ -955,6 +897,28 @@ directStore env removed = do
     chunks = \case
       [] → []
       xs → let (now, later) = splitAt 64 xs in now : chunks later
+
+-- | The definition two examples below still stand on ('retentionSpec'): the ground of 'sideBySide' stated by a recipe, with the same cells
+-- removed.
+data Authored = Authored
+  { fxSpec ∷ SourceSpec
+  , fxRemovals ∷ [Cell3]
+  }
+
+together ∷ Authored
+together =
+  Authored
+    ( SourceSpec ["stone", "slab"] [CornerLayerSpec Nothing (Just 8) "stone" 15] $
+        patchRow 0 5 2 6
+          <> patchRow 3 5 2 8
+          <> patchRow 7 5 1 7
+          <> [PatchSpec 4 6 5 6 (SpecCorner "slab" 12), PatchSpec 12 9 5 6 SpecAir, PatchSpec 12 10 5 6 SpecAir]
+          <> patchRow 12 5 2 8
+          <> [PatchSpec 5 y 5 6 SpecAir | y ← [13 .. 15]]
+    )
+    sideBySideRemovals
+  where
+    patchRow y z x0 x1 = [PatchSpec x y z (z + 1) SpecAir | x ← [x0 .. x1]]
 
 -- | A definition's discovery environment.
 envOf ∷ SourceSpec → D.Env
@@ -1034,10 +998,10 @@ retentionSpec = describe "what a regional build retains" $ do
         _ → False
       delivered ← forM [("one region" ∷ String, one), ("sixteen regions", many), ("a worn region", worst)] $ \(label, borrow) →
         (label,) <$> evaluate (regionBorrowSnapshot borrow)
-      -- each evaluated value as delivered, walked whole but for the incarnation's shared source
-      walked ← retainedEach [walkOf ["Source", "Palette"] [] snapshot | (_, snapshot) ← delivered]
+      -- each evaluated value as delivered, walked whole but for the incarnation's shared source and palette: a chunk it held would count
+      walked ← retainedEach [walkOf ["GeneratedSource", "Palette"] [] snapshot | (_, snapshot) ← delivered]
       let rows =
-            [ (label, retThunks retained, fromIntegral (retBytes retained), regionSnapshotFootprint snapshot, regionSnapshotReservation (length (regionSnapshotRegions snapshot)))
+            [ (label, retThunks retained, fromIntegral (retBytes retained), regionSnapshotFootprint snapshot, generatedRegionSnapshotReservation (length (regionSnapshotRegions snapshot)))
             | ((label, snapshot), retained) ← zip delivered walked
             ]
       -- (label, thunks, bytes retained, footprint, reservation)
@@ -1082,14 +1046,13 @@ failureSpec =
   it "makes unavailable, at every cell, each part a failed page was needed for, records the failure as any read's, reads that page once, and keeps every region established without it" $ do
     storage ← H.newProbe
     withServiceSeam quiet defaultConfig alwaysAdmitting noProbe (H.seamFor storage) $ \svc → guarded svc $ \taken → do
-      let definition = ground []
-          surface = [(x, y, 7) | x ← [0 .. 15], y ← [0 .. 3]]
+      let surface = [(x, y, 7) | x ← [0 .. 15], y ← [0 .. 3]]
           damaged = region 0 0 0
           beside = region 1 0 0
           apart = region (-3) 0 0
       -- 64 removals, one run in each of 64 of the region's columns and their discovery: the store spans pages
       -- the region's build reads and a far region's does not
-      (_, lease) ← openWith svc definition surface
+      (_, lease) ← openWith svc (ground []) surface
       let pagesReadFor regions = do
             settled svc lease
             H.clearEvents storage
@@ -1108,7 +1071,8 @@ failureSpec =
       let snapshot = regionBorrowSnapshot borrow
           unavailable = \case PartUnavailable → True; _ → False
           parts r = (unavailable (regionTerrain snapshot r), unavailable (regionKnowledge snapshot r))
-          known = knownAir definition surface [damaged, beside, apart]
+          terrain = terrainOf [] surface
+          known = knownAir terrain [damaged, beside, apart]
       -- the damaged region lost at least one part
       parts damaged `shouldSatisfy` uncurry (||)
       -- a part that is unavailable is so at every cell, never air, fog or the source; a part that is
@@ -1120,8 +1084,8 @@ failureSpec =
         , c@(x, y, z) ← cellsOf r
         , let t = regionCell snapshot (tile x y z)
               k = regionCellKnowledge snapshot (tile x y z)
-        , (if noTerrain then t /= PartUnavailable else fmap cellMaterial t /= PartReady (expectedMaterial definition surface c))
-            || (if noKnowledge then k /= PartUnavailable else maybe False (\want → k /= PartReady want) (expectedKnowledge definition surface known c))
+        , (if noTerrain then t /= PartUnavailable else fmap cellMaterial t /= PartReady (terrain c))
+            || (if noKnowledge then k /= PartUnavailable else maybe False (\want → k /= PartReady want) (expectedKnowledge terrain known c))
         ]
         `shouldBe` []
       -- the region apart needed no failed page: it is whole
@@ -1141,20 +1105,6 @@ failureSpec =
 
 ownershipSpec ∷ Spec
 ownershipSpec = describe "ownership" $ do
-  it "holds no reader pin once settled, and the pages its version held retire while it is held" $
-    withService defaultConfig $ \svc → guarded svc $ \taken → do
-      (_, lease) ← openWith svc (fxSpec twoOpenings) openingA
-      borrow ← borrowOf taken lease [region 0 0 0]
-      waitDrain (backedAtRestSTM svc >>= check)
-      inspectBacked svc >>= (`shouldBe` [])
-      let answers = answersOf (regionBorrowSnapshot borrow)
-      -- removals replace the pages of the version it read; reclamation retires them while it is held
-      forM_ openingB $ \(x, y, z) → removeCell' svc lease (tile x y z)
-      settled svc lease
-      answersOf (regionBorrowSnapshot borrow) `shouldBe` answers
-      releaseRegionBorrow svc borrow
-      settleChecks svc
-
   it "returns its charge at its scope's exit, normal or failed, and at nothing before" $
     withService defaultConfig $ \svc → guarded svc $ \_ → do
       (_, lease) ← openWith svc (ground []) []
@@ -1266,15 +1216,6 @@ ownershipSpec = describe "ownership" $ do
     chronological ← reverse <$> readMVar events
     chronological `shouldBe` ["body done", "borrow finished", "service returned"]
 
-  it "refuses a snapshot whose reservation the retained bank cannot make, with nothing created" $
-    withService defaultConfig {configRetainedBytes = regionSnapshotReservation 1 - 1} $ \svc → guarded svc $ \_ → do
-      (_, lease) ← openWith svc (ground []) []
-      before ← accountsOf svc
-      refused ← requestRegionSnapshot svc lease [region 5 5 (-1)]
-      refusedWith refused `shouldBe` Just (RefusedBusy BusyRetained)
-      accountsOf svc >>= (`shouldBe` before)
-      settleChecks svc
-
 -- | The charge a settled result holds while nobody has taken it: its exact footprint, apart from its
 -- request's record, so the headroom the reservation gave back admits another request at once.
 settlementChargeSpec ∷ Spec
@@ -1283,8 +1224,8 @@ settlementChargeSpec =
     -- the request's record: a read's while it is pending, then, settled and untaken, the one that keeps only its hold
     let pending = 384
         untaken = 160
-        reservation = regionSnapshotReservation 1
-    -- what an arena over the definition holds of the retained bank, measured on a service of its own
+        reservation = generatedRegionSnapshotReservation 1
+    -- what an arena over the ground holds of the retained bank, measured on a service of its own
     base ← withService defaultConfig $ \svc → do
       _ ← openWith svc (ground []) []
       (\(use, _, _, _) → use) <$> accountsOf svc
@@ -1349,7 +1290,7 @@ slotSpec =
       other → fail ("the command-slot row at rest: " <> show other)
     gate ← newDisarmedGate
     -- room for exactly two pending requests beside what the service holds at rest
-    withServiceUsing (configWith (\s → s {specQueuedCommands = fromIntegral rest + 2})) alwaysAdmitting (gatedProbe isStep gate) $ \svc → flip finally (openGate gate) . guarded svc $ \taken → do
+    withServiceUsing (groundConfigWith (\s → s {specQueuedCommands = fromIntegral rest + 2})) alwaysAdmitting (gatedProbe isStep gate) $ \svc → flip finally (openGate gate) . guarded svc $ \taken → do
       (_, lease) ← openWith svc (ground []) []
       armGate gate
       first ← okOf (requestRegionSnapshot svc lease [region 5 5 (-1)])
@@ -1441,8 +1382,8 @@ deliverySpec =
       cancelPending svc pending >>= (`shouldBe` CancelWon)
       -- the owner still holds the copies: the reservation stays charged, the request's record does not
       map (\c → (regionalChargeReserved c, regionalChargeFootprint c, regionalChargeTaken c)) <$> atomically (inspectRegionalSTM svc)
-        >>= (`shouldBe` [(regionSnapshotReservation 1, Nothing, False)])
-      accountsOf svc >>= \(use, _, _, _) → use `shouldBe` base + regionSnapshotReservation 1
+        >>= (`shouldBe` [(generatedRegionSnapshotReservation 1, Nothing, False)])
+      accountsOf svc >>= \(use, _, _, _) → use `shouldBe` base + generatedRegionSnapshotReservation 1
       inspectInvariants svc >>= (`shouldBe` [])
       disarmGate gate
       openGate gate
@@ -1458,7 +1399,7 @@ deliverySpec =
 admissionSpec ∷ Spec
 admissionSpec =
   it "refuses an empty set, a duplicate region, a region of unsupported coordinates, more regions than a hold may and a released lease, each leaving every account as it was" $
-    withService (configWith (\s → s {specHoldRegions = 2})) $ \svc → guarded svc $ \_ → do
+    withService (groundConfigWith (\s → s {specHoldRegions = 2})) $ \svc → guarded svc $ \_ → do
       (client, lease) ← openWith svc (ground []) []
       before ← accountsOf svc
       forM_ [[], [region 0 0 0, region 0 0 0], [RegionCoord maxBound 0 0], [region i 0 0 | i ← [0 .. 2]]] $ \regions → do

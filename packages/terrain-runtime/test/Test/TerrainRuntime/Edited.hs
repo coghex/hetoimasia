@@ -255,7 +255,7 @@ retainedBank ∷ Spec
 retainedBank =
   it "succeeds when the retained bank cannot hold a regional copy of the same request, and holds no copy or reservation" $ do
     let setup svc = do
-          (_, lease) ← openMain svc "main"
+          (_, lease) ← openGround svc "main"
           removed svc lease inside
           drained svc lease
           pure lease
@@ -485,21 +485,21 @@ refusals =
   describe "refuses as a regional snapshot request does" $ do
     let same name config regions = it ("a request that names " <> name) $
           withService config $ \svc → do
-            (_, lease) ← openMain svc "main"
+            (_, lease) ← openGround svc "main"
             asked ← editedIn svc lease regions
             snapshot ← requestRegionSnapshot svc lease regions
             refusedWith asked `shouldSatisfy` \case Just (RefusedInvalid _) → True; _ → False
             refusedWith asked `shouldBe` refusedWith snapshot
             settleChecks svc
-        capped = configWith (\s → s {specHoldRegions = 2})
+        capped = groundConfigWith (\s → s {specHoldRegions = 2})
     same "no region" defaultConfig []
     same "a region twice" defaultConfig [edited', edited']
     same "more regions than a hold may" capped [region 0 0 0, region 1 0 0, region 2 0 0]
     same "a region of unsupported coordinates" defaultConfig [RegionCoord maxBound 0 0]
-    same "a region while the extent is smaller than one" (tightConfig (2, 1, 2) 2 4096) [edited']
+    same "a region while the extent is smaller than one" (tightGroundConfig (2, 1, 2) 2 4096) [edited']
     it "a lease that was released" $
       withService defaultConfig $ \svc → do
-        (_, lease) ← openMain svc "main"
+        (_, lease) ← openGround svc "main"
         _ ← releaseLease svc lease
         asked ← editedIn svc lease [edited']
         snapshot ← requestRegionSnapshot svc lease [edited']

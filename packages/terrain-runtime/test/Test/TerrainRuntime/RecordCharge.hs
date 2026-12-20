@@ -59,6 +59,16 @@ endpointFor svc preparing host = do
 charged ∷ Service → IO (Word64, [String])
 charged svc = atomically ((,) <$> (fst <$> inspectRetainedChargesSTM svc) <*> usageSTM svc)
 
+-- | Every regional snapshot charged: its regions, its reservation, its footprint once it has settled, and whether it was taken.
+regionalCharges ∷ Service → IO [(Int, Word64, Maybe Word64, Bool)]
+regionalCharges svc = map (\c → (regionalChargeRegions c, regionalChargeReserved c, regionalChargeFootprint c, regionalChargeTaken c)) <$> atomically (inspectRegionalSTM svc)
+
+-- | The retained bank's row of the service's limits: what admission counts, and what the entities holding it add up to.
+retainedRow ∷ Service → IO [(Word64, Word64)]
+retainedRow svc = do
+  rows ← inspectLimits svc
+  pure [(limitRowCounted r, limitRowHeld r) | r ← rows, limitRowName r == "retained bank"]
+
 -- | Every credit a read can hold: the model's command slots, staging bank and holds, the retained bank, and the regional charges.
 held ∷ Service → IO (Word64, Word64, Int, Word64, Int)
 held svc = atomically $ do
@@ -130,9 +140,9 @@ spec = describe "A read's record charge" $ do
     it ("charges a regional snapshot its reservation and 384 until it settles, then its footprint and 160 until it is taken: " <> hostOf preparing) $ do
       gate ← newDisarmedGate
       withGatedService defaultConfig alwaysAdmitting isStep gate $ \svc → do
-        (_, lease) ← openMain svc "main"
+        (_, lease) ← openGround svc "main"
         (base, _) ← charged svc
-        let reservation = regionSnapshotReservation 1
+        let reservation = generatedRegionSnapshotReservation 1
         host ← newHost False
         endpoint ← endpointFor svc preparing host
         armGate gate
@@ -140,6 +150,8 @@ spec = describe "A read's record charge" $ do
         -- built, not settled
         awaitReached gate
         charged svc >>= (`shouldBe` (base + reservation + readRecord, []))
+        regionalCharges svc >>= (`shouldBe` [(1, reservation, Nothing, False)])
+        retainedRow svc >>= (`shouldBe` [(base + reservation + readRecord, base + reservation + readRecord)])
         disarmGate gate
         openGate gate
         -- staged, the grant withheld
@@ -154,6 +166,7 @@ spec = describe "A read's record charge" $ do
         charged svc >>= (`shouldBe` (base + footprint + settledRegional, []))
         -- taken, the footprint is its holder's until it is released
         atomically (takeSTM svc request) >>= (`shouldBe` Taken)
+        regionalCharges svc >>= (`shouldBe` [(1, reservation, Just footprint, True)])
         charged svc >>= (`shouldBe` (base + footprint, []))
         releaseRegionBorrow svc borrow
         charged svc >>= (`shouldBe` (base, []))
@@ -177,11 +190,11 @@ spec = describe "A read's record charge" $ do
       settleChecks svc
 
   it "refuses a regional snapshot of one region at the record check with 383 bytes free, for its reservation with its reservation and 383 free, and admits it with its reservation and 384, a refusal holding nothing" $ do
-    base ← openedBase openMain
-    let reservation = regionSnapshotReservation 1
+    base ← openedBase openGround
+    let reservation = generatedRegionSnapshotReservation 1
         free bytes = defaultConfig {configRetainedBytes = base + bytes}
         refusedAt bytes = withService (free bytes) $ \svc → do
-          (_, lease) ← openMain svc "main"
+          (_, lease) ← openGround svc "main"
           atStart ← held svc
           refused ← requestRegionSnapshot svc lease [region 0 0 0]
           held svc >>= (`shouldBe` atStart)
@@ -193,14 +206,14 @@ spec = describe "A read's record charge" $ do
     -- the record fits; its reservation beside it does not
     refusedAt (reservation + readRecord - 1) `shouldReturn` Just (RefusedBusy BusyRetained)
     withService (free (reservation + readRecord)) $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       borrow ← okOf (requestRegionSnapshot svc lease [region 0 0 0]) >>= await svc >>= expectSuccess
       releaseRegionBorrow svc borrow
       charged svc >>= (`shouldBe` (base, []))
       settleChecks svc
 
   -- a column's cancellation, waiting for its regions and staged, is "Test.TerrainRuntime.ColumnCharge"'s, and the staged cancellation of
-  -- the others "Test.TerrainRuntime.StagedReads"'s
+  -- the others and of a regional snapshot "Test.TerrainRuntime.StagedReads"'s
   forM_ [(name, submit) | ModelRead name submit _ ← modelReads, name /= "a column"] $ \(name, submit) →
     it ("returns every byte when it is cancelled while it waits for its region: " <> name) $ do
       gate ← newDisarmedGate
@@ -241,19 +254,4 @@ spec = describe "A read's record charge" $ do
       settledOf host >>= (`shouldBe` [Cancelled])
       charged svc >>= (`shouldBe` (base, []))
       held svc >>= (`shouldBe` atStart)
-      settleChecks svc
-
-  it "returns every byte of a regional snapshot cancelled while its answer is staged, the grant withheld" $
-    withService defaultConfig $ \svc → do
-      (_, lease) ← openMain svc "main"
-      atStart ← held svc
-      host ← newHost False
-      request ← okOf (regionsWith svc (hostEndpoint svc Nothing host) lease [region 0 0 0])
-      staged svc host
-      cancel svc request >>= (`shouldBe` CancelWon)
-      drained svc
-      waitDrain (inspectRegionalSTM svc >>= check . null)
-      settledOf host >>= (`shouldBe` [Cancelled])
-      held svc >>= (`shouldBe` atStart)
-      atomically (usageSTM svc) >>= (`shouldBe` [])
       settleChecks svc

@@ -22,36 +22,43 @@ spec ∷ Spec
 spec = describe "A settled read's record, untaken" $
   it "keeps no more on the heap than it is charged, for each kind of read" $ do
     let cap = limitHoldRegions (configLimits defaultConfig)
-        -- the last figure of a row is the regions its record demands of the model, and the one before it the record's charge:
+        -- the figures of a row are its record's charge, the regions that record demands of the model and the bank it runs in. The charge is
         -- 128 bytes and 32 for each region demanded, or the fixed record of a regional snapshot, which demands none
         rows =
-          [ ("cell", \svc ep lease → cellWith svc ep lease (tile 3 3 0), 160, 1)
-          , ("column of one region", \svc ep lease → columnWith svc ep lease (column 3 3) (range 0 8), 160, 1)
-          , ("column of four regions", \svc ep lease → columnWith svc ep lease (column 3 3) (range (-40) 40), 256, 4)
-          , ("surface", \svc ep lease → surfaceWith svc ep lease (column 3 3), 160, 1)
-          , ("knowledge", \svc ep lease → knowledgeWith svc ep lease (tile 3 3 0), 160, 1)
-          , ("regional snapshot of " <> show cap <> " regions", \svc ep lease → regionsWith svc ep lease (regions cap), 160, 0)
+          [ ("cell", \svc ep lease → cellWith svc ep lease (tile 3 3 0), 160, 1, funded)
+          , ("column of one region", \svc ep lease → columnWith svc ep lease (column 3 3) (range 0 8), 160, 1, funded)
+          , ("column of four regions", \svc ep lease → columnWith svc ep lease (column 3 3) (range (-40) 40), 256, 4, funded)
+          , ("surface", \svc ep lease → surfaceWith svc ep lease (column 3 3), 160, 1, funded)
+          , -- a tile inside its region, away from its sides: one at a side demands the region across it too
+            ("knowledge", \svc ep lease → knowledgeWith svc ep lease (tile 3 3 1), 160, 1, funded)
+          , ("regional snapshot of " <> show cap <> " regions", \svc ep lease → regionsWith svc ep lease (regions cap), 160, 0, fundedCap)
           ]
     found ← mapM measured rows
     -- every row that is over its charge named at once
     [row | row@(_, held, charged) ← found, held > charged] `shouldBe` []
   where
-    regions cap = [region (toInteger i) 0 0 | i ← [0 .. cap - 1]] ∷ [RegionCoord]
+    -- wholly below the lowest level the ground states, and their face neighbours too: no copy of them asks for a chunk
+    regions cap = [region (toInteger i) 0 (-3) | i ← [0 .. cap - 1]] ∷ [RegionCoord]
+    funded = fundedWith regionSnapshotReservation
     -- the default bank cannot reserve a snapshot of the default cap's regions: this one can, so the cap is what is measured. Beside it half
     -- the default allowance, which leaves the staging bank what the service's own reservations need
-    funded = defaultConfig {configRetainedBytes = configRetainedBytes defaultConfig `div` 2 + regionSnapshotReservation (fromIntegral (limitHoldRegions (configLimits defaultConfig)))}
+    fundedCap = fundedWith generatedRegionSnapshotReservation
+    fundedWith reservation = defaultConfig {configRetainedBytes = configRetainedBytes defaultConfig `div` 2 + reservation (fromIntegral (limitHoldRegions (configLimits defaultConfig)))}
 
-    measured (name, submit, charged, demanded) = do
+    measured (name, submit, charged, demanded, config) = do
       loads ← newIORef (0 ∷ Int)
       let counting = Probe $ \case
             PointJob {} → atomicModifyIORef' loads (\n → (n + 1, ()))
             _ → pure ()
-      withServiceUsing funded alwaysAdmitting counting $ \svc → do
-        (_, lease) ← openMain svc "main"
+      withServiceUsing config alwaysAdmitting counting $ \svc → do
+        (_, lease) ← openGround svc "main"
         (endpoint, box) ← arrivalEndpoint
         request ← okOf (submit svc endpoint lease)
-        -- settled and not taken: the settlement, the record and what the service says it holds, read in one transaction
-        (settlement, found, held, disagreed) ← waitFor $ do
+        -- settled and not taken: the settlement, the record and what the service says it holds, read in one transaction. The copy's build
+        -- goes through every cell of the regions it names, so its wait has no bound
+        let waiting ∷ STM a → IO a
+            waiting = if demanded == 0 then waitDrain else waitFor
+        (settlement, found, held, disagreed) ← waiting $ do
           settlement ← readTMVar box
           (,,,) settlement <$> inspectRequestSTM svc request <*> inspectCensusSTM svc <*> usageSTM svc
         case settlement of
@@ -76,7 +83,7 @@ spec = describe "A settled read's record, untaken" $
             atStart ← bankHeld svc
             (discarding, discarded) ← arrivalEndpoint
             untaken ← okOf (submit svc discarding lease)
-            _ ← waitFor (readTMVar discarded)
+            _ ← waiting (readTMVar discarded)
             atomically (borrowHeldSTM svc untaken) >>= (`shouldBe` True)
             retire svc untaken
             atomically (borrowHeldSTM svc untaken) >>= (`shouldBe` False)

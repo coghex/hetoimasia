@@ -279,6 +279,7 @@ test-suite terrain-runtime-tests
         Test.TerrainRuntime.Store.FunctionRecords
         Test.TerrainRuntime.Store.Fuzz
         Test.TerrainRuntime.Store.FuzzTrees
+        Test.TerrainRuntime.Store.GroundBuild
         Test.TerrainRuntime.Store.Harness
         Test.TerrainRuntime.Store.History
         Test.TerrainRuntime.Store.Keys
@@ -377,9 +378,10 @@ test-suite terrain-storage-probe
         hetoimasia-test-support ==0.1.0.0
 
 -- The full depth of the store families the routine suite bounds: every reduced or moved family at its
--- complete original parameters, and the regional snapshots' every-cell oracle over every fixture on its own.
+-- complete original parameters, and the regional snapshots' every-cell oracle over every fixture on its own,
+-- each a ground stated by a function.
 -- An explicit local probe (validation group `test.terrain-runtime-full-depth`,
--- optional, category probe, no CI route): it takes about a quarter of an hour, so it is never selected by an affected
+-- optional, category probe, no CI route): it takes some twenty minutes, so it is never selected by an affected
 -- path or by a routine suite command. The store families are a pure model (no file, thread or clock); the backed
 -- service's storage_full trace runs the production service on a real file; one example reads the runtime's allocation
 -- counters, so every example runs alone on one capability behind the routine suite's isolation guard.
@@ -408,6 +410,7 @@ test-suite terrain-runtime-full-depth-tests
         Test.TerrainRuntime.Store.FunctionRecords
         Test.TerrainRuntime.Store.Fuzz
         Test.TerrainRuntime.Store.FuzzTrees
+        Test.TerrainRuntime.Store.GroundBuild
         Test.TerrainRuntime.Store.Harness
         Test.TerrainRuntime.Store.History
         Test.TerrainRuntime.Store.Large
