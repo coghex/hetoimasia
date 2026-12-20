@@ -477,7 +477,9 @@ command (a regional snapshot's names no region, only its hold), the content and 
 settles directly, or the prepared settlement for one that prepares (`endpointPrepare`), never both. A preparing host's
 surface keeps beside it the level of the top its answer found, and a regional snapshot keeps its footprint, evaluated when it
 was staged, which its charge becomes at settlement. It keeps no demand: the regions the model charges it for are counted
-from its command, and a surface whose answer went stale is admitted again with the one tile at the level that answer found.
+from its command. In a recipe arena, a stale surface read is admitted again for the tile its answer found.
+In a [function arena](#function-arenas), a walk can narrow its demand to the tile it finds. If an edit supersedes the read,
+the owner discards the old window, restores the original range and starts the walk again from the top.
 The registered clients are bounded too (`configMaxClients`, 256).
 
 Removing air is a no-op: `changed = false` and the unchanged revision. A removal
