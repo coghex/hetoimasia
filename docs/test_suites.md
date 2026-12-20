@@ -142,7 +142,10 @@ cabal test hetoimasia-tests --test-show-details=direct
   parameters of the store families that the routine suite bounds: `Test.TerrainRuntime.Store.Rebalance`,
   `Scattered`, `Large`, `Protocol`, `History`, `Trees`, `Evidence`, `Fuzz`, `FuzzTrees` and `Cycles`, each module's
   `fullSpec`, and the regional snapshots' every-cell oracle over every fixture on its own
-  (`Test.TerrainRuntime.Regional.fullSpec`; the routine suite compares one region that holds every fixture's shape), in one selection (it re-runs the examples of those modules that the routine suite keeps unchanged,
+  (`Test.TerrainRuntime.Regional.fullSpec`: seven grounds stated by functions, every cell of their ten held regions
+  compared with the live reads and the independent expectation. The routine suite holds one region with every fixture's
+  shape, compares every cell of it with that expectation, and compares with the live reads the cells of the shapes, the cells
+  beside them and one plain column), in one selection (it re-runs the examples of those modules that the routine suite keeps unchanged,
   so base-equivalent coverage is the routine run plus this run). It is the optional probe group
   `test.terrain-runtime-full-depth` (`category: probe`, no CI worker route, never selected by an affected
   path, a routine suite command or a pull-request request); a new family bounded in the routine suite
