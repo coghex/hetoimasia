@@ -1,36 +1,38 @@
 # Guide cursor
 
-Resume after: `ac1d06aa79bb49725370b9dfff25b7781d912609` · [2026-12-11T231412Z-ac1d06a](2026-12-11T231412Z-ac1d06a.md) · 2026-12-11T23:25:01Z
+Resume after: `8cc8676eeb2e755aa3ab600106fcfaa95d1d9135` · [2026-12-20T184349Z-8cc8676](2026-12-20T184349Z-8cc8676.md) · 2026-12-20T18:58:29Z
 Covered beyond the boundary: none
 
 ## Next
 
-#841 has a defined native path. WGS-13 needs #862 and the merged WGS-18. WGS-19 (#890) proceeds independently under the owner’s deletion rule. Authoritative visibility is the later owner decision.
+Clarify #841's load-order promise before closure. Recommend convergence for staged chunks after drain. WGS-45 waits for evidence. Confirm how simulation-only knowledge replaces D-13's temporary exception before authoritative play.
 
 ## Open findings
 
-- 2026-12-11T231412Z-ac1d06a/GUIDE-1 — public edit-bank accounting omits mask and exact runs — unprocessed.
-- 2026-11-23T162528Z-b800f2f/GUIDE-2 — historically deferred for slope policy. #844 removed its subject, and the current Shape Haddock is correct. No surviving action.
+- 2026-12-20T184349Z-8cc8676/GUIDE-1 — decide whether evicted unstaged loads count — unprocessed.
+- 2026-12-20T184349Z-8cc8676/GUIDE-2 — public sky callback threads and neighbour columns — unprocessed.
+- 2026-12-20T184349Z-8cc8676/GUIDE-3 — stale generated surface demand restarts in full — unprocessed.
+- 2026-11-23T162528Z-b800f2f/GUIDE-2 — historical deferral. #844 removed the subject. No surviving action.
 
 ## Pending handoff
 
-- 74 PRs covered at the recorded static depths. No tests or probes. Sixteen previously unfinished issue snapshots have fresh targeted dispositions. The other 32 historical issue audits remain outside this fix.
-- #727 was dropped with residual risk accepted. #728 and #729 shipped. #636 closed by transfer and #446 closed without a consumer; #868 is the narrower Vulkan copy.
-- #841 has 13 delivered slices including docs-only #845. D-13 is an owner-accepted mechanics exception to V-9. #825/#831 are test attribution questions, #887 concerns the test rig.
-- End recheck at 23:25:01 UTC found new specifications for #862 and #890. Both are pending at their new fingerprints. The head, published vision and PR set stayed unchanged.
+- 42 PRs and 48 new or changed issue snapshots examined at the stated static depths. 17 fingerprints inherited. No tests or probes. Earlier 32 historical audits remain outside the range.
+- December 11 GUIDE-1 was filed as #891 and fixed in #892. #900 is closed. #841 has 43 linked children delivered, WGS-43 reused demand and WGS-45 is deferred.
+- #967 ownership observation first among flakes. #914, #932 and #933 remain open. #741/#742 parked, #825/#831 attribution and #887 rig. Consumer H1/H2 evidence precedes new engine scope.
+- Recheck at 2026-12-20T18:58:29Z found no movement in master, issue fingerprints, PRs or the published vision.
 
 ## Alignment
 
 | Principle | Reading | Since | Note |
 |---|---|---|---|
-| V-1 | aligned | 2026-11-23T162528Z-b800f2f | The game supplies its world function and content. The reusable terrain, Lua and Vulkan services remain in the engine. |
-| V-2 | aligned | 2026-11-23T162528Z-b800f2f | Native generated reads, bounded chunks and a GPU-only copy have concrete consumers. Further service work has prerequisites. |
-| V-3 | drifting | 2026-11-23T162528Z-b800f2f | Prior accepted residual #727 survives. New generation and storage guards and independent lease/credit releases reinforce ownership. |
-| V-4 | aligned | 2026-11-23T162528Z-b800f2f | Admission refusal, typed generation/pressure failures, stale observations and winning publication are distinct. |
-| V-5 | aligned | 2026-11-23T162528Z-b800f2f | Off-owner generation, finite job/residency budgets and coherent snapshot detail. |
-| V-6 | aligned | 2026-11-23T162528Z-b800f2f | Checked same-device copy and explicit target uses; scheduled polls retain their deadline. |
-| V-7 | aligned | 2026-11-23T162528Z-b800f2f | No new general foreign-call cost or native diagnostic qualification assessed. |
-| V-8 | aligned | 2026-11-23T162528Z-b800f2f | #736 bounds the Wayland observation; the corner renderer montage records one revision and device run. |
-| V-9 | drifting | 2026-12-11T231412Z-ac1d06a | Owner-accepted D-13 exception: camera-driven discovery can influence authoritative rules. Future fog/authority decision remains open. |
-| V-10 | drifting | 2026-11-23T162528Z-b800f2f | #875/#881 assertion-preservation rounds, #886/#889 discarded test gate and the owner’s December 10–11 test direction. GUIDE-1 also misstates an accounting contract. |
-| V-11 | drifting | 2026-12-11T231412Z-ac1d06a | #881 required body-only evidence revisions and repeat approval for a test-only deletion. Owner decisions CY/CZ narrowed review scope. |
+| V-1 | aligned | 2026-11-23T162528Z-b800f2f | Game-defined generation, generic held terrain, single-material geometry and host leases. No game dependency. |
+| V-2 | aligned | 2026-11-23T162528Z-b800f2f | WGS-43 reused existing demand. WGS-45 waits for measured need. No new recipe feature. |
+| V-3 | drifting | 2026-11-23T162528Z-b800f2f | Prior accepted #727 residual carried. Claimed work, planner retention, hand release and copy pins reinforce ownership. |
+| V-4 | aligned | 2026-11-23T162528Z-b800f2f | Generation and storage faults are distinct from pre-admission refusal. Lua receives a typed failure. |
+| V-5 | aligned | 2026-11-23T162528Z-b800f2f | Charged chunks, bounded analysis, reader admission and restart. Pending discovery can outlive useful progress. |
+| V-6 | aligned | 2026-11-23T162528Z-b800f2f | Carried. Draw facts and map inputs changed without a new GPU lifetime or retirement contract. |
+| V-7 | aligned | 2026-11-23T162528Z-b800f2f | Carried. No new FFI safety or production diagnostic qualification. |
+| V-8 | aligned | 2026-11-23T162528Z-b800f2f | Carried. #914 and #933 are observations, no new platform qualification. |
+| V-9 | drifting | 2026-12-11T231412Z-ac1d06a | Owner-accepted D-13 exception. A display load still reaches shared knowledge. GUIDE-1 narrows even eventual equivalence. |
+| V-10 | drifting | 2026-11-23T162528Z-b800f2f | GUIDE-2 and GUIDE-3 misstate public behavior. #894 and #920 show assertion-preservation cost despite deletions. |
+| V-11 | drifting | 2026-12-11T231412Z-ac1d06a | Repeated acceptance inventories and #894 rereviews. #969, #972 and #975 reduce work without raising limits. |
