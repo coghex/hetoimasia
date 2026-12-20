@@ -12,12 +12,13 @@ import qualified Data.Set as Set
 import Data.Word (Word64)
 import GHC.Clock (getMonotonicTime)
 import Hetoimasia.Terrain.Cell (Cell (..))
+import Hetoimasia.Terrain.Changes (CellReplacement (..))
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..))
 import Hetoimasia.Terrain.Discovery (regionKnowledgeAt)
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Generated (heldChunk, heldRegions, packedChunkBytes)
 import qualified Hetoimasia.Terrain.Query as Q
-import Hetoimasia.Terrain.Residency (Limits, LimitsSpec (..), Revision (..), mkLimits, modelRequests)
+import Hetoimasia.Terrain.Residency (Limits, LimitsSpec (..), Revision (..), mkLimits, modelRegions, modelRequests, regionChunkBytes, regionCoord)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Backed.Reads
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (RegionSnapshot (..))
@@ -28,15 +29,16 @@ import Test.Hspec hiding (after, before)
 import Test.TerrainRuntime.Fixtures
 import Test.TerrainRuntime.FunctionArena.Rig
 import Test.TerrainRuntime.FunctionEdits (block)
+import Test.TerrainRuntime.FunctionKnowledge (referenceWith)
 import Test.TerrainRuntime.Heap (Retained (..), retainedBy, retainedEach, walkOf)
 import Test.TerrainRuntime.Output (printLine)
 import Test.TerrainRuntime.Regional (Borrows, accountsOf, borrowIn, borrowService, borrowOf, cellsOf, guarded, keep, settlementOf)
 import Test.TerrainRuntime.Replacements (answer, asking, replaced)
-import Test.TerrainRuntime.RevealChain (evict, restIdle, threadOf)
+import Test.TerrainRuntime.RevealChain (chunksGenerated, restIdle, threadOf)
 
 spec ∷ Spec
 spec = describe "Regional snapshots of a function arena" $ do
-  it "copies untouched ground inside and outside the stated levels: every cell as the generator's description says, and what is known of it as the service answers" $ do
+  it "copies untouched ground inside and outside the stated levels: every cell as the generator's description says, and what is known of it as the kernel and the service answer" $ do
     rig ← newRig
     withRigService rig defaultConfig $ \svc → guarded svc $ \taken → do
       (_, lease) ← openGenerated svc rig "main"
@@ -46,13 +48,13 @@ spec = describe "Regional snapshots of a function arena" $ do
       forM_ regions $ \r → do
         wrong snapshot r untouched `shouldBe` []
         overGround snapshot r untouched `shouldBe` []
-      agreesWithService svc lease snapshot
+      knownAsKernel rig [] snapshot
+      knownAsService svc lease snapshot
       calls ← chunkCalls rig
       [r | r ← calls, r `elem` [region 0 0 (-1), region 0 0 4]] `shouldBe` []
-      forM_ [("1 region", [region 8 8 0]), ("27 regions", [region x y z | x ← [11 .. 13], y ← [11 .. 13], z ← [0 .. 2]])] (report rig taken lease)
       settleChecks svc
 
-  it "copies edited ground as the service answers it at the copy's revisions, and a removal committed after changes no answer of the copy" $ do
+  it "copies edited ground as the service and the kernel answer it at the copy's revisions, and a removal committed after changes no answer of the copy" $ do
     rig ← newRig
     withRigService rig defaultConfig $ \svc → guarded svc $ \taken → do
       (_, lease) ← openGenerated svc rig "main"
@@ -66,9 +68,13 @@ spec = describe "Regional snapshots of a function arena" $ do
       snapshot ← regionBorrowSnapshot <$> warmCopy taken lease regions
       regionSnapshotContentRevision snapshot `shouldBe` Revision 2
       forM_ regions $ \r → wrong snapshot r edited `shouldBe` []
-      forM_ [(0, 0, 35), (1, 0, 50), (0, 0, 34), (0, 0, 20)] $ \at@(x, y, z) →
-        (materialOf . cellValue <$> readCell svc lease (tile x y z)) `shouldReturn` edited at
-      agreesWithService svc lease snapshot
+      forM_ regions $ \r → do
+        let chosen = filter sampled (cellsOf r)
+        answers ← answersOf svc [cellAt svc lease (tile x y z) | (x, y, z) ← chosen]
+        Set.toList (Set.fromList (map cellRevision answers)) `shouldBe` [regionSnapshotContentRevision snapshot]
+        take 5 [(at, cellValue a) | (at@(x, y, z), a) ← zip chosen answers, regionCell snapshot (tile x y z) /= PartReady (cellValue a)] `shouldBe` []
+      knownAsKernel rig [[CellReplacement (tile 0 0 35) (block "dirt") Air], [CellReplacement (tile 1 0 50) Air (block "rock")]] snapshot
+      knownAsService svc lease snapshot
       let known = map (\(x, y, z) → regionCellKnowledge snapshot (tile x y z)) (concatMap cellsOf regions)
       before ← evaluate (length (show known)) >> pure known
       void (removeCell' svc lease (tile 0 0 34))
@@ -95,6 +101,7 @@ spec = describe "Regional snapshots of a function arena" $ do
         knownAt snapshot r `shouldSatisfy` all isReady
       after ← readTVarIO (rigCalls rig)
       length after `shouldBe` earlier + length during
+      forM_ [("1 region", [region 8 8 0]), ("27 regions", [region x y z | x ← [11 .. 13], y ← [11 .. 13], z ← [0 .. 2]])] (report rig taken lease)
       settleChecks svc
 
   it "answers as before once the chunk of its region has left memory, calling nothing, its footprint still charged" $ do
@@ -107,7 +114,7 @@ spec = describe "Regional snapshots of a function arena" $ do
       let snapshot = regionBorrowSnapshot borrow
       known ← evaluate (knownAt snapshot copied)
       known `shouldSatisfy` all isReady
-      void (evict svc lease [copied])
+      forget svc lease [copied]
       restIdle svc lease
       before ← length <$> readTVarIO (rigCalls rig)
       wrong snapshot copied untouched `shouldBe` []
@@ -140,7 +147,7 @@ spec = describe "Regional snapshots of a function arena" $ do
       footprint `shouldSatisfy` (>= recipeForm + chunkBytes)
       footprint `shouldSatisfy` (<= generatedRegionSnapshotReservation 4)
       -- nothing of the cache keeps the copy's chunks: what it keeps alive is its own
-      void (evict svc lease regions)
+      forget svc lease regions
       restIdle svc lease
       [walked] ← retainedEach [walkOf ["GeneratedSource", "Palette"] [] snapshot]
       retThunks walked `shouldBe` 0
@@ -323,15 +330,33 @@ knownAt snapshot r = case regionKnowledge snapshot r of
 isReady ∷ RegionPart a → Bool
 isReady = \case PartReady _ → True; _ → False
 
--- | The service's knowledge reads of every cell of the copy's regions answer what the copy knows, at the copy's revisions.
-agreesWithService ∷ Service → ArenaLease → RegionSnapshot → IO ()
-agreesWithService svc lease snapshot = forM_ (regionSnapshotRegions snapshot) $ \r → do
-  let expected = knownAt snapshot r
-  answers ← fmap concat . forM (chunked 64 (cellsOf r)) $ \cells → do
-    requests ← forM cells $ \(x, y, z) → okOf (knowledgeAt svc lease (tile x y z))
-    forM requests (\request → await svc request >>= expectSuccess)
+-- | What the copy knows of every cell is what the kernel answers over a store built here: these replacements, then every chunk the
+-- generator was asked for, all obligations worked to the end.
+knownAsKernel ∷ Rig → [[CellReplacement]] → RegionSnapshot → IO ()
+knownAsKernel rig placed snapshot = do
+  generated ← chunksGenerated rig
+  let cells = concatMap cellsOf (regionSnapshotRegions snapshot)
+  answers ← referenceWith uniformWorld placed generated [tile x y z | (x, y, z) ← cells]
+  take 5 [(at, got, answer') | (at, got, answer') ← zip3 cells (concatMap (knownAt snapshot) (regionSnapshotRegions snapshot)) answers, got /= PartReady answer'] `shouldBe` []
+
+-- | The service's knowledge reads answer what the copy knows, at the copy's revisions, for the sampled columns of each region.
+knownAsService ∷ Service → ArenaLease → RegionSnapshot → IO ()
+knownAsService svc lease snapshot = forM_ (regionSnapshotRegions snapshot) $ \r → do
+  let chosen = [(at, got) | (at, got) ← zip (cellsOf r) (knownAt snapshot r), sampled at]
+  answers ← answersOf svc [knowledgeAt svc lease (tile x y z) | ((x, y, z), _) ← chosen]
   Set.toList (Set.fromList [(knowledgeContent a, knowledgeRevision a) | a ← answers]) `shouldBe` [(regionSnapshotContentRevision snapshot, regionSnapshotKnowledgeRevision snapshot)]
-  take 5 [(at, got, PartReady (knowledgeValue a)) | (at, got, a) ← zip3 (cellsOf r) expected answers, got /= PartReady (knowledgeValue a)] `shouldBe` []
+  take 5 [(at, got, knowledgeValue a) | ((at, got), a) ← zip chosen answers, got /= PartReady (knowledgeValue a)] `shouldBe` []
+
+-- | Whether a cell is of one of the eight whole columns of its region that are read through the service: the two the edits are in, one of
+-- them a corner's, the corner across from it, one on each side face, and two inside. Every column crosses the faces below and above.
+sampled ∷ Cell3 → Bool
+sampled (x, y, _) = (x `mod` 16, y `mod` 16) `elem` [(0, 0), (1, 0), (15, 15), (0, 9), (15, 6), (8, 15), (5, 10), (8, 3)]
+
+-- | The answers of many reads, asked for a batch at a time.
+answersOf ∷ Show a ⇒ Service → [IO (Either Refused (Pending a))] → IO [a]
+answersOf svc reads' = fmap concat . forM (chunked 64 reads') $ \batch → do
+  requests ← mapM okOf batch
+  forM requests (\request → await svc request >>= expectSuccess)
 
 chunked ∷ Int → [a] → [[a]]
 chunked n = \case
@@ -375,6 +400,18 @@ retained svc = (\(use, _, _, _) → use) <$> accountsOf svc
 -- | What each regional borrow that has settled is charged.
 chargesOf ∷ Service → IO [Word64]
 chargesOf svc = (\charges → [bytes | Just bytes ← map regionalChargeFootprint charges]) <$> atomically (inspectRegionalSTM svc)
+
+-- | Read cells of chunks far away, each chunk once, until none of the given ones is in memory. Their number bounds the wait.
+forget ∷ Service → ArenaLease → [RegionCoord] → IO ()
+forget svc lease regions = go [tile (16 * (20 + x)) (16 * (20 + y)) 4 | y ← [0 .. 31], x ← [0 .. 63]]
+  where
+    go = \case
+      [] → expectationFailure "the chunks did not leave memory"
+      far : rest → do
+        m ← inspectModel svc
+        if null [() | i ← modelRegions m, regionCoord i `elem` regions, regionChunkBytes i /= Nothing]
+          then pure ()
+          else readCellPatient svc lease far >> go rest
 
 -- | Everything a copy's request can own, at rest (no pinned read is in flight then): the retained bank's use, the regional borrows, the
 -- model's holds, the requests of the service and the queries of the model, and the analysed chunks of the request in hand.
@@ -420,7 +457,7 @@ regionalSpec = (generatedSpec 4 (256 * 1024 * 1024)) {specQueryRegions = 4, spec
 limitsOf ∷ LimitsSpec → Limits
 limitsOf = either (error . show) id . mkLimits
 
--- | The same over the smallest resident bank accepted and eight chunks, which the far chunks 'evict' reads can fill.
+-- | The same over the smallest resident bank accepted and eight chunks, which the far chunks 'forget' reads can fill.
 evictingConfig ∷ Config
 evictingConfig = defaultConfig {configLimits = limitsOf (over (smallest + 8 * chunkFigure))}
   where
