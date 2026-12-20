@@ -451,11 +451,10 @@ independent page-ownership traversal, #661's removals and discovery replayed thr
 pages, failure, cancellation and abort of a staged transaction, pinned readers and
 reclamation, the allowance with its protected reserve and growth, the transaction
 bounds exactly and one past, the edit bank's admission division and a separately
-compiled client of the public store interface. No example is about what only
-the frozen recipe has: a sealing replacement, a closure's build, the compile's bound and
-account, or the validation of a recipe at an open. The examples that still open a recipe
-arena compile it, and check the compile account among the service's other books, until
-their slices of the suite's migration move them onto a function arena. The store's long
+compiled client of the public store interface. No example opens an arena or a
+store over a recipe, and no client does: every ground of the suite is stated by a
+function. What only the frozen recipe has (a sealing replacement, a closure's build, the
+compile's bound and account, the validation of a recipe at an open) has no example. The store's long
 families run at bounded
 representatives, the pure ones in parallel; their complete depth is the optional probe
 `test.terrain-runtime-full-depth` ([the rule and the budget](test_classification.md#the-suites-budget-and-its-parallel-group)). It is mandatory but outside the
