@@ -4,8 +4,10 @@
 -- and the figures, so the evidence document is the output of one command
 -- (@cabal test ... --test-option=--match --test-option="TRA-20 evidence"@ on
 -- @terrain-runtime-tests@ at the routine depth, on @terrain-runtime-full-depth-tests@ at the depth the TRA-20 record quotes),
--- not a paraphrase. These are observations of the pure model and the codec: encoded page
--- counts, total writes, peak RAM reservations and working copies, used, staged,
+-- not a paraphrase. The reference comparison, the growth and the cycles are printed under the
+-- same heading by the examples that run those histories ("Test.TerrainRuntime.Store.Trees",
+-- "Test.TerrainRuntime.Store.Cycles"), once each. These are observations of the pure model and
+-- the codec: encoded page counts, total writes, peak RAM reservations and working copies, used, staged,
 -- retired, free and protected bytes, pinned roots and the most bounded read and
 -- planning steps; they are not physical filesystem, durability or latency figures.
 module Test.TerrainRuntime.Store.Evidence (spec, fullSpec, pureSpec, measuredSpec) where
@@ -14,8 +16,7 @@ import Control.Monad (forM_)
 import qualified Data.Map.Strict as Map
 import Hetoimasia.Terrain.Discovery (maxBatchUpdates, Record, RecordKey)
 import Data.Word (Word64)
-import Hetoimasia.Terrain.Residency (ArenaId (..))
-import Hetoimasia.Terrain.Runtime.Store.Admission (worstTransactionCharge)
+import Hetoimasia.Terrain.Runtime.Store.Admission (Failure (..), classifyAdmit, classifyPlan, worstTransactionCharge)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
@@ -23,11 +24,9 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.State
 import Test.TerrainRuntime.Output (printLine)
 import Test.Hspec
 import Test.TerrainRuntime.Store.Bounds (allocationRatios, exact256, wide20000)
-import Test.TerrainRuntime.Store.Cycles (CycleReport (..), cycleSeeds, runCycles)
-import Test.TerrainRuntime.Store.Depth (Depth (..), atDepth, readFixture)
+import Test.TerrainRuntime.Store.Depth (readFixture)
 import Test.TerrainRuntime.Store.Harness
 import Test.TerrainRuntime.Store.Reference
-import Test.TerrainRuntime.Store.Trees (drive, growAndShrink, growSide)
 import Test.TerrainRuntime.Store.Workload
 
 must ∷ Either String a → IO a
@@ -54,36 +53,13 @@ usageLine u =
     <> " readers=" <> show (usReaders u)
     <> " pinnedVersions=" <> show (usPinnedVersions u)
 
--- | The routine depth, and every family at its original depth (the optional full-depth probe, which prints the
--- figures the TRA-20 evidence quotes). The examples that read no process-wide statistic are 'pureSpec' (they may run in
--- parallel with other pure examples, see "Test.TerrainRuntime.Parallel"); the one that measures allocated bytes is
--- 'measuredSpec' and runs alone.
+-- | The examples of this module have one depth: the optional full-depth probe runs the same ones ('fullSpec'). The examples
+-- that read no process-wide statistic are 'pureSpec' (they may run in parallel with other pure examples, see
+-- "Test.TerrainRuntime.Parallel"); the one that measures allocated bytes is 'measuredSpec' and runs alone.
 spec, fullSpec, pureSpec, measuredSpec ∷ Spec
 spec = pureSpec >> measuredSpec
-fullSpec = specPureAt Full >> measuredSpec
-pureSpec = specPureAt Routine
-
-specPureAt ∷ Depth → Spec
-specPureAt depth = describe "TRA-20 evidence" $ do
-  it "reference comparison: generated histories against the independent traversal" $
-    forM_ (atDepth depth [11] [11, 29, 47 ∷ Word64]) $ \seed → do
-      (h, ref) ← must (drive seed 400 30 50)
-      let m = hMaxes h
-          ArenaId a = siArena (hIdent h)
-          o = ownership a (siSource (hIdent h)) (hStore h) (diskRead (hDisk h))
-      ev ("trees seed=" <> show seed <> " steps=400 records=" <> show (Map.size ref) <> " commits=" <> show (mxPlans m)
-            <> " totalPageWrites=" <> show (mxWrites m) <> " maxPagesPerTransaction=" <> show (mxPages m)
-            <> " maxRam=" <> show (mxRam m) <> " maxWindowPages=" <> show (mxWindow m) <> " maxReadSteps=" <> show (mxSteps m)
-            <> " maxClaim=" <> show (mxClaim m))
-      ev ("trees seed=" <> show seed <> " heights=" <> show (owHeights o)
-            <> " live=" <> show (length (owLive o)) <> " retired=" <> show (length (owRetired o)) <> " free=" <> show (length (owFree o)) <> " loose=" <> show (length (owLoose o))
-            <> " highWater=" <> show (rHw (storeRoots (hStore h))) <> " violations=" <> show (length (owViolations o)))
-      owViolations o `shouldBe` []
-      mxRam m `shouldSatisfy` (<= txnRamLimit)
-  it "grows to several levels and gives them back" $ do
-    (grown, shrunk) ← must (growAndShrink (growSide depth) 5)
-    ev ("growAndShrink seed=5 runsTreeHeightAtPeak=" <> show grown <> " rootAfterDeletingEverything=" <> (if shrunk == 0 then "empty" else "present"))
-    grown `shouldSatisfy` (>= 3)
+fullSpec = spec
+pureSpec = describe "TRA-20 evidence" $ do
   it "transaction bounds: exactly 256 pages, one past refused, RAM and window" $ do
     (p, n) ← readFixture exact256
     let m = plMeasure p
@@ -130,29 +106,46 @@ specPureAt depth = describe "TRA-20 evidence" $ do
           <> " maxPagesPerTransaction=" <> show (mxPages (hMaxes hd)) <> " totalPagesFreed=" <> show (mxFreed (hMaxes hd)))
     must (checkH hd)
   it "exhaustion, the protected reserve and incremental reclamation" $ do
-    let tight = specOf (64 * mibI) (Just (48 * mibI))
-        loop h ref g i
-          | i > (4000 ∷ Int) = Left "never filled"
-          | otherwise = do
-              let (ws, g') = genWrites g ref 30
-              p ← fillPlan h (stepDelta (hStore h) 0 ws) Ordinary
-              case p of
-                Refused r@(Capacity (DiskFull {})) → Right (h, r, i)
-                other → do
-                  (h', _) ← runPlanned h other
-                  loop h' (applyRef ws ref) g' (i + 1)
-    (hf, why, commits) ← must (loop (newH tight ident0) Map.empty (mkRng 5) 0)
+    -- the one fill to exhaustion with no reader; the fill with a pinned one is in "Test.TerrainRuntime.Store.Allowance"
+    (hf, ref, g, why, commits) ← must (fillUntilFull (newH tightSpec ident0) Map.empty (mkRng 5))
     ev ("exhaustion tight=64MiB allowance, 48MiB overhead commits=" <> show commits <> " refusal=" <> show why)
     ev ("exhaustion at refusal " <> usageLine (usage (hStore hf)))
+    classifyPlan why `shouldBe` FailDisk
+    let u = usage (hStore hf)
+        refusedOfTheDisk = \case
+          Capacity (DiskFull needed avail prot) → do
+            prot `shouldBe` reservePages
+            (avail < needed + prot) `shouldBe` True
+          other → expectationFailure (show other)
+        (ws, _) = genWrites g ref 30
+        attempt h = must (fillPlan h (stepDelta (hStore h) 0 ws) Ordinary)
+    refusedOfTheDisk why
+    usProtectedBytes u `shouldBe` 8 * fromIntegral mibI
+    (usFreeBytes u >= usProtectedBytes u) `shouldBe` True
+    -- less is left than one worst-case transaction needs, beyond the reserve
+    (usAvailableBytes u < fromIntegral maxClaimPages * 4096) `shouldBe` True
+    -- the refusal changed nothing: the allowance did not grow, and the committed state and its records are intact
+    usAllowanceBytes u `shouldBe` 64 * fromIntegral mibI
+    must (checkH hf)
+    must (compareRecords (Map.toList ref) hf)
+    -- the next ordinary batch is refused of the disk too, not told to wait as a busy store is
+    attempt hf >>= \case
+      Refused r → refusedOfTheDisk r
+      other → expectationFailure ("ordinary history should be refused, got " <> fmap' other)
+    classifyAdmit BusyTransaction `shouldBe` FailBusy
+    -- reclamation spends the reserve and frees history that no reader holds
     (hr, steps) ← must (reclaimAll hf)
     ev ("exhaustion after " <> show steps <> " reclaim transactions " <> usageLine (usage (hStore hr)))
     ev ("exhaustion maxPagesPerTransaction=" <> show (mxPages (hMaxes hr)) <> " totalPagesFreed=" <> show (mxFreed (hMaxes hr)))
-    usProtectedBytes (usage (hStore hf)) `shouldBe` 8 * fromIntegral mibI
-  it "cycles" $
-    forM_ (cycleSeeds depth) $ \seed → do
-      (_, r) ← must (runCycles seed 450)
-      ev ("cycles " <> show r)
-      crMaxPages r `shouldSatisfy` (<= 256)
+    steps `shouldSatisfy` (> 0)
+    must (checkH hr)
+    mxPages (hMaxes hr) `shouldSatisfy` (<= 256)
+    usRetiredBytes (usage (hStore hr)) `shouldBe` 0
+    (usAvailableBytes (usage (hStore hr)) > 0) `shouldBe` True
+    -- and ordinary history resumes, with the batch refused before
+    attempt hr >>= \case
+      Planned _ → pure ()
+      other → expectationFailure ("ordinary history should resume, got " <> fmap' other)
   where
     fmap' p = case p of Planned _ → "Planned"; NoWork → "NoWork"; Pending _ → "Pending"; PendingProbes _ → "Pending"; Checkpoint _ → "Checkpoint"; Refused r → "Refused " <> show r; BlockedByReader _ _ → "Blocked"; ChunkNeeded _ → "ChunkNeeded"
 
@@ -164,8 +157,24 @@ measuredSpec = describe "TRA-20 evidence" $
     (h, keys) ← readFixture wide20000
     rows ← allocationRatios h keys
     forM_ rows $ \(name, small, big) →
-      ev ("allocation " <> name <> " history500runs=" <> show small <> "B history20000runs=" <> show big <> "B ratio=" <> show (fromIntegral big / fromIntegral (max 1 small) ∷ Double))
+      ev ("allocation " <> name <> " history500runs=" <> show small <> "B history20000runs=" <> show big <> "B ratio=" <> show (ratioOf small big))
     length rows `shouldBe` 5
+    -- no more for an edit, a read, a reclamation step or a usage report in a history forty times larger
+    forM_ rows $ \(name, small, big) → do
+      let ratio = ratioOf small big
+      case name of
+        "a usage and control report" → big `shouldSatisfy` (<= small + 4096)
+        -- the control shows the observation would notice a history-sized structure
+        "control: a map of every record key" → ratio `shouldSatisfy` (> 10.0)
+        -- an edit proves each page it writes is owned by no retirement entry by one descent of
+        -- the retired-page index per page: in a small history they share one leaf, in a large
+        -- one each meets its own, so the ratio is bounded by the pages written and not by the
+        -- history (see the plateau example of "Test.TerrainRuntime.Store.Bounds")
+        "a one-record edit plan" → (name, ratio < 12.0) `shouldBe` (name, True)
+        _ → (name, ratio < 3.0) `shouldBe` (name, True)
+  where
+    ratioOf ∷ Word64 → Word64 → Double
+    ratioOf small big = fromIntegral big / fromIntegral (max 1 small)
 
 faultFixture ∷ IO (H, Map.Map RecordKey Record, Plan)
 faultFixture = do

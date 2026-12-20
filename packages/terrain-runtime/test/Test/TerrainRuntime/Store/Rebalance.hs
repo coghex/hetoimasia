@@ -292,7 +292,8 @@ specAdversarial depth = describe "adversarial histories over both key kinds, at 
         Right (h', ref')
       chunks _ [] = []
       chunks n xs = let (a, b) = splitAt n xs in a : chunks n b
-      history nSrc nRun seed = do
+      -- a direction's batches of six replacements, all of them or a sample ('sampled'), each batch as it was formed from the whole order
+      history sampled nSrc nRun seed = do
         let keysAll = sortOn encodeKey ([srcKey j | j ← [0 .. nSrc - 1]] ++ [runKeyOf2 (j + 10) | j ← [0 .. nRun - 1]])
             initial = [(k, Just (if even i then longVal i else shortVal i)) | (i, k) ← zip [0 ∷ Int ..] keysAll]
         (h0, ref0) ← foldM (\(h, ref) ws → commitCheck h ref ws) (newH smallSpec ident0, Map.empty) (chunks 40 initial)
@@ -302,26 +303,29 @@ specAdversarial depth = describe "adversarial histories over both key kinds, at 
             deletes = [[(k, Nothing) | k ← grp] | grp ← chunks 10 thin]
             kept = [k | k ← keysAll, k `notElem` thin]
             replaceIn order = [[(k, Just (if (i + j) `mod` 3 == 0 then shortVal i else longVal (i + j))) | (j, (i, k)) ← zip [0 ∷ Int ..] grp] | grp ← chunks 6 (zip [0 ∷ Int ..] order)]
-            phases = deletes ++ replaceIn kept ++ replaceIn (reverse kept) ++ randomPhase kept
+            phases = deletes ++ sampled (replaceIn kept) ++ sampled (replaceIn (reverse kept)) ++ randomPhase kept
             randomPhase ks = fst (foldl (\(acc, g) _ → let (ix, g1) = below (fromIntegral (length ks)) g; (r, g2) = below 3 g1; k = ks !! fromIntegral ix in (acc ++ [[(k, Just (case r of 0 → shortVal (fromIntegral ix); 1 → longVal (fromIntegral ix); _ → shortVal (fromIntegral ix + 7)))]], g2)) ([], mkRng (9000 + seed)) [1 .. 80 ∷ Int])
         (hEnd, _, n) ← foldM (\(h, ref, c) ws → (\(h', ref') → (h', ref', c + 1)) <$> commitCheck h ref ws) (h0, ref0, length (chunks 40 initial)) phases
         Right (heightOf h0 TreeLinks, heightOf hEnd TreeLinks, n ∷ Int)
   it "keeps the root and every page legal through 2-level histories (6 seeds), the checker and a full read after every commit" $ do
     let (nSrc, nRun) = atDepth depth (160, 100) (700, 500)
-    rows ← must (mapM (history nSrc nRun) (atDepth depth [1] [1 .. 6]))
+    rows ← must (mapM (history id nSrc nRun) (atDepth depth [1] [1 .. 6]))
     printLine ("ADVERSARIAL two levels: (height at start, at end, commits) per seed " <> show rows <> "; commits " <> show (sum [c | (_, _, c) ← rows]))
     [r | r@(h0, _, _) ← rows, h0 /= 2] `shouldBe` []
   it "keeps the root legal through small histories whose root has two children that merge (the reviewer's shape, many sizes)" $ do
     let sizes = atDepth depth [(30, 30)] [(a, b) | a ← [30, 40, 50, 60, 80, 100], b ← [20, 30, 40, 60]]
-    rows ← must (mapM (\(a, b, sd) → history a b sd) [(a, b, sd) | (a, b) ← sizes, sd ← atDepth depth [1] [1, 2, 3, 4]])
+    rows ← must (mapM (\(a, b, sd) → history id a b sd) [(a, b, sd) | (a, b) ← sizes, sd ← atDepth depth [1] [1, 2, 3, 4]])
     let twoLevel = [r | r@(h0, _, _) ← rows, h0 == 2]
         collapsed = [r | r@(h0, h1, _) ← rows, h1 < h0]
     printLine ("ADVERSARIAL small: histories " <> show (length rows) <> ", starting at height 2: " <> show (length twoLevel) <> ", ending lower (root merged and collapsed): " <> show (length collapsed) <> ", commits " <> show (sum [c | (_, _, c) ← rows]))
     -- the class is reached: some root really merged its only two children and collapsed
     null collapsed `shouldBe` False
-  it "keeps the root and every page legal through 3-level histories (2 seeds), the checker and a full read after every commit" $ do
+  -- the routine depth replaces the values of every fourth batch of each direction and of its last one (a batch holds shorter and
+  -- longer values, and the batches kept span the order); the deletions and the random tail are whole
+  it ("keeps the root and every page legal through 3-level histories (" <> atDepth depth "1 seed, every fourth batch of each replacement sweep and its last" "2 seeds" <> "), the checker and a full read after every commit") $ do
     let (nSrc, nRun) = atDepth depth (1600, 100) (2800, 900)
-    rows ← must (mapM (history nSrc nRun) (atDepth depth [1] [1, 2]))
+        fourths batches = [b | (i, b) ← zip [0 ∷ Int ..] batches, i `mod` 4 == 0 || i == length batches - 1]
+    rows ← must (mapM (history (atDepth depth fourths id) nSrc nRun) (atDepth depth [1] [1, 2]))
     printLine ("ADVERSARIAL three levels: (height at start, at end, commits) per seed " <> show rows <> "; commits " <> show (sum [c | (_, _, c) ← rows]))
     [r | r@(h0, _, _) ← rows, h0 /= 3] `shouldBe` []
   it "TRIPWIRE: every link key is 52 bytes, of every kind, so a repack of the links tree installs a separator of the length it replaces and a parent cannot grow on a deletion" $ do

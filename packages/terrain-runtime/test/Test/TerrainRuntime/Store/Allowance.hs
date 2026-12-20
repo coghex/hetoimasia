@@ -7,7 +7,8 @@
 -- more free capacity. A small usable page space is reached through a checked
 -- configuration (a 64 MiB allowance with a large stated overhead), not a shortcut, so
 -- the public validation is the one in force. The cases run the real planner until
--- ordinary history is refused with the protected 8 MiB intact, show that a pinned
+-- ordinary history is refused (the refusal itself, with no reader pinned, is judged by the
+-- exhaustion example of "Test.TerrainRuntime.Store.Evidence"), show that a pinned
 -- reader keeps pages in the used bytes, that reclamation then runs incrementally
 -- inside the reserve once the reader releases, and that growth is a conservative,
 -- serialised, accounted proposal.
@@ -15,9 +16,7 @@ module Test.TerrainRuntime.Store.Allowance (spec) where
 
 import Control.Monad (foldM, forM_)
 import qualified Data.Map.Strict as Map
-import Hetoimasia.Terrain.Discovery (Record, RecordKey)
 import Data.Word (Word64)
-import Hetoimasia.Terrain.Runtime.Store.Admission (Failure (..), classifyAdmit, classifyPlan)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
@@ -36,10 +35,6 @@ mibI = 1024 * 1024
 mibI' ∷ Word64
 mibI' = 1024 * 1024
 
--- | A 64 MiB allowance whose overhead leaves 16 MiB (4,096 pages) of page space.
-tight ∷ StoreSpec
-tight = specOf (64 * mibI) (Just (48 * mibI))
-
 -- | The identity that must hold in every state: the bytes partition the allowance.
 partitions ∷ Store → Expectation
 partitions s = do
@@ -47,22 +42,6 @@ partitions s = do
   usUsedBytes u + usFreeBytes u `shouldBe` usAllowanceBytes u
   usRetiredBytes u `shouldSatisfy` (<= usUsedBytes u)
   usLiveBytes u + usRetiredBytes u + usLooseBytes u + usStagedBytes u + usOverheadBytes u `shouldSatisfy` (<= usUsedBytes u + 4096)
-
--- | Commit generated deltas until the next ordinary plan is refused for the disk.
-fillUntilFull ∷ H → Map.Map RecordKey Record → Rng → Either String (H, Map.Map RecordKey Record, Rng, PlanRefusal)
-fillUntilFull h0 ref0 g0 = go h0 ref0 g0 (0 ∷ Int)
-  where
-    go h ref g i
-      | i > 4000 = Left "never filled"
-      | otherwise = do
-          let (ws, g') = genWrites g ref 30
-          p ← fillPlan h (stepDelta (hStore h) 0 ws) Ordinary
-          case p of
-            Refused r@(Capacity (DiskFull {})) → Right (h, ref, g', r)
-            Refused r → Left ("unexpected refusal " <> show r)
-            other → do
-              (h', _) ← runPlanned h other
-              go h' (applyRef ws ref) g' (i + 1)
 
 spec ∷ Spec
 spec = describe "the allowance, its protected reserve and its growth" $ do
@@ -124,47 +103,21 @@ spec = describe "the allowance, its protected reserve and its growth" $ do
       (usUsedBytes (usage (hStore h2)) < usedBefore) `shouldBe` True
       must (checkH h2)
     it "counts the overhead as used and free extents as not used" $ do
-      let h = newH tight ident0
+      let h = newH tightSpec ident0
           u = usage (hStore h)
       usUsedBytes u `shouldBe` usOverheadBytes u
       usFreeBytes u `shouldBe` 16 * fromIntegral mibI
       usProtectedBytes u `shouldBe` 8 * fromIntegral mibI
       usAvailableBytes u `shouldBe` 8 * fromIntegral mibI
   describe "exhaustion and the protected reserve" $ do
-    it "refuses ordinary history with the protected 8 MiB intact, and reclamation then makes progress" $ do
-      let h0 = newH tight ident0
-      (h1, ref1, g1, why) ← must (fillUntilFull h0 Map.empty (mkRng 5))
-      classifyPlan why `shouldBe` FailDisk
-      let u = usage (hStore h1)
-      (usFreeBytes u >= usProtectedBytes u) `shouldBe` True
-      -- less is left than one worst-case transaction needs, beyond the reserve
-      (usAvailableBytes u < fromIntegral maxClaimPages * 4096) `shouldBe` True
-      usProtectedBytes u `shouldBe` 8 * fromIntegral mibI
-      -- the refusal changed nothing: the committed state and its records are intact
-      must (checkH h1)
-      must (compareRecords (Map.toList ref1) h1)
-      -- reclamation spends the reserve and frees history that no reader holds
-      (h2, n) ← must (reclaimAll h1)
-      n `shouldSatisfy` (> 0)
-      must (checkH h2)
-      mxPages (hMaxes h2) `shouldSatisfy` (<= 256)
-      (usRetiredBytes (usage (hStore h2)) == 0) `shouldBe` True
-      (usAvailableBytes (usage (hStore h2)) > 0) `shouldBe` True
-      -- and ordinary history resumes
-      let (ws, _) = genWrites g1 ref1 30
-      p ← must (fillPlan h2 (stepDelta (hStore h2) 0 ws) Ordinary)
-      case p of
-        Planned _ → pure ()
-        other → expectationFailure ("ordinary history should resume, got " <> show other)
-      must (checkH h2)
     it "keeps a pinned reader's pages in the used bytes, then reclaims incrementally inside the reserve once it releases" $ do
-      let h0 = newH tight ident0
+      let h0 = newH tightSpec ident0
       (h1, ref1, g1) ← must (foldM (\(h, r, g) _ → do
                                        let (ws, g') = genWrites g r 30
                                        (h', _) ← commitDelta h Ordinary (stepDelta (hStore h) 0 ws)
                                        pure (h', applyRef ws r, g')) (h0, Map.empty, mkRng 8) [1 .. 12 ∷ Int])
       (tok, s1) ← must (either (Left . show) Right (acquireReader (hStore h1)))
-      (h2, ref2, _, _) ← must (fillUntilFull h1 {hStore = s1} ref1 g1)
+      (h2, ref2, _, _, _) ← must (fillUntilFull h1 {hStore = s1} ref1 g1)
       -- ordinary space is exhausted and the reserve remains
       (usAvailableBytes (usage (hStore h2)) < fromIntegral maxClaimPages * 4096) `shouldBe` True
       (usProtectedBytes (usage (hStore h2)) >= 8 * fromIntegral mibI) `shouldBe` True
@@ -185,19 +138,6 @@ spec = describe "the allowance, its protected reserve and its growth" $ do
       mxPages (hMaxes h3) `shouldSatisfy` (<= 256)
       must (checkH h3)
       must (compareRecords (Map.toList ref2) h3)
-    it "refuses an ordinary admission that would spend the reserve, and the refusal names the disk, not a wait" $ do
-      let h0 = newH tight ident0
-      (h1, ref1, g1, _) ← must (fillUntilFull h0 Map.empty (mkRng 21))
-      let (ws, _) = genWrites g1 ref1 30
-          d = stepDelta (hStore h1) 0 ws
-      p ← must (fillPlan h1 d Ordinary)
-      case p of
-        Refused (Capacity (DiskFull needed avail prot)) → do
-          prot `shouldBe` reservePages
-          (avail < needed + prot) `shouldBe` True
-        other → expectationFailure (show other)
-      -- the same delta as maintenance is not the ordinary path: it may use the reserve
-      classifyAdmit BusyTransaction `shouldBe` FailBusy
   describe "growth" $ do
     it "decides equal, smaller and invalid sizes before any provider work" $ do
       let s = hStore (newH smallSpec ident0)
@@ -300,11 +240,6 @@ spec = describe "the allowance, its protected reserve and its growth" $ do
       either Just (const Nothing) (admit plan s1) `shouldBe` Just (Paused CondIntegrity)
       let s2 = clearCondition CondIntegrity (clearCondition CondIo s1)
       conditions s2 `shouldBe` []
-    it "never grows or deletes history by itself when the disk is full" $ do
-      let h0 = newH tight ident0
-      (h1, ref1, _, _) ← must (fillUntilFull h0 Map.empty (mkRng 5))
-      usAllowanceBytes (usage (hStore h1)) `shouldBe` 64 * 1024 * 1024
-      must (compareRecords (Map.toList ref1) h1)
   where
     shouldBe' r e = either id (error "accepted") r `shouldBe` e
     isInvalid d = case d of GrowthInvalid _ → True; _ → False

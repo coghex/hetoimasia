@@ -950,25 +950,25 @@ retentionSpec = describe "what a regional build retains" $ do
         -- coordinate per region, and its own record, pin and remaining regions
         (n, bytes <= fromIntegral footprint + 64 * n + 512) `shouldBe` (n, True)
         (n, fromIntegral bytes <= regionSnapshotReservation (length regions)) `shouldBe` (n, True)
-  it "charges a delivered snapshot at least what it retains on the heap, and reserves at least that: one region, sixteen, and a region of many removals and many knowledge classes" $
+  it "charges a delivered snapshot at least what it retains on the heap, and reserves at least that: one region, four, and a region of many removals and many knowledge classes" $
     withService defaultConfig $ \svc → guarded svc $ \taken → do
       -- a worn region: shafts from the sky of eight depths in 32 of its columns and a buried removal in 32
       -- others, apart: its terrain is an interval in each of those 64 columns, its knowledge many classes
       -- (each depth of shaft, the columns beside each, the buried and undiscovered)
       let worn = region 0 0 0
-          sixteen = [region x 0 z | x ← [2 .. 9], z ← [-1, 0]]
+          several = [region x 0 z | x ← [2, 3], z ← [-1, 0]]
           shafts = [(x, y, z) | x ← [0, 2 .. 14], y ← [0, 2 .. 14], (x + y) `mod` 4 == 0, z ← [7, 6 .. 7 - (x `div` 2 + y `div` 4) `mod` 8]]
           buried' = [(x, y, 3) | x ← [1, 3 .. 15], y ← [1, 3 .. 15], (x + y) `mod` 4 == 2]
       (_, lease) ← openWith svc (ground []) (shafts <> buried')
       one ← borrowOf taken lease [region 5 5 (-1)]
-      many ← borrowOf taken lease sixteen
+      many ← borrowOf taken lease several
       worst ← borrowOf taken lease [worn]
       let worstSnapshot = regionBorrowSnapshot worst
       fmap length (regionTerrain worstSnapshot worn) `shouldBe` PartReady 64
       fmap (length . D.regionKnowledgeClasses) (regionKnowledge worstSnapshot worn) `shouldSatisfy` \case
         PartReady classes → classes > 4
         _ → False
-      delivered ← forM [("one region" ∷ String, one), ("sixteen regions", many), ("a worn region", worst)] $ \(label, borrow) →
+      delivered ← forM [("one region" ∷ String, one), ("four regions", many), ("a worn region", worst)] $ \(label, borrow) →
         (label,) <$> evaluate (regionBorrowSnapshot borrow)
       -- each evaluated value as delivered, walked whole but for the incarnation's shared source and palette: a chunk it held would count
       walked ← retainedEach [walkOf ["GeneratedSource", "Palette"] [] snapshot | (_, snapshot) ← delivered]

@@ -11,12 +11,15 @@ module Test.TerrainRuntime.Store.Workload
   , nodeAt
   , runAt
   , stepDelta
+  , tightSpec
+  , fillUntilFull
   ) where
 
 import qualified Data.Map.Strict as Map
 import Hetoimasia.Terrain.Discovery (Node (..), Record (..), RecordKey (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
+import Hetoimasia.Terrain.Runtime.Store.Internal.State (StoreSpec)
 import Test.TerrainRuntime.Store.Harness
 import Test.TerrainRuntime.Store.Reference
 
@@ -117,3 +120,24 @@ applyRef ws m = foldl (\acc (k, v) → maybe (Map.delete k acc) (\r → Map.inse
 -- | A delta of generated writes over a store, advancing the revisions the flag asks.
 stepDelta ∷ Store → Int → [(RecordKey, Maybe Record)] → Delta
 stepDelta s flag ws = deltaFor s (flag == 0) (flag == 1) (length ws) ws
+
+-- | A 64 MiB allowance whose overhead leaves 16 MiB (4,096 pages) of page space.
+tightSpec ∷ StoreSpec
+tightSpec = specOf (64 * 1024 * 1024) (Just (48 * 1024 * 1024))
+
+-- | Commit generated deltas until the next ordinary plan is refused for the disk: the store, its records, the generator
+-- after the refused batch, the refusal and the commits made.
+fillUntilFull ∷ H → Map.Map RecordKey Record → Rng → Either String (H, Map.Map RecordKey Record, Rng, PlanRefusal, Int)
+fillUntilFull h0 ref0 g0 = go h0 ref0 g0 (0 ∷ Int)
+  where
+    go h ref g i
+      | i > 4000 = Left "never filled"
+      | otherwise = do
+          let (ws, g') = genWrites g ref 30
+          p ← fillPlan h (stepDelta (hStore h) 0 ws) Ordinary
+          case p of
+            Refused r@(Capacity (DiskFull {})) → Right (h, ref, g', r, i)
+            Refused r → Left ("unexpected refusal " <> show r)
+            other → do
+              (h', _) ← runPlanned h other
+              go h' (applyRef ws ref) g' (i + 1)

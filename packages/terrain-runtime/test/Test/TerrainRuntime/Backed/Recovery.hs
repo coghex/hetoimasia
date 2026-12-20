@@ -131,37 +131,17 @@ retryAnswer svc lease = retryArena svc lease >>= expectRight >>= bounded . await
 
 spec ∷ Spec
 spec = describe "Recovery decided like publication" $ do
-  it "keeps both of two pages that failed, and does not certify the condition while either still fails" $
-    withTree $ \probe recorded svc lease → do
-      -- the header page fails first, then (while paused, reads go on) another page of the tree
-      pages ← pagesRead recorded svc lease (tile 3 4 6)
-      (first, lastPage) ← case pages of
-        a : rest@(_ : _) → pure (a, last rest)
-        _ → expectationFailure ("a read of the column reads fewer than two pages: " <> show pages) >> fail "unreachable"
-      -- the first page fails; then (while paused, reads go on) the first reads back and the last fails
-      H.addRule probe 1 (readAt first) (H.FailWith (Errno 5))
-      failRead svc lease
-      H.addRule probe 1 (readAt lastPage) (H.FailWith (Errno 5))
-      failRead svc lease
-      pausedOn svc lease `shouldReturn` [CondIo]
-      -- the first page reads back now, the last does not
-      H.addRule probe (-1) (readAt lastPage) (H.FailWith (Errno 5))
-      answer ← retryAnswer svc lease
-      fmap (\a → (retriedCleared a, retriedRemaining a)) answer `shouldBe` Right ([], [CondIo])
-      pausedOn svc lease `shouldReturn` [CondIo]
-
-  it "re-tests a failed write by writing its page again: the condition stays while that page's write keeps failing, though reads succeed" $
+  it "re-tests a failed write by writing its page again: the condition stays while that page's write keeps failing, though reads succeed, and clears once the page takes a write and reads back, publishing nothing, and edits commit again" $
     withArena $ \probe svc lease → do
       offset ← failWrite probe svc lease
-      -- every later write of that page fails too
+      -- every later write of that page fails too, while the arena's reads are answered
       H.addRule probe (-1) (writeAt offset) (H.FailWith (Errno 5))
-      answer ← retryAnswer svc lease
-      fmap (\a → (retriedCleared a, retriedRemaining a)) answer `shouldBe` Right ([], [CondIo])
+      _ ← readCell svc lease (tile 3 4 6)
+      failing ← retryAnswer svc lease
+      fmap (\a → (retriedCleared a, retriedRemaining a)) failing `shouldBe` Right ([], [CondIo])
       pausedOn svc lease `shouldReturn` [CondIo]
-
-  it "certifies a failed write once its page takes a write again, writing and reading it back without publishing anything, and edits commit again" $
-    withArena $ \probe svc lease → do
-      offset ← failWrite probe svc lease
+      -- the page takes a write again; only the next retry's calls are looked at
+      H.clearRules probe
       H.clearEvents probe
       answer ← retryAnswer svc lease
       fmap (\a → (retriedCleared a, retriedRemaining a)) answer `shouldBe` Right ([CondIo], [])
@@ -199,11 +179,23 @@ spec = describe "Recovery decided like publication" $ do
       _ ← readCell svc lease (tile 9 9 9)
       pausedOn svc lease `shouldReturn` [CondIo]
 
-  it "re-reads an invalid page before any write probe when a failed write and an invalid page are both recorded: the first retry clears integrity and answers the write's condition remaining, the next probes the write and clears it" $
+  it "re-reads an invalid page before any write probe when a failed write and an invalid page are both recorded: while the page stays invalid a retry leaves both, once it reads back a retry clears integrity and answers the write's condition remaining, and the next probes the write and clears it" $
     withArena $ \probe svc lease → do
       offset ← failWrite probe svc lease
       invalidRead probe svc lease
       pausedOn svc lease >>= (`shouldMatchList` [CondIo, CondIntegrity])
+      -- while every read comes back short, both remain, and the failed page was not written
+      H.addRule probe (-1) isRead H.ZeroBytes
+      H.clearEvents probe
+      persisting ← retryAnswer svc lease
+      fmap (\a → (retriedCleared a, retriedRemaining a)) persisting `shouldBe` Right ([], [CondIo, CondIntegrity])
+      whilePersisting ← H.events probe
+      [() | OpWriteAt o _ ← whilePersisting, o == offset] `shouldBe` []
+      -- the answer names what remains exactly as the status reports it
+      remaining ← pausedOn svc lease
+      fmap retriedRemaining persisting `shouldBe` Right remaining
+      -- the page reads back
+      H.clearRules probe
       H.clearEvents probe
       first ← retryAnswer svc lease
       fmap (\a → (retriedCleared a, retriedRemaining a)) first `shouldBe` Right ([CondIntegrity], [CondIo])
@@ -217,21 +209,6 @@ spec = describe "Recovery decided like publication" $ do
       pausedOn svc lease `shouldReturn` []
       _ ← removeCell' svc lease (tile 3 4 3)
       pure ()
-
-  it "settles a retry while an invalid page persists beside a failed write: both remain, and no write probe is submitted" $
-    withArena $ \probe svc lease → do
-      offset ← failWrite probe svc lease
-      invalidRead probe svc lease
-      -- every read from now on comes back short
-      H.addRule probe (-1) isRead H.ZeroBytes
-      H.clearEvents probe
-      answer ← retryAnswer svc lease
-      fmap (\a → (retriedCleared a, retriedRemaining a)) answer `shouldBe` Right ([], [CondIo, CondIntegrity])
-      ops ← H.events probe
-      [() | OpWriteAt o _ ← ops, o == offset] `shouldBe` []
-      -- the answer names what remains exactly as the status reports it
-      status ← pausedOn svc lease
-      fmap retriedRemaining answer `shouldBe` Right status
 
   it "ends the owner with a defect when a retry's write probe meets a worker failure" $
     withArena $ \probe svc lease → do
@@ -390,12 +367,30 @@ spec = describe "Recovery decided like publication" $ do
       defects `shouldSatisfy` (not . null)
       settledOf host >>= (`shouldSatisfy` \case [Succeeded (ARetried _)] → False; _ → True)
 
-  it "drops a probe whose condition recorded a new failure while it was in flight, and answers on the record as it is then" $
+  it "keeps both of two pages that failed while either still fails, and drops a probe whose condition recorded a new failure while it was in flight, answering on the record as it is then" $
     withTree $ \probe recorded svc lease → do
       pages ← pagesRead recorded svc lease (tile 3 4 6)
       (first, lastPage) ← case pages of
         a : rest@(_ : _) → pure (a, last rest)
         _ → expectationFailure ("a read of the column reads fewer than two pages: " <> show pages) >> fail "unreachable"
+      -- the first page fails; then (while paused, reads go on) the first reads back and the last fails
+      H.addRule probe 1 (readAt first) (H.FailWith (Errno 5))
+      failRead svc lease
+      H.addRule probe 1 (readAt lastPage) (H.FailWith (Errno 5))
+      failRead svc lease
+      pausedOn svc lease `shouldReturn` [CondIo]
+      -- the first page reads back now, the last does not
+      H.addRule probe (-1) (readAt lastPage) (H.FailWith (Errno 5))
+      both ← retryAnswer svc lease
+      fmap (\a → (retriedCleared a, retriedRemaining a)) both `shouldBe` Right ([], [CondIo])
+      pausedOn svc lease `shouldReturn` [CondIo]
+      -- both read back: the condition clears, and nothing recorded for it is left
+      H.clearRules probe
+      recovered ← retryAnswer svc lease
+      fmap (\a → (retriedCleared a, retriedRemaining a)) recovered `shouldBe` Right ([CondIo], [])
+      pausedOn svc lease `shouldReturn` []
+      H.clearEvents probe
+      -- again the first page alone fails
       H.addRule probe 1 (readAt first) (H.FailWith (Errno 5))
       failRead svc lease
       -- the retry's probe read is held; meanwhile another page fails

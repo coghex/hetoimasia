@@ -748,9 +748,11 @@ spec3 = describe "Storage backend: every retained structure is charged and measu
 -- What the service retains is ITS OWN (round 6): a ByteString is a view
 
 -- | A short path that is a VIEW into a fresh two-megabyte buffer of its own: a service that keeps the view keeps the
--- buffer. The path names a directory that does not exist, so an open of it fails at once.
+-- buffer. The path names a directory that does not exist, so an open of it fails at once. The buffer is one contiguous
+-- result, the prefix joined to a fill made in place (the same bytes as packing a list of them, which took nearly all of the
+-- time of the examples that read it), and the view is taken of the joined buffer.
 sliceOf ∷ Int → BS.ByteString
-sliceOf k = BS.take 48 (BC.pack ('/' : "no-such-dir-" <> show k <> "/" <> replicate (2 * 1024 * 1024) (toEnum (97 + k `mod` 20))))
+sliceOf k = BS.take 48 (BS.concat [BC.pack ("/no-such-dir-" <> show k <> "/"), BC.replicate (2 * 1024 * 1024) (toEnum (97 + k `mod` 20))])
 
 -- | The whole of the retention rows of round 6. Each asserts a per-job retention within the record's charge: with the
 -- copy undone the service retains megabytes a job (the control fails it by two orders of magnitude, far above the floor).
@@ -810,8 +812,9 @@ spec4 = describe "Storage backend: what the service retains of what it is handed
     withSystemTempDirectory "hetoimasia-terrain-profile" $ \dir → do
       made ← createPrivate productionSeam (BC.pack dir) 1 (const (pure ()))
       c ← either (fail . show) pure made
-      -- the native adapter reports the type name as a view into a fresh two-megabyte buffer, as the mount table's lines are
-      let viewOf k = BS.take 4 (BC.pack (replicate (2 * 1024 * 1024) (toEnum (97 + k `mod` 20))))
+      -- the native adapter reports the type name as a view into a fresh two-megabyte buffer (filled in place), as the mount table's
+      -- lines are
+      let viewOf k = BS.take 4 (BC.replicate (2 * 1024 * 1024) (toEnum (97 + k `mod` 20)))
           native k = posixNative {nativeStatFs = \fd → fmap (\f → f {nfTypeName = viewOf k}) <$> nativeStatFs posixNative fd}
           profile k = profileOf productionSeam {seamNative = native k} (crFd c) >>= either (\e → fail (show e)) pure
       _ ← profile 0
