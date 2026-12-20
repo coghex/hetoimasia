@@ -1230,6 +1230,9 @@ finishJob svc jid result = do
   let aid = maybe Nothing (\(a, _, _) → Just a) (Map.lookup jid (stateLoadJobs st))
       loadedCells = maybe False (\(_, _, cover) → R.coverageColumns cover > 0) (Map.lookup jid (stateLoadJobs st))
       cancelling = not (null [() | j <- R.modelJobs (stateModel st), R.jobId j == jid, R.jobPhase j == R.JobCancellingPhase])
+      -- the job as the model holds it before its report removes it: its arena, region and effective revision, whether or not its
+      -- load record is already forgotten
+      modelJob = listToMaybe [j | j <- R.modelJobs (stateModel st), R.jobId j == jid]
       -- the arrived chunk this job took, if it took one
       taken = listToMaybe [key | (key, jobs) <- Map.toList (stateTakers st), Set.member jid jobs]
   arrival <- case taken of
@@ -1243,7 +1246,10 @@ finishJob svc jid result = do
       else case result of
         Left why → do
           applyEvent svc (R.JobFailed jid) >>= \case
-            Right report | R.JobFailedFor _ owners _ _ <- R.reportDecision report →
+            Right report | R.JobFailedFor _ owners _ _ <- R.reportDecision report → do
+              -- THE VIEWS THE MODEL FAILED keep the failure, in this transaction (#982): exactly the views the report names, never
+              -- those inferred from the region, the call's waiters or a view's pending regions
+              forM_ modelJob $ \j → recordViewFailures svc (R.jobArena j) (R.jobRegion j) (R.jobRevision j) why [v | R.OwnerView v <- owners]
               forM_ [rid | R.OwnerRequest rid <- owners] $ \rid → do
                 let copies = case reqCmd <$> Map.lookup rid (stateRequests st) of Just (CRegions {}) → True; _ → False
                     ofCells = loadedCells && (case why of Generator _ → False; _ → True)

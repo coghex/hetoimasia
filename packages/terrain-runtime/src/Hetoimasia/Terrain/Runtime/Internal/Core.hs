@@ -141,6 +141,9 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , registerClientSTM
   , openViewSTM
   , setViewDemandSTM
+  , setViewDemandTrackedSTM
+  , viewLoadFailuresSTM
+  , recordViewFailures
   , clearViewDemandSTM
   , closeViewSTM
   , acquireSnapshotSTM
@@ -2401,6 +2404,8 @@ closeArena svc aid = do
             Just (ClaimLive claimed) | claimed == aid → Map.delete (arenaName arena) (stateNames cur)
             _ → stateNames cur
         , stateLeases = foldr (Map.adjust (\l → l {leaseLive = False})) (stateLeases cur) (Set.toList (arenaLeases arena))
+          -- a tracked demand over the arena ends with its close, whenever the model retires the arena
+        , stateViews = Map.map (\r → if fmap trackedArena (viewTracked r) == Just aid then r {viewTracked = Nothing} else r) (stateViews cur)
         }
     endChainOf svc aid
     retireArenaRecord svc aid
@@ -2477,13 +2482,24 @@ openViewSTM svc client =
             Right vid → do
               writeTVar (serviceState svc) st
                 { stateNextView = vid + 1
-                , stateViews = Map.insert (ViewId vid) (ViewRec cid) (stateViews st)
+                , stateViews = Map.insert (ViewId vid) (ViewRec cid Nothing) (stateViews st)
                 , stateClients = Map.adjust (\c → c {clientViews = Set.insert (ViewId vid) (clientViews c)}) cid (stateClients st)
                 }
               pure (Right (View (serviceTag svc) (ViewId vid)))
 
 setViewDemandSTM ∷ Service → View → ArenaLease → [RegionDemand] → STM (Either Refused DemandReceipt)
-setViewDemandSTM svc (View tag vid) lease demands =
+setViewDemandSTM svc view lease demands = fmap fst <$> setViewDemandWith False svc view lease demands
+
+-- | 'setViewDemandSTM', and a fresh handle to the demand it stored when the model stores a description ('ViewDemand', #982).
+setViewDemandTrackedSTM ∷ Service → View → ArenaLease → [RegionDemand] → STM (Either Refused (DemandReceipt, Maybe ViewDemand))
+setViewDemandTrackedSTM = setViewDemandWith True
+
+-- | THE ONE REPLACEMENT OF A VIEW'S DEMAND, for both setters. A refusal changes nothing: the current demand, its registration
+-- and its recorded failures stay. A success replaces the view's registration in the same transaction as the model's
+-- replacement: the old tracked demand, if any, is dropped with its failures, and a tracked replacement whose description the
+-- model stored installs a fresh identity with none.
+setViewDemandWith ∷ Bool → Service → View → ArenaLease → [RegionDemand] → STM (Either Refused (DemandReceipt, Maybe ViewDemand))
+setViewDemandWith tracked svc (View tag vid) lease demands =
   admitting svc >>= \case
     Left refused → pure (Left refused)
     Right st
@@ -2492,24 +2508,43 @@ setViewDemandSTM svc (View tag vid) lease demands =
           (Just viewRec, Right (_, ls))
             | viewClient viewRec /= leaseClient ls → pure (Left RefusedAuthority)
             | not (leaseLive ls) → pure (Left RefusedAuthority)
+            | tracked && storesDescription st ls, Left refused ← allocate (stateNextDemand st) →
+                -- a fresh identity is needed only for a description the model would store: refused before anything is written
+                pure (Left refused)
             | otherwise → do
-                -- A view never says which chunks: whatever the caller's demands say, over a recipe none is asked for, and over a function
-                -- a region's chunk is asked for exactly when one of its levels lies between the stated lowest and highest. No function
-                -- of the game is called here.
-                let asks = case Map.lookup (leaseArena ls) (stateArenas st) >>= arenaGenerator of
-                      Just (GenSource source _ _) → \region → regionMeetsLevels source region
-                      Nothing → const False
-                outcome <- applyEvent svc (R.SetCameraDemand vid (leaseArena ls) [d {R.demandChunk = asks (R.demandRegion d)} | d <- demands])
+                outcome <- applyEvent svc (cameraEvent st ls)
                 modifySt svc (\cur → cur {stateDispatchIdle = False})
                 case outcome of
                   Right report → do
                     let given = fromMaybe (DemandReceipt [] [] [] [] []) (receipt (R.reportDecision report))
                         described = Set.size (Set.fromList (receiptAdmitted given <> receiptPending given))
                     modifySt svc (\cur → cur {stateWork = (stateWork cur) {rwViews = (if described == 0 then Map.delete vid else Map.insert vid (fromIntegral described)) (rwViews (stateWork cur))}})
-                    pure (Right given)
+                    after <- readSt svc
+                    -- the model stores a description exactly when it keeps the view after the replacement
+                    let stored = any ((== vid) . R.viewId) (R.modelViews (stateModel after))
+                        ident = stateNextDemand after
+                        install = if tracked && stored then Just (TrackedDemand ident (leaseArena ls) Map.empty) else Nothing
+                    writeTVar (serviceState svc) after
+                      { stateViews = Map.adjust (\r → r {viewTracked = install}) vid (stateViews after)
+                      , stateNextDemand = if isJust install then ident + 1 else ident
+                      }
+                    pure (Right (given, ViewDemand (serviceTag svc) vid ident <$ install))
                   Left refusal → pure (Left (either id (const RefusedAuthority) (shortRefused refusal)))
           _ → pure (Left RefusedAuthority)
   where
+    -- A view never says which chunks: whatever the caller's demands say, over a recipe none is asked for, and over a function
+    -- a region's chunk is asked for exactly when one of its levels lies between the stated lowest and highest. No function
+    -- of the game is called here.
+    cameraEvent st ls =
+      let asks = case Map.lookup (leaseArena ls) (stateArenas st) >>= arenaGenerator of
+            Just (GenSource source _ _) → \region → regionMeetsLevels source region
+            Nothing → const False
+       in R.SetCameraDemand vid (leaseArena ls) [d {R.demandChunk = asks (R.demandRegion d)} | d <- demands]
+    -- whether the model, given the event now, accepts it and keeps the view's description: the model is a pure value, so this
+    -- previews exactly the step 'applyEvent' then takes in this transaction
+    storesDescription st ls = case R.step (stateModel st) (cameraEvent st ls) of
+      (model, Right _) → any ((== vid) . R.viewId) (R.modelViews model)
+      (_, Left _) → False
     receipt = \case
       R.CameraSet adm pending withdrawn _ _ excluded truncated →
         Just
@@ -2541,9 +2576,41 @@ clearViewDemandSTM svc (View tag vid)
       if Map.member vid (stateViews st)
         then do
           _ <- applyEvent svc (R.ClearCameraDemand vid)
-          modifySt svc (\cur → cur {stateWork = (stateWork cur) {rwViews = Map.delete vid (rwViews (stateWork cur))}})
+          modifySt svc (\cur → cur {stateViews = Map.adjust (\r → r {viewTracked = Nothing}) vid (stateViews cur), stateWork = (stateWork cur) {rwViews = Map.delete vid (rwViews (stateWork cur))}})
           pure (Right ())
         else pure (Left RefusedAuthority)
+
+-- | The current load failures of a tracked view demand, read in one transaction: the arena incarnation the demand is over and,
+-- for each region of it whose load failed, the content revision the load had and its original 'Failure' (a generator's reason
+-- and coordinates, a storage fault), the first cause of each region kept until the demand ends. Its regions are exactly the
+-- view's failed regions. An empty map means no failure is recorded; it says nothing of readiness. Reading changes nothing:
+-- it consumes no failure, calls nothing of the game and asks for no work, so a host may read it repeatedly, or wait on it with
+-- its own checks. A later edit never relabels a recorded failure.
+--
+-- 'RefusedClosed' once the service is closed; 'RefusedAuthority' for another service's handle, or once the demand has ended:
+-- a successful replacement through either setter, 'clearViewDemand', 'closeView', the client's end or the arena's close. A
+-- value read earlier is a snapshot; it grants nothing over a later demand.
+viewLoadFailuresSTM ∷ Service → ViewDemand → STM (Either Refused (ArenaId, Map.Map RegionCoord (Revision, Failure)))
+viewLoadFailuresSTM svc (ViewDemand tag vid ident) = do
+  st <- readSt svc
+  pure $
+    if statePhase st /= Running
+      then Left RefusedClosed
+      else case Map.lookup vid (stateViews st) >>= viewTracked of
+        Just t | tag == serviceTag svc, trackedIdentity t == ident → Right (trackedArena t, trackedFailures t)
+        _ → Left RefusedAuthority
+
+-- | Record a failed load for the views a model report failed, in the transaction that applies the report: each view's tracked
+-- demand over that arena gains the region with the revision and failure, unless it already has a cause for it. A view the report
+-- does not name, or one with no tracked demand, gains nothing.
+recordViewFailures ∷ Service → ArenaId → RegionCoord → Revision → Failure → [ViewId] → STM ()
+recordViewFailures svc aid region revision why vids =
+  modifySt svc $ \st → st {stateViews = foldr (Map.adjust record) (stateViews st) vids}
+  where
+    record r = case viewTracked r of
+      Just t
+        | trackedArena t == aid → r {viewTracked = Just t {trackedFailures = Map.insertWith (\_ first' → first') region (revision, why) (trackedFailures t)}}
+      _ → r
 
 closeViewSTM ∷ Service → View → STM ()
 closeViewSTM svc (View tag vid) = when (tag == serviceTag svc) (closeViewByIdSTM svc vid)
@@ -2726,6 +2793,17 @@ invariants config st =
     <> [ "borrowers " <> show (stateBorrowers st) <> " but the model holds " <> show borrows
        | stateBorrowers st /= borrows
        ]
+    <> [ "view " <> show vid <> "'s tracked demand over " <> show (trackedArena t) <> " records failed regions " <> show (Map.keys (trackedFailures t)) <> " but the model's view has " <> maybe "no demand" (\info → show (R.viewArena info) <> ", failed " <> show (R.viewFailed info)) (Map.lookup vid modelViews)
+       | (vid, rec) <- Map.toList (stateViews st)
+       , Just t <- [viewTracked rec]
+       , not (Map.member (trackedArena t) (stateArenas st))
+           || maybe True (\info → R.viewArena info /= trackedArena t || Map.keys (trackedFailures t) /= R.viewFailed info) (Map.lookup vid modelViews)
+       ]
+    <> [ "a tracked view demand's identity " <> show (trackedIdentity t) <> " is not below the next one " <> show (stateNextDemand st)
+       | rec <- Map.elems (stateViews st)
+       , Just t <- [viewTracked rec]
+       , trackedIdentity t >= stateNextDemand st
+       ]
     <> [ "regional ledger " <> show (Map.keys (stateRegional st)) <> " disagrees with the model's copied borrows"
        | Set.fromList (Map.keys (stateRegional st)) /= Set.fromList [h | (h, _, R.Copied, _) <- R.modelHolds model]
        ]
@@ -2745,6 +2823,7 @@ invariants config st =
     snapshotBank = configRetainedBytes config
     model = stateModel st
     modelIds = [R.requestId info | info <- R.modelRequests model]
+    modelViews = Map.fromList [(R.viewId info, info) | info <- R.modelViews model]
     borrows = length [() | (_, _, kind, _) <- R.modelHolds model, kind == R.Borrow || kind == R.Copied]
 
 -- | THE charge of what a compiled arena keeps for its life in the compile account (owner decision

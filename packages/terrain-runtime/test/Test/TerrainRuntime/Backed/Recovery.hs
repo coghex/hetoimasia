@@ -18,12 +18,13 @@ import Control.Concurrent.STM
 import Control.Exception (finally, mask_)
 import Control.Monad (unless, void, when)
 import Data.Word (Word64)
-import Hetoimasia.Terrain.Coordinate (TileCoord)
-import Hetoimasia.Terrain.Residency (modelJobs)
+import qualified Data.Map.Strict as Map
+import Hetoimasia.Terrain.Coordinate (TileCoord, decomposeTile)
+import Hetoimasia.Terrain.Residency (RegionDemand (..), coverageTile, modelJobs)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Settlement
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (NativeOp (..))
-import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (Errno (..), IoFailure (..))
+import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (Errno (..), IoFailure (..), IoKind (..), IoOp (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo (..), pageSizeW)
 import Test.Hspec
 import Test.Support.Bounded (bounded)
@@ -86,17 +87,21 @@ withArenaOf ∷ [(Integer, Integer)] → (H.Probe → Service → ArenaLease →
 withArenaOf columns body = withArenaPaths columns (\probe _ → body probe)
 
 withArenaPaths ∷ [(Integer, Integer)] → (H.Probe → Paths → Service → ArenaLease → IO ()) → IO ()
-withArenaPaths columns body = do
+withArenaPaths columns body = withArenaClient columns (\probe paths svc _ → body probe paths svc)
+
+-- | 'withArenaPaths', with the arena's client.
+withArenaClient ∷ [(Integer, Integer)] → (H.Probe → Paths → Service → Client → ArenaLease → IO ()) → IO ()
+withArenaClient columns body = do
   probe ← H.newProbe
   ref ← newTVarIO []
   let points = Probe $ \case
         point@PointGatherPage {} → atomically (modifyTVar' ref (point :))
         _ → pure ()
   withServiceSeam quiet defaultConfig alwaysAdmitting points (H.seamFor probe) $ \svc → do
-    (_, lease) ← openGround svc "main"
+    (client, lease) ← openGround svc "main"
     mapM_ (\(x, y) → removeCell' svc lease (tile x y 5)) columns
     waitDrain (backedQuiescentSTM svc >>= check)
-    body probe (Paths ref) svc lease
+    body probe (Paths ref) svc client lease
 
 -- | A write of this page's offset.
 writeAt ∷ Word64 → NativeOp → Bool
@@ -219,6 +224,33 @@ spec = describe "Recovery decided like publication" $ do
       bounded (awaitOwnerStopped svc)
       inspectDefects svc >>= (`shouldSatisfy` (not . null))
       settledOf host >>= (`shouldSatisfy` \case [Succeeded (ARetried _)] → False; _ → True)
+
+  it "keeps a view load failure's original storage fault for its tracked demand, as the failed read typed it, once a retry has cleared the arena's pause" $
+    withArenaClient [(3, 4)] $ \probe paths svc client lease → do
+      -- the store's one page, where any read of it reads; the view's load reads it, and that read fails
+      offset ← pagesRead paths svc lease (tile 3 4 6) >>= \case
+        [o] → pure o
+        other → expectationFailure ("expected the store's one page, got " <> show other) >> fail "unreachable"
+      revision ← inspectArena svc lease >>= maybe (fail "the arena is not live") (pure . viewRevision)
+      H.addRule probe 1 isRead (H.FailWith (Errno 5))
+      view ← okOf (openView svc client)
+      let (home, local) = decomposeTile (tile 9 9 5)
+      demand ← okOf (setViewDemandTracked svc view lease [RegionDemand home (coverageTile local) False]) >>= maybe (fail "no handle") pure . snd
+      (arena, failures) ← waitDrain (viewLoadFailuresSTM svc demand >>= \case Right (a, f) | not (Map.null f) → pure (a, f); Right _ → retry; Left refused → error (show refused))
+      pausedOn svc lease `shouldReturn` [CondIo]
+      Map.keys failures `shouldBe` [home]
+      -- the read, its errno and the page it was reading, at the content revision the load had
+      case Map.elems failures of
+        [(at, StorageFailed (FaultIo io))] → (at, ioOp io, ioKind io, ioOffset io) `shouldBe` (revision, IoRead, IoErrno (Errno 5), Just offset)
+        other → expectationFailure ("expected a read's storage_io, got " <> show other)
+      -- the pause is cleared; the failure the demand recorded is the one its read met
+      fmap retriedCleared <$> retryAnswer svc lease `shouldReturn` Right [CondIo]
+      pausedOn svc lease `shouldReturn` []
+      -- a later edit advances the content revision and relabels nothing
+      edited ← removeCell' svc lease (tile 3 4 4)
+      (removeRevision edited > revision) `shouldBe` True
+      atomically (viewLoadFailuresSTM svc demand) `shouldReturn` Right (arena, failures)
+      settleChecks svc
 
   it "clears nothing for a retry whose host is not eligible, nor for one that is cancelled, and clears once one is answered" $
     withArena $ \probe svc lease → do

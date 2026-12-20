@@ -15,6 +15,7 @@ module Test.TerrainRuntime.FunctionGround
 import Control.Concurrent (ThreadId, myThreadId)
 import Control.Concurrent.STM
 import Control.Monad (forM_, void)
+import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (Column, materialIdString)
@@ -24,7 +25,8 @@ import qualified Hetoimasia.Terrain.Generated as G
 import Hetoimasia.Terrain.Generated (GeneratorSpec (..))
 import qualified Hetoimasia.Terrain.Query as Q
 import Hetoimasia.Terrain.Residency
-  ( Bank (..)
+  ( ArenaId
+  , Bank (..)
   , Coverage
   , InterestInfo (..)
   , JobInfo (..)
@@ -33,6 +35,7 @@ import Hetoimasia.Terrain.Residency
   , Owner (..)
   , RegionDemand (..)
   , RegionInfo (..)
+  , Revision
   , ViewInfo (..)
   , allBanks
   , bankLedger
@@ -277,34 +280,121 @@ views = do
       length . modelRegions <$> inspectModel svc >>= (`shouldSatisfy` (< 33))
       settleChecks svc
 
-  it "reports a view's region whose chunk fails as failed, and loads its other regions" $ do
+  it "reports a view's region whose chunk fails as failed, and loads its other regions; a tracked demand keeps each failed region's original failure, its incarnation and revision, through rereads and after the fault is gone, and a fresh demand starts clean" $ do
     rig ← newRig
     withRigService rig defaultConfig $ \svc → do
-      (client, lease) ← openGenerated svc rig "main"
-      setFault rig (region 1 0 0) (Just Throws)
+      -- the lowest level is 1: a chunk filled with dirt from level 0 contradicts it
+      (client, lease) ← openGeneratedWith svc ((generator rig) {genLowest = 1})
+      (arena, revision) ← identityOf svc lease
+      setFault rig (region 1 0 0) (Just SolidAbove)
+      setFault rig (region 3 0 0) (Just Throws)
       view ← okOf (openView svc client)
-      void $ okOf (setViewDemand svc view lease [RegionDemand (region x 0 0) (cover 0 1) False | x ← [0 .. 2]])
-      waitDrain $ do
-        m ← inspectModelSTM svc
-        check (null (modelJobs m) && and [not (null (viewFailed v)) && all (`elem` viewFailed v) (viewPending v) | v ← modelViews m])
+      let failures handle = atomically (viewLoadFailuresSTM svc handle)
+          tracked demand = okOf (setViewDemandTracked svc view lease demand) >>= maybe (fail "no handle for a stored description") pure . snd
+          failedOnce = waitDrain $ do
+            m ← inspectModelSTM svc
+            check (null (modelJobs m) && and [not (null (viewFailed v)) && all (`elem` viewFailed v) (viewPending v) | v ← modelViews m])
+          one = [RegionDemand (region 1 0 0) (cover 0 1) False]
+      first ← tracked [RegionDemand (region x 0 0) (cover 0 1) False | x ← [0 .. 3]]
+      failedOnce
       m ← inspectModel svc
-      map viewFailed (modelViews m) `shouldBe` [[region 1 0 0]]
+      map viewFailed (modelViews m) `shouldBe` [[region 1 0 0, region 3 0 0]]
       [regionCoord i | i ← modelRegions m, coverageSubset (cover 0 1) (regionCoverage i)] `shouldMatchList` [region 0 0 0, region 2 0 0]
+      -- the view's demand alone tells the generator's refusal, at its column, from a throw at the same region below; both of its
+      -- failed regions keep their own cause together
+      let refused = Generator (ChunkRefused (region 1 0 0) (G.ContradictsLevels (column 16 0)))
+          both = Map.fromList [(region 1 0 0, (revision, refused)), (region 3 0 0, (revision, Generator (ChunkThrew (region 3 0 0))))]
+      failures first `shouldReturn` Right (arena, both)
+      failures first `shouldReturn` Right (arena, both)
+      -- a separate demand at the same region, whose chunk throws once: the fault is gone, the failure stays observable
+      setFault rig (region 1 0 0) (Just ThrowsOnce)
+      second ← tracked one
+      failures first `shouldReturn` Left RefusedAuthority
+      failedOnce
+      Map.lookup (region 1 0 0) <$> readTVarIO (rigFaults rig) `shouldReturn` Nothing
+      failures second `shouldReturn` Right (arena, Map.singleton (region 1 0 0) (revision, Generator (ChunkThrew (region 1 0 0))))
+      map viewFailed <$> (modelViews <$> inspectModel svc) `shouldReturn` [[region 1 0 0]]
+      -- the identical demand again: a fresh handle, the region loads, and nothing is recorded
+      third ← tracked one
+      (third == second) `shouldBe` False
+      failures second `shouldReturn` Left RefusedAuthority
+      waitDrain (inspectModelSTM svc >>= \m' → check (null (modelJobs m') && all (null . viewPending) (modelViews m')))
+      map viewFailed <$> (modelViews <$> inspectModel svc) `shouldReturn` [[]]
+      failures third `shouldReturn` Right (arena, Map.empty)
       settleChecks svc
 
-  it "ends a view cleared while a call for its region is held with nothing reserved for it once the call is let go" $ do
+  it "ends a view cleared while a call for its region is held with nothing reserved for it once the call is let go; the views still sharing the held load that fails each keep its failure, one withdrawn or replaced meanwhile keeps none, and a refused replacement keeps it while a clear, a close, the arena's close and the service's end it" $ do
     rig ← newRig
     withRigService rig defaultConfig $ \svc → do
       (client, lease) ← openGenerated svc rig "main"
-      view ← okOf (openView svc client)
-      holdChunk rig (region 0 0 0)
-      void $ okOf (setViewDemand svc view lease [RegionDemand (region 0 0 0) (cover 0 1) False])
-      awaitChunkHeld rig (region 0 0 0)
-      okOf (clearViewDemand svc view)
-      releaseChunk rig (region 0 0 0)
+      [view, other, cleared, replaced] ← mapM (const (okOf (openView svc client))) [1 .. 4 ∷ Int]
+      let held = [RegionDemand (region 0 0 0) (cover 0 1) False]
+          failures handle = atomically (viewLoadFailuresSTM svc handle)
+          tracked v l demand = okOf (setViewDemandTracked svc v l demand) >>= maybe (fail "no handle for a stored description") pure . snd
+      -- the view that alone claims a held load, cleared while it is held: the load ends with nothing reserved and no fault
+      holdChunk rig (region 1 0 0)
+      alone ← tracked cleared lease [RegionDemand (region 1 0 0) (cover 0 1) False]
+      awaitChunkHeld rig (region 1 0 0)
+      okOf (clearViewDemand svc cleared)
+      failures alone `shouldReturn` Left RefusedAuthority
+      releaseChunk rig (region 1 0 0)
       waitDrain (inspectModelSTM svc >>= check . null . modelJobs)
       reserved svc `shouldReturn` []
+      inspectInvariants svc `shouldReturn` []
+      -- one held load that fails, with four claimants
+      holdChunk rig (region 0 0 0)
+      setFault rig (region 0 0 0) (Just Throws)
+      mine ← tracked view lease held
+      awaitChunkHeld rig (region 0 0 0)
+      -- three more claimants of the one held load
+      theirs ← tracked other lease held
+      gone ← tracked cleared lease held
+      earlier ← tracked replaced lease held
+      okOf (clearViewDemand svc cleared)
+      void $ okOf (setViewDemand svc replaced lease [RegionDemand (region 2 0 0) (cover 0 1) False])
+      failures gone `shouldReturn` Left RefusedAuthority
+      failures earlier `shouldReturn` Left RefusedAuthority
+      releaseChunk rig (region 0 0 0)
+      waitDrain (inspectModelSTM svc >>= \m → check (null (modelJobs m) && and [all (`elem` viewFailed v) (viewPending v) | v ← modelViews m]))
+      reserved svc `shouldReturn` []
+      (arena, revision) ← identityOf svc lease
+      let thrown = Right (arena, Map.singleton (region 0 0 0) (revision, Generator (ChunkThrew (region 0 0 0))))
+      failures mine `shouldReturn` thrown
+      failures theirs `shouldReturn` thrown
+      inspectModel svc >>= \m → [viewFailed v | v ← modelViews m] `shouldMatchList` [[region 0 0 0], [region 0 0 0], []]
+      -- a replacement refused (another client's lease) leaves the demand and its failure
+      (_, otherLease) ← openGenerated svc rig "second"
+      refusedWith <$> setViewDemandTracked svc view otherLease held `shouldReturn` Just RefusedAuthority
+      failures mine `shouldReturn` thrown
+      -- another service's handle is no authority here, nor this one's there, even under the same view and identity
+      rigO ← newRig
+      withRigService rigO defaultConfig $ \svcO → do
+        (clientO, leaseO) ← openGenerated svcO rigO "main"
+        viewO ← okOf (openView svcO clientO)
+        -- two tracked demands there, so the second has this one's view and identity: only the service tells them apart
+        _ ← okOf (setViewDemandTracked svcO viewO leaseO held)
+        abroad ← okOf (setViewDemandTracked svcO viewO leaseO held) >>= maybe (fail "no handle") pure . snd
+        show abroad `shouldBe` show mine
+        atomically (viewLoadFailuresSTM svcO mine) `shouldReturn` Left RefusedAuthority
+        failures abroad `shouldReturn` Left RefusedAuthority
+        settleChecks svcO
+      -- closing a view ends its handle; closing the arena ends the other
+      closeView svc other
+      failures theirs `shouldReturn` Left RefusedAuthority
+      okOf (releaseLease svc lease)
+      failures mine `shouldReturn` Left RefusedAuthority
+      inspectInvariants svc `shouldReturn` []
+      -- the name again: a new incarnation, whose demand fails afresh and records nothing of the closed one
+      again ← okOf (openGeneratedArena svc client "main" (generator rig)) >>= await svc >>= expectSuccess
+      (arena', revision') ← identityOf svc again
+      (arena' == arena) `shouldBe` False
+      fresh ← tracked view again held
+      waitDrain (inspectModelSTM svc >>= \m → check (null (modelJobs m) && and [all (`elem` viewFailed v) (viewPending v) | v ← modelViews m]))
+      failures fresh `shouldReturn` Right (arena', Map.singleton (region 0 0 0) (revision', Generator (ChunkThrew (region 0 0 0))))
+      failures mine `shouldReturn` Left RefusedAuthority
       settleChecks svc
+      closeService svc
+      failures fresh `shouldReturn` Left RefusedClosed
 
 -- ---------------------------------------------------------------------------
 -- Snapshots
@@ -347,6 +437,10 @@ surfaceOf svc lease c = summary . surfaceTop <$> (okOf (surfaceAt svc lease c) >
 
 summary ∷ Maybe Q.Occupied → Maybe (Integer, String)
 summary = fmap (\o → (toInteger (axisValue (Q.occupiedLevel o)), materialIdString (Q.occupiedMaterial o)))
+
+-- | The incarnation and content revision of an arena the lease holds.
+identityOf ∷ Service → ArenaLease → IO (ArenaId, Revision)
+identityOf svc lease = inspectArena svc lease >>= maybe (fail "the arena is not live") (\a → pure (viewIncarnation a, viewRevision a))
 
 -- | What the kernel's own read answers for a column's surface, over every chunk of the stated levels, packed by the kernel.
 kernelSurface ∷ GeneratorSpec Mat → Column → Maybe (Integer, String)

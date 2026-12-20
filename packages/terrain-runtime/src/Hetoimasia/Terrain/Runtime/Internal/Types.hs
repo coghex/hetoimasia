@@ -19,6 +19,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Types
   , ArenaLease (..)
   , Request (..)
   , View (..)
+  , ViewDemand (..)
 
     -- * Settlement seam
   , Endpoint (..)
@@ -190,6 +191,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Types
   , LeaseRec (..)
   , ClientRec (..)
   , ViewRec (..)
+  , TrackedDemand (..)
   , NameClaim (..)
   , Phase (..)
   , Turn (..)
@@ -304,6 +306,17 @@ instance Eq View where
 
 instance Show View where
   show (View _ (ViewId n)) = "View#" <> show n
+
+-- | One successful tracked replacement of a view's demand (#982): the service it was made by, the view and the identity that
+-- replacement installed. It holds no service state: what it observes is read from the view's registration, and only while
+-- that registration still carries this identity.
+data ViewDemand = ViewDemand !Unique !ViewId !Word64
+
+instance Eq ViewDemand where
+  ViewDemand a v n == ViewDemand b w m = a == b && v == w && n == m
+
+instance Show ViewDemand where
+  show (ViewDemand _ (ViewId v) n) = "ViewDemand#" <> show v <> "." <> show n
 
 -- ---------------------------------------------------------------------------
 -- The settlement seam
@@ -1923,6 +1936,26 @@ data ClientRec = ClientRec
 
 data ViewRec = ViewRec
   { viewClient ∷ !Word64
+  , -- | The tracked demand the view's latest successful replacement installed ('setViewDemandTracked'), if it was tracked and
+    -- the model stored a description; nothing otherwise.
+    viewTracked ∷ !(Maybe TrackedDemand)
+  }
+
+-- | A TRACKED VIEW DEMAND'S REGISTRATION (#982). Owner: the view's registration ('ViewRec'). Writers: the transaction that admits
+-- a tracked replacement installs it, fresh and empty; every transaction that ends the demand drops it (a successful
+-- replacement through either setter, a clear, the view's close, its client's end, its arena's close, the service's close); the
+-- owner, in the transaction that applies a model report failing a job, adds a failure for exactly the views the report names.
+-- Readers: 'viewLoadFailuresSTM' and the invariant check, which never write it. Bound: one entry per region of the stored
+-- description, so at most the model's camera regions ('R.limitCameraRegions') per view, and one registration per view. It keeps
+-- values only: no job, chunk, exception, callback or history.
+data TrackedDemand = TrackedDemand
+  { -- | The identity its handle names; never reused in the service's life.
+    trackedIdentity ∷ !Word64
+  , -- | The arena incarnation the demand was set over.
+    trackedArena ∷ !ArenaId
+  , -- | Each failed region of the demand: the content revision its job loaded at and the failure as typed. The first cause is
+    -- kept until the demand ends.
+    trackedFailures ∷ !(Map RegionCoord (Revision, Failure))
   }
 
 data NameClaim = ClaimPending !RequestId | ClaimLive !ArenaId
@@ -1950,6 +1983,8 @@ data St = St
   , stateNextRequest ∷ !Word64
   , stateNextArena ∷ !Word64
   , stateNextView ∷ !Word64
+  , -- | The next tracked view demand's identity ('trackedIdentity').
+    stateNextDemand ∷ !Word64
   , stateNextHold ∷ !Word64
   , stateNextSeq ∷ !Word64
   , stateClients ∷ !(Map Word64 ClientRec)
@@ -2110,6 +2145,7 @@ initialState config limits =
     , stateNextRequest = first
     , stateNextArena = first
     , stateNextView = first
+    , stateNextDemand = first
     , stateNextHold = first
     , stateNextSeq = 0
     , stateClients = Map.empty
