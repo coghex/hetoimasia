@@ -64,7 +64,7 @@ concrete precondition
 - [x] WGS-40. Move the regional snapshot examples onto a function arena — [#965]
 - [x] WGS-41. Delete the recipe side of the terrain service's fixtures and the last recipe examples of its suites — [#968]
 - [x] WGS-7. Read and edit a host-opened generated arena from Lua — [#955]
-- [ ] WGS-11. Move the Lua terrain suites onto a host-opened function arena
+- [x] WGS-11. Move the Lua terrain suites onto a host-opened function arena — [#973]
 
 ## Epic contract
 
@@ -2985,6 +2985,13 @@ for the manager's ordering:
 > a script's region call (`Region`, and `Corners`, `Narrowing` and
 > `Replacement` in places), and a regional copy of a function arena exists
 > only after WGS-6.
+>
+> For #973 the owner approved three test configuration figures (KR,
+> 2026-12-20). Use four query regions in example 051, three client
+> places in 125 and the existing maximum packed chunk size in place
+> of zero chunk provision. With chunks enabled, use the default
+> staging bank in `Support.tightRigConfig` to fund both analysis
+> reservations.
 
 - **Outcome:** every Lua terrain example reaches its arena by attaching to
   one the host opened over a function.
