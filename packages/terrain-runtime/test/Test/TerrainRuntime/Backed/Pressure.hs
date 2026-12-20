@@ -9,7 +9,7 @@
 module Test.TerrainRuntime.Backed.Pressure (spec) where
 
 import Control.Concurrent.STM
-import Control.Exception (finally)
+import Control.Exception (bracket, finally)
 import Control.Monad (forM, forM_, void, when)
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Runtime hiding (Snapshot)
@@ -79,39 +79,40 @@ internalAhead = do
   withServiceSeam quiet defaultConfig alwaysAdmitting owner (H.seamFor probe) $ \svc → do
     (_, lease) ← openGround svc "main"
     -- an extra left pending, as in the Release case
-    reserve ← H.addGateOnce probe isReserve
     H.addRuleAfter probe 1 1 isSetLength (H.FailWith (Errno 5))
     grower ← newHost True
-    g ← flip finally (H.openGate reserve) $ do
+    g ← bracket (H.addGateOnce probe isReserve) H.openGate $ \reserve → do
       g ← okOf (growWith svc (hostEndpoint svc Nothing grower) lease (toInteger (128 * mib)))
       waitFor (readTVar (H.gReached reserve) >>= check . (>= 1))
       atomically (writeTVar (hostEligible grower) False)
       pure g
     waitFor (heldStatusSTM svc lease >>= check . (> 0) . statusPendingReservedBytes)
     waitDrain (backedQuiescentSTM svc >>= check)
-    -- a commit leaves internal work owed; the owner is held at its first internal grant
-    atomically (writeTVar armed True)
-    _ ← removeCell' svc lease (tile 3 4 9)
-    waitFor (readTVar holdOwner >>= check)
-    gate ← H.addGate probe isRead
+    -- a commit leaves internal work owed; the owner is held at its first internal grant. The hold is
+    -- disarmed and let go on every exit, and the read gate opened, so a failure never leaves the owner held.
     host ← newHost True
-    fillers ← flip finally (H.openGate gate) $ do
-      atomically (writeTVar holdOwner False)
-      -- internal work's read at the seam: the slot is taken
-      waitFor (readTVar (H.gReached gate) >>= check . (>= 1))
-      fillers ← forM [0 .. 13] $ \x → do
-        h ← newHost True
-        _ ← okOf (removeWith svc (hostEndpoint svc Nothing h) lease (tile x 4 3) Nothing)
-        pure h
-      waitFor (inspectStorageQueuedSTM svc >>= check . (>= 8))
-      _ ← okOf (retryWith svc (hostEndpoint svc Nothing host) lease)
-      -- an attach admitted after is answered while the retry waits
-      other ← okOf (registerClient svc)
-      void (okOf (attachArena svc other "main") >>= await svc >>= expectSuccess)
-      -- the signature: the retry pending, nothing refused for pressure
-      (,) <$> atomically (inspectStoragePressedSTM svc) <*> readTVarIO (hostSettled host) `shouldReturn` (False, [])
-      inspectDefects svc `shouldReturn` []
-      pure fillers
+    let letOwnerGo = atomically (writeTVar armed False >> writeTVar holdOwner False)
+    fillers ← flip finally letOwnerGo $ do
+      atomically (writeTVar armed True)
+      _ ← removeCell' svc lease (tile 3 4 9)
+      waitFor (readTVar holdOwner >>= check)
+      bracket (H.addGate probe isRead) H.openGate $ \gate → do
+        letOwnerGo
+        -- internal work's read at the seam: the slot is taken
+        waitFor (readTVar (H.gReached gate) >>= check . (>= 1))
+        fillers ← forM [0 .. 13] $ \x → do
+          h ← newHost True
+          _ ← okOf (removeWith svc (hostEndpoint svc Nothing h) lease (tile x 4 3) Nothing)
+          pure h
+        waitFor (inspectStorageQueuedSTM svc >>= check . (>= 8))
+        _ ← okOf (retryWith svc (hostEndpoint svc Nothing host) lease)
+        -- an attach admitted after is answered while the retry waits
+        other ← okOf (registerClient svc)
+        void (okOf (attachArena svc other "main") >>= await svc >>= expectSuccess)
+        -- the signature: the retry pending, nothing refused for pressure
+        (,) <$> atomically (inspectStoragePressedSTM svc) <*> readTVarIO (hostSettled host) `shouldReturn` (False, [])
+        inspectDefects svc `shouldReturn` []
+        pure fillers
     forM_ (host : fillers) $ \h → waitFor (readTVar (hostSettled h) >>= \x → check (not (null x)))
     settledOf host >>= (`shouldSatisfy` \case [Succeeded (ARetried a)] → null (retriedRemaining a); _ → False)
     cancel svc g `shouldReturn` CancelWon
@@ -212,11 +213,10 @@ pressureCase caller = do
         _ ← okOf (removeWith svc (hostEndpoint svc Nothing host) lease (tile 7 7 7) Nothing)
         named "the removal staged" (readTVar (hostReady host) >>= \n → check (n >= 1))
       Release → do
-        reserve ← H.addGateOnce probe isReserve
         H.addRuleAfter probe 1 1 isSetLength (H.FailWith (Errno 5))
         grower ← newHost True
         atomically (modifyTVar' others (grower :))
-        flip finally (H.openGate reserve) $ do
+        bracket (H.addGateOnce probe isReserve) H.openGate $ \reserve → do
           g ← okOf (growWith svc (hostEndpoint svc Nothing grower) lease (toInteger (128 * mib)))
           atomically (writeTVar pendingGrowth (Just g))
           named "the growth's reservation at the seam" (readTVar (H.gReached reserve) >>= check . (>= 1))
@@ -230,8 +230,7 @@ pressureCase caller = do
       backedAtRestSTM svc >>= check
       heldStatusSTM svc lease >>= \st →
         check (statusDiscovery st == DiscoveryIdle && statusPendingReclaimBytes st == 0)
-    gate ← H.addGate probe isRead
-    fillers ← flip finally (H.openGate gate) $ do
+    fillers ← bracket (H.addGate probe isRead) H.openGate $ \gate → do
       fillers ← forM [0 .. 13] $ \x → do
         h ← newHost True
         _ ← okOf (removeWith svc (hostEndpoint svc Nothing h) lease (tile x 4 3) Nothing)
