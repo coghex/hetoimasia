@@ -2747,6 +2747,24 @@ for the manager's ordering:
 > version it pins then. That version supplies every region and label.
 > If room is still short, the build keeps the new pin. Only a later
 > commit can make it old enough to let go again.
+>
+> Two amendments to #962 changed only the cost and coverage of the
+> “Untouched ground” and “Edited ground” examples. Gemini Class S approved
+> revision 4 (T) in readiness round 5 and revision 5 (U) in round 6
+> (2026-12-20 UTC). T checked every cell's knowledge against the kernel's
+> `queryCell` over a separate store built by the test. It also compared
+> live `knowledgeAt` answers on every face and sampled interior columns,
+> and live `cellAt` answers for every cell on edited ground.
+>
+> U keeps the kernel check for every cell and checks every copied cell
+> against the described ground with any edits applied. It limits live
+> comparisons to eight whole columns per region, including both edits'
+> columns, the opposite corner, side faces and the interior. In both
+> examples `knowledgeAt` must match the copy at its content and knowledge
+> revisions. On edited ground `cellAt` must also match at the content
+> revision. This gives up live checks on most face cells. The solver
+> measured about 203 seconds for T and 18 seconds for U on one Mac,
+> counting both examples across both passes. Neither time is a condition.
 
 - **Outcome:** a regional snapshot of a function arena answers every cell
   and what is known of it, and its readers call neither of the game's
