@@ -62,7 +62,7 @@ concrete precondition
 - [x] WGS-44. Move the 2D terrain render examples onto function ground — [#960]
 - [ ] WGS-45. Plan regional knowledge by runs over function ground — [deferred]: a measured build of WGS-6 shows the cell-by-cell plan is too slow
 - [x] WGS-40. Move the regional snapshot examples onto a function arena — [#965]
-- [ ] WGS-41. Delete the recipe side of the terrain service's fixtures and the last recipe examples of its suites
+- [x] WGS-41. Delete the recipe side of the terrain service's fixtures and the last recipe examples of its suites — [#968]
 - [x] WGS-7. Read and edit a host-opened generated arena from Lua — [#955]
 - [ ] WGS-11. Move the Lua terrain suites onto a host-opened function arena
 
@@ -2902,6 +2902,28 @@ for the manager's ordering:
 > were left untried on a reason the code does not bear out. Whether the
 > queued question still stands, or this slice simply tries the two, is
 > the manager's to say.
+>
+> Resolved for #968 (manager, 2026-12-20 UTC). During a removal's chunk
+> analysis later reads may start under the ordinary gates. A ready
+> preparation keeps its turn and place for the hand. Workers take the
+> oldest call or analysis first. Once the removal is next for the free
+> slot and fits or waits only on readers' credits, new pins wait. Later
+> reads cannot keep it waiting indefinitely. The one-in-four slot turn
+> belongs to discovery and reclamation. Try both fairness examples.
+>
+> Keep boundary counts and their checks. Their only search consumer,
+> the recipe's grid, goes when the frozen recipe code itself goes.
+> Decide then whether to remove the counts. No store or format change.
+> Measure the four waiting surface and knowledge records on function
+> ground against today's bounds. A changed figure goes to the owner
+> through the manager. The service charge stays at 384 bytes.
+>
+> Owner decision KO (2026-12-20) sets these bounds for the waiting
+> record and answer on function ground. For a direct host, surface
+> is bounded by 312 bytes and knowledge by 296 bytes. For a preparing
+> host, the bounds are 344 bytes for surface and 320 bytes for knowledge.
+> Report each measured size beside its bound. If it exceeds the bound,
+> stop that row and take both figures to the manager for the owner.
 
 - **Outcome:** every example of `hetoimasia-terrain-runtime`'s suites stands
   on a function arena or on no ground.
