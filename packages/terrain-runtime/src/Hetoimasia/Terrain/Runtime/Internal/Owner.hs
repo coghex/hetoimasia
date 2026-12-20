@@ -1217,12 +1217,18 @@ forgetLoad svc jid = modifySt svc (\st → st {stateLoadJobs = Map.delete jid (s
 -- | Report a job's outcome and keep its detail if it was published; a failed job settles the
 -- requests it serves with its failure, as typed (a storage pause is the storage fault, never a
 -- source failure). Returns an accounting defect when the model refuses what a valid job reported.
+--
+-- A REGIONAL COPY ASKS FOR CHUNKS AND NO CELL, and its ask may wait on a job another request made to load cells with the chunk. Where
+-- such a job fails for its cells (a page that could not be read, not the generator), the failure is none of the copy's: its ask is made
+-- again in this transaction, and its own reads decide what of it is unavailable. The job its ask makes then loads no cell and
+-- reads no page, so it cannot fail so again.
 finishJob ∷ Service → R.JobId → Either Failure (Palette, Resident, R.Cost) → STM (Maybe Text)
 finishJob svc jid result = do
   -- The job's report ends its record, in the same transaction as the report.
   endJobWork svc jid
   st <- readSt svc
   let aid = maybe Nothing (\(a, _, _) → Just a) (Map.lookup jid (stateLoadJobs st))
+      loadedCells = maybe False (\(_, _, cover) → R.coverageColumns cover > 0) (Map.lookup jid (stateLoadJobs st))
       cancelling = not (null [() | j <- R.modelJobs (stateModel st), R.jobId j == jid, R.jobPhase j == R.JobCancellingPhase])
       -- the arrived chunk this job took, if it took one
       taken = listToMaybe [key | (key, jobs) <- Map.toList (stateTakers st), Set.member jid jobs]
@@ -1238,8 +1244,10 @@ finishJob svc jid result = do
         Left why → do
           applyEvent svc (R.JobFailed jid) >>= \case
             Right report | R.JobFailedFor _ owners _ _ <- R.reportDecision report →
-              forM_ [rid | R.OwnerRequest rid <- owners] $ \rid →
-                terminate svc rid (Failed why)
+              forM_ [rid | R.OwnerRequest rid <- owners] $ \rid → do
+                let copies = case reqCmd <$> Map.lookup rid (stateRequests st) of Just (CRegions {}) → True; _ → False
+                    ofCells = loadedCells && (case why of Generator _ → False; _ → True)
+                if copies && ofCells then askCopyAgainSTM svc rid else terminate svc rid (Failed why)
             _ → pure ()
           pure Nothing
         Right (palette, resident, cost) →

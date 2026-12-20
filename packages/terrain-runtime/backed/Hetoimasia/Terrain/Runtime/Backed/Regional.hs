@@ -100,7 +100,7 @@ import Hetoimasia.Terrain.Cell (Column)
 import Hetoimasia.Terrain.Changes (replacementRunsMeetingLevels)
 import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord (..), axisValue, composeTile, decomposeTile, localX, localY, localZ, mkLocalCoord, translateTile)
 import qualified Hetoimasia.Terrain.Discovery as D
-import Hetoimasia.Terrain.Generated (Chunks, GeneratedSource, PackedChunk, generatedHighest, generatedLowest, holdChunk, noChunks)
+import Hetoimasia.Terrain.Generated (Chunks, GeneratedSource, PackedChunk, holdChunk, noChunks, readsSky)
 import Hetoimasia.Terrain.Runtime.Backed.Backend (Closing, Handling (..))
 import Hetoimasia.Terrain.Runtime.Backed.Gather (GProgress (..), Gather, GatherRefusal (..), GatherRun, PackedRuns, packedRunCount, packedRunList, cancelGather, gatherFetching, gatherOnPin, gatherPinLimit, gatherWindow, stepGather)
 import Hetoimasia.Terrain.Runtime.Backed.Mark (MProgress (..), Mark, cancelMark, markOnPin, markWindow, stepMark)
@@ -307,16 +307,16 @@ groundParts source region
       [] → [[]]
       axis : rest → concat [map (choice :) (if even i then corners rest else reverse (corners rest)) | (i, choice) ← zip [0 ∷ Int ..] axis]
 
--- | Whether a region has a level between the stated levels: whether it has a chunk.
+-- | Whether a region has a level between the stated levels: whether it has a chunk. None has where the lowest level is the highest.
 statedRegion ∷ GeneratedSource s → RegionCoord → Bool
 statedRegion source region = case (corner 0 0 0, corner 15 15 31) of
-  (Just (TileCoord _ _ low), Just (TileCoord _ _ high)) → toInteger (axisValue high) >= generatedLowest source && toInteger (axisValue low) < generatedHighest source
+  (Just (TileCoord _ _ low), Just (TileCoord _ _ high)) → readsSky source (toInteger (axisValue low)) (toInteger (axisValue high) + 1)
   _ → False
   where
     corner x y z = rightly (mkLocalCoord x y z) >>= rightly . composeTile region
 
 statedLevel ∷ GeneratedSource s → TileCoord → Bool
-statedLevel source (TileCoord _ _ z) = toInteger (axisValue z) >= generatedLowest source && toInteger (axisValue z) < generatedHighest source
+statedLevel source (TileCoord _ _ z) = readsSky source (toInteger (axisValue z)) (toInteger (axisValue z) + 1)
 
 rightly ∷ Either e a → Maybe a
 rightly = either (const Nothing) Just
