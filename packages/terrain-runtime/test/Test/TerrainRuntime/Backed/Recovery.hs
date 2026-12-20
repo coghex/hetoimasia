@@ -246,6 +246,9 @@ spec = describe "Recovery decided like publication" $ do
       -- the pause is cleared; the failure the demand recorded is the one its read met
       fmap retriedCleared <$> retryAnswer svc lease `shouldReturn` Right [CondIo]
       pausedOn svc lease `shouldReturn` []
+      -- a later edit advances the content revision and relabels nothing
+      edited ← removeCell' svc lease (tile 3 4 4)
+      (removeRevision edited > revision) `shouldBe` True
       atomically (viewLoadFailuresSTM svc demand) `shouldReturn` Right (arena, failures)
       settleChecks svc
 
