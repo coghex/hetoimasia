@@ -25,7 +25,7 @@ import Hetoimasia.Terrain.Runtime.Settlement
 import Test.Hspec
 import Test.TerrainRuntime.Fixtures
 import Test.TerrainRuntime.FunctionArena.Rig
-import Test.TerrainRuntime.RevealChain hiding (spec)
+import Test.TerrainRuntime.RevealChain hiding (analysedSize, family, revealing)
 
 spec ∷ Spec
 spec = describe "Knowledge reads over a function arena" $ do

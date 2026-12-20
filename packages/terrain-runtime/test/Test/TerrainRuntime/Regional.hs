@@ -8,7 +8,14 @@
 -- checked by its invariants after every example. Every wait is a causal gate or a bounded wait for
 -- state; nothing sleeps; every thread is owned; every example builds its own service.
 module Test.TerrainRuntime.Regional
-  ( spec
+  ( family
+  , deliveredSpec
+  , buildingSpec
+  , retentionFamily
+  , betweenRegionsSpec
+  , deliveredFootprintSpec
+  , replacedWindowSpec
+  , settlingSpec
   , fullSpec
   , directStore
 
@@ -70,20 +77,31 @@ import Test.TerrainRuntime.Store.Harness (H (..), deltaFor, fillPlan, newH, runK
 import Test.TerrainRuntime.Store.Scenes (Rock (..))
 import qualified Test.TerrainRuntime.Store.Scenes as Scenes
 
--- | The routine examples: a representative oracle over the one region that holds every fixture's
--- shape side by side, and every other contract.
-spec ∷ Spec
-spec = describe "Regional snapshots" $ do
+-- | The group every example of this module is in; "Test.TerrainRuntime.Concurrent" composes the fragments below in it.
+family ∷ Spec → Spec
+family = describe "Regional snapshots"
+
+-- | What a delivered copy answers, refuses and holds, read once it is delivered: a representative oracle over the one region that
+-- holds every fixture's shape side by side, the extent, a consumer's own answers, and the compression.
+deliveredSpec ∷ Spec
+deliveredSpec = do
   oracleSpec
   reducedExtentSpec
   convertibilitySpec
   compressionSpec
+
+-- | Copies while they build: one pinned version beside commits, quanta, pages that have not arrived, and pressure.
+buildingSpec ∷ Spec
+buildingSpec = do
   coherenceSpec
   fairnessSpec
   pendingSpec
   pressureSpec
   buildPressureSpec
-  retentionSpec
+
+-- | Results nobody took, slots, takes, deliveries and failures against cancellation and closure, and who owns a result.
+settlingSpec ∷ Spec
+settlingSpec = do
   settlementChargeSpec
   slotSpec
   takeSpec
@@ -921,8 +939,12 @@ driveBuild io st b0 look = go b0
 
 -- | What a build retains, measured on the heap: between regions its packed copies alone, evaluated in full;
 -- at any moment never more pages than a reader may pin, whatever window a read starts afresh.
-retentionSpec ∷ Spec
-retentionSpec = describe "what a regional build retains" $ do
+retentionFamily ∷ Spec → Spec
+retentionFamily = describe "what a regional build retains"
+
+-- | A build sampled each time it finishes a region.
+betweenRegionsSpec ∷ Spec
+betweenRegionsSpec =
   it "keeps nothing of a finished region but its evaluated copy: between regions a build retains its packed copies alone" $
     H.withEnv $ \env → do
       -- the complex region of every fixture's shape, the region below it its shaft crosses into, and a
@@ -950,6 +972,12 @@ retentionSpec = describe "what a regional build retains" $ do
         -- coordinate per region, and its own record, pin and remaining regions
         (n, bytes <= fromIntegral footprint + 64 * n + 512) `shouldBe` (n, True)
         (n, fromIntegral bytes <= regionSnapshotReservation (length regions)) `shouldBe` (n, True)
+  where
+    accounted c = regionEntryBytes + maybe 0 (shortBytes . SBS.length) (rcTerrain c) + maybe 0 (shortBytes . SBS.length) (rcKnowledge c)
+
+-- | Copies walked once they are delivered: no build runs beside the walk.
+deliveredFootprintSpec ∷ Spec
+deliveredFootprintSpec =
   it "charges a delivered snapshot at least what it retains on the heap, and reserves at least that: one region, four, and a region of many removals and many knowledge classes" $
     withService defaultConfig $ \svc → guarded svc $ \taken → do
       -- a worn region: shafts from the sky of eight depths in 32 of its columns and a buried removal in 32
@@ -980,6 +1008,10 @@ retentionSpec = describe "what a regional build retains" $ do
       rows `shouldSatisfy` all (\(_, thunks, measured, charged, reserved) → thunks == 0 && measured <= charged && charged <= reserved)
       mapM_ (releaseRegionBorrow svc) [one, many, worst]
       settleChecks svc
+
+-- | A build sampled while it waits for its pages.
+replacedWindowSpec ∷ Spec
+replacedWindowSpec =
   it "drops the window a read replaces when it starts afresh inside a region: a build never holds more pages than a reader may pin" $
     H.withEnv $ \env → do
       -- runs dense enough that one region's reads need more pages than one window holds
@@ -1011,7 +1043,6 @@ retentionSpec = describe "what a regional build retains" $ do
       [(r, isJust (rcTerrain c), isJust (rcKnowledge c)) | (r, c) ← copied] `shouldBe` [(region 0 0 0, True, True)]
   where
     smallPin = 64
-    accounted c = regionEntryBytes + maybe 0 (shortBytes . SBS.length) (rcTerrain c) + maybe 0 (shortBytes . SBS.length) (rcKnowledge c)
 
 failureSpec ∷ Spec
 failureSpec =

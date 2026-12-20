@@ -5,7 +5,9 @@
 -- of hidden air apart from it. The examples observe the chain by the chunks generated, by whether the knowledge revision moved and by status, each read once the owner is at rest. They assert
 -- outcomes, never order, timing, step counts or how often a function was called.
 module Test.TerrainRuntime.RevealChain
-  ( spec
+  ( family
+  , revealing
+  , analysedSize
 
     -- * The cave's world and its readings, for "Test.TerrainRuntime.FunctionKnowledge"
   , caveWorld
@@ -45,8 +47,13 @@ import Test.TerrainRuntime.FunctionArena.Rig
 import Test.TerrainRuntime.Heap (Retained (..), retainedDataBeside)
 import qualified Test.TerrainRuntime.Storage.Harness as H
 
-spec ∷ Spec
-spec = describe "A function arena's reveal chain" $ do
+-- | The group every example of this module is in; "Test.TerrainRuntime.Concurrent" composes the fragments below in it.
+family ∷ Spec → Spec
+family = describe "A function arena's reveal chain"
+
+-- | The chain itself, worked by the owner and the generation workers.
+revealing ∷ Spec
+revealing = do
   it "reveals down from a mouth a view loads, generating only the chunks under it, and across and up once the sideways chunk is read" $ do
     rig ← newRig
     withCave rig defaultConfig $ \svc client lease → do
@@ -207,6 +214,9 @@ spec = describe "A function arena's reveal chain" $ do
       chunksGenerated rig >>= (`shouldSatisfy` (\generated → all (`Set.member` generated) [mouth, under1, under2]))
       settleChecks svc
 
+-- | The size of one chunk analysed by itself: no service runs.
+analysedSize ∷ Spec
+analysedSize =
   it "keeps alive, beside its packed chunk, at most the bytes reserved for one analysed chunk, over the chunk with the most pockets" $
     withGenerated slopes (\e → expectationFailure (show e)) $ \source → case packChunk source (RegionCoord 0 0 0) of
       Left failure → expectationFailure (show failure)

@@ -1,7 +1,12 @@
 -- | An arena over the game's generator: its open, its reads and the loads they need, generation on the service's workers, chunks
 -- dropped and generated again, the typed failures, and the workers' lifecycle. Over the labelled generator of
 -- "Test.TerrainRuntime.FunctionArena.Rig"; the examples assert outcomes and the model's figures, never order or timing.
-module Test.TerrainRuntime.FunctionArena (spec) where
+module Test.TerrainRuntime.FunctionArena
+  ( family
+  , opening
+  , zeroProvision
+  , running
+  ) where
 
 import Control.Concurrent (killThread)
 import Control.Concurrent.MVar (isEmptyMVar, newEmptyMVar, putMVar, readMVar)
@@ -27,9 +32,13 @@ import Test.TerrainRuntime.Fixtures
 import Test.TerrainRuntime.FunctionArena.Rig
 import Test.TerrainRuntime.Usage (usageDisagreements)
 
-spec ∷ Spec
-spec = describe "A function arena" $ do
-  opening
+-- | The group every example of this module is in; "Test.TerrainRuntime.Concurrent" composes the fragments below in it.
+family ∷ Spec → Spec
+family = describe "A function arena"
+
+-- | Everything after the open: reads, drops, failures, shared calls and the ends of scopes.
+running ∷ Spec
+running = do
   reading
   dropping
   failing
@@ -40,7 +49,7 @@ spec = describe "A function arena" $ do
 -- The open
 
 opening ∷ Spec
-opening = do
+opening =
   it "opens with a lease and calls neither function; a refused or throwing specification settles typed and claims no name; the definition is held to its bytes, a header, each material's record and its name" $ do
     rig ← newRig
     withRigService rig defaultConfig $ \svc → do
@@ -67,6 +76,9 @@ opening = do
       okOf (openGeneratedArena svc client "over" (generator rig)) >>= await svc >>= (`shouldBe` Left (Failed (Definition (DefinitionTooLarge (toInteger count) (count - 1))))) . void'
       okOf (attachArena svc client "over") >>= await svc >>= (`shouldBe` Left (Failed NotFound)) . void'
 
+-- | The refusal of an open under a chunk figure of zero, before admission.
+zeroProvision ∷ Spec
+zeroProvision =
   it "is refused before admission when the chunk figure is zero, and calls neither function" $ do
     rig ← newRig
     withRigService rig (configWith id) $ \svc → do
