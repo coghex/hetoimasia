@@ -1140,8 +1140,9 @@ outcome and every bank is empty. The fourth family, of four seeds, runs under ti
 service-wide limits (two arenas, five leases, two views, three clients) and, after
 every step including those taken inside a held borrow, requires each limit's count to
 equal the entities of every state that hold it (a closed arena whose snapshot is still
-borrowed included) and never to exceed the limit; the group asserts that it saw
-retiring arenas. The model-backed banks are checked too, in every run, under the owner's
+borrowed included) and never to exceed the limit. `Test.TerrainRuntime.Limits` holds a
+borrowed snapshot across arena closure and checks that the arena still occupies its place
+until the borrow is released. The model-backed banks are checked too, in every run, under the owner's
 accounting rule: **nothing is ever under-charged**. The model must charge at least what the
 service holds, for every bank, slot and arena in every state, and exactly only where the
 issue states an exact charge (a request's record, a removal's reservations, the slots and
