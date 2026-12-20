@@ -16,13 +16,16 @@ import Hetoimasia.Terrain.Changes (CellReplacement (..))
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..))
 import Hetoimasia.Terrain.Discovery (regionKnowledgeAt)
 import qualified Hetoimasia.Terrain.Discovery as D
-import Hetoimasia.Terrain.Generated (heldChunk, heldRegions, packedChunkBytes)
+import Hetoimasia.Terrain.Generated (GeneratorSpec (..), heldChunk, heldRegions, packedChunkBytes)
 import qualified Hetoimasia.Terrain.Query as Q
 import Hetoimasia.Terrain.Residency (Limits, LimitsSpec (..), Revision (..), mkLimits, modelRegions, modelRequests, regionChunkBytes, regionCoord)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Backed.Reads
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (RegionSnapshot (..))
+import Hetoimasia.Terrain.Runtime.Backed.Port (StoragePort (..))
 import Hetoimasia.Terrain.Runtime.Settlement
+import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (NativeOp (..))
+import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (Errno (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (EditBankSpec (..), defaultEditBankSpec)
 import Hetoimasia.Terrain.Source (Source, defaultSourceLimits, mkSource)
 import Test.Hspec hiding (after, before)
@@ -34,6 +37,7 @@ import Test.TerrainRuntime.Heap (Retained (..), retainedBy, retainedEach, walkOf
 import Test.TerrainRuntime.Output (printLine)
 import Test.TerrainRuntime.Regional (Borrows, accountsOf, borrowIn, borrowService, borrowOf, cellsOf, guarded, keep, settlementOf)
 import Test.TerrainRuntime.Replacements (answer, asking, replaced)
+import qualified Test.TerrainRuntime.Storage.Harness as H
 import Test.TerrainRuntime.RevealChain (chunksGenerated, restIdle, threadOf)
 
 spec ∷ Spec
@@ -245,6 +249,48 @@ spec = describe "Regional snapshots of a function arena" $ do
         restIdle svc lease
         settleChecks svc
 
+  it "copies ground whose lowest and highest stated levels are one level inside a region, holding no chunk and calling nothing" $ do
+    rig ← newRig
+    withRigService rig defaultConfig $ \svc → guarded svc $ \taken → do
+      client ← okOf (registerClient svc)
+      lease ← okOf (openGeneratedArena svc client "main" (generatorOver rig (World (const 40) (\_ _ _ → []))) {genLowest = 40, genHighest = 40}) >>= await svc >>= expectSuccess
+      snapshot ← regionBorrowSnapshot <$> borrowOf taken lease [region 0 0 1]
+      let level at@(_, _, z) = if z < 40 then Just "rock" else at `seq` Nothing
+      wrong snapshot (region 0 0 1) level `shouldBe` []
+      knownAsService svc lease snapshot
+      heldIn snapshot `shouldBe` []
+      chunkCalls rig `shouldReturn` []
+      settleChecks svc
+
+  it "makes its parts unavailable, and settles, when the load of another read that was bringing its chunk fails on a page" $ do
+    rig ← newRig
+    storage ← H.newProbe
+    withRigServicePort rig evictingConfig noProbe (\port → port {spSeam = H.seamFor storage}) $ \svc → guarded svc $ \taken → do
+      (_, lease) ← openGenerated svc rig "main"
+      void (removeCell' svc lease (tile 0 0 20))
+      restIdle svc lease
+      forget svc lease [region 0 0 0]
+      restIdle svc lease
+      holdChunk rig (region 0 0 0)
+      cell ← okOf (cellAt svc lease (tile 0 0 20))
+      awaitChunkHeld rig (region 0 0 0)
+      copy ← okOf (requestRegionSnapshot svc lease [region 0 0 0])
+      -- the copy's ask for the chunk is in the model, beside the read whose load is bringing it
+      waitFor (inspectModelSTM svc >>= \m → check (length (modelRequests m) == 2))
+      H.addRule storage (-1) (\case OpReadAt {} → True; _ → False) (H.FailWith (Errno 5))
+      releaseChunk rig (region 0 0 0)
+      await svc cell >>= (`shouldSatisfy` \case Left (Failed (StorageFailed _)) → True; _ → False)
+      borrow ← await svc copy >>= expectSuccess >>= keep taken
+      let snapshot = regionBorrowSnapshot borrow
+      case (regionTerrain snapshot (region 0 0 0), regionKnowledge snapshot (region 0 0 0)) of
+        (PartUnavailable, PartUnavailable) → pure ()
+        _ → expectationFailure "a part that needed the failed page is there"
+      releaseRegionBorrow svc borrow
+      waitFor (backedAtRestSTM svc >>= check)
+      (_, regional, _, holds) ← accountsOf svc
+      (regional, holds) `shouldBe` ([], 0)
+      settleChecks svc
+
   lettingGo
 
 -- ---------------------------------------------------------------------------
@@ -442,6 +488,12 @@ chunksIn = \case
     apart ← sum <$> mapM (fmap retBytes . retainedBy [] []) each
     pure (regionSnapshotFootprint (RegionSnapshot arena content known generation anySource palette regions), sum (map (fromIntegral . packedChunkBytes) each), whole - apart)
   RegionSnapshot {} → expectationFailure "a copy of a function arena is over a recipe" >> fail "unreachable"
+
+-- | The regions whose chunk a copy holds.
+heldIn ∷ RegionSnapshot → [RegionCoord]
+heldIn = \case
+  GeneratedSnapshot {rsChunks = chunks} → heldRegions chunks
+  RegionSnapshot {} → []
 
 -- | Any recipe: a footprint does not count it.
 anySource ∷ Source
