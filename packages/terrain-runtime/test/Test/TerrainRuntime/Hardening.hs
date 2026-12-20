@@ -550,19 +550,21 @@ spec = describe "Accounting and lifetime hardening" $ do
 
   it "reserves a read's record at admission, so a read that starts waiting to be admitted again cannot overfill the retained bank" $ do
     -- The bank holds two records, a read's and a removal's. The pending surface query holds
-    -- one from admission and a removal the other, so a second removal is refused rather
+    -- one from admission and a removal whose host is not eligible the other, so a second removal is refused rather
     -- than admitted into room the waiting query will need.
-    withServiceUsing defaultConfig {configRetainedBytes = 384 + 160 + receiptTableBytes} alwaysAdmitting noProbe $ \svc → do
+    let bank = 384 + 160 + receiptTableBytes
+    withServiceUsing defaultConfig {configRetainedBytes = bank} alwaysAdmitting noProbe $ \svc → do
       (_, lease) <- openGround svc "full"
       surfaceHost <- newHost False
       _ <- okOf (surfaceWith svc (hostEndpoint svc Nothing surfaceHost) lease (column 0 0))
       waitFor (readTVar (hostReady surfaceHost) >>= \n → check (n >= 1))
-      first' <- okOf (removeAt svc lease (tile 0 0 39) Nothing)
-      removeAt svc lease (tile 0 0 38) Nothing >>= \r → refusedWith r `shouldBe` Just (RefusedBusy BusyRetained)
-      used <- inspectSnapshotBytes svc
-      used `shouldSatisfy` \(inUse, bank) → inUse <= bank
+      removalHost <- newHost False
+      first' <- okOf (removeWith svc (hostEndpoint svc Nothing removalHost) lease (tile 0 0 39) Nothing)
+      -- the refusal names the figures of the retained bank: all of it, all in use, and the record that does not fit
+      removeAt svc lease (tile 0 0 38) Nothing >>= \r → refusedWith r `shouldBe` Just (RefusedBusy (BusyModel (BankFull StagingBank bank bank 160)))
+      inspectSnapshotBytes svc `shouldReturn` (bank, bank)
       inspectInvariants svc >>= (`shouldBe` [])
-      void (cancelPending svc first')
+      void (cancel svc first')
       closeService svc
 
   it "never lets a failing logger replace the defect it was reporting" $ do
