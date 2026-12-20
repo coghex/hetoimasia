@@ -807,7 +807,8 @@ withSnapshot svc lease regions body =
 -- | Request an immutable terrain-and-knowledge snapshot of some regions (#690): admitted at once or
 -- refused, never blocked. An empty set, a duplicate region, a region outside the supported coordinates
 -- or the configured extent, or more regions than a hold may name ('R.limitHoldRegions') is
--- 'RefusedInvalid'; a reservation the retained bank cannot make is 'RefusedBusy'; nothing is created by
+-- 'RefusedInvalid', and so is any copy of a function arena under a query limit of fewer than four regions or fewer than two reader
+-- pins an arena, which could never serve it; a reservation the retained bank cannot make is 'RefusedBusy'; nothing is created by
 -- a refusal. The request settles once: with the borrow, a typed failure, or cancelled. 'await' takes the
 -- borrow: from then on it is the caller's, charged until 'releaseRegionBorrow'.
 requestRegionSnapshot ∷ Service → ArenaLease → [RegionCoord] → IO (Either Refused (Pending RegionBorrow))

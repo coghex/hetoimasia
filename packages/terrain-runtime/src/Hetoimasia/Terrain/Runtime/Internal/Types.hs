@@ -1528,14 +1528,14 @@ data AnalysisResult
   | AnalysisNoChunk
   deriving stock (Eq, Show)
 
--- | THE KNOWLEDGE READ IN HAND (D-23 as amended): the one read over a function arena that may hold analysed chunks, its arena, the
--- chunks its demand asks for (at most four), its attempt (a serial from 'stateNextCall', which its analyses carry) and its ground,
--- which is the only holder of its analysed chunks: a pinned read is given them for each of its steps and keeps none.
+-- | THE REQUEST IN HAND (D-23 as amended): the one knowledge read, edit or regional copy over a function arena that may hold analysed
+-- chunks, its arena, the chunks it reads (at most four; a copy's those of the part its build is in), its attempt (a serial from
+-- 'stateNextCall', which its analyses carry) and its ground, which is the only holder of its analysed chunks: a pinned read is given them for each of its steps and keeps none.
 --
--- State table row (see the package README): owner, the service; writers, the owner thread (a read's preparation takes the hand) and
--- any transaction that ends the read or admits it again ('Hetoimasia.Terrain.Runtime.Internal.Core.endReadHand'); readers, the owner
--- thread, the generation workers' claims and reports and the invariant check; lifetime, from the read's taking it to its answer's
--- staging or the read's end, which releases every analysed chunk in one step.
+-- State table row (see the package README): owner, the service; writers, the owner thread (a request's preparation takes the hand) and
+-- any transaction that ends the request, admits a read again, ends an edit's plan or follows a copy's build ('Hetoimasia.Terrain.Runtime.Internal.Core.endReadHand'); readers, the owner
+-- thread, the generation workers' claims and reports and the invariant check; lifetime, from the request's taking it to a
+-- read's staged answer, an edit's decided plan, a copied region's end or the request's end, which releases every analysed chunk in one step.
 data ReadHand = ReadHand
   { handRequest ∷ !RequestId
   , handArena ∷ !ArenaId
@@ -2066,10 +2066,10 @@ data St = St
   , -- | The analyses of held chunks for the reveal chains, at most 'analysedChunkLimit' (two), by the arena and region of the
     -- chunk. See 'AnalysisRec'.
     stateAnalyses ∷ !(Map RegionKey AnalysisRec)
-  , -- | The analyses of held chunks for the knowledge read in hand, at most 'Hetoimasia.Terrain.Runtime.Internal.Core.readAnalysedChunkLimit'
+  , -- | The analyses of held chunks for the request in hand, at most 'Hetoimasia.Terrain.Runtime.Internal.Core.readAnalysedChunkLimit'
     -- (four), one being made counted, apart from the chains'. See 'AnalysisRec'.
     stateReadAnalyses ∷ !(Map RegionKey AnalysisRec)
-  , -- | The one knowledge read that holds analysed chunks. See 'ReadHand'.
+  , -- | The one request that holds analysed chunks. See 'ReadHand'.
     stateReadHand ∷ !(Maybe ReadHand)
   , -- | The place of each knowledge read that is ready and waits for the hand, from the counter of the line of reads
     -- ('stateNextPlace'). Written by the owner's choice; a read that ends or is admitted again leaves it in that transaction.
