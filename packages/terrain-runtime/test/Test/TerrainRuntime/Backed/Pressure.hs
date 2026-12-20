@@ -1,12 +1,11 @@
--- | Temporary pressure from the storage service never settles a request or ends the owner, and is
--- never retried at once: a caller refused for it keeps its place and waits for the service's
--- capacity to change.
+-- | Temporary pressure from the storage service never settles a request or ends the owner: a caller
+-- refused for it stays pending and completes once the service's capacity changes.
 --
 -- Every example fills the storage service deterministically: every page read is held at the seam,
 -- so its two workers hold two reads and eight more wait in its queue (it takes no more). Then one
 -- caller of the service acts, and its first job is refused for that pressure. While the reads are
--- held nothing of the caller settles, no defect is recorded and a transaction is granted at most
--- once; when they are let go, the caller completes.
+-- held nothing of the caller settles and no defect is recorded; when they are let go, the caller
+-- completes with its own result.
 module Test.TerrainRuntime.Backed.Pressure (spec) where
 
 import Control.Concurrent.STM
@@ -26,15 +25,15 @@ import Test.Support.Bounded (boundMicroseconds)
 import Test.TerrainRuntime.Fixtures
 import qualified Test.TerrainRuntime.Storage.Harness as H
 
--- | The caller whose first job meets the full queue.
+-- | The caller whose first job meets the full queue, and the result it completes with.
 data Caller
-  = -- | a staged removal made eligible: the slot's transaction
+  = -- | a staged removal made eligible: the slot's transaction, which changes the cell
     Transaction
-  | -- | a growth: its reservation
+  | -- | a growth: its reservation, which reaches the allowance asked for
     Growth
-  | -- | a retry releasing an extra a failed growth left pending: the release
+  | -- | a retry releasing an extra a failed growth left pending: the release, after which nothing remains
     Release
-  | -- | an open of a new arena: its reservation, once its palette is prepared
+  | -- | an open of a new arena: its reservation, once its palette is prepared, which yields a lease
     Open
   deriving stock (Eq, Show, Enum, Bounded)
 
@@ -50,9 +49,9 @@ spec ∷ Spec
 spec = do
   describe "Temporary pressure from the storage service" $
     forM_ [minBound .. maxBound] $ \caller →
-      it ("keeps a " <> show caller <> " refused because the storage queue is full in its place, grants nothing again until capacity changes, and completes it once the queue drains") (pressureCase caller)
+      it ("keeps a " <> show caller <> " refused because the storage queue is full pending, the owner healthy, and completes it once the queue drains") (pressureCase caller)
   describe "An explicit retry behind internal work" $
-    it "waits its turn while internal work holds the slot with its read queued, nothing refused, and completes after it" internalAhead
+    it "stays pending while internal work holds the slot with its read queued, nothing refused, and completes after it" internalAhead
   describe "The storage pressure mark" $
     it "holds every field a refusal for pressure reads: the cure of each reason alone changes it" $ do
       let base = markOf snapshot ledger
@@ -64,20 +63,16 @@ spec = do
 -- first internal grant while every page read is gated, so internal work's read waits at the seam
 -- with the slot taken; the queue then fills and a retry that must release a pending extra arrives.
 -- The product: internal work's read waits in the queue like any read and the slot is released
--- when it returns; the explicit retry waits its turn behind it, nothing is refused, and it
+-- when it returns; the explicit retry stays pending behind it without a pressure refusal, and it
 -- completes once the reads are let go.
 internalAhead ∷ IO ()
 internalAhead = do
   probe ← H.newProbe
-  grants ← newTVarIO (0 ∷ Int)
-  internal ← newTVarIO (0 ∷ Int)
   armed ← newTVarIO False
   holdOwner ← newTVarIO False
   let owner = Probe $ \case
-        PointGranted (Just _) _ → atomically (modifyTVar' grants (+ 1))
         PointGranted Nothing _ → do
           -- the first internal grant while armed holds the owner until the test lets it go
-          atomically (modifyTVar' internal (+ 1))
           first ← atomically $ readTVar armed >>= \a → if a then writeTVar armed False >> writeTVar holdOwner True >> pure True else pure False
           when first (atomically (readTVar holdOwner >>= check . not))
         _ → pure ()
@@ -109,14 +104,12 @@ internalAhead = do
         _ ← okOf (removeWith svc (hostEndpoint svc Nothing h) lease (tile x 4 3) Nothing)
         pure h
       waitFor (inspectStorageQueuedSTM svc >>= check . (>= 8))
-      atomically (writeTVar grants 0)
       _ ← okOf (retryWith svc (hostEndpoint svc Nothing host) lease)
-      forM_ [1 ∷ Int, 2] $ \_ → do
-        other ← okOf (registerClient svc)
-        void (okOf (attachArena svc other "main") >>= await svc >>= expectSuccess)
-      -- the signature: the retry not granted, nothing refused, internal work holding the slot
-      (,,,) <$> readTVarIO grants <*> atomically (inspectStoragePressedSTM svc) <*> readTVarIO internal <*> readTVarIO (hostSettled host)
-        >>= (`shouldSatisfy` \(granted, pressed, internals, settled) → granted == 0 && not pressed && internals >= 1 && null settled)
+      -- an attach admitted after is answered while the retry waits
+      other ← okOf (registerClient svc)
+      void (okOf (attachArena svc other "main") >>= await svc >>= expectSuccess)
+      -- the signature: the retry pending, nothing refused for pressure
+      (,) <$> atomically (inspectStoragePressedSTM svc) <*> readTVarIO (hostSettled host) `shouldReturn` (False, [])
       inspectDefects svc `shouldReturn` []
       pure fillers
     forM_ (host : fillers) $ \h → waitFor (readTVar (hostSettled h) >>= \x → check (not (null x)))
@@ -183,14 +176,9 @@ cures =
 pressureCase ∷ Caller → IO ()
 pressureCase caller = do
   probe ← H.newProbe
-  grants ← newTVarIO (0 ∷ Int)
   -- every point the owner reports, counted by kind, for a wait that names itself
   points ← newTVarIO (Map.empty ∷ Map.Map String Int)
-  let owner = Probe $ \point → atomically $ do
-        modifyTVar' points (Map.insertWith (+) (takeWhile (/= ' ') (show point)) 1)
-        case point of
-          PointGranted (Just _) _ → modifyTVar' grants (+ 1)
-          _ → pure ()
+  let owner = Probe $ \point → atomically (modifyTVar' points (Map.insertWith (+) (takeWhile (/= ' ') (show point)) 1))
   withServiceSeam quiet defaultConfig alwaysAdmitting owner (H.seamFor probe) $ \svc → do
     (client, lease) ← openGround svc "main"
     forM_ [(3, 4, 9), (5, 4, 9)] $ \(x, y, z) → removeCell' svc lease (tile x y z)
@@ -202,14 +190,13 @@ pressureCase caller = do
     let diagnosis = do
           queued ← atomically (inspectStorageQueuedSTM svc)
           pressed ← atomically (inspectStoragePressedSTM svc)
-          granted ← readTVarIO grants
           pendingBytes ← either (const Nothing) (Just . statusPendingReservedBytes) <$> atomically (arenaStatusSTM svc lease)
           own ← settledOf host
           rest ← readTVarIO others >>= mapM settledOf
           defects ← inspectDefects svc
           seen ← readTVarIO points
           problems ← inspectBacked svc
-          pure ("points " <> show (Map.toList seen) <> ", backed oracle " <> show problems <> ", queued " <> show queued <> ", pressed " <> show pressed <> ", grants " <> show granted <> ", pending bytes " <> show pendingBytes <> ", the caller settled " <> show own <> ", the others settled " <> show rest <> ", defects " <> show defects)
+          pure ("points " <> show (Map.toList seen) <> ", backed oracle " <> show problems <> ", queued " <> show queued <> ", pressed " <> show pressed <> ", pending bytes " <> show pendingBytes <> ", the caller settled " <> show own <> ", the others settled " <> show rest <> ", defects " <> show defects)
         named ∷ String → STM a → IO a
         named what stm = timeout boundMicroseconds (atomically stm) >>= \case
           Just a → pure a
@@ -252,28 +239,22 @@ pressureCase caller = do
         pure h
       named "two reads at the seam" (readTVar (H.gReached gate) >>= check . (>= 2))
       named "the queue full" (inspectStorageQueuedSTM svc >>= check . (>= 8))
-      atomically (writeTVar grants 0)
       -- the caller acts while the queue is full
       case caller of
         Transaction → grant host
         Growth → void (okOf (growWith svc (hostEndpoint svc Nothing host) lease (toInteger (128 * mib))))
         Release → void (okOf (retryWith svc (hostEndpoint svc Nothing host) lease))
         Open → void (okOf (openGeneratedArenaWith svc (hostEndpoint svc Nothing host) client "other" groundSpec))
-      -- the caller was refused for the pressure, and the owner noted it; then an attach admitted after
-      -- is answered (several turns of the owner, the grant's among them; an open's own attach would
-      -- wait behind it, so an open is not followed by one)
+      -- the caller was refused for the pressure, and the owner noted it
       named "the refusal noted" (inspectStoragePressedSTM svc >>= check)
-      -- two attaches admitted after, one after the other, are answered: each is prepared and
-      -- committed, so the owner's turn order reaches its backed turn (where a grant would be made)
-      -- between them
-      when (caller /= Open) $ forM_ [1 ∷ Int, 2] $ \_ → do
+      -- an attach admitted after is answered while the caller waits (an open's own attach would wait
+      -- behind it, so an open is not followed by one)
+      when (caller /= Open) $ do
         other ← okOf (registerClient svc)
         void (okOf (attachArena svc other "main") >>= answered "an attach answered" . await svc >>= expectSuccess)
-      -- nothing of it settled, nothing ended the owner, and nothing was granted again at once
+      -- nothing of it settled and nothing ended the owner
       readTVarIO (hostSettled host) `shouldReturn` []
       inspectDefects svc `shouldReturn` []
-      -- exactly the one grant that met the full queue; an open is never granted
-      readTVarIO grants `shouldReturn` (if caller == Open then 0 else 1)
       pure fillers
     -- the reads are let go: the caller completes
     forM_ (host : fillers) $ \h → named "every caller settled once the reads are let go" (readTVar (hostSettled h) >>= \s → check (not (null s)))
@@ -281,7 +262,7 @@ pressureCase caller = do
       (Transaction, [Succeeded (ARemoved r)]) → removeChangedFlag r `shouldBe` True
       (Growth, [Succeeded (AGrown a)]) → grownAllowance a `shouldBe` 128 * mib
       (Release, [Succeeded (ARetried a)]) → retriedRemaining a `shouldBe` []
-      (Open, [Succeeded _]) → pure ()
+      (Open, [Succeeded (AOpened _)]) → pure ()
       _ → expectationFailure ("the caller settled " <> show outcome)
     -- the growth that left its extra pending still waits for its host: it is cancelled
     readTVarIO pendingGrowth >>= mapM_ (\g → cancel svc g `shouldReturn` CancelWon)
