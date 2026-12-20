@@ -27,17 +27,13 @@ import Control.Exception (finally)
 import Control.Monad (forM_)
 import Test.Hspec (Spec, around_, beforeAll_, describe, runIO)
 import Test.Support.Capabilities (PassSetting, enterPass, inPass, passLine)
-import qualified Test.LuaEngine.Terrain.Basics as Basics
 import qualified Test.LuaEngine.Terrain.Composition as Composition
-import qualified Test.LuaEngine.Terrain.Corners as Corners
-import qualified Test.LuaEngine.Terrain.Domain as Domain
 import qualified Test.LuaEngine.Terrain.Fixture as Fixture
 import qualified Test.LuaEngine.Terrain.HostPublished as HostPublished
 import qualified Test.LuaEngine.Terrain.Isolation as Isolation
 import qualified Test.LuaEngine.Terrain.Limits as Limits
 import qualified Test.LuaEngine.Terrain.Matrix as Matrix
 import qualified Test.LuaEngine.Terrain.Model as Model
-import qualified Test.LuaEngine.Terrain.Names as Names
 import qualified Test.LuaEngine.Terrain.Narrowing as Narrowing
 import qualified Test.LuaEngine.Terrain.Ownership as Ownership
 import qualified Test.LuaEngine.Terrain.Picks as Picks
@@ -61,14 +57,10 @@ data Entry = Entry
 entries ∷ [Entry]
 entries =
   [ Entry "Pump" "the pump every member steps its scripts with: real owners and the fake timer" Pump.spec
-  , Entry "Basics" rig Basics.spec
   , Entry "Fixture" rig Fixture.spec
   , Entry "Composition" rig Composition.spec
   , Entry "Validation" rig Validation.spec
-  , Entry "Corners" (rig <> ", a corner-mask definition authored in Lua against the native reads") Corners.spec
-  , Entry "Domain" rig Domain.spec
   , Entry "Ownership" rig Ownership.spec
-  , Entry "Names" rig Names.spec
   , Entry "Narrowing" (rig <> ", the conditional corner edit through the stock facade, with its windows held by gates and the storage seam") Narrowing.spec
   , Entry "Replacement" (rig <> ", the conditional replacement and its receipts through the stock facade beside a native client, with its windows held by gates and the storage seam") Replacement.spec
   , Entry "HostPublished" (rig <> ", an arena the host published, with its windows held by gates and hooks") HostPublished.spec
@@ -84,7 +76,7 @@ entries =
   , Entry "StorageFaults" (rig <> ", with the storage workers held at the seam") StorageFaults.spec
   ]
   where
-    rig = "real Lua owners over the production service (withRig)"
+    rig = "real Lua owners attached to arenas a host opened on the production service (withRig)"
 
 -- | The set in its place: every example on one capability, the started count put back after it.
 spec ∷ Spec

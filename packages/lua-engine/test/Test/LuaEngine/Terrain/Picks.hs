@@ -18,7 +18,7 @@ picking ∷ Script
 picking =
   script
     { scPrelude = terrainPrelude
-    , scInit = ["self.s = 0", "self.q = api.terrain.open('main', DEF)"]
+    , scInit = ["self.s = 0", "self.q = api.terrain.attach('main')"]
     , scUpdate =
         [ "if self.s == 0 then"
         , "  local t = settle(api, self.q)"
@@ -52,7 +52,8 @@ spec ∷ Spec
 spec = describe "Terrain pick seam" $
   it "removes nothing for a stale, foreign or forged authority and removes through the same atomic path for a matching one" $
     withRig $ \rig → do
-      -- the first arena of a fresh service is incarnation 0 at content revision 0; the first instance of the VM is inst-1
+      -- the first arena of a fresh service, the host's, is incarnation 0 at content revision 0; the first instance of the VM is inst-1
+      _ ← openHost rig "main" yardGround
       _ ← issuePick (rgPicks rig) "inst-1" (Precondition (ArenaId 0) (Revision 0))
       _ ← issuePick (rgPicks rig) "inst-1" (Precondition (ArenaId 0) (Revision 5))
       _ ← issuePick (rgPicks rig) "inst-2" (Precondition (ArenaId 0) (Revision 0))

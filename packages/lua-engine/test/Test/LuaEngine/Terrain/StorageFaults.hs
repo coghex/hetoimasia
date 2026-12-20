@@ -1,15 +1,16 @@
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | The storage outcomes of the terrain facade (TRA-23) over the production backed service, with faults injected at its storage
--- seam: every new expected code read and unread in both roles, the pause and its explicit recovery, storage_full and the growth out
--- of it, and the windows of a growth (held at its reservation, cancelled before and after its commit, its extra's give-back failed).
--- A native call is failed or held by the seam ("Test.LuaEngine.Terrain.Seam"); the script waits at @TEST_WAIT@ while the example
--- arranges the next fault, so every outcome is decided by what the example does and never by time.
+-- seam, as an attached script sees them: an I/O and an integrity failure read and unread, storage_full under a pinned reader, the
+-- pause and its recovery, and the windows of a growth. The host that opened the arena grows it and retries it, natively; the script
+-- observes each state through @status@. A native call is failed or held by the seam ("Test.LuaEngine.Terrain.Seam"); the script waits at
+-- @TEST_WAIT@ while the example arranges the next step, so every outcome is decided by what the example does and never by time.
 module Test.LuaEngine.Terrain.StorageFaults (spec) where
 
 import Control.Concurrent.STM (STM, atomically, check, readTVar, readTVarIO)
 import Control.Exception (finally, onException)
-import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
+import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
+import Data.List (sort)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import Hetoimasia.LuaEngine.Profile (fixedM1Profile)
@@ -30,27 +31,8 @@ mib n = n * 1024 * 1024
 
 storagePrelude ∷ [Text]
 storagePrelude =
-  [ "local MIB = 1024 * 1024"
-  , -- a valid source too complex to prepare: 1,024 one-level patches two levels apart in one column
-    "local P = {}"
-  , "for k = 0, 1023 do P[#P + 1] = { x = 0, y = 0, z_min = 2 * k, z_max = 2 * k + 1, value = { material = 'soil', corner_mask = 15 } } end"
-  , "local COMPLEX = { materials = { 'soil' }, layers = {}, patches = P }"
-  , "local function codes(list) return '{' .. table.concat(list, ',') .. '}' end"
-  , "local function brief(v) return v.storage.state .. ' ' .. tostring(v.storage.reason) .. ' ' .. v.discovery.state end"
+  [ "local function brief(v) return v.storage.state .. ' ' .. tostring(v.storage.reason) .. ' ' .. v.discovery.state end"
   ]
-
--- | Wait until every request the service holds has settled and the owner is quiescent, in one transaction: at rest AND offering no
--- work of its own ('backedQuiescentSTM'). At rest alone is momentary idleness: the reclamation of retired pages and discovery may
--- still be chosen, and a gate armed or a status read after it would meet that work.
-quiescent ∷ Service → IO ()
-quiescent svc =
-  bounded (atomically ((&&) <$> (all censusSettled . censusRequests <$> inspectCensusSTM svc) <*> backedQuiescentSTM svc >>= check))
-    `onException` do
-      census ← atomically (inspectCensusSTM svc)
-      problems ← inspectBacked svc
-      defects ← inspectDefects svc
-      jobs ← atomically (inspectStorageJobsSTM svc)
-      putStrLn ("not quiescent: settled " <> show (map censusSettled (censusRequests census)) <> "; backed " <> show problems <> "; defects " <> show defects <> "; storage jobs " <> show jobs)
 
 -- | How an example moves its VM until a condition holds: 'stepUntil' for a presentation VM, 'tickUntil' for a gameplay one. Both
 -- decide the condition before each update they wake, so a script held at @TEST_WAIT@ is never driven again.
@@ -63,15 +45,6 @@ atWait rig drive name action = do
   quiescent (rgService rig)
   action
   signalRig rig name
-
--- | 'atWait', answering what the action made.
-atWaitGate ∷ Rig → Drive → Text → IO a → IO a
-atWaitGate rig drive name action = do
-  drive (elem ("entered " <> name) <$> readTVar (rgTrace rig))
-  quiescent (rgService rig)
-  made ← action
-  signalRig rig name
-  pure made
 
 -- | The gates an example armed, opened on every exit so that no held worker keeps the service's drain waiting.
 newtype Held = Held (IORef [SeamGate])
@@ -103,20 +76,14 @@ explained rig world body =
     putStrLn ("trace: " <> show (reverse trace))
     mapM_ (signalRig rig) [name | entry ← trace, Just name ← [Text.stripPrefix "entered " entry]]
 
--- | Every new expected code, read and unread, through one creator: the three of an open, the three of a paused arena and its
--- recovery, with the status after each, and nothing failed repeated.
+-- | The failures of an arena's storage, each read and unread, and the status after each, while the host recovers it: nothing that failed
+-- is repeated by the recovery.
 faultSteps ∷ Script
 faultSteps =
   stepsScript
-    "DEF"
+    (attachNamed "main")
     storagePrelude
-    [ Step "complex unread" "api.terrain.open('c1', COMPLEX) return nil" "return 'ok'"
-    , Step "complex" "return api.terrain.open('c2', COMPLEX)" "return 'ok'"
-    , Step "unsupported" "TEST_WAIT('unsupported') api.terrain.open('u1', DEF) return api.terrain.open('u2', DEF)" "return 'ok'"
-    , Step "reservation" "TEST_WAIT('reservation') api.terrain.open('r1', DEF) return api.terrain.open('r2', DEF)" "return 'ok'"
-    , Step "names free" "TEST_WAIT('clear') return api.terrain.open('u2', DEF)" "return 'ok'"
-    , Step "reopened released" "print('reopened release', api.terrain.release(V['names free'])) return nil" "return 'ok'"
-    , Step "history" "return api.terrain.remove(A, {x = 3, y = 4, z = 0})" "return tostring(v.changed)"
+    [ Step "history" "return api.terrain.remove(A, {x = 3, y = 4, z = 0})" "return tostring(v.changed)"
     , Step "io" "TEST_WAIT('io') return api.terrain.remove(A, {x = 3, y = 4, z = -1})" "return 'ok'"
     , Step "io unread" "api.terrain.remove(A, {x = 5, y = 5, z = 0}) return nil" "return 'ok'"
     , Step "paused removal" "return api.terrain.remove(A, {x = 6, y = 6, z = 0})" "return 'ok'"
@@ -124,11 +91,9 @@ faultSteps =
     , Step "integrity" "TEST_WAIT('integrity') return api.terrain.cell(A, {x = 3, y = 4, z = -2})" "return 'ok'"
     , Step "integrity unread" "TEST_WAIT('integrity again') api.terrain.cell(A, {x = 3, y = 4, z = -3}) return nil" "return 'ok'"
     , Step "status both" "TEST_WAIT('both settled') return api.terrain.status(A)" "return brief(v)"
-    , Step "grow while paused" "return api.terrain.grow_storage(A, 96 * MIB)" "return tostring(v.changed) .. ' ' .. v.reserved_bytes .. ' ' .. v.storage.state .. ' ' .. tostring(v.storage.reason)"
-    , Step "retry persistent" "TEST_WAIT('persist') return api.terrain.retry_storage(A)" "return tostring(v.changed) .. ' ' .. codes(v.cleared) .. ' ' .. codes(v.remaining) .. ' ' .. v.storage.state .. ' ' .. tostring(v.storage.reason)"
-    , Step "retry integrity" "TEST_WAIT('heal') return api.terrain.retry_storage(A)" "return tostring(v.changed) .. ' ' .. codes(v.cleared) .. ' ' .. codes(v.remaining) .. ' ' .. v.storage.state .. ' ' .. tostring(v.storage.reason)"
-    , Step "retry io" "return api.terrain.retry_storage(A)" "return tostring(v.changed) .. ' ' .. codes(v.cleared) .. ' ' .. codes(v.remaining) .. ' ' .. v.storage.state .. ' ' .. tostring(v.storage.reason)"
-    , Step "retry ready" "return api.terrain.retry_storage(A)" "return tostring(v.changed) .. ' ' .. codes(v.cleared) .. ' ' .. codes(v.remaining) .. ' ' .. v.storage.state"
+    , Step "status grown" "TEST_WAIT('grow') return api.terrain.status(A)" "return brief(v) .. ' ' .. v.storage.reserved_bytes"
+    , Step "status healed" "TEST_WAIT('heal') return api.terrain.status(A)" "return brief(v)"
+    , Step "status recovered" "TEST_WAIT('recover') return api.terrain.status(A)" "return brief(v) .. ' ' .. v.content_revision"
     , Step "not repeated" "return api.terrain.cell(A, {x = 3, y = 4, z = -1})" "return tostring(v.air) .. ' ' .. tostring(v.material)"
     , Step "removal again" "return api.terrain.remove(A, {x = 3, y = 4, z = -1})" "return tostring(v.changed)"
     , Step "status ready" "TEST_WAIT('end') return api.terrain.status(A)" "return brief(v)"
@@ -136,35 +101,41 @@ faultSteps =
 
 faultExpected ∷ [Text]
 faultExpected =
-  [ "complex\tfailure\tsource_complexity"
-  , "unsupported\tfailure\tstorage_unsupported"
-  , "reservation\tfailure\treservation_failed"
-  , "names free\tsuccess\tok"
-  , "reopened release\tdone"
+  [ "attach\tsuccess\tnil"
   , "history\tsuccess\ttrue"
   , "io\tfailure\tstorage_io"
   , "paused removal\tfailure\tstorage_io"
   , "status io\tsuccess\tpaused storage_io idle"
   , "integrity\tfailure\tstorage_integrity"
   , "status both\tsuccess\tpaused storage_integrity idle"
-  , "grow while paused\tsuccess\ttrue 100663296 paused storage_integrity"
-  , "retry persistent\tsuccess\tfalse {} {storage_integrity,storage_io} paused storage_integrity"
-  , "retry integrity\tsuccess\ttrue {storage_integrity} {storage_io} paused storage_io"
-  , "retry io\tsuccess\ttrue {storage_io} {} ready nil"
-  , "retry ready\tsuccess\tfalse {} {} ready"
+  , "status grown\tsuccess\tpaused storage_integrity idle " <> Text.pack (show (mib 96))
+  , "status healed\tsuccess\tpaused storage_io idle"
+  , "status recovered\tsuccess\tready nil idle 1"
   , "not repeated\tsuccess\tfalse soil"
   , "removal again\tsuccess\ttrue"
   , "status ready\tsuccess\tready nil idle"
   , "done"
   ]
 
+-- | The host grows its arena to this allowance: whether it changed, and what the allowance is.
+grownTo ∷ Service → Host → Integer → IO (Bool, Integer)
+grownTo svc host bytes = do
+  growing ← growArena svc (hostLease host) bytes >>= either (fail . show) pure
+  (\a → (grownChanged a, toInteger (grownAllowance a))) <$> (await svc growing >>= either (fail . show) pure)
+
+-- | The host retries its arena's storage: the conditions it cleared, and those that remain, each in their own order.
+retried ∷ Service → Host → IO ([Condition], [Condition])
+retried svc host = do
+  retrying ← retryArena svc (hostLease host) >>= either (fail . show) pure
+  (\a → (sort (retriedCleared a), sort (retriedRemaining a))) <$> (await svc retrying >>= either (fail . show) pure)
+
 -- | The storage_full trace through Lua: buried removals, one an update, while a reader the example holds pins an old version, until
--- one settles storage_full; another, read and unread, while it holds; the status; then growth out of it while it is paused.
+-- one settles storage_full; another, read and unread, while it holds; the status; then, once the host has grown the arena, edits again.
 fullScript ∷ Script
 fullScript =
   script
     { scPrelude = terrainPrelude <> storagePrelude <> ["local CELLS = {}", "for z = -31, -1 do for y = 0, 15 do for x = 0, 15 do CELLS[#CELLS + 1] = {x = x, y = y, z = z} end end end"]
-    , scInit = ["self.s = 0", "self.q = api.terrain.open('main', DEF, { storage_bytes = 64 * MIB })", "self.i = 0", "self.n = 0"]
+    , scInit = ["self.s = 0", "self.q = api.terrain.attach('main')", "self.i = 0", "self.n = 0"]
     , scUpdate =
         [ "if self.s == 0 then"
         , "  local t = settle(api, self.q)"
@@ -187,10 +158,10 @@ fullScript =
         , "  if t then print('again', t.status, t.error and t.error.code) self.q = api.terrain.status(self.a) self.s = 5 end"
         , "elseif self.s == 5 then"
         , "  local t = settle(api, self.q)"
-        , "  if t then print('status', t.value.storage.state, t.value.storage.reason, t.value.storage.reserved_bytes) print('discovery', t.value.discovery.state, t.value.discovery.pending_items > 0) TEST_WAIT('unpin') self.q = api.terrain.grow_storage(self.a, 128 * MIB) self.s = 6 end"
+        , "  if t then print('status', t.value.storage.state, t.value.storage.reason, t.value.storage.reserved_bytes) print('discovery', t.value.discovery.state, t.value.discovery.pending_items > 0) TEST_WAIT('unpin') self.q = api.terrain.status(self.a) self.s = 6 end"
         , "elseif self.s == 6 then"
         , "  local t = settle(api, self.q)"
-        , "  if t then print('grown', t.status, t.value.changed, t.value.reserved_bytes, t.value.storage.state) self.q = api.terrain.cell(self.a, self.full) self.s = 7 end"
+        , "  if t then print('grown', t.value.storage.reserved_bytes, t.value.storage.state) self.q = api.terrain.cell(self.a, self.full) self.s = 7 end"
         , "elseif self.s == 7 then"
         , "  local t = settle(api, self.q)"
         , "  if t then print('refused cell', t.value.air) self.q = api.terrain.remove(self.a, {x = 9, y = 9, z = -2}) self.s = 8 end"
@@ -204,174 +175,163 @@ fullScript =
         ]
     }
 
--- | A growth held at its reservation and cancelled, one whose extra's give-back fails, and the largest allowance a script may name
--- refused its reservation: the old allowance stands until a commit wins.
+-- | The allowance a script reads while the host's growth is held at its reservation, once it is cancelled, while the extra of another
+-- is kept because its give-back failed, once that is released, and once a growth has committed.
 growthScript ∷ Script
 growthScript =
   stepsScript
-    "DEF"
+    (attachNamed "main")
     storagePrelude
-    [ Step "ready" "TEST_WAIT('ready') return nil" "return 'ok'"
-    , Step "held" "local r = api.terrain.grow_storage(A, 128 * MIB) V.held = r TEST_WAIT('held') return nil" "return 'ok'"
-    , Step "status while held" "return api.terrain.status(A)" "return v.storage.reserved_bytes .. ' ' .. v.storage.pending_reserved_bytes"
-    , Step "cancel while held" "print('cancel while held', api.request.cancel(V.held)) TEST_WAIT('released') return api.terrain.status(A)" "return v.storage.reserved_bytes .. ' ' .. v.storage.pending_reserved_bytes .. ' ' .. v.storage.state"
-    , Step "committed" "local r, e = api.terrain.grow_storage(A, 96 * MIB) if r == nil then print('committed busy', e.code, e.message) end return r" "return tostring(v.changed) .. ' ' .. v.reserved_bytes"
-    , Step "cancel after the commit" "local r, e = api.terrain.grow_storage(A, 112 * MIB) if r == nil then print('cancel after the commit busy', e.code, e.message) return nil end api.request.wait(r) print('cancel after the commit', api.request.cancel(r)) return r" "return v.reserved_bytes"
-    , Step "extra kept" "TEST_WAIT('arm') local r = api.terrain.grow_storage(A, 160 * MIB) V.kept = r TEST_WAIT('allocated') print('cancel allocated', api.request.cancel(r)) TEST_WAIT('give-back failed') return api.terrain.status(A)" "return v.storage.reserved_bytes .. ' ' .. v.storage.pending_reserved_bytes"
-    , Step "retry releases the extra" "return api.terrain.retry_storage(A)" "return tostring(v.changed) .. ' ' .. v.storage.state"
-    , Step "extra released" "TEST_WAIT('extra released') return api.terrain.status(A)" "return v.storage.reserved_bytes .. ' ' .. v.storage.pending_reserved_bytes"
-    , Step "largest refused" "TEST_WAIT('largest') return api.terrain.grow_storage(A, math.maxinteger - MIB + 1)" "return 'ok'"
-    , Step "largest open refused" "return api.terrain.open('largest', DEF, { storage_bytes = math.maxinteger - MIB + 1 })" "return 'ok'"
-    , Step "after the largest" "TEST_WAIT('cleared') return api.terrain.status(A)" "return v.storage.reserved_bytes .. ' ' .. v.storage.pending_reserved_bytes .. ' ' .. v.storage.state"
-    , Step "grown at last" "return api.terrain.grow_storage(A, 160 * MIB)" "return tostring(v.changed) .. ' ' .. v.reserved_bytes"
+    [ allowance "while held" "held"
+    , allowance "after the cancel" "cancelled"
+    , allowance "extra kept" "extra kept"
+    , allowance "extra released" "extra released"
+    , allowance "grown at last" "grown"
     ]
+  where
+    allowance label name = Step label ("TEST_WAIT('" <> name <> "') return api.terrain.status(A)") "return v.storage.reserved_bytes .. ' ' .. v.storage.pending_reserved_bytes .. ' ' .. v.storage.state"
 
 spec ∷ Spec
-spec = outcomesSpec >> lifecycleSpec >> retrySpec
+spec = outcomesSpec >> statusSpec
 
 outcomesSpec ∷ Spec
 outcomesSpec = describe "Terrain storage outcomes" $ do
-  describe "every new expected code, read and unread, and an explicit recovery that repeats nothing" $
-    mapM_
-      ( \(role, over, drive) →
-          it ("from a " <> role <> " creator, the next update running after each") $ do
-            faults ← newFaults
-            withRigPort defaultConfig noProbe noTerrainHooks (seamPort faults) $ \rig →
-              withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource faultSteps)]) $ \world control runtime →
-                withFvm world runtime (over rig) $ \fvm → explained rig world $ do
-                  spawned ← spawn world fvm "modules-test" mainPath
-                  let go = drive world control fvm
-                      wait = atWait rig go
-                  wait "unsupported" (addRule faults (-1) isStatFs (FilesystemIs "unqualified"))
-                  wait "reservation" (clearRules faults >> addRule faults (-1) isReserve (FailWith 28))
-                  wait "clear" (clearRules faults)
-                  wait "io" (addRule faults 1 isWrite (FailWith 5))
-                  wait "io settled" (pure ())
-                  wait "integrity" (addRule faults 1 isRead ZeroBytes)
-                  wait "integrity again" (addRule faults 1 isRead ZeroBytes)
-                  wait "both settled" (pure ())
-                  wait "persist" (addRule faults (-1) isRead ZeroBytes)
-                  wait "heal" (clearRules faults)
-                  wait "end" (pure ())
-                  go (elem "done" <$> outLinesSTM world)
-                  printed ← outLines world
-                  [l | l ← printed, not ("unread" `Text.isInfixOf` l)] `shouldBe` faultExpected
-                  -- nothing failed the instance: it is still running, and only its one arena is open
-                  phaseOf spawned >>= (`shouldNotBe` Just Instance.Failed)
-                  limitHeld (rgService rig) "arenas" `shouldReturn` 1
-      )
-      [ ("presentation", presentationOver, \world _ _ → stepUntil world)
-      , ("gameplay", gameplayOver, \_ _ fvm → tickUntil fvm)
-      ]
-
-  describe "storage_full under a pinned reader" $
-    mapM_
-      ( \(role, over, drive) →
-      it ("settles a removal storage_full, read and unread, while a reader pins old history, reports the pause, and grows out of it while paused, from a " <> role <> " creator") $ do
-        faults ← newFaults
-        let usable = toInteger reservePages + toInteger maxClaimPages + 1 + 128
-            config = defaultConfig {configStore = (configStore defaultConfig) {specAllowanceBytes = mib 64, specOverheadBytes = Just (mib 64 - usable * toInteger pageSize)}}
-        withRigPort config noProbe noTerrainHooks (seamPort faults) $ \rig →
-          withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource fullScript)]) $ \world control runtime →
-            withFvm world runtime (over rig) $ \fvm → explained rig world $ do
-              _ ← spawn world fvm "modules-test" mainPath
-              let svc = rgService rig
-                  go = drive world control fvm
-              observer ← either (fail . show) pure =<< registerClient svc
-              held ← newHeld
-              (`finally` openHeld held) $ do
-                -- the pin: a view's load job whose page read is held, in a region far from the removals (armed once the service is at
-                -- rest, so the one read it holds is the load's)
-                atWait rig go "pin" $ do
-                  gate ← addSeamGateOnce faults isRead
-                  holdIn held gate
-                  lease ← attachArena svc observer (arenaName rig "modules-test" "main") >>= either (fail . show) pure >>= await svc >>= either (fail . show) pure
-                  view ← openView svc observer >>= either (fail . show) pure
-                  let (far, _) = decomposeTile (either (error . show) id (tileCoord 100 100 0))
-                  _ ← setViewDemand svc view lease [RegionDemand far (either (error . show) coverageTile (mkLocalCoord 0 0 0)) False] >>= either (fail . show) pure
-                  awaitSeamGate gate
-                -- the script prints what it met and waits to grow: its lines are read once it has finished
-                go (elem "entered unpin" <$> readTVar (rgTrace rig))
-                -- the pin goes, and growth clears the capacity pause
-                openHeld held
-                atWait rig go "unpin" (endClient svc observer)
-              atWait rig go "end" (pure ())
-              go (elem "done" <$> outLinesSTM world)
-              printed ← outLines world
-              -- discovery is paused with the storage exactly when it has obligations left, and idle otherwise
-              let discovery = if "discovery\tpaused\ttrue" `elem` printed then "discovery\tpaused\ttrue" else "discovery\tidle\tfalse"
-              printed
-                `shouldBe` [ "full\tstorage_full"
-                           , "again\tfailure\tstorage_full"
-                           , "status\tpaused\tstorage_full\t" <> Text.pack (show (mib 64))
-                           , discovery
-                           , "grown\tsuccess\ttrue\t" <> Text.pack (show (mib 128)) <> "\tready"
-                           , "refused cell\tfalse"
-                           , "resumed\tsuccess\ttrue"
-                           , "committed before the pause\ttrue"
-                           , "final\tready\tidle\t0"
-                           , "done"
-                           ]
-      )
-      [ ("presentation", presentationOver, \world _ _ → stepUntil world)
-      , ("gameplay", gameplayOver, \_ _ fvm → tickUntil fvm)
-      ]
-
-  it "keeps the old allowance while a growth is held at its reservation and after it is cancelled, keeps an extra whose give-back failed charged and visible, and refuses the largest allowance's reservation" $ do
+  it "settles an I/O and an integrity failure, read and unread, as expected failures of a presentation script, the next update running after each, and repeats nothing when the host recovers the arena" $ do
     faults ← newFaults
-    withRigPort defaultConfig noProbe noTerrainHooks (seamPort faults) $ \rig →
+    withRigPort defaultConfig noProbe noTerrainHooks (seamPort faults) $ \rig → do
+      host ← openHost rig "main" yardGround
+      withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource faultSteps)]) $ \world _ runtime →
+        withFvm world runtime (presentationOver rig) $ \fvm → explained rig world $ do
+          spawned ← spawn world fvm "modules-test" mainPath
+          let go = stepUntil world
+              wait = atWait rig go
+              svc = rgService rig
+          wait "io" (addRule faults 1 isWrite (FailWith 5))
+          wait "io settled" (pure ())
+          wait "integrity" (addRule faults 1 isRead ZeroBytes)
+          wait "integrity again" (addRule faults 1 isRead ZeroBytes)
+          wait "both settled" (pure ())
+          -- a growth commits while the arena is paused, and clears neither condition; nor does a retry while the pages read still fail
+          wait "grow" $ do
+            grownTo svc host (mib 96) `shouldReturn` (True, mib 96)
+            addRule faults (-1) isRead ZeroBytes
+            retried svc host `shouldReturn` ([], sort [CondIntegrity, CondIo])
+          -- each retry clears the condition it has tested again
+          wait "heal" $ do
+            clearRules faults
+            retried svc host `shouldReturn` ([CondIntegrity], [CondIo])
+          wait "recover" (retried svc host `shouldReturn` ([CondIo], []))
+          wait "end" (pure ())
+          go (elem "done" <$> outLinesSTM world)
+          printed ← outLines world
+          printed `shouldBe` faultExpected
+          -- nothing failed the instance
+          phaseOf spawned >>= (`shouldNotBe` Just Instance.Failed)
+
+  it "settles a gameplay script's removal storage_full, read and unread, while a reader pins old history, reports the pause, and goes on once the host has grown the arena" $ do
+    faults ← newFaults
+    let usable = toInteger reservePages + toInteger maxClaimPages + 1 + 128
+        config = defaultConfig {configStore = (configStore defaultConfig) {specAllowanceBytes = mib 64, specOverheadBytes = Just (mib 64 - usable * toInteger pageSize)}}
+    withRigPort config noProbe noTerrainHooks (seamPort faults) $ \rig → do
+      host ← openHost rig "main" yardGround
+      withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource fullScript)]) $ \world _ runtime →
+        withFvm world runtime (gameplayOver rig) $ \fvm → explained rig world $ do
+          _ ← spawn world fvm "modules-test" mainPath
+          let svc = rgService rig
+              go = tickUntil fvm
+          held ← newHeld
+          pin ← newIORef Nothing
+          (`finally` openHeld held) $ do
+            -- the pin: a view's load job whose page read is held, in a region far from the removals (armed once the service is at
+            -- rest, so the one read it holds is the load's)
+            atWait rig go "pin" $ do
+              gate ← addSeamGateOnce faults isRead
+              holdIn held gate
+              view ← openView svc (hostClient host) >>= either (fail . show) pure
+              let (far, _) = decomposeTile (either (error . show) id (tileCoord 100 100 0))
+              _ ← setViewDemand svc view (hostLease host) [RegionDemand far (either (error . show) coverageTile (mkLocalCoord 0 0 0)) False] >>= either (fail . show) pure
+              awaitSeamGate gate
+              writeIORef pin (Just view)
+            -- the script prints what it met and waits to grow: its lines are read once it has finished
+            go (elem "entered unpin" <$> readTVar (rgTrace rig))
+            -- the pin goes, and growth clears the capacity pause
+            openHeld held
+            atWait rig go "unpin" $ do
+              readIORef pin >>= mapM_ (\view → clearViewDemand svc view >>= either (fail . show) pure >> closeView svc view)
+              grownTo svc host (mib 128) `shouldReturn` (True, mib 128)
+          atWait rig go "end" (pure ())
+          go (elem "done" <$> outLinesSTM world)
+          printed ← outLines world
+          -- discovery is paused with the storage exactly when it has obligations left, and idle otherwise
+          let discovery = if "discovery\tpaused\ttrue" `elem` printed then "discovery\tpaused\ttrue" else "discovery\tidle\tfalse"
+          printed
+            `shouldBe` [ "full\tstorage_full"
+                       , "again\tfailure\tstorage_full"
+                       , "status\tpaused\tstorage_full\t" <> Text.pack (show (mib 64))
+                       , discovery
+                       , "grown\t" <> Text.pack (show (mib 128)) <> "\tready"
+                       , "refused cell\tfalse"
+                       , "resumed\tsuccess\ttrue"
+                       , "committed before the pause\ttrue"
+                       , "final\tready\tidle\t0"
+                       , "done"
+                       ]
+
+  it "shows a script the old allowance while the host's growth is held at its reservation and after it is cancelled, and an extra whose give-back failed as pending until it is released" $ do
+    faults ← newFaults
+    withRigPort defaultConfig noProbe noTerrainHooks (seamPort faults) $ \rig → do
+      host ← openHost rig "main" yardGround
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource growthScript)]) $ \world _ runtime →
         withFvm world runtime (presentationOver rig) $ \fvm → explained rig world $ do
           _ ← spawn world fvm "modules-test" mainPath
           let go = stepUntil world
               svc = rgService rig
-          held ← newHeld
-          (`finally` openHeld held) $ do
-            reserve ← atWaitGate rig go "ready" (addSeamGate faults isReserve)
-            holdIn held reserve
-            go (elem "entered held" <$> readTVar (rgTrace rig))
+              reached name = go (elem ("entered " <> name) <$> readTVar (rgTrace rig))
+              grow bytes = growArena svc (hostLease host) bytes >>= either (fail . show) pure
+              cancelled growing = do
+                cancelPending svc growing `shouldReturn` CancelWon
+                await svc growing >>= \case
+                  Left Cancelled → pure ()
+                  other → expectationFailure ("a cancelled growth settled " <> show other)
+          gates ← newHeld
+          (`finally` openHeld gates) $ do
+            -- held at its reservation: the status is the old allowance, read while the growth is in its slot
+            reached "held"
+            quiescent svc
+            reserve ← addSeamGate faults isReserve
+            holdIn gates reserve
+            held ← grow (mib 128)
             awaitSeamGate reserve
             signalRig rig "held"
-            go (elem "entered released" <$> readTVar (rgTrace rig))
+            reached "cancelled"
+            cancelled held
             openSeamGate reserve
             quiescent svc
-            signalRig rig "released"
-          kept ← newHeld
-          (`finally` openHeld kept) $ do
-            allocated ← atWaitGate rig go "arm" (addSeamGateAfter faults isReserve)
-            holdIn kept allocated
-            go (elem "entered allocated" <$> readTVar (rgTrace rig))
+            signalRig rig "cancelled"
+            -- cancelled with its extra reserved, and the give-back, which sets the length from before, fails: the extra stays charged
+            reached "extra kept"
+            ungrown ← lastLength faults
+            allocated ← addSeamGateAfter faults isReserve
+            holdIn gates allocated
+            kept ← grow (mib 160)
             awaitSeamGate allocated
-            signalRig rig "allocated"
-            -- the give-back is the next length set: it fails
-            go (any ("cancel allocated" `Text.isPrefixOf`) <$> outLinesSTM world)
-            addRule faults 1 isSetLength (FailWith 5)
+            addRule faults 1 (isSetLength ungrown) (FailWith 5)
+            cancelled kept
             openSeamGate allocated
-            go (elem "entered give-back failed" <$> readTVar (rgTrace rig))
             quiescent svc
-            signalRig rig "give-back failed"
-          atWait rig go "extra released" (pure ())
-          atWait rig go "largest" (addRule faults (-1) isReserve (FailWith 28) >> addRule faults (-1) isSetLength (FailWith 27))
-          atWait rig go "cleared" (clearRules faults)
-          -- 'done' is printed by the same update as the last step's line: waiting for it reads that update's whole output
+            signalRig rig "extra kept"
+            atWait rig go "extra released" ((retried svc host `shouldReturn` ([], [])) >> quiescent svc)
+            atWait rig go "grown" (grownTo svc host (mib 160) `shouldReturn` (True, mib 160))
           go (elem "done" <$> outLinesSTM world)
           printed ← outLines world
-          let bytes = Text.pack . show . mib
+          let figures reserved extra = Text.pack (show (mib reserved)) <> " " <> Text.pack (show (mib extra)) <> " ready"
           printed
-            `shouldBe` [ "status while held\tsuccess\t" <> bytes 64 <> " 0"
-                       , "cancel while held\tcancelled"
-                       , "cancel while held\tsuccess\t" <> bytes 64 <> " 0 ready"
-                       , "committed\tsuccess\ttrue " <> bytes 96
-                       , "cancel after the commit\talready_settled"
-                       , "cancel after the commit\tsuccess\t" <> bytes 112
-                       , "cancel allocated\tcancelled"
-                       , "extra kept\tsuccess\t" <> bytes 112 <> " " <> bytes 48
-                       , "retry releases the extra\tsuccess\tfalse ready"
-                       , "extra released\tsuccess\t" <> bytes 112 <> " 0"
-                       , "largest refused\tfailure\treservation_failed"
-                       , "largest open refused\tfailure\treservation_failed"
-                       , "after the largest\tsuccess\t" <> bytes 112 <> " 0 ready"
-                       , "grown at last\tsuccess\ttrue " <> bytes 160
+            `shouldBe` [ "attach\tsuccess\tnil"
+                       , "while held\tsuccess\t" <> figures 64 0
+                       , "after the cancel\tsuccess\t" <> figures 64 0
+                       , "extra kept\tsuccess\t" <> figures 64 96
+                       , "extra released\tsuccess\t" <> figures 64 0
+                       , "grown at last\tsuccess\t" <> figures 160 0
                        , "done"
                        ]
 
@@ -419,7 +379,7 @@ rendered s =
 statusSteps ∷ Script
 statusSteps =
   stepsScript
-    "DEF"
+    (attachNamed "main")
     storagePrelude
     [ Step "fresh" "TEST_WAIT('fresh') return api.terrain.status(A)" "return show(v)"
     , Step "edit" "TEST_WAIT('edit') return api.terrain.remove(A, {x = 0, y = 0, z = 0})" "return 'ok'"
@@ -433,56 +393,16 @@ statusSteps =
     , Step "copy again" "return api.terrain.status(A)" "return show(v)"
     ]
 
--- | A gameplay creator whose growth is prepared before its position and committed at it, and another cancelled before it; beside it, a
--- presentation instance that runs while the gameplay owner waits.
-logicalGrowth ∷ Script
-logicalGrowth =
-  script
-    { scPrelude = terrainPrelude <> storagePrelude
-    , scInit = ["self.s = 0", "if api.role == 'gameplay' then self.q = api.terrain.open('main', DEF) end", "self.n = 0"]
-    , scUpdate =
-        [ "if api.role == 'presentation' then self.n = self.n + 1 print('presentation', self.n) return end"
-        , "if self.s == 0 then"
-        , "  local t = settle(api, self.q)"
-        , "  if t then self.a = t.value self.q = api.terrain.grow_storage(self.a, 96 * MIB) print('asked') self.s = 1 end"
-        , "elseif self.s == 1 then"
-        , "  local t = settle(api, self.q)"
-        , "  if t then"
-        , "    print('grown', t.status, t.value.changed, t.value.reserved_bytes)"
-        , "    local r = api.terrain.grow_storage(self.a, 128 * MIB)"
-        , "    print('cancel before its position', api.request.cancel(r))"
-        , "    self.q = api.terrain.status(self.a) self.s = 2"
-        , "  end"
-        , "elseif self.s == 2 then"
-        , "  local t = settle(api, self.q)"
-        , "  if t then print('after the cancel', t.value.storage.reserved_bytes) print('done') self.s = 3 end"
-        , "end"
-        ]
-    }
-
--- | A creator whose growth is held at its reservation when its instance is stopped.
-growthAtEnd ∷ Script
-growthAtEnd =
-  script
-    { scPrelude = terrainPrelude <> storagePrelude
-    , scInit = ["self.s = 0", "self.q = api.terrain.open('main', DEF)"]
-    , scUpdate =
-        [ "if self.s == 0 then"
-        , "  local t = settle(api, self.q)"
-        , "  if t then self.a = t.value TEST_WAIT('arm') self.g = api.terrain.grow_storage(self.a, 128 * MIB) TEST_WAIT('held') print('held') self.s = 1 end"
-        , "end"
-        ]
-    }
-
-lifecycleSpec ∷ Spec
-lifecycleSpec = describe "Terrain storage status and lifetimes" $ do
+statusSpec ∷ Spec
+statusSpec = describe "Terrain storage status" $ do
   it "hands a script the service's own coherent status: fresh, after an edit, while discovery is pending, while a reader pins retired history and after, and a copy whose change changes nothing" $ do
     faults ← newFaults
     discoveryGate ← newGate
     disarmGate discoveryGate
     let selects = \case PointDiscoveryGranted {} → True; _ → False
     pinned ← newHeld
-    withRigPort defaultConfig (gatedProbe selects discoveryGate) noTerrainHooks (seamPort faults) $ \rig →
+    withRigPort defaultConfig (gatedProbe selects discoveryGate) noTerrainHooks (seamPort faults) $ \rig → do
+        host ← openHost rig "main" yardGround
         withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource statusSteps)]) $ \world _ runtime →
           withFvm world runtime (presentationOver rig) $ \fvm → releasing (openGate discoveryGate >> openHeld pinned) . explained rig world $ do
             _ ← spawn world fvm "modules-test" mainPath
@@ -491,9 +411,8 @@ lifecycleSpec = describe "Terrain storage status and lifetimes" $ do
                 -- the script reaches its next wait in the very update it printed the status it took: what it printed is published when
                 -- that update returns, so each status is compared at the end, with the service's own status read while the script waited
                 reached name = go (elem ("entered " <> name) <$> readTVar (rgTrace rig))
-            observer ← either (fail . show) pure =<< registerClient svc
-            lease ← attachArena svc observer (arenaName rig "modules-test" "main") >>= either (fail . show) pure >>= await svc >>= either (fail . show) pure
-            let ownStatus = arenaStatus svc lease >>= either (fail . show) pure
+                lease = hostLease host
+                ownStatus = arenaStatus svc lease >>= either (fail . show) pure
             atWait rig go "fresh" (pure ())
             reached "edit"
             fresh ← ownStatus
@@ -516,7 +435,7 @@ lifecycleSpec = describe "Terrain storage status and lifetimes" $ do
             -- a reader pins an old version (a view's load, its page read held): what later edits retire cannot be reclaimed
             gate ← addSeamGateOnce faults isRead
             holdIn pinned gate
-            view ← openView svc observer >>= either (fail . show) pure
+            view ← openView svc (hostClient host) >>= either (fail . show) pure
             let (far, _) = decomposeTile (either (error . show) id (tileCoord 100 100 0))
             _ ← setViewDemand svc view lease [RegionDemand far (either (error . show) coverageTile (mkLocalCoord 0 0 0)) False] >>= either (fail . show) pure
             awaitSeamGate gate
@@ -549,171 +468,3 @@ lifecycleSpec = describe "Terrain storage status and lifetimes" $ do
               [[reclaim, used]] → (read (Text.unpack reclaim) > (0 ∷ Integer), read (Text.unpack reclaim) <= (read (Text.unpack used) ∷ Integer)) `shouldBe` (True, True)
               other → expectationFailure ("the pinned status printed " <> show other)
             printed `shouldContain` ["unpinned\tsuccess\t" <> rendered released, "copy changed\tsuccess\tchanged", "copy again\tsuccess\t" <> rendered released, "done"]
-
-  it "holds a gameplay growth unreserved and uncommitted before its position, commits it at its tick, keeps the allowance a growth cancelled before its position would change, and lets presentation run" $ do
-    faults ← newFaults
-    withRigPort defaultConfig noProbe noTerrainHooks (seamPort faults) $ \rig →
-      withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource logicalGrowth)]) $ \world _ runtime →
-        withFvm world runtime (gameplayOver rig) $ \logical →
-          withFvm world runtime (presentationOver rig) $ \presentation → explained rig world $ do
-            _ ← spawn world logical "modules-test" mainPath
-            _ ← spawn world presentation "modules-test" mainPath
-            let svc = rgService rig
-            tickUntil logical (elem "asked" <$> outLinesSTM world)
-            observer ← either (fail . show) pure =<< registerClient svc
-            lease ← attachArena svc observer (arenaName rig "modules-test" "main") >>= either (fail . show) pure >>= await svc >>= either (fail . show) pure
-            -- no tick is granted: the growth neither reserves nor commits before its position (#665 grants a growth the slot only once
-            -- its host is eligible), its request is unsettled, and the presentation instance runs
-            ((\s → (statusReservedBytes s, statusPendingReservedBytes s)) <$> (arenaStatus svc lease >>= either (fail . show) pure)) `shouldReturn` (fromInteger (mib 64), 0)
-            (any (not . censusSettled) . censusRequests <$> atomically (inspectCensusSTM svc)) `shouldReturn` True
-            earlier ← length . filter ("presentation\t" `Text.isPrefixOf`) <$> outLines world
-            stepUntil world ((> earlier + 2) . length . filter ("presentation\t" `Text.isPrefixOf`) <$> outLinesSTM world)
-            outLines world >>= (`shouldNotSatisfy` any ("grown\t" `Text.isPrefixOf`))
-            -- the tick: the growth commits, and the next is cancelled before its position
-            tickUntil logical (elem "done" <$> outLinesSTM world)
-            printed ← outLines world
-            [l | l ← printed, not ("presentation\t" `Text.isPrefixOf` l)]
-              `shouldBe` [ "asked"
-                         , "grown\tsuccess\ttrue\t" <> Text.pack (show (mib 96))
-                         , "cancel before its position\tcancelled"
-                         , "after the cancel\t" <> Text.pack (show (mib 96))
-                         , "done"
-                         ]
-            quiescent svc
-            s ← arenaStatus svc lease >>= either (fail . show) pure
-            (statusReservedBytes s, statusPendingReservedBytes s) `shouldBe` (fromInteger (mib 96), 0)
-
-  it "retires a growth held at its reservation when its creator's instance ends: the arena closes, the extra is given back, and nothing is left" $ do
-    faults ← newFaults
-    held ← newHeld
-    withRigPort defaultConfig noProbe noTerrainHooks (seamPort faults) $ \rig →
-        withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource growthAtEnd)]) $ \world _ runtime →
-          withFvm world runtime (presentationOver rig) $ \fvm → releasing (openHeld held) . explained rig world $ do
-            spawned ← spawn world fvm "modules-test" mainPath
-            let go = stepUntil world
-                svc = rgService rig
-            gate ← atWaitGate rig go "arm" (addSeamGate faults isReserve)
-            holdIn held gate
-            go (elem "entered held" <$> readTVar (rgTrace rig))
-            awaitSeamGate gate
-            signalRig rig "held"
-            go (elem "held" <$> outLinesSTM world)
-            stopSpawned spawned
-            go ((== Just Instance.Stopped) <$> phaseOfSTM spawned)
-            openHeld held
-            waitUntil ((== 0) <$> limitHeld svc "arenas")
-            quiescent svc
-            limitHeld svc "leases" `shouldReturn` 0
-            inspectBacked svc `shouldReturn` []
-            inspectInvariants svc `shouldReturn` []
-
--- | A gameplay creator whose arena is paused storage_io: a retry cancelled before its position keeps the pause; a retry asked while the
--- example holds the owner's update clears nothing until its tick, and clears at it; a cancel after a retry committed answers that it
--- came too late.
-logicalRetry ∷ Script
-logicalRetry =
-  stepsScript
-    "DEF"
-    storagePrelude
-    [ Step "history" "return api.terrain.remove(A, {x = 3, y = 4, z = 0})" "return tostring(v.changed)"
-    , Step "io" "TEST_WAIT('io') return api.terrain.remove(A, {x = 3, y = 4, z = -1})" "return 'ok'"
-    , Step "cancelled before its position" "local r = api.terrain.retry_storage(A) print('cancel before its position', api.request.cancel(r)) return api.terrain.status(A)" "return v.storage.state .. ' ' .. tostring(v.storage.reason)"
-    , Step "retry at its position" "local r = api.terrain.retry_storage(A) TEST_WAIT('asked retry') return r" "return tostring(v.changed) .. ' ' .. codes(v.cleared) .. ' ' .. v.storage.state"
-    , Step "cancel after the commit" "local r = api.terrain.retry_storage(A) api.request.wait(r) print('cancel after the commit', api.request.cancel(r)) return r" "return tostring(v.changed) .. ' ' .. v.storage.state"
-    ]
-
--- | A presentation creator whose arena is paused storage_io: a retry whose write probe the example holds is cancelled (the pause stays),
--- and a second one is held while the creator's instance ends.
-heldRetry ∷ Script
-heldRetry =
-  script
-    { scPrelude = terrainPrelude <> storagePrelude
-    , scInit = ["self.s = 0", "self.q = api.terrain.open('main', DEF)"]
-    , scUpdate =
-        [ "if self.s == 0 then"
-        , "  local t = settle(api, self.q)"
-        , "  if t then self.a = t.value self.q = api.terrain.remove(self.a, {x = 3, y = 4, z = 0}) self.s = 1 end"
-        , "elseif self.s == 1 then"
-        , "  if settle(api, self.q) then TEST_WAIT('io') self.q = api.terrain.remove(self.a, {x = 3, y = 4, z = -1}) self.s = 2 end"
-        , "elseif self.s == 2 then"
-        , "  local t = settle(api, self.q)"
-        , "  if t then print('io', t.error and t.error.code) TEST_WAIT('arm') self.r = api.terrain.retry_storage(self.a) TEST_WAIT('probe held') print('cancel while revalidating', api.request.cancel(self.r)) TEST_WAIT('released') self.q = api.terrain.status(self.a) self.s = 3 end"
-        , "elseif self.s == 3 then"
-        , "  local t = settle(api, self.q)"
-        , "  if t then print('after the cancel', t.value.storage.state, t.value.storage.reason) TEST_WAIT('arm again') self.r = api.terrain.retry_storage(self.a) TEST_WAIT('held again') print('held') self.s = 4 end"
-        , "end"
-        ]
-    }
-
-retrySpec ∷ Spec
-retrySpec = describe "Terrain storage retry windows" $ do
-  it "keeps a gameplay creator's pause through a retry cancelled before its position, clears it only at the retry's tick, and answers a cancel after the commit already_settled" $ do
-    faults ← newFaults
-    withRigPort defaultConfig noProbe noTerrainHooks (seamPort faults) $ \rig →
-      withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource logicalRetry)]) $ \world _ runtime →
-        withFvm world runtime (gameplayOver rig) $ \fvm → explained rig world $ do
-          _ ← spawn world fvm "modules-test" mainPath
-          let svc = rgService rig
-              go = tickUntil fvm
-          atWait rig go "io" (addRule faults 1 isWrite (FailWith 5))
-          -- the retry is asked and the owner's update is held: its position (the next tick) cannot come, so nothing clears, however
-          -- long the service has to prepare it
-          go (elem "entered asked retry" <$> readTVar (rgTrace rig))
-          observer ← either (fail . show) pure =<< registerClient svc
-          lease ← attachArena svc observer (arenaName rig "modules-test" "main") >>= either (fail . show) pure >>= await svc >>= either (fail . show) pure
-          bounded (atomically (backedAtRestSTM svc >>= check))
-          paused ← arenaStatus svc lease >>= either (fail . show) pure
-          statusStorage paused `shouldBe` StoragePaused [CondIo]
-          (any (not . censusSettled) . censusRequests <$> atomically (inspectCensusSTM svc)) `shouldReturn` True
-          signalRig rig "asked retry"
-          go (elem "done" <$> outLinesSTM world)
-          printed ← outLines world
-          [l | l ← printed, not ("history" `Text.isPrefixOf` l)]
-            `shouldBe` [ "io\tfailure\tstorage_io"
-                       , "cancel before its position\tcancelled"
-                       , "cancelled before its position\tsuccess\tpaused storage_io"
-                       , "retry at its position\tsuccess\ttrue {storage_io} ready"
-                       , "cancel after the commit\talready_settled"
-                       , "cancel after the commit\tsuccess\tfalse ready"
-                       , "done"
-                       ]
-          quiescent svc
-          inspectInvariants svc `shouldReturn` []
-
-  it "keeps the pause when a retry is cancelled while its revalidation is held, and retires everything when the creator ends while another is held" $ do
-    faults ← newFaults
-    held ← newHeld
-    withRigPort defaultConfig noProbe noTerrainHooks (seamPort faults) $ \rig →
-      withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource heldRetry)]) $ \world _ runtime →
-        withFvm world runtime (presentationOver rig) $ \fvm → releasing (openHeld held) . explained rig world $ do
-          spawned ← spawn world fvm "modules-test" mainPath
-          let svc = rgService rig
-              go = stepUntil world
-          atWait rig go "io" (addRule faults 1 isWrite (FailWith 5))
-          -- the retry's revalidation of the failed write is a write probe: held at the seam, then cancelled
-          probe ← atWaitGate rig go "arm" (addSeamGateOnce faults isWrite)
-          holdIn held probe
-          go (elem "entered probe held" <$> readTVar (rgTrace rig))
-          awaitSeamGate probe
-          signalRig rig "probe held"
-          go (elem "entered released" <$> readTVar (rgTrace rig))
-          openSeamGate probe
-          quiescent svc
-          signalRig rig "released"
-          -- a second retry held at its probe while the creator's instance ends
-          again ← atWaitGate rig go "arm again" (addSeamGateOnce faults isWrite)
-          holdIn held again
-          go (elem "entered held again" <$> readTVar (rgTrace rig))
-          awaitSeamGate again
-          signalRig rig "held again"
-          go (elem "held" <$> outLinesSTM world)
-          stopSpawned spawned
-          go ((== Just Instance.Stopped) <$> phaseOfSTM spawned)
-          openSeamGate again
-          waitUntil ((== 0) <$> limitHeld svc "arenas")
-          quiescent svc
-          printed ← outLines world
-          printed `shouldBe` ["io\tstorage_io", "cancel while revalidating\tcancelled", "after the cancel\tpaused\tstorage_io", "held"]
-          limitHeld svc "leases" `shouldReturn` 0
-          inspectBacked svc `shouldReturn` []
-          inspectInvariants svc `shouldReturn` []

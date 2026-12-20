@@ -3,7 +3,7 @@
 -- | An arena the host published to one content root ('terrainInjectionWithArena'): an instance of that root takes its own attachment to
 -- it with @api.terrain.attach_host()@, whatever name the host opened it under, and reads, edits and releases it like any attachment.
 -- The host's creator lease stays the host's, with its native view; the arena closes with the last of those, however much Lua is attached.
--- The published arena is over a recipe or over the host's generator, which an instance also reaches by its name.
+-- The published arena is over the host's generator, and an instance also reaches it by its name.
 --
 -- Every example runs real Lua instances over the production service ('withRig'), through the injection the facade composes with
 -- 'terrainInjectionWithArena'. The windows (host closure before and after the lease is issued, the adoption) are held by gates and
@@ -12,7 +12,6 @@ module Test.LuaEngine.Terrain.HostPublished (spec) where
 
 import Control.Exception (finally)
 import Control.Monad (forM_, void)
-import qualified Data.ByteString.Char8 as BC
 import Data.Text (Text)
 import qualified Data.Text as Text
 import Hetoimasia.Content.Identity (rootKey)
@@ -25,7 +24,6 @@ import Hetoimasia.Terrain.Query (Occupied (..), Run (..))
 import Hetoimasia.Terrain.Residency (ArenaId (..), RegionDemand (..), Revision (..), coverageTile)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Shape (cornerMaskValue, keyCorner)
-import Hetoimasia.Terrain.Source (LayerSpec (..), SourceSpec (..))
 import Control.Concurrent.STM (atomically, retry)
 import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Hetoimasia.Scripting.Lua.Provider (RequestEndpoint (endpointName))
@@ -37,38 +35,17 @@ import Test.LuaEngine.Terrain.Support
 
 -- The host ----------------------------------------------------------------------------------------------------
 
--- | The host's side of a published arena: its client and creator lease, with the native view that demands it.
-data Host = Host
-  { hostClient ∷ !Client
-  , hostLease ∷ !ArenaLease
-  , hostInjection ∷ !TerrainInjection
-  }
-
-soilOverStoneSpec ∷ SourceSpec
-soilOverStoneSpec =
-  SourceSpec
-    { specMaterials = ["soil", "stone"]
-    , specLayers =
-        [ CornerLayerSpec {layerMin = Nothing, layerMax = Just (-3), layerMaterial = "stone", layerCorner = 15}
-        , CornerLayerSpec {layerMin = Just (-3), layerMax = Just 1, layerMaterial = "soil", layerCorner = 15}
-        ]
-    , specPatches = []
-    }
-
--- | The host opens an arena under a name of its own and publishes it to this content root: the injection a session is composed with.
-publish ∷ Rig → Text → IO Host
+-- | The host opens an arena over the yard under a name of its own and publishes it to this content root: the host's side of it, and
+-- the injection a session is composed with.
+publish ∷ Rig → Text → IO (Host, TerrainInjection)
 publish rig root = do
-  let service = rgService rig
-  Right client ← registerClient service
-  Right opening ← openArena service client "host/native" soilOverStoneSpec
-  Right lease ← await service opening
-  key ← either (\refused → fail ("root key refused: " <> show refused)) pure (rootKey (BC.pack (Text.unpack root)))
-  injection ← terrainInjectionWithArena (rgFacade rig) key lease >>= either (\refused → fail ("the publication was refused: " <> show refused)) pure
-  pure (Host client lease injection)
+  host ← openHostAs rig "host/native" yardGround
+  injection ← publishTo rig root host
+  pure (host, injection)
 
 presentationWith, gameplayWith ∷ Rig → TerrainInjection → VmShape
-presentationWith rig injection = (presentationOver rig) {shTerrain = Just (injection, rgSession rig)}
-gameplayWith rig injection = (gameplayOver rig) {shTerrain = Just (injection, rgSession rig)}
+presentationWith rig injection = published rig injection (presentationOver rig)
+gameplayWith rig injection = published rig injection (gameplayOver rig)
 
 -- | The native client's reading of the arena through its own lease, in the digests the scripts print.
 nativeDigests ∷ Service → ArenaLease → IO [Text]
@@ -95,6 +72,10 @@ nativeDigests service lease = do
       Air → "air"
       CornerSolid material _ → Text.pack (materialIdString material)
     runText (Run zs cell) = Text.pack (show (toInteger (zRangeLo zs))) <> ":" <> Text.pack (show (toInteger (zRangeHi zs))) <> ":" <> materialOf cell
+
+-- | The cell, column and surface digests of the yard nobody has edited.
+untouchedYard ∷ [Text]
+untouchedYard = ["0 soil", "0 -4:-3:stone,-3:1:soil,1:2:air", "0 0 soil"]
 
 -- | Wait, bounded, until the arena's discovery is idle: the removal's content commit is the awaited request's, but the knowledge it
 -- discovers is committed after, by the owner, and a status read before it is a different reading from one after.
@@ -137,22 +118,18 @@ skyThrowsBeyondTheSide = rockBelowTen {genSkyLevel = \column → if column == co
 generatedName ∷ Text
 generatedName = "generated"
 
--- | The host opens an arena over a generator, under the service name an instance's @attach("generated")@ asks for, and publishes it.
-publishGenerated ∷ Rig → GeneratorSpec Bool → IO Host
+-- | The host opens an arena over a generator, under the service name an instance's @attach("generated")@ asks for, and publishes it to its root.
+publishGenerated ∷ Rig → GeneratorSpec Bool → IO (Host, TerrainInjection)
 publishGenerated rig generator = do
-  let service = rgService rig
-  Right client ← registerClient service
-  Right opening ← openGeneratedArena service client (arenaName rig "modules-test" generatedName) generator
-  Right lease ← await service opening
-  key ← either (\refused → fail ("root key refused: " <> show refused)) pure (rootKey "modules-test")
-  injection ← terrainInjectionWithArena (rgFacade rig) key lease >>= either (\refused → fail ("the publication was refused: " <> show refused)) pure
-  pure (Host client lease injection)
+  host ← openHost rig generatedName generator
+  injection ← publishTo rig "modules-test" host
+  pure (host, injection)
 
 -- | What one instance of the published root prints, running this script to its @done@.
-printedBy ∷ Rig → Host → Script → IO [Text]
-printedBy rig host source =
+printedBy ∷ Rig → TerrainInjection → Script → IO [Text]
+printedBy rig injection source =
   withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource source)]) $ \world _ runtime →
-    withFvm world runtime (presentationWith rig (hostInjection host)) $ \fvm → do
+    withFvm world runtime (presentationWith rig injection) $ \fvm → do
       _ ← spawn world fvm "modules-test" mainPath
       untilPrinted world "done"
       outLines world
@@ -192,49 +169,9 @@ atRevision (Revision revision) found = Text.pack (show revision) <> " " <> found
 
 -- The scripts -------------------------------------------------------------------------------------------------
 
--- | An instance that attaches to the host's arena and then runs each step ('attachedSteps').
+-- | An instance that attaches to the host's arena and then runs each step ('stepsScript').
 hostSteps ∷ [Step] → Script
-hostSteps = attachedSteps "api.terrain.attach_host()"
-
--- | An instance that attaches with this call and then runs each step, as 'stepsScript' does for an arena it opens itself: the
--- label, the status and the text the show function makes of the value (or the failure's code) are printed at each settlement, and
--- @done@ after the last. A settled value is kept as @V[label]@ for later steps.
-attachedSteps ∷ Text → [Step] → Script
-attachedSteps attach list =
-  script
-    { scPrelude =
-        terrainPrelude
-          <> ["local V = {}", "local STEPS = {"]
-          <> [ "  { " <> Text.pack (show (Text.unpack (stLabel step))) <> ", function(A, api) " <> stStart step <> " end, function(v) " <> stShow step <> " end },"
-             | step ← list
-             ]
-          <> ["}", "local label, show, i = nil, nil, 0"]
-    , scInit = ["self.s = 0", "self.q = " <> attach]
-    , scUpdate =
-        [ "if self.s == 0 then"
-        , "  local t = settle(api, self.q)"
-        , "  if t then"
-        , "    print('attach', t.status, t.error and t.error.code)"
-        , "    self.q = nil"
-        , "    if t.status == 'success' then self.arena = t.value self.s = 1 else print('done') self.s = 2 end"
-        , "  end"
-        , "elseif self.s == 1 then"
-        , "  if self.q then"
-        , "    local t = settle(api, self.q)"
-        , "    if t then"
-        , "      if t.status == 'success' then V[label] = t.value print(label, t.status, show(t.value)) else print(label, t.status, t.error and t.error.code) end"
-        , "      self.q = nil"
-        , "    end"
-        , "  end"
-        , "  if not self.q then"
-        , "    i = i + 1"
-        , "    local step = STEPS[i]"
-        , "    if step then label = step[1] show = step[3] self.q = step[2](self.arena, api)"
-        , "    else print('done') self.s = 2 end"
-        , "  end"
-        , "end"
-        ]
-    }
+hostSteps = stepsScript attachHost []
 
 -- | Reads of a generated arena, each printing the revision and what it found as the native forms above do.
 cellStep ∷ Text → (Integer, Integer, Integer) → Step
@@ -278,9 +215,9 @@ spec = describe "host-published arena" $ do
   it "reads the host's arena through the stock calls, agreeing with the native client across the native edit, while native demand succeeds" $
     withRig $ \rig → do
       let service = rgService rig
-      host ← publish rig "modules-test"
+      (host, injection) ← publish rig "modules-test"
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource agreeing)]) $ \world _ runtime →
-        withFvm world runtime (presentationWith rig (hostInjection host)) $ \fvm → (`finally` signalRig rig "edited") $ do
+        withFvm world runtime (presentationWith rig injection) $ \fvm → (`finally` signalRig rig "edited") $ do
           _ ← spawn world fvm "modules-test" mainPath
           awaitDiscoveryIdle service (hostLease host)
           nativeBefore ← nativeDigests service (hostLease host)
@@ -296,34 +233,28 @@ spec = describe "host-published arena" $ do
           untilPrinted world "done"
           printed ← outLines world
           printed `shouldBe` (["attach\tsuccess\tnil"] <> linesFor "0" nativeBefore <> linesFor "1" nativeAfter <> ["done"])
-          -- the edit is visible, and the two reads are of one arena at two revisions
-          nativeBefore `shouldNotBe` nativeAfter
+          -- and what both read is the yard, before the edit and after it
+          take 3 nativeBefore `shouldBe` untouchedYard
+          take 3 nativeAfter `shouldBe` ["1 air", "1 -4:-3:stone,-3:0:soil,0:2:air", "1 -1 soil"]
           limitHeld service "leases" `shouldReturn` 2
 
-  it "attaches from either role, to the arena whatever name the host opened it under" $
+  it "attaches from a gameplay instance, to the arena whatever name the host opened it under, and reads its two materials" $
     withRig $ \rig → do
-      host ← publish rig "modules-test"
-      withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource (hostSteps (readsLabelled "0")))]) $ \world _ runtime → do
-        withFvm world runtime (gameplayWith rig (hostInjection host)) $ \fvm → do
+      (host, injection) ← publish rig "modules-test"
+      withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource (hostSteps (readsLabelled "0")))]) $ \world _ runtime →
+        withFvm world runtime (gameplayWith rig injection) $ \fvm → do
           _ ← spawn world fvm "modules-test" mainPath
           tickUntil fvm (elem "done" <$> outLinesSTM world)
-        nativeBefore ← nativeDigests (rgService rig) (hostLease host)
-        gameplay ← outLines world
-        gameplay `shouldBe` (["attach\tsuccess\tnil"] <> linesFor "0" nativeBefore <> ["done"])
-      withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource (hostSteps (readsLabelled "0")))]) $ \world _ runtime →
-        withFvm world runtime (presentationWith rig (hostInjection host)) $ \fvm → do
-          _ ← spawn world fvm "modules-test" mainPath
-          stepUntil world (elem "done" <$> outLinesSTM world)
-          nativeBefore ← nativeDigests (rgService rig) (hostLease host)
-          presented ← outLines world
-          presented `shouldBe` (["attach\tsuccess\tnil"] <> linesFor "0" nativeBefore <> ["done"])
+          native ← nativeDigests (rgService rig) (hostLease host)
+          take 3 native `shouldBe` untouchedYard
+          outLines world >>= (`shouldBe` (["attach\tsuccess\tnil"] <> linesFor "0" native <> ["done"]))
 
   it "removes through its attachment, refuses storage growth and retry, releases only its own interest, and releases again harmlessly" $
     withRig $ \rig → do
       let service = rgService rig
-      host ← publish rig "modules-test"
+      (host, injection) ← publish rig "modules-test"
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource authority)]) $ \world _ runtime →
-        withFvm world runtime (presentationWith rig (hostInjection host)) $ \fvm → do
+        withFvm world runtime (presentationWith rig injection) $ \fvm → do
           _ ← spawn world fvm "modules-test" mainPath
           untilPrinted world "alive"
           printed ← outLines world
@@ -342,12 +273,12 @@ spec = describe "host-published arena" $ do
           limitHeld service "arenas" `shouldReturn` 1
           limitHeld service "leases" `shouldReturn` 1
 
-  it "gives its attachment back when the instance ends, leaving the host's lease and arena" $
+  it "gives its attachment back when the instance ends, leaving the host's lease and an arena that still serves it" $
     withRig $ \rig → do
       let service = rgService rig
-      host ← publish rig "modules-test"
+      (host, injection) ← publish rig "modules-test"
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource (hostSteps (readsLabelled "0")))]) $ \world _ runtime →
-        withFvm world runtime (presentationWith rig (hostInjection host)) $ \fvm → do
+        withFvm world runtime (presentationWith rig injection) $ \fvm → do
           spawned ← spawn world fvm "modules-test" mainPath
           untilPrinted world "done"
           limitHeld service "leases" `shouldReturn` 2
@@ -355,12 +286,17 @@ spec = describe "host-published arena" $ do
           failure ← settledFailure spawned
           failure `shouldSatisfy` (== Nothing) . fmap (const ())
       limitHeld service "leases" `shouldReturn` 1
+      limitHeld service "arenas" `shouldReturn` 1
+      take 3 <$> nativeDigests service (hostLease host) `shouldReturn` untouchedYard
+      -- the arena takes new work from the host, and reads it back
+      Right removing ← removeAt service (hostLease host) (either (error . show) id (tileCoord 0 0 0)) Nothing
+      void (either (\settled → fail ("the native removal settled " <> show settled)) pure =<< await service removing)
       [cell, _, _, _] ← nativeDigests service (hostLease host)
-      cell `shouldBe` "0 soil"
+      cell `shouldBe` "1 air"
 
   it "settles not_found for a session composed with the plain injection, and for an instance of another content root" $
     withRig $ \rig → do
-      host ← publish rig "published-root"
+      (_, injection) ← publish rig "published-root"
       let runWith shape = withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource (hostSteps (readsLabelled "0")))]) $ \world _ runtime →
             withFvm world runtime shape $ \fvm → do
               clientsBefore ← limitHeld (rgService rig) "clients"
@@ -373,24 +309,22 @@ spec = describe "host-published arena" $ do
       plain ← runWith (presentationOver rig)
       plain `shouldBe` ["attach\tfailure\tnot_found", "done"]
       -- the injection published to another root: this instance is in an unpublished root
-      elsewhere ← runWith (presentationWith rig (hostInjection host))
+      elsewhere ← runWith (presentationWith rig injection)
       elsewhere `shouldBe` ["attach\tfailure\tnot_found", "done"]
       -- nothing was reserved by either, and the host's arena is untouched
       limitHeld (rgService rig) "leases" `shouldReturn` 1
 
   it "settles not_found for a grant that expired, and a reused name cannot redirect it" $
     withRig $ \rig → do
-      let service = rgService rig
-      host ← publish rig "modules-test"
+      (host, injection) ← publish rig "modules-test"
       -- an attachment taken while the grant stood, held across the host's closure and the reuse of the name
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource staleAfterReuse)]) $ \world _ runtime →
-        withFvm world runtime (presentationWith rig (hostInjection host)) $ \fvm → (`finally` signalRig rig "closed") $ do
+        withFvm world runtime (presentationWith rig injection) $ \fvm → (`finally` signalRig rig "closed") $ do
           _ ← spawn world fvm "modules-test" mainPath
           untilPrinted world "attached"
           -- the host closes the arena by releasing its last creator lease, and opens the same name again: a new incarnation
-          Right () ← releaseLease service (hostLease host)
-          Right reopening ← openArena service (hostClient host) "host/native" soilOverStoneSpec
-          Right _ ← await service reopening
+          closeHost rig host
+          _ ← openWith rig (hostClient host) "host/native" yardGround
           signalRig rig "closed"
           untilPrinted world "done"
           printed ← outLines world
@@ -409,14 +343,14 @@ spec = describe "host-published arena" $ do
     let probe = gatedProbe (\p → case p of PointBeforeCommit _ → True; _ → False) gate
     withRigProbe defaultConfigForRaces probe $ \rig → do
       let service = rgService rig
-      host ← publish rig "modules-test"
+      (host, injection) ← publish rig "modules-test"
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource (hostSteps (readsLabelled "0")))]) $ \world _ runtime →
-        withFvm world runtime (presentationWith rig (hostInjection host)) $ \fvm → (`finally` openGate gate) $ do
+        withFvm world runtime (presentationWith rig injection) $ \fvm → (`finally` openGate gate) $ do
           armGate gate
           _ ← spawn world fvm "modules-test" mainPath
           -- the request is admitted and its commit held: the host closes the arena, and the commit finds no grant to issue from
           pumpUntilReached world gate
-          Right () ← releaseLease service (hostLease host)
+          closeHost rig host
           openGate gate
           untilPrinted world "done"
           outLines world >>= (`shouldBe` ["attach\tfailure\tnot_found", "done"])
@@ -426,12 +360,12 @@ spec = describe "host-published arena" $ do
     gate ← newGate
     withRigHooks defaultConfigForRaces noProbeForRaces noTerrainHooks {hookSubmitting = holdAt gate} $ \rig → do
       let service = rgService rig
-      host ← publish rig "modules-test"
+      (host, injection) ← publish rig "modules-test"
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource (hostSteps (readsLabelled "0")))]) $ \world _ runtime →
-        withFvm world runtime (presentationWith rig (hostInjection host)) $ \fvm → (`finally` openGate gate) $ do
+        withFvm world runtime (presentationWith rig injection) $ \fvm → (`finally` openGate gate) $ do
           _ ← admitOnly world fvm "modules-test" mainPath
           pumpUntilReached world gate
-          Right () ← releaseLease service (hostLease host)
+          closeHost rig host
           openGate gate
           untilPrinted world "done"
           outLines world >>= (`shouldBe` ["attach\tfailure\tnot_found", "done"])
@@ -441,12 +375,12 @@ spec = describe "host-published arena" $ do
     gate ← newGate
     withRigHooks defaultConfigForRaces noProbeForRaces noTerrainHooks {hookAdopted = holdAt gate} $ \rig → do
       let service = rgService rig
-      host ← publish rig "modules-test"
+      (host, injection) ← publish rig "modules-test"
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource (hostSteps (readsLabelled "0")))]) $ \world _ runtime →
-        withFvm world runtime (presentationWith rig (hostInjection host)) $ \fvm → (`finally` openGate gate) $ do
+        withFvm world runtime (presentationWith rig injection) $ \fvm → (`finally` openGate gate) $ do
           _ ← spawn world fvm "modules-test" mainPath
           pumpUntilReached world gate
-          Right () ← releaseLease service (hostLease host)
+          closeHost rig host
           openGate gate
           untilPrinted world "done"
           outLines world >>= (`shouldBe` ["attach\tfailure\tarena_closed", "done"])
@@ -457,9 +391,9 @@ spec = describe "host-published arena" $ do
     gate ← newGate
     withRigHooks defaultConfigForRaces noProbeForRaces noTerrainHooks {hookAdopted = holdAt gate} $ \rig → do
       let service = rgService rig
-      host ← publish rig "modules-test"
+      (host, injection) ← publish rig "modules-test"
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource (hostSteps (readsLabelled "0")))]) $ \world _ runtime →
-        withFvm world runtime (presentationWith rig (hostInjection host)) $ \fvm → (`finally` openGate gate) $ do
+        withFvm world runtime (presentationWith rig injection) $ \fvm → (`finally` openGate gate) $ do
           spawned ← admitOnly world fvm "modules-test" mainPath
           pumpUntilReached world gate
           stopSpawned spawned
@@ -474,9 +408,9 @@ spec = describe "host-published arena" $ do
   it "answers busy when the service's lease bank is full, reserves nothing, and attaches once a lease is free" $
     withRigConfig defaultConfig {configMaxLeases = 2} $ \rig → do
       let service = rgService rig
-      host ← publish rig "modules-test"
+      (_, injection) ← publish rig "modules-test"
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource pressed)]) $ \world _ runtime →
-        withFvm world runtime (presentationWith rig (hostInjection host)) $ \fvm → do
+        withFvm world runtime (presentationWith rig injection) $ \fvm → do
           _ ← spawn world fvm "modules-test" mainPath
           untilPrinted world "done"
           outLines world >>= (`shouldBe` ["first\tsuccess", "second\ttrue\tbusy", "released\tdone", "third\tsuccess", "done"])
@@ -508,15 +442,15 @@ spec = describe "host-published arena" $ do
 
   it "refuses attach_host as an ordinary error for a provider that declares no host attachment: the instance goes on, nothing is admitted or reserved, and the provider is never asked" $
     withRig $ \rig → do
-      host ← publish rig "modules-test"
+      (_, injection) ← publish rig "modules-test"
       asked ← newIORef ([] ∷ [Text])
       -- a provider as the original constructor gave it: the adapter's services without the host attachment endpoint, whose attach callbacks
       -- record every name they are asked for
       let noted name = atomicModifyIORef' asked (\seen → (name : seen, ()))
           original = TerrainInjection
-            { tiLeaseCapacity = tiLeaseCapacity (hostInjection host)
+            { tiLeaseCapacity = tiLeaseCapacity injection
             , injectTerrain = \vm → do
-                services ← injectTerrain (hostInjection host) vm
+                services ← injectTerrain injection vm
                 pure
                   services
                     { tsEndpoints = filter ((/= terrainHostAttachEndpoint) . endpointName) (tsEndpoints services)
@@ -547,9 +481,9 @@ spec = describe "host-published arena" $ do
 
   it "attaches with the service's client bank full: the instance's own client issues the attachment" $
     withRigConfig defaultConfig {configMaxClients = 2} $ \rig → do
-      host ← publish rig "modules-test"
+      (host, injection) ← publish rig "modules-test"
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource (hostSteps (readsLabelled "0")))]) $ \world _ runtime →
-        withFvm world runtime (presentationWith rig (hostInjection host)) $ \fvm → do
+        withFvm world runtime (presentationWith rig injection) $ \fvm → do
           _ ← spawn world fvm "modules-test" mainPath
           stepUntil world (elem "done" <$> outLinesSTM world)
           digests ← nativeDigests (rgService rig) (hostLease host)
@@ -561,9 +495,9 @@ spec = describe "host-published arena" $ do
 
   it "refuses an argument as an ordinary error, before anything is reserved" $
     withRig $ \rig → do
-      host ← publish rig "modules-test"
+      (_, injection) ← publish rig "modules-test"
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource arguments)]) $ \world _ runtime →
-        withFvm world runtime (presentationWith rig (hostInjection host)) $ \fvm → do
+        withFvm world runtime (presentationWith rig injection) $ \fvm → do
           _ ← spawn world fvm "modules-test" mainPath
           untilPrinted world "done"
           printed ← outLines world
@@ -573,17 +507,17 @@ spec = describe "host-published arena" $ do
 
   it "attaches to a published function arena, from the publication and by its name, and reads its ground" $
     withRig $ \rig → do
-      host ← publishGenerated rig rockBelowTen
-      forM_ ["api.terrain.attach_host()", "api.terrain.attach('" <> generatedName <> "')"] $ \attach → do
-        printed ← printedBy rig host (attachedSteps attach [cellStep "cell" (0, 0, 5)])
+      (_, injection) ← publishGenerated rig rockBelowTen
+      forM_ [attachHost, attachNamed generatedName] $ \attach → do
+        printed ← printedBy rig injection (stepsScript attach [] [cellStep "cell" (0, 0, 5)])
         (attach, printed) `shouldBe` (attach, ["attach\tsuccess\tnil", "cell\tsuccess\t0 rock:15", "done"])
 
   it "reads a function arena's cells, column and surface as the native client does" $
     withRig $ \rig → do
       let service = rgService rig
           cells = [("rock", (0, 0, 5)), ("below", (0, 0, -1)), ("air", (0, 0, 10)), ("top", (0, 0, 64))]
-      host ← publishGenerated rig rockBelowTen
-      printed ← printedBy rig host (hostSteps ([cellStep label at | (label, at) ← cells] <> [columnStep "column", surfaceStep "surface"]))
+      (host, injection) ← publishGenerated rig rockBelowTen
+      printed ← printedBy rig injection (hostSteps ([cellStep label at | (label, at) ← cells] <> [columnStep "column", surfaceStep "surface"]))
       let found = ["0 rock:15", "0 rock:15", "0 air", "0 air", "0 0..10=rock:15,10..16=air", "0 9=rock:15"]
       printed `shouldBe` (["attach\tsuccess\tnil"] <> [label <> "\tsuccess\t" <> text | (label, text) ← zip (map fst cells <> ["column", "surface"]) found] <> ["done"])
       nativeCells ← mapM (nativeCellText service host . snd) cells
@@ -595,9 +529,9 @@ spec = describe "host-published arena" $ do
     withRig $ \rig → do
       let service = rgService rig
           changed = "return tostring(v.changed)"
-      host ← publishGenerated rig rockBelowTen
+      (host, injection) ← publishGenerated rig rockBelowTen
       printed ←
-        printedBy rig host . hostSteps $
+        printedBy rig injection . hostSteps $
           [ Step "incarnation" "return api.terrain.incarnation(A)" "return ''"
           , Step "remove" "return api.terrain.remove(A, {x = 0, y = 0, z = 9})" changed
           , cellStep "removed" (0, 0, 9)
@@ -627,9 +561,9 @@ spec = describe "host-published arena" $ do
   it "answers a function arena's status and incarnation through its attachment" $
     withRig $ \rig → do
       let service = rgService rig
-      host ← publishGenerated rig rockBelowTen
+      (host, injection) ← publishGenerated rig rockBelowTen
       printed ←
-        printedBy rig host . hostSteps $
+        printedBy rig injection . hostSteps $
           [ Step "status" "return api.terrain.status(A)" "return v.storage.state .. ' ' .. v.storage.reserved_bytes .. ' ' .. v.content_revision"
           , Step "incarnation" "return api.terrain.incarnation(A)" "return tostring(v.incarnation)"
           ]
@@ -646,9 +580,9 @@ spec = describe "host-published arena" $ do
 
   it "settles generator_failure for a read and an edit whose ground the generator cannot give: nothing changes and the instance goes on" $
     withRig $ \rig → do
-      host ← publishGenerated rig skyThrowsBeyondTheSide
+      (_, injection) ← publishGenerated rig skyThrowsBeyondTheSide
       printed ←
-        printedBy rig host . hostSteps $
+        printedBy rig injection . hostSteps $
           [ cellStep "sky" (16, 0, 5)
           , Step "remove" "return api.terrain.remove(A, {x = 0, y = 0, z = 9})" "return tostring(v.changed)"
           , cellStep "kept" (0, 0, 9)
@@ -663,9 +597,9 @@ spec = describe "host-published arena" $ do
 
   it "copies a region of a published function arena: every cell of its ground, with what is known of them ready" $
     withRig $ \rig → do
-      host ← publishGenerated rig rockBelowTen
+      (_, injection) ← publishGenerated rig rockBelowTen
       printed ←
-        printedBy rig host . hostSteps $
+        printedBy rig injection . hostSteps $
           [ Step
               "region"
               "return api.terrain.region(A, {x = 0, y = 0, z = 0})"
@@ -676,9 +610,7 @@ spec = describe "host-published arena" $ do
   it "refuses a lease that is not a live creator lease of the facade's service when the host publishes it, and acquires nothing" $
     withRig $ \rig → do
       let service = rgService rig
-      Right client ← registerClient service
-      Right opening ← openArena service client "host/native" soilOverStoneSpec
-      Right creator ← await service opening
+      creator ← hostLease <$> openHostAs rig "host/native" yardGround
       other ← registerClient service >>= either (\refused → fail (show refused)) pure
       Right attaching ← attachArena service other "host/native"
       Right attached ← await service attaching
@@ -694,9 +626,7 @@ spec = describe "host-published arena" $ do
       refusal creator `shouldReturn` Just RefusedAuthority
       -- and a lease of another service is not this service's authority
       withRig $ \foreignRig → do
-        Right foreignClient ← registerClient (rgService foreignRig)
-        Right foreignOpening ← openArena (rgService foreignRig) foreignClient "host/native" soilOverStoneSpec
-        Right foreignLease ← await (rgService foreignRig) foreignOpening
+        foreignLease ← hostLease <$> openHostAs foreignRig "host/native" yardGround
         refusal foreignLease `shouldReturn` Just RefusedAuthority
 
 -- | An instance that calls @attach_host@ once the example says to (it is ready), and says whether the call raised a closed-service error.

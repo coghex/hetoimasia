@@ -1,4 +1,5 @@
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE TupleSections #-}
 
 -- | @api.terrain.replace@, @incarnation@ and @acknowledge@: conditional replacement through the stock facade, over an arena the
 -- host published, beside a native client of the same arena.
@@ -11,16 +12,15 @@ module Test.LuaEngine.Terrain.Replacement (spec) where
 import Control.Concurrent.STM (atomically, check, newTVarIO, readTVar, retry, writeTVar)
 import Control.Exception (ExceptionWithContext (ExceptionWithContext), SomeException, evaluate, finally)
 import Control.Monad (forM_, unless, void)
-import qualified Data.ByteString.Char8 as BC
 import Data.List (nub)
 import Data.Text (Text)
 import qualified Data.Text as Text
-import Hetoimasia.Content.Identity (rootKey)
 import Hetoimasia.LuaEngine.Profile (CountLimit (LuaIntegerMaximum, RequestsPerInstance, RequestsPerVm), fixedM1Profile)
 import Hetoimasia.LuaEngine.Terrain
 import Hetoimasia.Terrain.Cell (Cell (..), cellShapeKey, materialIdString, mkColumn, mkMaterialId)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, axisValue, tileCoord)
 import qualified Hetoimasia.Terrain.Discovery as D
+import Hetoimasia.Terrain.Generated (GeneratedShape (FullBlock), GeneratorSpec, maxPackedChunkBytes)
 import Hetoimasia.Terrain.Geometry (surfaceHeight)
 import Hetoimasia.Terrain.Query (Occupied (..))
 import Hetoimasia.Terrain.Residency
@@ -29,7 +29,6 @@ import Hetoimasia.Terrain.Residency
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Receipt
 import Hetoimasia.Terrain.Shape (cornerMaskValue, keyCorner, mkCornerMask)
-import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), SourceSpec (..))
 import Test.Hspec
 import Test.LuaEngine.Facade.Support
 import Test.LuaEngine.Request.Profiles (counts)
@@ -39,21 +38,15 @@ import Test.Support.Bounded (bounded)
 
 -- The scenes -------------------------------------------------------------------------------------------------
 
--- | Stone below level -3 and soil from -3 up to the open yard at level 1.
-yardSpec ∷ SourceSpec
-yardSpec =
-  SourceSpec
-    { specMaterials = ["soil", "stone"]
-    , specLayers =
-        [ CornerLayerSpec {layerMin = Nothing, layerMax = Just (-3), layerMaterial = "stone", layerCorner = 15}
-        , CornerLayerSpec {layerMin = Just (-3), layerMax = Just 1, layerMaterial = "soil", layerCorner = 15}
-        ]
-    , specPatches = []
-    }
-
--- | The same ground with a pit two cells deep at x = 16: its upper cell is the only way into the cell below.
-doorwaySpec ∷ SourceSpec
-doorwaySpec = yardSpec {specPatches = [PatchSpec 16 0 (-1) 1 SpecAir]}
+-- | The yard with a pit two cells deep at x = 16: its upper cell is the only way into the cell below.
+doorwayGround ∷ GeneratorSpec Ground
+doorwayGround =
+  cellGround
+    groundName
+    Stone
+    (-3, 1)
+    (\x y → if (x, y) == (16, 0) then -1 else 1)
+    (\x y z → if (x, y) == (16, 0) && z >= -1 then Nothing else Just (Soil, FullBlock))
 
 -- | What every script of these examples shares: the values of a replacement, an entry, a request, the text of a receipt and of a
 -- cell, and the application's ledger, which records an operation's credit once.
@@ -73,45 +66,9 @@ replacementPrelude =
   , "local function region(v, i) local t, k = v.terrain.cells[i], v.knowledge.cells[i] return key(t) .. '/' .. k.solid .. '/' .. k.void end"
   ]
 
--- | A script that attaches to the host's arena, reads its incarnation as @V.inc@, and then runs each step, printing what each
--- settles under its label, and @done@. A step that returns nothing is not waited for.
+-- | A script that attaches to the host's arena, reads its incarnation as @V.inc@, and then runs each step.
 hostScript ∷ [Step] → Script
-hostScript list =
-  script
-    { scPrelude =
-        terrainPrelude
-          <> ["local V = {}"]
-          <> replacementPrelude
-          <> ["local STEPS = {"]
-          <> [ "  { " <> Text.pack (show (Text.unpack (stLabel step))) <> ", function(A, api) " <> stStart step <> " end, function(v) " <> stShow step <> " end },"
-             | step ← Step "inc" "return api.terrain.incarnation(A)" "return tostring(v.incarnation)" : list
-             ]
-          <> ["}", "local label, show, i = nil, nil, 0"]
-    , scInit = ["self.s = 0", "self.q = api.terrain.attach_host()"]
-    , scUpdate =
-        [ "if self.s == 0 then"
-        , "  local t = settle(api, self.q)"
-        , "  if t then"
-        , "    self.q = nil"
-        , "    if t.status == 'success' then self.arena = t.value self.s = 1 else print('attach', t.status) print('done') self.s = 2 end"
-        , "  end"
-        , "elseif self.s == 1 then"
-        , "  if self.q then"
-        , "    local t = settle(api, self.q)"
-        , "    if t then"
-        , "      if t.status == 'success' then V[label] = t.value print(label, t.status, show(t.value)) else print(label, t.status, t.error and t.error.code) end"
-        , "      self.q = nil"
-        , "    end"
-        , "  end"
-        , "  if not self.q then"
-        , "    i = i + 1"
-        , "    local step = STEPS[i]"
-        , "    if step then label = step[1] show = step[3] self.q = step[2](self.arena, api)"
-        , "    else print('done') self.s = 2 end"
-        , "  end"
-        , "end"
-        ]
-    }
+hostScript list = stepsScript attachHost replacementPrelude (Step "inc" "return api.terrain.incarnation(A)" "return tostring(v.incarnation)" : list)
 
 -- | A step that asks for a replacement and records its credit when it succeeds.
 replacing ∷ Text → Text → Step
@@ -133,23 +90,18 @@ number = Text.pack . show
 
 -- The host and its native client ------------------------------------------------------------------------------
 
--- | The host opens an arena under a name of its own and publishes it to this content root.
-publish ∷ Rig → SourceSpec → IO (ArenaLease, TerrainInjection)
-publish rig source = do
-  let service = rgService rig
-  Right client ← registerClient service
-  Right opening ← openArena service client "host/native" source
-  Right lease ← await service opening
-  key ← either (\refused → fail ("root key refused: " <> show refused)) pure (rootKey (BC.pack "modules-test"))
-  injection ← terrainInjectionWithArena (rgFacade rig) key lease >>= either (\refused → fail ("the publication was refused: " <> show refused)) pure
-  pure (lease, injection)
+-- | The host opens an arena under a name of its own and publishes it to the instances' content root.
+publish ∷ Rig → GeneratorSpec Ground → IO (ArenaLease, TerrainInjection)
+publish rig ground = do
+  host ← openHostAs rig "host/native" ground
+  (hostLease host,) <$> publishTo rig "modules-test" host
 
 -- | A published arena and one instance of its root running these steps, for the body: given the host's lease and the world.
-withShared ∷ Rig → SourceSpec → [Step] → [Text] → (ArenaLease → World → IO a) → IO a
-withShared rig source steps held body = do
-  (lease, injection) ← publish rig source
+withShared ∷ Rig → GeneratorSpec Ground → [Step] → [Text] → (ArenaLease → World → IO a) → IO a
+withShared rig ground steps held body = do
+  (lease, injection) ← publish rig ground
   withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource (hostScript steps))]) $ \world _ runtime →
-    withFvm world runtime ((presentationOver rig) {shTerrain = Just (injection, rgSession rig)}) $ \fvm →
+    withFvm world runtime (published rig injection (presentationOver rig)) $ \fvm →
       (`finally` mapM_ (signalRig rig) held) $ do
         _ ← spawn world fvm "modules-test" mainPath
         body lease world
@@ -258,7 +210,7 @@ oneCellConfig = defaultConfig {configLimits = either (error . show) id (mkLimits
         , specExtentZ = 1
         , specHoldRegions = 256
         , specCameraRegions = 16384
-        , specChunkBytes = 0
+        , specChunkBytes = toInteger maxPackedChunkBytes
         }
 
 yardPair ∷ Text
@@ -301,12 +253,13 @@ doorwayReadings when' =
 doorwaySteps ∷ [Step]
 doorwaySteps =
   -- a receipt retained before the sealing pair: it asks for what the cell holds, so it advances nothing
-  [replacing "kept" "asking(4, 0, {entry(14, 0, SOIL, SOIL)})"]
+  [replacing "kept" "asking(4, 0, {entry(14, 0, SOIL, SOIL)})", hold "discovered"]
     <> doorwayReadings "before"
     <> [ hold "observed"
        , -- the reply of the sealing pair is lost: the script discards it once it has settled, and credits nothing
          Step "sent" "V.sent = api.terrain.replace(A, asking(5, 0, {entry(15, 0, SOIL, AIR), entry(16, 0, AIR, SOIL)})) TEST_AWAIT_SETTLED() return nil" "return ''"
        , now "discarded" "api.request.cancel(V.sent)"
+       , hold "rediscovered"
        ]
     <> doorwayReadings "after"
     <> [ hold "sealed"
@@ -401,10 +354,10 @@ refusalScript =
              , "local E = entry(0, 0, SOIL, AIR)"
              , "local function R(changes) local r = {operation = 1, incarnation = 0, revision = 0, cells = {E}} for k, v in pairs(changes or {}) do r[k] = v end return r end"
              ]
-    , scInit = ["self.open = api.terrain.open('main', DEF)"]
+    , scInit = ["self.q = api.terrain.attach('main')"]
     , scUpdate =
         [ "if not self.ran then"
-        , "  local t = settle(api, self.open)"
+        , "  local t = settle(api, self.q)"
         , "  if t then"
         , "    self.ran = true"
         , "    A = t.value"
@@ -456,12 +409,13 @@ flightSteps =
   where
     flightPair = "asking(7, 0, {entry(15, 0, SOIL, AIR), entry(16, 1, AIR, SOIL)})"
 
--- | Through the creator's own lease, which alone may retry: the first arena of a fresh service is incarnation 0.
+-- | A write that fails, and the same pair once the host, whose lease alone may, has retried: the first arena of a fresh service is
+-- incarnation 0.
 storageSteps ∷ [Step]
 storageSteps =
   [ Step "io" ("TEST_WAIT('io') return api.terrain.replace(A, " <> pair <> ")") "return credit(v)"
   , cellStep "unchanged" 15 0
-  , Step "retry" "return api.terrain.retry_storage(A)" "return v.storage.state"
+  , hold "retried"
   , replacing "again" pair
   , now "credited" "TOTAL"
   ]
@@ -520,13 +474,13 @@ wholeRegionConfig = case [limits | bytes ← [4096, 8192 .. 16 * mib], Right lim
         , specQueuedCommands = 6
         , specPinsPerView = 2
         , specAgingQuanta = 3
-        , specQueryRegions = 1
+        , specQueryRegions = 4
         , specExtentX = 16
         , specExtentY = 16
         , specExtentZ = 32
         , specHoldRegions = 1
         , specCameraRegions = 8
-        , specChunkBytes = 0
+        , specChunkBytes = toInteger maxPackedChunkBytes
         }
 
 -- | The regions of the pair's source, (1, 0, 0), and of its destination, (16, 0, 1), which stands on (16, 0, 0).
@@ -559,13 +513,17 @@ stackReadings at =
   , Step (at <> " surface") "return api.terrain.surface(A, {x = 16, y = 0})" "return v.revision .. ' ' .. v.z .. ':' .. key(v)"
   ]
 
+-- | Wait until discovery has nothing left to do and the service is at rest.
+discovered ∷ Service → ArenaLease → IO ()
+discovered service lease = bounded . atomically $ do
+  status ← arenaStatusSTM service lease >>= either (error . show) pure
+  check (statusDiscovery status == DiscoveryIdle && statusPendingReclaimBytes status == 0)
+  backedAtRestSTM service >>= check
+
 -- | What the native client reads of it once discovery has nothing left to do, which the script reads next at the same version.
 observeStack ∷ Service → ArenaLease → IO Stack
 observeStack service lease = do
-  bounded . atomically $ do
-    status ← arenaStatusSTM service lease >>= either (error . show) pure
-    check (statusDiscovery status == DiscoveryIdle && statusPendingReclaimBytes status == 0)
-    backedAtRestSTM service >>= check
+  discovered service lease
   (Revision content, Revision knowledge, cells) ←
     withRegionSnapshot service lease [RegionCoord 1 0 0] (either (fail . show) read') >>= either (fail . show) pure
   asked ← surfaceAt service lease (either (error . show) id (mkColumn 16 0)) >>= either (fail . show) pure
@@ -642,7 +600,7 @@ spec = describe "Terrain replacement" $ do
   it "settles an open-yard pair across regions and source-only edits, replays a lost reply from the other client with its entries reversed, and credits and acknowledges once" $
     withRig $ \rig → do
       let service = rgService rig
-      withShared rig yardSpec yardSteps ["native replayed"] $ \lease world → do
+      withShared rig yardGround yardSteps ["native replayed"] $ \lease world → do
         entered rig world "native replayed"
         -- the script's lost pair, replayed natively after its two later edits and one more of the host's
         nativeRemove service lease 11 0
@@ -671,10 +629,17 @@ spec = describe "Terrain replacement" $ do
   it "commits the exchange into a sole doorway as the native client reads it, and recovers its lost reply natively after a later edit, crediting it once" $
     withRig $ \rig → do
       let service = rgService rig
-      withShared rig doorwaySpec doorwaySteps ["observed", "sealed", "replayed"] $ \lease world → do
+      withShared rig doorwayGround doorwaySteps ["discovered", "observed", "rediscovered", "sealed", "replayed"] $ \lease world → do
+        -- the script reads once discovery has nothing left to do, so both clients read one knowledge revision
+        entered rig world "discovered"
+        discovered service lease
+        signalRig rig "discovered"
         entered rig world "observed"
         seen ← observeDoorway service lease
         signalRig rig "observed"
+        entered rig world "rediscovered"
+        discovered service lease
+        signalRig rig "rediscovered"
         entered rig world "sealed"
         sealed ← observeDoorway service lease
         signalRig rig "sealed"
@@ -699,8 +664,11 @@ spec = describe "Terrain replacement" $ do
         -- the script read both cells, what is known of them and the revisions before and after, and read what the native client reads
         forM_ [("before", seen), ("after", sealed)] $ \(at, observed) →
           forM_ observed $ \(what, found) → printed `shouldContain` [at <> " " <> what <> "\tsuccess\t" <> found]
-        nativeCell service lease 15 0 `shouldReturn` "air"
-        nativeCell service lease 16 0 `shouldReturn` "soil:15"
+        -- what both read: the exchange moved the block into the doorway, and each cell is known
+        (take 2 seen, take 2 sealed)
+          `shouldBe` ( [("west", "soil:15/known/none"), ("east", "air/none/known")]
+                     , [("west", "air/none/known"), ("east", "soil:15/known/none")]
+                     )
         slots service lease `shouldReturn` Just (2, 0)
 
   it "settles stale_view for a stale cell, revision, incarnation or pick with neither cell changed, keeps air and every mask apart, and keeps identities exact" $
@@ -708,7 +676,7 @@ spec = describe "Terrain replacement" $ do
       let service = rgService rig
       _ ← issuePick (rgPicks rig) "inst-1" (Precondition (ArenaId 0) (Revision 0))
       _ ← issuePick (rgPicks rig) "inst-1" (Precondition (ArenaId 0) (Revision 5))
-      withShared rig yardSpec staleSteps [] $ \lease world → do
+      withShared rig yardGround staleSteps [] $ \lease world → do
         printed ← finished world
         forM_ ["stale destination", "stale revision", "stale incarnation", "another mask", "stale pick"] $ \label →
           printed `shouldContain` [label <> "\tfailure\tstale_view"]
@@ -726,6 +694,7 @@ spec = describe "Terrain replacement" $ do
     withRig $ \rig → do
       _ ← issuePick (rgPicks rig) "inst-1" (Precondition (ArenaId 0) (Revision 0))
       _ ← issuePick (rgPicks rig) "inst-2" (Precondition (ArenaId 0) (Revision 0))
+      _ ← openHost rig "main" yardGround
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource refusalScript)]) $ \world _ runtime →
         withFvm world runtime (presentationOver rig) $ \fvm → do
           _ ← spawn world fvm "modules-test" mainPath
@@ -739,7 +708,7 @@ spec = describe "Terrain replacement" $ do
             [ now "too large" "pcall(api.terrain.replace, A, asking(1, 0, {entry(15, 0, SOIL, AIR), entry(14, 0, SOIL, AIR)}))"
             , replacing "one change" "asking(1, 0, {entry(15, 0, SOIL, AIR), entry(14, 0, SOIL, SOIL)})"
             ]
-      withShared rig yardSpec steps [] $ \_ world → do
+      withShared rig yardGround steps [] $ \_ world → do
         printed ← finished world
         printed `shouldSatisfy` any (\line → "too large\tfalse\t" `Text.isPrefixOf` line && "EditTooLarge" `Text.isInfixOf` line)
         printed `shouldContain` ["one change\tsuccess\t1 0 1 true"]
@@ -747,7 +716,7 @@ spec = describe "Terrain replacement" $ do
   it "answers a full table with receipt_capacity while retained receipts replay, frees a slot by either client's acknowledgment, and reads a closed arena as closed" $
     withRig $ \rig → do
       let service = rgService rig
-      withShared rig yardSpec tableSteps ["native acknowledged", "closed"] $ \lease world → do
+      withShared rig yardGround tableSteps ["native acknowledged", "closed"] $ \lease world → do
         entered rig world "native acknowledged"
         slots service lease `shouldReturn` Just (8, 0)
         nativeAcknowledge service lease 2 `shouldReturn` Acknowledged
@@ -768,7 +737,7 @@ spec = describe "Terrain replacement" $ do
     gate ← newGate
     withRigProbe defaultConfigForRaces (gatedProbe (\p → case p of PointStaging _ → True; _ → False) gate) $ \rig → do
       let service = rgService rig
-      withShared rig yardSpec flightSteps ["in flight", "released"] $ \lease world → (`finally` openGate gate) $ do
+      withShared rig yardGround flightSteps ["in flight", "released"] $ \lease world → (`finally` openGate gate) $ do
         entered rig world "in flight"
         awaitReached gate
         signalRig rig "in flight"
@@ -783,25 +752,30 @@ spec = describe "Terrain replacement" $ do
         printed `shouldContain` ["cancel\tcancelled", "take\tcancelled"]
         printed `shouldContain` ["source after\tsuccess\tsoil:15 0", "yard after\tsuccess\tair 0", "ack after\tnot_retained", "asked again\tsuccess\t7 0 1 true"]
 
-  it "settles storage_io for a replacement whose write fails, changes neither cell and keeps no receipt, and commits it after the retry" $ do
+  it "settles storage_io for a replacement whose write fails, changes neither cell and keeps no receipt, and commits it after the host's retry" $ do
     faults ← newFaults
     withRigPort defaultConfig noProbe noTerrainHooks (seamPort faults) $ \rig → do
-      withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource (stepsScript "DEF" replacementPrelude storageSteps))]) $ \world _ runtime →
-        withFvm world runtime (presentationOver rig) $ \fvm → (`finally` signalRig rig "io") $ do
+      host ← openHost rig "main" yardGround
+      withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource (stepsScript (attachNamed "main") replacementPrelude storageSteps))]) $ \world _ runtime →
+        withFvm world runtime (presentationOver rig) $ \fvm → (`finally` mapM_ (signalRig rig) ["io", "retried"]) $ do
           _ ← spawn world fvm "modules-test" mainPath
           entered rig world "io"
           addRule faults 1 isWrite (FailWith 5)
           signalRig rig "io"
+          entered rig world "retried"
+          slots (rgService rig) (hostLease host) `shouldReturn` Just (0, 0)
+          retryHost rig host
+          signalRig rig "retried"
           printed ← finished world
-          printed `shouldContain` ["io\tfailure\tstorage_io", "unchanged\tsuccess\tsoil:15 0", "retry\tsuccess\tready", "again\tsuccess\t2 0 1 true", "credited\t10"]
+          printed `shouldContain` ["io\tfailure\tstorage_io", "unchanged\tsuccess\tsoil:15 0", "again\tsuccess\t2 0 1 true", "credited\t10"]
 
   it "commits a replacement that reaches the revision ceiling, answers an unchanged one and a replay there, and settles one that would pass it as the host's defect with nothing committed" $ do
     (_, ExceptionWithContext _ raised) ←
       fatalWorld (counts [(LuaIntegerMaximum, 40)]) (Layout [("lua/main.lua", scriptSource ceilingScript)]) $ \world control runtime →
         withRigConfig defaultConfig {configFirstRevision = 39} $ \rig → do
           let service = rgService rig
-          (lease, injection) ← publish rig yardSpec
-          withFvm world runtime ((presentationOver rig) {shTerrain = Just (injection, rgSession rig)}) $ \fvm → do
+          (lease, injection) ← publish rig yardGround
+          withFvm world runtime (published rig injection (presentationOver rig)) $ \fvm → do
             _ ← spawn world fvm "modules-test" mainPath
             untilPrinted world "issued"
             printed ← outLines world
@@ -821,8 +795,8 @@ spec = describe "Terrain replacement" $ do
       fatalWorld (counts [(LuaIntegerMaximum, 40)]) (Layout [("lua/main.lua", scriptSource (hostScript steps))]) $ \world control runtime →
         withRigConfig defaultConfig {configFirstRevision = 39} $ \rig → do
           let service = rgService rig
-          (lease, injection) ← publish rig yardSpec
-          withFvm world runtime ((presentationOver rig) {shTerrain = Just (injection, rgSession rig)}) $ \fvm → (`finally` signalRig rig "past") $ do
+          (lease, injection) ← publish rig yardGround
+          withFvm world runtime (published rig injection (presentationOver rig)) $ \fvm → (`finally` signalRig rig "past") $ do
             _ ← spawn world fvm "modules-test" mainPath
             entered rig world "past"
             -- a native receipt committed above what this VM can be handed
@@ -839,9 +813,9 @@ spec = describe "Terrain replacement" $ do
     withRigHooks defaultConfig noProbe noTerrainHooks {hookAcknowledging = holdAt gate} $ \rig → do
       let service = rgService rig
           steps = [replacing "kept" "asking(1, 0, {entry(14, 0, SOIL, SOIL)})", now "ack" "pcall(api.terrain.acknowledge, A, 1)"]
-      (lease, injection) ← publish rig yardSpec
+      (lease, injection) ← publish rig yardGround
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource (hostScript steps))]) $ \world _ runtime →
-        withFvm world runtime ((presentationOver rig) {shTerrain = Just (injection, rgSession rig), shTakesWork = readTVar takes}) $ \fvm → (`finally` openGate gate) $ do
+        withFvm world runtime ((published rig injection (presentationOver rig)) {shTakesWork = readTVar takes}) $ \fvm → (`finally` openGate gate) $ do
           _ ← spawn world fvm "modules-test" mainPath
           pumpUntilReached world gate
           atomically (writeTVar takes False)
@@ -856,7 +830,7 @@ spec = describe "Terrain replacement" $ do
       gate ← newGate
       disarmGate gate
       withRigHooks defaultConfig noProbe noTerrainHooks {hookSubmitting = holdAt gate} $ \rig →
-        withShared rig yardSpec [hold "armed", now "closing" ("pcall(api.terrain." <> call <> ", A)")] ["armed"] $ \_ world → (`finally` openGate gate) $ do
+        withShared rig yardGround [hold "armed", now "closing" ("pcall(api.terrain." <> call <> ", A)")] ["armed"] $ \_ world → (`finally` openGate gate) $ do
           entered rig world "armed"
           armGate gate
           signalRig rig "armed"
@@ -885,9 +859,9 @@ spec = describe "Terrain replacement" $ do
                   <> "return nil"
               )
               "return ''"
-      (lease, injection) ← publish rig yardSpec
+      (lease, injection) ← publish rig yardGround
       withWorld (counts [(RequestsPerInstance, 2), (RequestsPerVm, 2)]) (Layout [("lua/main.lua", scriptSource (hostScript [replacing "kept" "asking(5, 0, {entry(14, 0, SOIL, SOIL)})", full]))]) $ \world _ runtime →
-        withFvm world runtime ((presentationOver rig) {shTerrain = Just (injection, rgSession rig)}) $ \fvm → do
+        withFvm world runtime (published rig injection (presentationOver rig)) $ \fvm → do
           _ ← spawn world fvm "modules-test" mainPath
           printed ← finished world
           printed `shouldContain` ["valid\tbusy"]
@@ -907,19 +881,22 @@ spec = describe "Terrain replacement" $ do
             Step
               "bank"
               ( "while api.terrain.cell(A, {x = 0, y = 0, z = 0}) do end "
-                  <> "print('valid', (select(2, api.terrain.replace(A, asking(1, 0, {entry(0, 0, SOIL, SOIL)})))).code) "
+                  <> "print('valid', (select(2, api.terrain.replace(A, asking(1, 0, {entry(0, 0, SOIL, AIR)})))).code) "
                   <> "print('two cells', pcall(api.terrain.replace, A, asking(2, 0, {entry(0, 0, SOIL, SOIL), entry(16, 0, SOIL, SOIL)}))) "
                   <> "return nil"
               )
               "return ''"
       (limitEditCells . modelLimits <$> inspectModel service) `shouldReturn` 1
-      (_, injection) ← publish rig yardSpec
+      -- soil all the way down and open air from level 1: a level-zero edit needs no chunk
+      (lease, injection) ← publish rig (cellGround groundName Soil (1, 1) (\_ _ → 1) (\_ _ _ → Nothing))
       withWorld (counts [(RequestsPerInstance, 2), (RequestsPerVm, 2)]) (Layout [("lua/main.lua", scriptSource (hostScript [full]))]) $ \world _ runtime →
-        withFvm world runtime ((presentationOver rig) {shTerrain = Just (injection, rgSession rig)}) $ \fvm → do
+        withFvm world runtime (published rig injection (presentationOver rig)) $ \fvm → do
           _ ← spawn world fvm "modules-test" mainPath
           printed ← finished world
           printed `shouldContain` ["valid\tbusy"]
           printed `shouldSatisfy` any (\line → "two cells\tfalse\t" `Text.isPrefixOf` line && "EditTooLarge 2 1" `Text.isInfixOf` line)
+          -- the edit that was only busy is a valid one
+          nativeReplace service lease 1 (requestAt 0 [(0, 0, soil, Air)]) `shouldReturn` Right (1, ArenaId 0, Revision 1, True)
 
   it "answers a held identity asked for a cell outside the extent with identity_conflict, and refuses a free one as an ordinary error" $
     withRigConfig tightRigConfig $ \rig → do
@@ -930,7 +907,7 @@ spec = describe "Terrain replacement" $ do
             , replacing "held outside" ("asking(5, 0, " <> outside <> ")")
             , now "free outside" ("pcall(api.terrain.replace, A, asking(6, 0, " <> outside <> "))")
             ]
-      withShared rig yardSpec steps [] $ \lease world → do
+      withShared rig yardGround steps [] $ \lease world → do
         printed ← finished world
         printed `shouldContain` ["held outside\tfailure\tidentity_conflict"]
         printed `shouldSatisfy` any (\line → "free outside\tfalse\t" `Text.isPrefixOf` line)
@@ -939,7 +916,7 @@ spec = describe "Terrain replacement" $ do
   it "reads a bank, the block it uncovers and the column's surface alike natively and in Lua as each edits it, through a stale request, its eviction and reload, a replay, its sealing and its removal" $
     withRigConfig wholeRegionConfig $ \rig → do
       let service = rgService rig
-      withShared rig yardSpec bankSteps [] $ \lease world → do
+      withShared rig yardGround bankSteps [] $ \lease world → do
         let at name act = do
               paused world name
               () ← act

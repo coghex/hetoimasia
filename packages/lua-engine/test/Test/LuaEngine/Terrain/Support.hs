@@ -1,7 +1,12 @@
+{-# LANGUAGE DeriveAnyClass #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | What the terrain examples share: the real terrain service (TRA-4) in its own worker group, the real adapter over it, and
 -- real Lua instances of real supervised owners (the facade's world) that call @api.terrain@.
+--
+-- The ground is a Haskell function's. A host, a native client of the same service, opens the arena over it and keeps the creator
+-- lease ('openHost'); an instance takes its own attachment, either by the name the host opened it under or through the arena the
+-- host published to its content root ('publishTo').
 --
 -- The service, the adapter, the facade, the owners and the Lua are real. What an example injects is only a /window/: the
 -- owner's probe, which holds the terrain owner at a named point so that an example decides which side of a race wins by what it
@@ -21,8 +26,22 @@ module Test.LuaEngine.Terrain.Support
   , presentationOver
   , presentationOverSession
   , gameplayOver
-  , soilOverStone
+  , published
+  , Ground (..)
+  , groundName
+  , yardGround
+  , cellGround
+  , maskShape
+  , Host (..)
+  , openHost
+  , openHostAs
+  , openWith
+  , publishTo
+  , closeHost
+  , retryHost
   , terrainPrelude
+  , attachNamed
+  , attachHost
   , Step (..)
   , stepsScript
   , tightRigConfig
@@ -44,6 +63,8 @@ module Test.LuaEngine.Terrain.Support
   , awaitReached
   , pumpUntilReached
   , waitUntil
+  , quiescentSTM
+  , quiescent
   , openGate
   , armGate
   , disarmGate
@@ -58,28 +79,33 @@ import Hetoimasia.Terrain.Runtime.Storage (StorageConfig, filesystemOf, minHeadr
 import Hetoimasia.Terrain.Runtime.Store (StoreSpec (..), defaultStoreSpec, minAllowanceBytes)
 import System.IO.Temp (withSystemTempDirectory)
 import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
+import Control.DeepSeq (NFData)
 import Control.Concurrent.STM (STM, TVar, atomically, modifyTVar', newTVarIO, readTVar, readTVarIO, retry, writeTVar)
 import Control.Exception (onException)
 import Control.Monad (void, when)
-import Data.List (find)
+import Data.List (find, genericLength, groupBy)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as Text
+import qualified Data.Text.Encoding as Text (encodeUtf8)
 import Data.Unique (Unique, hashUnique, newUnique)
+import GHC.Generics (Generic)
+import Hetoimasia.Content.Identity (rootKey)
 import Hetoimasia.Foundation.Log (Logger, callbackSink, defaultLogFilter, mkLogger)
 import Hetoimasia.Foundation.Worker (withWorkerGroup)
-import Hetoimasia.LuaEngine.Facade (terrainPickType)
+import Hetoimasia.LuaEngine.Facade (TerrainInjection, terrainPickType)
 import Hetoimasia.LuaEngine.Profile (fixedM1Profile)
 import Hetoimasia.Scripting.Lua.Registration (Binding, asynchronousNativeRequestIn)
 import qualified Data.Map.Strict as Map
 import Hetoimasia.Scripting.Lua.Value (Schema (SCapability, SInteger, SText), Value (VInteger, VText))
 import Hetoimasia.LuaEngine.Terrain
-import Hetoimasia.Terrain.Cell (Cell (..), materialIdString)
-import Hetoimasia.Terrain.Coordinate (tileCoord)
-import Hetoimasia.Terrain.Residency (LimitsSpec (..), Revision (..), mkLimits, RequestId)
+import Hetoimasia.Terrain.Cell (Cell (..), columnX, columnY, materialIdString)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..), axisValue, tileCoord)
+import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..), maxPackedChunkBytes)
+import Hetoimasia.Terrain.Residency (Bank (StagingBank), LimitsSpec (..), Revision (..), limitBytes, mkLimits, modelJobs, RequestId)
 import Data.Maybe (fromMaybe, listToMaybe)
 import Hetoimasia.Terrain.Runtime
-import Test.Hspec (Expectation, expectationFailure, shouldThrow)
+import Test.Hspec (Expectation, expectationFailure, shouldBe, shouldThrow)
 import Hetoimasia.Scripting.Lua.Instance (InstanceFailure (failureMessage))
 import qualified Hetoimasia.Scripting.Lua.Instance as Instance
 import Test.LuaEngine.Facade.Support (Script (..), Spawned, VmShape (..), World, errLines, gameplayShape, outLines, outLinesSTM, phaseOf, presentationShape, script, settledFailure, stepUntil)
@@ -151,7 +177,7 @@ withRigPort config probe terrainHooks port body =
       body
         Rig
           { rgService = service
-          , rgFacade = facade {tfHooks = terrainHooks, tfExtraBindings = [pickFixture, awaitOfferFixture facade, waitFixture signals trace, awaitSettledFixture service, commandFixture commands]}
+          , rgFacade = facade {tfHooks = terrainHooks, tfExtraBindings = [pickFixture, waitFixture signals trace, awaitSettledFixture service, commandFixture commands]}
           , rgSession = session
           , rgPicks = tfPicks facade
           , rgSignals = signals
@@ -170,7 +196,7 @@ presentationOverSession rig session = (presentationOver rig) {shTerrain = Just (
 -- | How a fixture hands a script a pick authority the host issued: @TEST_PICK(key)@. It is a host-created fixture of the seam
 -- and nothing Lua can construct: a real script has no such function.
 pickChunk ∷ [Text]
-pickChunk = ["TEST_PICK = hetoimasia_engine.terrain_test_pick", "TEST_AWAIT_OFFER = hetoimasia_engine.terrain_test_await_offer", "TEST_WAIT = hetoimasia_engine.terrain_test_wait", "TEST_AWAIT_SETTLED = hetoimasia_engine.terrain_test_await_settled", "TEST_CMD = hetoimasia_engine.terrain_test_cmd"]
+pickChunk = ["TEST_PICK = hetoimasia_engine.terrain_test_pick", "TEST_WAIT = hetoimasia_engine.terrain_test_wait", "TEST_AWAIT_SETTLED = hetoimasia_engine.terrain_test_await_settled", "TEST_CMD = hetoimasia_engine.terrain_test_cmd"]
 
 pickFixture ∷ Binding
 pickFixture =
@@ -219,31 +245,115 @@ sendCommand rig label command = atomically (modifyTVar' (rgCommands rig) (Map.in
 signalRig ∷ Rig → Text → IO ()
 signalRig rig name = atomically (modifyTVar' (rgSignals rig) (Set.insert name))
 
--- | How a fixture holds a script where an offer of the service's open is already made and the host has not adopted it:
--- @TEST_AWAIT_OFFER(name)@ returns once the service holds an offered lease for the open of that name. It runs on the script's own
--- thread, waits on the adapter's own state and nothing else, and a real script has no such function.
-awaitOfferFixture ∷ TerrainFacade → Binding
-awaitOfferFixture facade =
-  asynchronousNativeRequestIn "terrain_test_await_offer" [SText] [] $ \_ values → case values of
-    [VText name] →
-      [] <$ bounded (atomically (readTVar (tfOffered facade) >>= \held → if any (Text.isSuffixOf ("/" <> name)) (Map.keys held) then pure () else retry))
-    _ → pure []
+-- Ground --------------------------------------------------------------------------------------------------
 
--- | Lua for the soil-over-stone definition the examples share: stone below level -3, four soil levels from -3 to 1.
-soilOverStone ∷ Text
-soilOverStone = "{ materials = { 'soil', 'stone' }, layers = { { z_max = -3, material = 'stone', corner_mask = 15 }, { z_min = -3, z_max = 1, material = 'soil', corner_mask = 15 } } }"
+-- | The materials of the ground the examples share.
+data Ground = Soil | Stone
+  deriving stock (Bounded, Enum, Eq, Generic, Show)
+  deriving anyclass (NFData)
 
--- | Lua every terrain example begins with: @DEF@, the shared definition, and @settle(api, request)@, which answers the taken record
--- of a request that is ready and nothing otherwise.
+groundName ∷ Ground → String
+groundName = \case
+  Soil → "soil"
+  Stone → "stone"
+
+-- | The yard: stone below level -3, four soil levels from -3 to 1, and open air from 1.
+yardGround ∷ GeneratorSpec Ground
+yardGround = cellGround groundName Stone (-3, 1) (\_ _ → 1) (\_ _ _ → Just (Soil, FullBlock))
+
+-- | Ground stated cell by cell: the materials' names, the material below the lowest level, the lowest and the highest level (the
+-- highest is exclusive), each column's sky level, and what each cell between the two levels holds (nothing is air). The air under a
+-- column's sky level is covered: what is known of it comes from loading and discovery, as the air above it does not.
+cellGround ∷ Eq m ⇒ (m → String) → m → (Integer, Integer) → (Integer → Integer → Integer) → (Integer → Integer → Integer → Maybe (m, GeneratedShape)) → GeneratorSpec m
+cellGround named below (lowest, highest) sky cell =
+  GeneratorSpec
+    { genMaterialName = named
+    , genBelowMaterial = below
+    , genLowest = lowest
+    , genHighest = highest
+    , genSkyLevel = \column → sky (toInteger (axisValue (columnX column))) (toInteger (axisValue (columnY column)))
+    , genChunk = \region localX localY →
+        let x = 16 * toInteger (regionX region) + toInteger localX
+            y = 16 * toInteger (regionY region) + toInteger localY
+            base = 32 * toInteger (regionZ region)
+         in map stretch (groupBy (==) [at x y z | z ← [base .. base + 31]])
+    }
+  where
+    at x y z
+      | z < lowest = Just (below, FullBlock)
+      | z >= highest = Nothing
+      | otherwise = cell x y z
+    stretch levels = case levels of
+      Just (material, shape) : _ → SolidStretch (genericLength levels) material shape
+      _ → AirStretch (genericLength levels)
+
+-- | The shape of each corner mask from 1 to 15 (bits: north-west, north-east, south-east, south-west).
+maskShape ∷ Int → GeneratedShape
+maskShape mask = [PeakNW, PeakNE, RampN, PeakSE, SaddleNWSE, RampE, DipSW, PeakSW, RampW, SaddleNESW, DipSE, RampS, DipNE, DipNW, FullBlock] !! (mask - 1)
+
+-- The host ------------------------------------------------------------------------------------------------
+
+-- | The host's side of an arena: its client of the service, and the creator lease it keeps. The arena closes with that lease,
+-- however much Lua is attached. The service holds a client and a lease for the host, beside what the instances hold.
+data Host = Host
+  { hostClient ∷ !Client
+  , hostLease ∷ !ArenaLease
+  }
+
+-- | The host opens an arena over this ground, where an instance of @modules-test@ in the rig's session finds it by this name.
+openHost ∷ (Bounded m, Enum m, NFData m) ⇒ Rig → Text → GeneratorSpec m → IO Host
+openHost rig = openHostAs rig . arenaName rig "modules-test"
+
+-- | 'openHost' under a service name of the host's own.
+openHostAs ∷ (Bounded m, Enum m, NFData m) ⇒ Rig → Text → GeneratorSpec m → IO Host
+openHostAs rig name ground = do
+  client ← registerClient (rgService rig) >>= either (\refused → fail ("the host's client was refused: " <> show refused)) pure
+  openWith rig client name ground
+
+-- | Another arena of a client the host already has, under a service name of the host's own.
+openWith ∷ (Bounded m, Enum m, NFData m) ⇒ Rig → Client → Text → GeneratorSpec m → IO Host
+openWith rig client name ground = do
+  let service = rgService rig
+  opening ← openGeneratedArena service client name ground >>= either (\refused → fail ("the host's open was refused: " <> show refused)) pure
+  lease ← await service opening >>= either (\settled → fail ("the host's open settled " <> show settled)) pure
+  pure (Host client lease)
+
+-- | The host publishes its arena to this content root: the injection a session is composed with.
+publishTo ∷ Rig → Text → Host → IO TerrainInjection
+publishTo rig root host = do
+  key ← either (\refused → fail ("root key refused: " <> show refused)) pure (rootKey (Text.encodeUtf8 root))
+  terrainInjectionWithArena (rgFacade rig) key (hostLease host) >>= either (\refused → fail ("the publication was refused: " <> show refused)) pure
+
+-- | The host gives up its creator lease: the arena closes.
+closeHost ∷ Rig → Host → IO ()
+closeHost rig host = releaseLease (rgService rig) (hostLease host) >>= either (\refused → fail ("the host's release was refused: " <> show refused)) pure
+
+-- | The host asks for the storage of its arena again: every condition that paused it clears.
+retryHost ∷ Rig → Host → IO ()
+retryHost rig host = do
+  retrying ← retryArena (rgService rig) (hostLease host) >>= either (\refused → fail ("the host's retry was refused: " <> show refused)) pure
+  settled ← await (rgService rig) retrying
+  fmap retriedRemaining settled `shouldBe` Right []
+
+-- | A VM of this shape composed with the injection of a published arena.
+published ∷ Rig → TerrainInjection → VmShape → VmShape
+published rig injection shape = shape {shTerrain = Just (injection, rgSession rig)}
+
+-- | Lua every terrain example begins with: @settle(api, request)@, which answers the taken record of a request that is ready and
+-- nothing otherwise.
 terrainPrelude ∷ [Text]
-terrainPrelude =
-  [ "local DEF = " <> soilOverStone
-  , "local function settle(api, r) if r ~= nil and api.request.ready(r) then return api.request.take(r) end end"
-  ]
+terrainPrelude = ["local function settle(api, r) if r ~= nil and api.request.ready(r) then return api.request.take(r) end end"]
+
+-- | The Lua expression that attaches to the arena of this name, and the one that attaches to the arena the host published.
+attachNamed ∷ Text → Text
+attachNamed name = "api.terrain.attach('" <> name <> "')"
+
+attachHost ∷ Text
+attachHost = "api.terrain.attach_host()"
 
 -- Steps -----------------------------------------------------------------------------------------------------
 
--- | One step of a 'stepsScript': a label, the body of a Lua function of @(A, api)@ (the arena the script opened, and the api) that
+-- | One step of a 'stepsScript': a label, the body of a Lua function of @(A, api)@ (the script's attachment, and the api) that
 -- returns a request or nothing, and the body of a function of the settled value that returns the text to print after the status.
 data Step = Step
   { stLabel ∷ Text
@@ -251,26 +361,31 @@ data Step = Step
   , stShow ∷ Text
   }
 
--- | A script that opens @definition@ (a Lua expression) as @main@ and then runs each step in turn. A step whose function returns a
--- request is read: its label, status and the text its show function makes of the value (or the failure's code) are printed at its
--- settlement, and the value is kept as @V[label]@ for later steps. One that returns nothing is unread, and the next step follows at
--- once. @done@ is printed after the last step.
+-- | A script that attaches with this Lua expression ('attachNamed', 'attachHost'), prints what the attachment settled as, and then runs
+-- each step in turn. A step whose function returns a request is read: its label, status and the text its show function makes of the
+-- value (or the failure's code) are printed at its settlement, and the value is kept as @V[label]@ for the prelude's functions and later steps. One that returns
+-- nothing is unread, and the next step follows at once. @done@ is printed after the last step, or at once when nothing was attached.
 stepsScript ∷ Text → [Text] → [Step] → Script
-stepsScript definition prelude list =
+stepsScript attach prelude list =
   script
     { scPrelude =
         terrainPrelude
+          <> ["local V = {}"]
           <> prelude
-          <> ["local V = {}", "local STEPS = {"]
+          <> ["local STEPS = {"]
           <> [ "  { " <> Text.pack (show (Text.unpack (stLabel step))) <> ", function(A, api) " <> stStart step <> " end, function(v) " <> stShow step <> " end },"
              | step ← list
              ]
           <> ["}", "local label, show, i = nil, nil, 0"]
-    , scInit = ["self.s = 0", "self.q = api.terrain.open('main', " <> definition <> ")"]
+    , scInit = ["self.s = 0", "self.q = " <> attach]
     , scUpdate =
         [ "if self.s == 0 then"
         , "  local t = settle(api, self.q)"
-        , "  if t then self.arena = t.value V.arena = t.value self.s = 1 self.q = nil end"
+        , "  if t then"
+        , "    print('attach', t.status, t.error and t.error.code)"
+        , "    self.q = nil"
+        , "    if t.status == 'success' then self.arena = t.value self.s = 1 else print('done') self.s = 2 end"
+        , "  end"
         , "elseif self.s == 1 then"
         , "  if self.q then"
         , "    local t = settle(api, self.q)"
@@ -290,13 +405,14 @@ stepsScript definition prelude list =
     }
 
 -- | The service configuration of the offload examples: validated limits whose resident bank holds only a few regions of a small extent, so
--- that touching more of them evicts what was resident and later reads reload it from the source and the retained removals.
+-- that touching more of them evicts what was resident and later reads reload it from the generator and the retained removals. The
+-- staging bank is the default configuration's, which funds the analysis reservations a chunk provision brings.
 tightRigConfig ∷ Config
-tightRigConfig = defaultConfig {configLimits = limits, configRetainedBytes = fromInteger (stagingFor residentBank) + receiptTableBytes}
+tightRigConfig = defaultConfig {configLimits = limits, configRetainedBytes = fromInteger retained + receiptTableBytes}
   where
     spare = 2
     edit = 4096
-    spec bytes staging =
+    spec chunk bytes staging =
       LimitsSpec
         { specResidentBytes = bytes
         , specEditBytes = edit
@@ -311,14 +427,15 @@ tightRigConfig = defaultConfig {configLimits = limits, configRetainedBytes = fro
         , specExtentZ = 2
         , specHoldRegions = 2
         , specCameraRegions = 4
-        , specChunkBytes = 0
+        , specChunkBytes = chunk
         }
-    valid bytes staging = either (const Nothing) Just (mkLimits (spec bytes staging))
-    smallest = fromMaybe (error "no resident bank satisfies the minimum budgets") (listToMaybe [r | r ← [100, 200 .. 4000000], Just _ ← [valid r 1000000]])
-    stagingFor bytes = fromMaybe (error "no staging bank satisfies the minimum budgets") (listToMaybe [t | t ← [1000, 2000 .. 4000000], Just _ ← [valid bytes t]])
-    residentBank = smallest + spare * 400
-    -- the receipt table is charged in the retained bank, which the staging bank carries: both grow by it, so the rest is as it was
-    limits = fromMaybe (error "tight limits are invalid") (valid residentBank (3 * stagingFor residentBank + toInteger receiptTableBytes))
+    valid chunk bytes staging = either (const Nothing) Just (mkLimits (spec chunk bytes staging))
+    smallest chunk = fromMaybe (error "no resident bank satisfies the minimum budgets") (listToMaybe [r | r ← [100, 200 .. 4000000], Just _ ← [valid chunk r defaultStaging]])
+    defaultStaging = toInteger (limitBytes (configLimits defaultConfig) StagingBank)
+    -- the retained figure is the least staging these limits take before any chunk is provided for: a tight one, apart from the staging bank's
+    retained = fromMaybe (error "no staging bank satisfies the minimum budgets") (listToMaybe [t | t ← [1000, 2000 .. 4000000], Just _ ← [valid 0 (smallest 0 + spare * 400) t]])
+    chunkFigure = toInteger maxPackedChunkBytes
+    limits = fromMaybe (error "tight limits are invalid") (valid chunkFigure (smallest chunkFigure + spare * 400) defaultStaging)
 
 -- Gates -----------------------------------------------------------------------------------------------------
 
@@ -369,6 +486,26 @@ waitUntil ∷ IO Bool → IO ()
 waitUntil reading = bounded loop
   where
     loop = reading >>= \done → if done then pure () else yield >> loop
+
+-- | Every request the service holds has settled, its owner is at rest with no work of its own to choose ('backedQuiescentSTM'), and no
+-- chunk load is in flight. Discovery in a function arena loads the chunks it needs, and while it waits for one the owner offers
+-- nothing: without the last condition the reading holds in the middle of it.
+quiescentSTM ∷ Service → STM Bool
+quiescentSTM service = do
+  requests ← censusRequests <$> inspectCensusSTM service
+  rest ← backedQuiescentSTM service
+  loads ← modelJobs <$> inspectModelSTM service
+  pure (all censusSettled requests && rest && null loads)
+
+-- | Wait, bounded, until the service is quiescent ('quiescentSTM'), saying what it still held when it never was.
+quiescent ∷ Service → IO ()
+quiescent service =
+  bounded (atomically (quiescentSTM service >>= \rested → if rested then pure () else retry))
+    `onException` do
+      (settled, jobs, loads) ← atomically $ (,,) <$> (map censusSettled . censusRequests <$> inspectCensusSTM service) <*> inspectStorageJobsSTM service <*> (length . modelJobs <$> inspectModelSTM service)
+      problems ← inspectBacked service
+      defects ← inspectDefects service
+      putStrLn ("not quiescent: settled " <> show settled <> "; backed " <> show problems <> "; defects " <> show defects <> "; storage jobs " <> show jobs <> "; chunk loads " <> show loads)
 
 -- | Let a held owner go, and every later arrival through. Idempotent, so a scope can open it as part of its stop.
 openGate ∷ Gate → IO ()
@@ -479,7 +616,7 @@ holdAt gate = do
     arrive gate
     takeMVar (gateOpen gate)
 
--- | The name the service holds for an arena a Lua instance of this rig's session opened under this content root.
+-- | The service's name for the arena a Lua instance of this content root, in the rig's session, asks for by this name.
 arenaName ∷ Rig → Text → Text → Text
 arenaName rig root name = "s" <> Text.pack (show (hashUnique (rgSession rig))) <> "/" <> root <> "/" <> name
 

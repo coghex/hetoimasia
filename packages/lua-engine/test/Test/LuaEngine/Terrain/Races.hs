@@ -12,33 +12,34 @@ import Control.Exception (finally)
 import Control.Monad (void, when)
 import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..))
+import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec)
 import Hetoimasia.LuaEngine.Terrain (TerrainHooks (..), noTerrainHooks)
 import Hetoimasia.Scripting.Lua.Provider (advanceRequestEpoch)
 import Hetoimasia.Scripting.Lua.Scheduled (scheduledEndpoint)
-import Hetoimasia.Terrain.Residency (Revision (..))
-import Hetoimasia.Terrain.Runtime (ArenaStatus (..), GrowAnswer (..), Point (..), Probe (..), RetryAnswer (..), StorageState (..), arenaStatus, await, backedAtRestSTM, growArena, openArena, registerClient, retryArena)
-import Hetoimasia.Terrain.Source (LayerSpec (..), SourceSpec (..))
-import Control.Concurrent.STM (atomically, check)
+import Hetoimasia.Terrain.Residency (RequestId, Revision (..))
+import Hetoimasia.Terrain.Runtime (ArenaStatus (..), GrowAnswer (..), Point (..), Probe (..), RetryAnswer (..), StorageState (..), arenaStatus, await, backedAtRestSTM, growArena, retryArena)
+import Control.Concurrent.STM (atomically, check, modifyTVar', newTVarIO, readTVar, readTVarIO)
+import qualified Data.Set as Set
 import Test.Support.Bounded (bounded)
 import Test.Hspec
 import Test.LuaEngine.Facade.Support
 import Test.LuaEngine.Terrain.Support
 
--- | A presentation instance: open and issue a removal.
+-- | A presentation instance: attach and issue a removal.
 remover ∷ Script
 remover =
   script
     { scPrelude = terrainPrelude
-    , scInit = ["self.s = 0", "self.q = api.terrain.open('main', DEF)"]
+    , scInit = ["self.s = 0", "self.q = api.terrain.attach('main')"]
     , scUpdate = ["if self.s == 0 then local t = settle(api, self.q) if t then self.arena = t.value self.r = api.terrain.remove(self.arena, {x = 0, y = 0, z = 0}) print('issued') self.s = 1 end end"]
     }
 
--- | A presentation instance: open, issue a removal and stop; cancel it on the next update; then read the cell.
+-- | A presentation instance: attach, issue a removal and stop; cancel it on the next update; then read the cell.
 cancelling ∷ Script
 cancelling =
   script
     { scPrelude = terrainPrelude
-    , scInit = ["self.s = 0", "self.q = api.terrain.open('main', DEF)"]
+    , scInit = ["self.s = 0", "self.q = api.terrain.attach('main')"]
     , scUpdate =
         [ "if self.s == 0 then"
         , "  local t = settle(api, self.q)"
@@ -87,7 +88,7 @@ committing ∷ Script
 committing =
   script
     { scPrelude = terrainPrelude
-    , scInit = ["self.s = 0", "self.q = api.terrain.open('main', DEF)"]
+    , scInit = ["self.s = 0", "self.q = api.terrain.attach('main')"]
     , scUpdate =
         [ "if self.s == 0 then"
         , "  local t = settle(api, self.q)"
@@ -98,13 +99,13 @@ committing =
         ]
     }
 
--- | A gameplay instance opens an arena (due tick 1) and removes a cell from it (due tick 2); a presentation instance attaches to the
--- arena once it exists and reads the cell over and over, printing what it saw. The gameplay update prints each tick it runs.
+-- | A gameplay instance attaches to an arena (due tick 1) and removes a cell from it (due tick 2); a presentation instance attaches to the
+-- same arena and reads the cell over and over, printing what it saw. The gameplay update prints each tick it runs.
 logical ∷ Script
 logical =
   script
     { scPrelude = terrainPrelude
-    , scInit = ["self.s = 0", "if api.role == 'gameplay' then self.q = api.terrain.open('g', DEF) end"]
+    , scInit = ["self.s = 0", "if api.role == 'gameplay' then self.q = api.terrain.attach('g') end"]
     , scUpdate =
         [ "if api.role == 'gameplay' then"
         , "  local tick = api.time.tick()"
@@ -131,13 +132,13 @@ logical =
         ]
     }
 
--- | A presentation instance: open and read a cell (the owner is held where that read is captured); then, on the next update, issue a
+-- | A presentation instance: attach and read a cell (the owner is held where that read is captured); then, on the next update, issue a
 -- removal behind it and cancel the removal at once; then read the cell again.
 cancelsUnprepared ∷ Script
 cancelsUnprepared =
   script
     { scPrelude = terrainPrelude
-    , scInit = ["self.s = 0", "self.q = api.terrain.open('main', DEF)"]
+    , scInit = ["self.s = 0", "self.q = api.terrain.attach('main')"]
     , scUpdate =
         [ "if self.s == 0 then"
         , "  local t = settle(api, self.q)"
@@ -157,42 +158,42 @@ cancelsUnprepared =
         ]
     }
 
--- | A gameplay instance over two arenas: it warms a cell of the second at tick 1; at tick 3 it asks the first, whose region is not resident,
--- for a removal (position 1 of tick 4), and then the second, whose cell is, for another (position 2).
-inverted ∷ Script
-inverted =
+-- | The yard with stone where it has soil, so that a cell says which of two arenas it is of.
+stoneYard ∷ GeneratorSpec Ground
+stoneYard = cellGround groundName Stone (-3, 1) (\_ _ → 1) (\_ _ _ → Just (Stone, FullBlock))
+
+-- | A gameplay instance over two arenas: attached to both, it issues a removal in each once the example has the owner held, both due at
+-- the next tick, where it reads what they settled as.
+twoArenas ∷ Script
+twoArenas =
   script
     { scPrelude = terrainPrelude
-    , scInit = ["self.s = 0", "self.x = api.terrain.open('x', DEF)", "self.y = api.terrain.open('y', DEF)"]
+    , scInit = ["self.s = 0", "self.x = api.terrain.attach('x')", "self.y = api.terrain.attach('y')"]
     , scUpdate =
-        [ "local tick = api.time.tick()"
-        , "if self.s == 0 then"
+        [ "if self.s == 0 then"
         , "  self.xa = self.xa or settle(api, self.x)"
         , "  self.ya = self.ya or settle(api, self.y)"
-        , "  if self.xa and self.ya then self.w = api.terrain.cell(self.ya.value, {x = 0, y = 0, z = 0}) self.s = 1 end"
+        , "  if self.xa and self.ya then print('attached') self.s = 1 end"
         , "elseif self.s == 1 then"
-        , "  local t = settle(api, self.w)"
-        , "  if t then print('warm at', tick) self.s = 2 end"
-        , "elseif self.s == 2 then"
         , "  self.r1 = api.terrain.remove(self.xa.value, {x = 0, y = 0, z = 0})"
         , "  self.r2 = api.terrain.remove(self.ya.value, {x = 0, y = 0, z = 0})"
-        , "  print('issued at', tick) self.s = 3"
-        , "elseif self.s == 3 then"
+        , "  print('issued') self.s = 2"
+        , "elseif self.s == 2 then"
         , "  local a, b = settle(api, self.r1), settle(api, self.r2)"
-        , "  print('r1 at', tick, a.status, a.value.changed, a.value.revision)"
-        , "  print('r2 at', tick, b.status, b.value.changed, b.value.revision)"
-        , "  self.s = 4"
+        , "  print('r1', a.status, a.value.changed, a.value.revision)"
+        , "  print('r2', b.status, b.value.changed, b.value.revision)"
+        , "  print('settled') self.s = 3"
         , "end"
         ]
     }
 
--- | A presentation instance that opens an arena of its own and, when the example says so, reads a cell of a region nobody has read and
+-- | A presentation instance that attaches to an arena of its own and, when the example says so, reads a cell of a region nobody has read and
 -- cancels the read on its next update.
 holder ∷ Script
 holder =
   script
     { scPrelude = terrainPrelude
-    , scInit = ["self.s = 0", "self.q = api.terrain.open('z', DEF)"]
+    , scInit = ["self.s = 0", "self.q = api.terrain.attach('z')"]
     , scUpdate =
         [ "if self.s == 0 then"
         , "  local t = settle(api, self.q)"
@@ -208,12 +209,12 @@ holder =
         ]
     }
 
--- | A gameplay instance: open (due tick 1), then issue a removal (due tick 2) and cancel it in the same update; read the cell at tick 3.
+-- | A gameplay instance: attach (due tick 1), then issue a removal (due tick 2) and cancel it in the same update; read the cell at tick 3.
 logicalCancel ∷ Script
 logicalCancel =
   script
     { scPrelude = terrainPrelude
-    , scInit = ["self.s = 0", "self.q = api.terrain.open('main', DEF)"]
+    , scInit = ["self.s = 0", "self.q = api.terrain.attach('main')"]
     , scUpdate =
         [ "local tick = api.time.tick()"
         , "if self.s == 0 then"
@@ -243,7 +244,8 @@ windowsSpec ∷ Spec
 windowsSpec = describe "Terrain cancel windows" $ do
   it "leaves no edit for a removal cancelled before the owner prepared it" $ do
     gate ← newGate
-    withRigProbe defaultConfigForRaces (gatedProbe (\p → case p of PointCaptured {} → True; _ → False) gate) $ \rig →
+    withRigProbe defaultConfigForRaces (gatedProbe (\p → case p of PointCaptured {} → True; _ → False) gate) $ \rig → do
+      _ ← openHost rig "main" yardGround
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource cancelsUnprepared)]) $ \world _ runtime →
         withFvm world runtime (presentationOver rig) $ \fvm → (`finally` openGate gate) $ do
           _ ← spawn world fvm "modules-test" mainPath
@@ -258,7 +260,8 @@ windowsSpec = describe "Terrain cancel windows" $ do
 
   it "leaves no edit for a removal cancelled after the owner prepared it, before it was published as staged" $ do
     gate ← newGate
-    withRigProbe defaultConfigForRaces (gatedProbe (\p → case p of PointStaging _ → True; _ → False) gate) $ \rig →
+    withRigProbe defaultConfigForRaces (gatedProbe (\p → case p of PointStaging _ → True; _ → False) gate) $ \rig → do
+      _ ← openHost rig "main" yardGround
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource cancelling)]) $ \world _ runtime →
         withFvm world runtime (presentationOver rig) $ \fvm → (`finally` openGate gate) $ do
           _ ← spawn world fvm "modules-test" mainPath
@@ -270,7 +273,8 @@ windowsSpec = describe "Terrain cancel windows" $ do
           outLines world >>= \printed → printed `shouldContain` ["take\tcancelled", "cell\tfalse\t0"]
 
   it "leaves terrain unchanged for a logical removal cancelled before its position, and lets its tick begin" $
-    withRig $ \rig →
+    withRig $ \rig → do
+      _ ← openHost rig "main" yardGround
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource logicalCancel)]) $ \world _ runtime →
         withFvm world runtime (gameplayOver rig) $ \fvm → do
           _ ← spawn world fvm "modules-test" mainPath
@@ -280,49 +284,53 @@ windowsSpec = describe "Terrain cancel windows" $ do
           -- the cell is as authored when the later tick reads it, and the ticks went on past the cancelled removal's position
           printed `shouldSatisfy` any (\line → "cell at\t" `Text.isPrefixOf` line && "\tfalse\t0" `Text.isSuffixOf` line)
 
-  it "stages two logical removals in the opposite order of their places and commits them in the order of their places, across two arenas" $ do
+  it "commits the logical removals of two arenas at their tick, each invisible until then, though both were prepared before it, behind a held load" $ do
     gate ← newGate
     armed ← newIORef True
-    stagings ← newIORef ([] ∷ [String])
-    commits ← newIORef ([] ∷ [String])
-    let -- the owner is held while it loads the one region the holder's read asks for, so that the removals arrive behind it
+    staged ← newTVarIO (Set.empty ∷ Set.Set RequestId)
+    let -- the owner is held where the one region the holder's read asks for is loaded, so that the removals arrive behind it
         probe = Probe $ \point → case point of
           PointJob _ region
             | region == RegionCoord 1 0 0 → do
                 go ← atomicModifyIORef' armed (\a → (False, a))
                 when go (holdAt gate)
-          PointStaging rid → modifyIORef' stagings (show rid :)
-          PointCommitted rid _ → modifyIORef' commits (show rid :)
+          PointStaging rid → atomically (modifyTVar' staged (Set.insert rid))
           _ → pure ()
-    withRigProbe defaultConfigForRaces probe $ \rig →
-      withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource inverted), ("lua/holder.lua", scriptSource holder)]) $ \world _ runtime →
+    withRigProbe defaultConfigForRaces probe $ \rig → do
+      _ ← openHost rig "x" yardGround
+      _ ← openHost rig "y" stoneYard
+      _ ← openHost rig "z" yardGround
+      let observed name = observeCell rig (arenaName rig "modules-test" name) (0, 0, 0)
+      withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource twoArenas), ("lua/holder.lua", scriptSource holder)]) $ \world _ runtime →
         withFvm world runtime (gameplayOver rig) $ \gameplayVm →
           withFvm world runtime (presentationOver rig) $ \shown → (`finally` openGate gate) $ do
             _ ← spawn world gameplayVm "modules-test" mainPath
             _ ← admitOnly world shown "modules-test" "lua/holder.lua"
-            -- tick 1 settles the opens and issues the warming read; tick 2 settles it: the second arena's cell is resident, the first's is not
-            tickUntil gameplayVm (elem "warm at\t2" <$> outLinesSTM world)
+            tickUntil gameplayVm (elem "attached" <$> outLinesSTM world)
             -- the holder reads a cell of a region nobody has read, and the owner is held loading it
             signalRig rig "go"
             pumpUntilReached world gate
-            -- the holder cancels that read while its job is held; tick 3 issues the two removals, which wait behind the job
+            -- the holder cancels that read while its job is held; the next tick issues the two removals, which wait behind the job
             untilPrinted world "E cancel\tcancelled"
-            tickUntil gameplayVm (elem "issued at\t3" <$> outLinesSTM world)
-            -- the job is released: the owner prepares the removal whose cell is resident first, and the other when its region has loaded
+            tickUntil gameplayVm (elem "issued" <$> outLinesSTM world)
+            readTVarIO staged `shouldReturn` Set.empty
+            -- the job is released and the owner prepares both removals: neither shows before their tick is granted
             openGate gate
-            tickUntil gameplayVm (any (Text.isPrefixOf "r2 at") <$> outLinesSTM world)
+            bounded (atomically (readTVar staged >>= check . (== 2) . Set.size))
+            observed "x" `shouldReturn` (0, Just "soil")
+            observed "y" `shouldReturn` (0, Just "stone")
+            -- the tick settles both, and each arena shows its own edit
+            tickUntil gameplayVm (elem "settled" <$> outLinesSTM world)
             printed ← outLines world
-            printed `shouldContain` ["r1 at\t4\tsuccess\ttrue\t1", "r2 at\t4\tsuccess\ttrue\t1"]
-            staged ← reverse <$> readIORef stagings
-            committed ← reverse <$> readIORef commits
-            -- two removals, prepared in one order and committed in the opposite: the places decided the commits, not the preparation
-            length staged `shouldBe` 2
-            committed `shouldBe` reverse staged
+            printed `shouldContain` ["r1\tsuccess\ttrue\t1", "r2\tsuccess\ttrue\t1"]
+            observed "x" `shouldReturn` (1, Nothing)
+            observed "y" `shouldReturn` (1, Nothing)
 
   it "cancels a staged removal when the owner's request epoch changes, and commits nothing" $ do
     gate ← newGate
     (probe, heldInSlot) ← removalProbeIn gate
-    withRigProbe defaultConfigForRaces probe $ \rig →
+    withRigProbe defaultConfigForRaces probe $ \rig → do
+      _ ← openHost rig "main" yardGround
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource remover)]) $ \world _ runtime →
         withFvm world runtime (presentationOver rig) $ \fvm → (`finally` openGate gate) $ do
           _ ← spawn world fvm "modules-test" mainPath
@@ -349,7 +357,8 @@ racesSpec = describe "Terrain races" $ do
             PointCommitted _ revision → modifyIORef' committed (revision :)
             _ → pure ()
           probePoint held point
-    withRigProbe defaultConfigForRaces probe $ \rig →
+    withRigProbe defaultConfigForRaces probe $ \rig → do
+      _ ← openHost rig "main" yardGround
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource remover)]) $ \world _ runtime →
         withFvm world runtime (presentationOver rig) $ \fvm → (`finally` openGate gate) $ do
           spawned ← admitOnly world fvm "modules-test" mainPath
@@ -361,20 +370,19 @@ racesSpec = describe "Terrain races" $ do
           -- decision is still held
           waitUntil ((== 0) <$> limitHeld (rgService rig) "command slots")
           openGate gate
-          -- the arena went with its instance, and nothing advanced it past its opening revision: the decision found
-          -- the removal's request gone and committed nothing
-          waitUntil ((== 0) <$> limitHeld (rgService rig) "arenas")
-          readIORef committed >>= (`shouldSatisfy` all (== Revision 0))
+          -- the attachment went with its instance, and nothing advanced the host's arena past its opening revision: the decision
+          -- found the removal's request gone and committed nothing
+          waitUntil ((== 1) <$> limitHeld (rgService rig) "leases")
           bounded (atomically (backedAtRestSTM (rgService rig) >>= check))
+          readIORef committed >>= (`shouldSatisfy` all (== Revision 0))
+          observeCell rig (arenaName rig "modules-test" "main") (0, 0, 0) `shouldReturn` (0, Just "soil")
 
   it "edits and reads from a Lua client while the host asks the arena's status, grows its allowance and retries it, on the same arena" $
     withRig $ \rig → do
       let service = rgService rig
           mib = 1024 * 1024 ∷ Integer
       -- the host creates the arena (the creator's authority is what grows and retries it); the Lua client attaches
-      Right client ← registerClient service
-      Right opening ← openArena service client (arenaName rig "modules-test" "shared") (SourceSpec ["soil"] [CornerLayerSpec Nothing (Just 10) "soil" 15] [])
-      Right lease ← await service opening
+      lease ← hostLease <$> openHost rig "shared" yardGround
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource sharedEditor)]) $ \world _ runtime →
         withFvm world runtime (presentationOver rig) $ \fvm → do
           _ ← spawn world fvm "modules-test" mainPath
@@ -398,13 +406,14 @@ racesSpec = describe "Terrain races" $ do
   it "holds a late removal's tick while the presentation VM keeps reading, changes nothing before the position, and releases the tick when it commits" $ do
     gate ← newGate
     probe ← removalProbe gate
-    withRigProbe defaultConfigForRaces probe $ \rig →
+    withRigProbe defaultConfigForRaces probe $ \rig → do
+      _ ← openHost rig "g" yardGround
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource logical)]) $ \world control runtime →
         withFvm world runtime (gameplayOver rig) $ \logicalVm →
           withFvm world runtime (presentationOver rig) $ \shown → do
             _ ← spawn world logicalVm "modules-test" mainPath
             _ ← spawn world shown "modules-test" mainPath
-            -- tick 1: the open settles at its position, and the update issues the removal (due tick 2)
+            -- tick 1: the attachment settles at its position, and the update issues the removal (due tick 2)
             tickBy control logicalVm 1
             untilPrinted world "removal issued at\t1"
             -- the presentation instance finds the arena and reads soil at revision 0: the removal is only staged
@@ -433,6 +442,7 @@ racesSpec = describe "Terrain races" $ do
     gate ← newGate
     (probe, heldInSlot) ← removalProbeIn gate
     withRigProbe defaultConfigForRaces probe $ \rig → do
+      _ ← openHost rig "main" yardGround
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource cancelling)]) $ \world _ runtime →
         withFvm world runtime (presentationOver rig) $ \fvm → do
           _ ← spawn world fvm "modules-test" mainPath
@@ -450,7 +460,8 @@ racesSpec = describe "Terrain races" $ do
           bounded (atomically (backedAtRestSTM (rgService rig) >>= check))
     -- and with the owner not held, the commit wins the race
     disarmGate gate
-    withRigProbe defaultConfigForRaces noProbeForRaces $ \rig →
+    withRigProbe defaultConfigForRaces noProbeForRaces $ \rig → do
+      _ ← openHost rig "main" yardGround
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource committing)]) $ \world _ runtime →
         withFvm world runtime (presentationOver rig) $ \fvm → do
           _ ← spawn world fvm "modules-test" mainPath
@@ -467,7 +478,8 @@ arbitration = describe "Terrain arbitration" $
     commitGate ← newGate
     tellGate ← newGate
     probe ← removalProbe commitGate
-    withRigHooks defaultConfigForRaces probe noTerrainHooks {hookCancelling = holdAt tellGate} $ \rig →
+    withRigHooks defaultConfigForRaces probe noTerrainHooks {hookCancelling = holdAt tellGate} $ \rig → do
+      _ ← openHost rig "main" yardGround
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource cancelling)]) $ \world _ runtime →
         withFvm world runtime (presentationOver rig) $ \fvm → do
           _ ← spawn world fvm "modules-test" mainPath

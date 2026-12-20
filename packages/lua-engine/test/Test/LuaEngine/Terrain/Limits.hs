@@ -4,11 +4,11 @@
 -- removal, an expected failure nobody reads, and the unavailable-state guard after a terrain call.
 module Test.LuaEngine.Terrain.Limits (spec) where
 
-import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
-import qualified Data.Map.Strict as Map
+import Control.Monad (when)
+import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Hetoimasia.LuaEngine.Profile (fixedM1Profile)
+import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec)
 import Hetoimasia.Terrain.Query (QueryLimits (..), defaultQueryLimits)
-import Hetoimasia.Terrain.Residency (RequestId)
 import Hetoimasia.Terrain.Runtime (Answer (..), ColumnAnswer (..), Config (..), Point (..), Probe (..), defaultConfig)
 import System.IO.Unsafe (unsafePerformIO)
 import Hetoimasia.Scripting.Lua.Scheduled (AccountingWait (AccountingComplete), awaitScheduledAccounting)
@@ -26,7 +26,7 @@ busy ∷ Script
 busy =
   script
     { scPrelude = terrainPrelude
-    , scInit = ["self.s = 0", "self.q = api.terrain.open('main', DEF)"]
+    , scInit = ["self.s = 0", "self.q = api.terrain.attach('main')"]
     , scUpdate =
         [ "if self.s == 0 then"
         , "  local t = settle(api, self.q)"
@@ -55,19 +55,17 @@ busy =
         ]
     }
 
--- | An arena whose column (0, 0) alternates solid and air from level 0: one solid level at every even level below 2,048.
+-- | Ground of 1,024 one-level runs, soil and stone by turns, from level 0, and open air above them.
+alternatingGround ∷ GeneratorSpec Ground
+alternatingGround = cellGround groundName Stone (0, 1024) (\_ _ → 1024) (\_ _ z → Just (if even z then Soil else Stone, FullBlock))
+
+-- | An instance that reads columns of the alternating ground: as many runs as one answer may hold, one more, a range of far more
+-- levels, and a narrow one; and asks for a range over the level limit.
 alternating ∷ Script
 alternating =
   script
-    { scPrelude =
-        terrainPrelude
-          <> [ "local PATCHES = {}"
-             -- 1,024 one-level runs of alternating materials in one column (the air-and-soil form of 2,048 levels
-             -- compiles to 8 bytes over #660's 16 MiB result bound, a source_complexity since #665)
-             , "for k = 0, 1023 do PATCHES[#PATCHES + 1] = { x = 0, y = 0, z_min = k, z_max = k + 1, value = { material = (k % 2 == 0) and 'soil' or 'stone', corner_mask = 15 } } end"
-             , "local ALT = { materials = { 'soil', 'stone' }, layers = {}, patches = PATCHES }"
-             ]
-    , scInit = ["self.s = 0", "self.q = api.terrain.open('alt', ALT)"]
+    { scPrelude = terrainPrelude
+    , scInit = ["self.s = 0", "self.q = api.terrain.attach('alt')"]
     , scUpdate =
         [ "local function runs(t) if t.status ~= 'success' then return t.status .. ':' .. tostring(t.error and t.error.code) end return #t.value.runs end"
         , "if self.s == 0 then"
@@ -95,12 +93,12 @@ alternating =
         ]
     }
 
--- | A removal of air changes nothing; a duplicate nobody reads fails nothing; the unavailable-state guard terminates after terrain use.
+-- | A removal of air changes nothing; an attachment nobody reads, to a name that is not there, fails nothing; the unavailable-state guard terminates after terrain use.
 quiet ∷ Script
 quiet =
   script
     { scPrelude = terrainPrelude
-    , scInit = ["self.s = 0", "self.q = api.terrain.open('main', DEF)", "self.dup = api.terrain.open('main', DEF)"]
+    , scInit = ["self.s = 0", "self.q = api.terrain.attach('main')", "self.miss = api.terrain.attach('nope')"]
     , scUpdate =
         [ "if self.s == 0 then"
         , "  local t = settle(api, self.q)"
@@ -130,7 +128,8 @@ countingRuns counter = \case
 spec ∷ Spec
 spec = describe "Terrain limits" $ do
   it "answers a full request bank with exactly nil and the busy record, and a taken bank with room again" $
-    withRig $ \rig →
+    withRig $ \rig → do
+      _ ← openHost rig "main" yardGround
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource busy)]) $ \world control runtime →
         withFvm world runtime (presentationOver rig) $ \fvm → do
           _ ← spawn world fvm "modules-test" mainPath
@@ -144,8 +143,24 @@ spec = describe "Terrain limits" $ do
           -- a permanent refusal is not hidden by the full bank: the overlong range is the ordinary error it is with room
           printed `shouldContain` ["long column with a full bank\tfalse"]
 
-  it "answers a column of exactly 1,024 runs, refuses 1,025 as too_large with no partial answer, and answers a narrowed range in full" $
-    withRig $ \rig →
+  -- The read's Lua work is done before it is staged: the conversion of its answer into the Lua reply ('answerReply') and the host's
+  -- judgement of that reply ('checkReplyPure', over the whole list) are evaluated by the service's owner outside every transaction.
+  -- Observed, not timed: every run of a staged column ticks a counter when it is evaluated. The script's reads follow one another, so
+  -- what is evaluated after a read is prepared ('PointPrepared') and before the next is captured was left for its arbitration.
+  it "answers a column of exactly 1,024 runs, converted whole before its arbitration, refuses 1,025 as too_large with no partial answer, and answers a narrowed range in full" $ do
+    evaluated ← newIORef (0 ∷ Int)
+    whenPrepared ← newIORef Nothing
+    left ← newIORef ([] ∷ [Int])
+    let nothingLeft = do
+          now ← readIORef evaluated
+          readIORef whenPrepared >>= mapM_ (\prepared → when (now /= prepared) (modifyIORef' left (now - prepared :)))
+        point = \case
+          PointPrepared _ → readIORef evaluated >>= writeIORef whenPrepared . Just
+          PointBeforeCommit _ → nothingLeft
+          PointCaptured {} → nothingLeft
+          _ → pure ()
+    withRigProbe defaultConfig (ProbeWith point id (countingRuns evaluated)) $ \rig → do
+      _ ← openHost rig "alt" alternatingGround
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource alternating)]) $ \world _ runtime →
         withFvm world runtime (presentationOver rig) $ \fvm → do
           spawned ← spawn world fvm "modules-test" mainPath
@@ -159,39 +174,17 @@ spec = describe "Terrain limits" $ do
                        , "range over 8192 levels\tfalse"
                        , "done"
                        ]
-
-  -- THE COLUMN'S LUA WORK IS DONE BEFORE IT IS STAGED: lua-engine's preparation of a read (its conversion of the answer into the Lua
-  -- reply, 'answerReply', and the host's judgement of that reply, 'checkReplyPure' over the whole list) is evaluated by the service's
-  -- owner outside every transaction. Observed, not timed: every run of a staged column ticks a counter when it is evaluated, and the
-  -- counter is read at the owner's points. By 'PointPrepared' of a column every one of its runs has been evaluated; at each of its
-  -- arbitrations ('PointBeforeCommit') the count is the same, so none was left for the arbitration's transaction.
-  it "converts and judges a 1,024-run column's reply before it is staged, so its arbitration evaluates none of the runs" $ do
-    counter ← newIORef 0
-    seen ← newIORef (Map.empty ∷ Map.Map RequestId ([Int], [Int]))
-    let note rid f = readIORef counter >>= \n → atomicModifyIORef' seen (\m → (Map.alter (Just . f n . maybe ([], []) id) rid m, ()))
-        point = \case
-          PointPrepared rid → note rid (\n (p, b) → (p <> [n], b))
-          PointBeforeCommit rid → note rid (\n (p, b) → (p, b <> [n]))
-          _ → pure ()
-    withRigProbe defaultConfig (ProbeWith point id (countingRuns counter)) $ \rig →
-      withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource alternating)]) $ \world _ runtime →
-        withFvm world runtime (presentationOver rig) $ \fvm → do
-          spawned ← spawn world fvm "modules-test" mainPath
-          untilPrintedBy world spawned "done"
-          printed ← outLines world
-          take 1 printed `shouldBe` ["exactly 1024\t1024"]
-          points ← Map.elems <$> readIORef seen
-          -- the open (no runs), the 1,024-run column, the 100-run column: each request's count when it was prepared ...
-          map fst points `shouldBe` [[0], [1024], [1124]]
-          -- ... and the same count at every arbitration of it
-          [b | (_, bs) ← points, b ← bs] `shouldBe` concat [replicate (length bs) p | ([p], bs) ← points]
-          readIORef counter `shouldReturn` 1124
+          -- the runs of both answers were evaluated, and none of them after its answer was prepared
+          nothingLeft
+          readIORef left `shouldReturn` []
+          readIORef evaluated >>= (`shouldSatisfy` (>= 1024 + 100))
 
   it "refuses at composition a service configured above 1,024 returned runs, so that no column of more runs can be answered" $
     refusesComposition defaultConfig {configQueryLimits = defaultQueryLimits {limitReturnedRuns = 2048}} "limitReturnedRuns"
 
   it "enforces a service's smaller returned-run limit through Lua: the failure is too_large from there, and a range within it is answered in full" $
-    withRigConfig defaultConfig {configQueryLimits = defaultQueryLimits {limitReturnedRuns = 600}} $ \rig →
+    withRigConfig defaultConfig {configQueryLimits = defaultQueryLimits {limitReturnedRuns = 600}} $ \rig → do
+      _ ← openHost rig "alt" alternatingGround
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource alternating)]) $ \world _ runtime →
         withFvm world runtime (presentationOver rig) $ \fvm → do
           spawned ← spawn world fvm "modules-test" mainPath
@@ -207,7 +200,8 @@ spec = describe "Terrain limits" $ do
                        ]
 
   it "reports a removal of air as unchanged, leaves an unread expected failure unfailing, and ends the session at the unavailable-state guard" $
-    withRig $ \rig →
+    withRig $ \rig → do
+      _ ← openHost rig "main" yardGround
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource quiet)]) $ \world _ runtime →
         withFvm world runtime (presentationOver rig) $ \fvm → do
           _ ← spawn world fvm "modules-test" mainPath

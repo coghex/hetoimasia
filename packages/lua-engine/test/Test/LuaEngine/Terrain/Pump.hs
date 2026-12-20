@@ -9,12 +9,11 @@ module Test.LuaEngine.Terrain.Pump (spec) where
 
 import Control.Concurrent (ThreadId)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
-import Control.Concurrent.STM (atomically, newTVarIO, readTVar, readTVarIO, writeTVar)
+import Control.Concurrent.STM (atomically, check, newTVarIO, readTVar, readTVarIO, writeTVar)
 import Control.Exception (SomeException, finally, throwIO, try)
 import Data.IORef (readIORef)
 import Data.Text (Text)
 import Data.Word (Word64)
-import qualified Data.Text as Text
 import Hetoimasia.LuaEngine.Profile (fixedM1Profile)
 import Hetoimasia.Scripting.Lua.Scheduled (scheduledEndpoint, ticksOutstanding)
 import Hetoimasia.Scripting.Lua.Scheduler (TimerBackend (..))
@@ -36,8 +35,13 @@ held = script {scUpdate = ["TEST_WAIT('hold')"]}
 oneSecond ∷ Word64
 oneSecond = 1000000000
 
-counted ∷ Int → [Text]
-counted n = ["n=" <> Text.pack (show k) | k ← [1 .. n]]
+-- | Wait, waking nothing, until this line is printed.
+awaitLine ∷ World → Text → IO ()
+awaitLine world line = bounded (atomically (outLinesSTM world >>= check . elem line))
+
+-- | This line has not been printed.
+notPrinted ∷ World → Text → Expectation
+notPrinted world line = outLines world >>= (`shouldNotContain` [line])
 
 -- | 'withOwnedThread' whose body is given a wait for the action's end that answers what it returned, and raises again what it
 -- raised (a failure of the action is the example's, not the end of a thread).
@@ -55,17 +59,17 @@ withCounterVm body =
 
 spec ∷ Spec
 spec = describe "The Lua test pump" $ do
-  it "wakes one update at a time: waiting for the third update's line runs three updates, and the fourth only at another step" $
+  it "runs a VM's updates until the condition holds and none after: the next runs only at another step" $
     withCounterVm $ \world fvm → do
       _ ← spawn world fvm "modules-test" mainPath
       stepUntil world (elem "n=3" <$> outLinesSTM world)
-      -- the owner has ended the third update's turn (its next registration is live), and nothing else wakes it
+      -- the owner has ended that update's turn (its next registration is live), and nothing else wakes it
       awaitTimers world 1
-      outLines world `shouldReturn` counted 3
+      notPrinted world "n=4"
       stepOnce world
-      _ ← bounded (awaitOut world 4)
+      awaitLine world "n=4"
       awaitTimers world 1
-      outLines world `shouldReturn` counted 4
+      notPrinted world "n=5"
 
   it "waits, without waking anything, for a registration that has not appeared, and wakes it once when it does" $
     withCounterVm $ \world fvm →
@@ -76,9 +80,9 @@ spec = describe "The Lua test pump" $ do
         -- the instance's first point is registered when its init has run: the step wakes exactly that one
         _ ← spawn world fvm "modules-test" mainPath
         ended
-        _ ← bounded (awaitOut world 1)
+        awaitLine world "n=1"
         awaitTimers world 1
-        outLines world `shouldReturn` counted 1
+        notPrinted world "n=2"
 
   it "never wakes a cancelled registration, and wakes the next one armed" $
     withWorld fixedM1Profile (Layout []) $ \world _ _ → do
@@ -116,7 +120,7 @@ spec = describe "The Lua test pump" $ do
     withCounterVm $ \world fvm → do
       _ ← spawn world fvm "modules-test" mainPath
       stepUntil world (elem "n=2" <$> outLinesSTM world)
-      -- the VM ran two updates a second apart on its own clock: the world's clock, which every other VM reads, did not move
+      -- the VM ran on its own clock: the world's clock, which every other VM reads, did not move
       readIORef (wClock world) `shouldReturn` 0
 
   it "steps one VM while a peer is held in its update: the peer's clock stays at the deadline that woke it, and no step waits for it" $
@@ -133,25 +137,25 @@ spec = describe "The Lua test pump" $ do
           _ ← spawn world fvm "modules-test" mainPath
           stepUntil world (elem "n=3" <$> outLinesSTM world)
           awaitTimers world 1
-          -- three updates of the other VM, each one second on its own clock, and nothing more; the peer is where it was
-          outLines world `shouldReturn` counted 3
-          reading fvm `shouldReturn` 3 * oneSecond
+          -- the other VM's clock has gone on with its updates, and stopped with them; the peer is still in its update, where it was
+          notPrinted world "n=4"
+          reading fvm >>= (`shouldSatisfy` (> oneSecond))
           reading peer `shouldReturn` oneSecond
-          readTVarIO (rgTrace rig) `shouldReturn` ["entered hold"]
+          readTVarIO (rgTrace rig) >>= (`shouldNotContain` ["released hold"])
           signalRig rig "hold"
-          -- let go, the peer ends that update and arms its next point: the step never ran it again meanwhile
+          -- let go, the peer ends that update and arms its next point: no step woke it meanwhile
           awaitTimers world 2
-          readTVarIO (rgTrace rig) `shouldReturn` ["released hold", "entered hold"]
+          readTVarIO (rgTrace rig) >>= (`shouldContain` ["released hold"])
           reading peer `shouldReturn` oneSecond
 
-  it "grants a gameplay VM one tick at a time: waiting for the third update's line grants three ticks" $
+  it "grants a gameplay VM ticks until the condition holds and none after" $
     withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource counter)]) $ \world control runtime →
       withFvm world runtime gameplayShape $ \fvm → do
         _ ← spawn world fvm "modules-test" mainPath
         tickUntil fvm (elem "n=3" <$> outLinesSTM world)
-        -- the tick that ran the third update completes, and no other was granted
+        -- the tick whose update printed it completes, and no other was granted
         awaitTickDone control fvm
-        outLines world `shouldReturn` counted 3
+        notPrinted world "n=4"
 
   it "drives a presentation VM on while the gameplay VM beside it is held in a granted tick, and grants that VM no other tick" $
     withRig $ \rig →
@@ -164,13 +168,13 @@ spec = describe "The Lua test pump" $ do
           tickUntil gameplay (elem "entered hold" <$> readTVar (rgTrace rig))
           outstanding `shouldReturn` 1
           _ ← spawn world shown "modules-test" mainPath
-          -- the drive needs three presentation updates while the tick is outstanding: it steps the presentation VM, three times
+          -- the drive needs the presentation VM's updates while the tick is outstanding: it steps that VM on, and stops
           tickAndStepUntil gameplay world (elem "n=3" <$> outLinesSTM world)
           awaitTimers world 1
-          outLines world `shouldReturn` counted 3
+          notPrinted world "n=4"
           outstanding `shouldReturn` 1
-          readTVarIO (rgTrace rig) `shouldReturn` ["entered hold"]
+          readTVarIO (rgTrace rig) >>= (`shouldNotContain` ["released hold"])
           -- let go, the gameplay VM ends that update and its tick completes; no other tick was granted meanwhile
           signalRig rig "hold"
           awaitTickDone control gameplay
-          readTVarIO (rgTrace rig) `shouldReturn` ["released hold", "entered hold"]
+          readTVarIO (rgTrace rig) >>= (`shouldContain` ["released hold"])

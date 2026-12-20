@@ -88,12 +88,12 @@ composition = describe "Terrain composition" $ do
   where
     terrainInjection' = fst . maybe (error "no injection") id . shTerrain . presentationOver
 
--- | One instance that holds a texture and a terrain arena in the one scope: releasing either leaves the other usable.
+-- | One instance that holds a texture and a terrain attachment in the one scope: releasing either leaves the other usable.
 both ∷ Script
 both =
   script
     { scPrelude = terrainPrelude
-    , scInit = ["self.s = 0", "self.t = api.content.texture('images/quad.png')", "self.a = api.terrain.open('main', DEF)"]
+    , scInit = ["self.s = 0", "self.t = api.content.texture('images/quad.png')", "self.a = api.terrain.attach('main')"]
     , scUpdate =
         [ "if self.s == 0 then"
         , "  if api.request.ready(self.t) and api.request.ready(self.a) then"
@@ -116,7 +116,7 @@ namespace =
   script
     { scInit =
         [ "local t = api.terrain"
-        , "print('terrain', t ~= nil, t ~= nil and type(t.status), t ~= nil and type(t.grow_storage), t ~= nil and type(t.retry_storage), t ~= nil and type(t.open))"
+        , "print('terrain', t ~= nil, t ~= nil and type(t.status), t ~= nil and type(t.grow_storage), t ~= nil and type(t.retry_storage), t ~= nil and type(t.attach))"
         ]
     }
 
@@ -138,8 +138,9 @@ coexist = describe "Terrain with graphics in one VM" $ do
       )
       `finally` finishAll gx'
 
-  it "holds a texture and an arena in the one shared scope, and releases each without disturbing the other" $
+  it "holds a texture and an attachment in the one shared scope, and releases each without disturbing the other" $
     withRig $ \rig → do
+      _ ← openHost rig "main" yardGround
       gx ← newGfx
       ( withWorld fixedM1Profile (Layout (("lua/main.lua", scriptSource both) : files)) $ \world _ runtime →
           withFvm world runtime ((presentationOver rig) {shGraphics = Just (injection gx)}) $ \fvm → do

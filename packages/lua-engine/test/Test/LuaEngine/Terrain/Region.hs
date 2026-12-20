@@ -1,3 +1,4 @@
+{-# LANGUAGE DeriveAnyClass #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | @api.terrain.region@: one whole region's terrain and discovery copied to Lua at one pair of revisions.
@@ -12,25 +13,27 @@ module Test.LuaEngine.Terrain.Region (spec) where
 
 import Control.Concurrent.MVar (newEmptyMVar, takeMVar, tryPutMVar)
 import Control.Concurrent.STM (STM, atomically, check, readTVar)
-import Control.Exception (evaluate, finally, onException)
+import Control.DeepSeq (NFData)
+import Control.Exception (evaluate, finally)
 import Control.Monad (forM_, void, when)
-import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef)
+import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.List (group)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as Text
 import Data.Word (Word64)
+import GHC.Generics (Generic)
 import Hetoimasia.LuaEngine.Profile (Count (Count), CountLimit (CopiedValueElements, LuaIntegerMaximum, SceneSprites), Profile, ProfileSpec (specCounts), fixedM1Profile, profileSpec, validateProfile)
 import Hetoimasia.LuaEngine.Terrain (TerrainHooks (hookAdmitted), noTerrainHooks, terrainCodesFor)
 import Hetoimasia.Terrain.Cell (Cell (..), cellOccupant, cornerCell, materialIdString, mkMaterialId)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, composeTile, mkLocalCoord, tileCoord)
 import qualified Hetoimasia.Terrain.Discovery as D
-import Hetoimasia.Terrain.Residency (ArenaId (..), LimitsSpec (..), Revision (..), mkLimits)
+import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec, maxPackedChunkBytes)
+import Hetoimasia.Terrain.Residency (ArenaId (..), LimitsSpec (..), RequestId, Revision (..), mkLimits)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Receipt
 import Hetoimasia.Terrain.Runtime.Testing (NativeOp (OpReadAt))
 import Hetoimasia.Terrain.Shape (cornerMaskValue, mkCornerMask)
-import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), SourceSpec (..))
 import Test.Hspec
 import Test.LuaEngine.Facade.Support
 import Test.LuaEngine.Request.Profiles (counts)
@@ -75,18 +78,6 @@ nativeDigest snapshot region =
     solidText = \case D.NoSolid → "none"; D.SolidKnown → "known"; D.SolidUnknown → "unknown"
     voidText = \case D.NoVoidHere → "none"; D.VoidKnown → "known"; D.VoidUnknown → "unknown"
 
--- | An independent client of the service, attached to the arena a Lua instance opened as @main@, for the body.
-withNative ∷ Rig → (Service → ArenaLease → IO a) → IO a
-withNative rig body = do
-  let svc = rgService rig
-  client ← either (fail . show) pure =<< registerClient svc
-  ( do
-      attaching ← attachArena svc client (arenaName rig "modules-test" "main") >>= either (fail . show) pure
-      lease ← await svc attaching >>= either (fail . show) pure
-      body svc lease
-    )
-    `finally` endClient svc client
-
 -- | A native request, admitted and settled with success.
 settledNative ∷ Service → IO (Either Refused (Pending a)) → IO a
 settledNative svc admit = admit >>= either (fail . show) pure >>= await svc >>= either (fail . show) pure
@@ -103,15 +94,6 @@ digestOfRegion svc lease region =
         Left settlement → fail ("the native regional snapshot did not settle: " <> show settlement)
     )
     >>= either (fail . show) pure
-
--- | Wait until every request the service holds has settled and its owner has nothing left to do, so that a reading of the accounts is
--- not made in the middle of anyone's work.
-quiescent ∷ Service → IO ()
-quiescent svc =
-  bounded (atomically ((&&) <$> (all censusSettled . censusRequests <$> inspectCensusSTM svc) <*> backedQuiescentSTM svc >>= check))
-    `onException` do
-      census ← atomically (inspectCensusSTM svc)
-      putStrLn ("not quiescent: settled " <> show (map censusSettled (censusRequests census)))
 
 -- | The retained bank's use, once the service is quiescent.
 retainedUse ∷ Service → IO Word64
@@ -178,17 +160,27 @@ reportPrelude =
   , "local R0 = {x = 0, y = 0, z = 0}"
   ]
 
--- | Stone up to a sky at level 8, a cave along X at level 5 beside a sloped slab whose empty side faces nothing the cave reaches (a known
+-- | The materials of the shaped ground.
+data Shaped = Rock | Slab | Ore
+  deriving stock (Bounded, Enum, Eq, Generic)
+  deriving anyclass (NFData)
+
+shapedName ∷ Shaped → String
+shapedName = \case
+  Rock → "stone"
+  Slab → "slab"
+  Ore → "ore"
+
+-- | Stone up to level 8, a cave along X at level 5 beside a sloped slab whose empty side faces nothing the cave reaches (a known
 -- solid over an unknown void, once the cave is opened to the sky by removing the shaft that 'shaftSteps' removes), and one floating shaped ore
--- cell at (3, 5, 9) in the sky, where a transposed axis of the dense array's index would show.
-shapedPrelude ∷ [Text]
-shapedPrelude =
-  [ "local PATCHES = {}"
-  , "for x = 1, 7 do PATCHES[#PATCHES + 1] = { x = x, y = 1, z_min = 5, z_max = 6, value = { air = true } } end"
-  , "PATCHES[#PATCHES + 1] = { x = 4, y = 0, z_min = 5, z_max = 6, value = { material = 'slab', corner_mask = 12 } }"
-  , "PATCHES[#PATCHES + 1] = { x = 3, y = 5, z_min = 9, z_max = 10, value = { material = 'ore', corner_mask = 3 } }"
-  , "local SHAPED = { materials = { 'stone', 'slab', 'ore' }, layers = { { z_max = 8, material = 'stone', corner_mask = 15 } }, patches = PATCHES }"
-  ]
+-- cell at (3, 5, 9), where a transposed axis of the dense array's index would show: its column's sky is above it, every other at level 8.
+shapedGround ∷ GeneratorSpec Shaped
+shapedGround = cellGround shapedName Rock (-32, 10) (\x y → if (x, y) == (3, 5) then 10 else 8) $ \x y z → case (x, y, z) of
+  (_, 1, 5) | x >= 1 && x <= 7 → Nothing
+  (4, 0, 5) → Just (Slab, maskShape 12)
+  (3, 5, 9) → Just (Ore, maskShape 3)
+  _ | z < 8 → Just (Rock, FullBlock)
+  _ → Nothing
 
 -- | The removal of the shaft from the cave to the sky: three edits, after which discovery knows the cave.
 shaftSteps ∷ [Step]
@@ -205,15 +197,6 @@ readStep label region = Step label ("return api.terrain.region(A, " <> region <>
 -- | The line a read prints: its label, the status and the digest.
 readLine ∷ Text → Text → Text
 readLine label digest = label <> "\tsuccess\t" <> digest <> " true"
-
--- | The way each role moves its VM until a condition holds.
-type Drive = World → Fvm → STM Bool → IO ()
-
-roles ∷ [(String, Rig → VmShape, Drive)]
-roles =
-  [ ("presentation", presentationOver, \world _ → stepUntil world)
-  , ("gameplay", gameplayOver, \_ fvm → tickUntil fvm)
-  ]
 
 -- | The example's side of a @TEST_WAIT(name)@: the script has reached it, the service is quiet, this is done, and the script goes on.
 atWait ∷ Rig → (STM Bool → IO ()) → Text → IO a → IO a
@@ -256,42 +239,53 @@ spec = describe "Lua regional read" $ do
   retirementSpec
   admissionSpec
 
--- | The copy itself: a fresh record equal to the native snapshot, at the revisions it reports, in either role.
+-- | The copy itself: a fresh record equal to the native snapshot, at the revisions it reports.
 copySpec ∷ Spec
 copySpec =
-  forM_ roles $ \(role, over, drive) →
-    it ("copies one region to a fresh record that equals the native snapshot at the same revisions, before and after an edit, from a " <> role <> " instance") $
-      withRig $ \rig → do
-        let steps =
-              stepsScript
-                "SHAPED"
-                (reportPrelude <> shapedPrelude)
-                ( shaftSteps
-                    <> [ quietStep "quiet"
-                       , Step
-                           "region0"
-                           "return api.terrain.region(A, R0)"
-                           "local o = v.terrain.cells[1 + 3 + 16 * 5 + 256 * 9] return report(v) .. ' ' .. o.material .. ':' .. o.corner_mask .. ' ' .. tostring(v.terrain.cells[1 + 4 + 16 * 5 + 256 * 9].air)"
-                       , readStep "region below" "{x = -1, y = 0, z = -1}"
-                       , Step "edit" "return api.terrain.remove(A, {x = 3, y = 1, z = 0})" "return tostring(v.changed)"
-                       , quietStep "edited"
-                       , readStep "region edited" "R0"
-                       ]
-                )
-        withScript rig fixedM1Profile over steps $ \world fvm → do
-          let go = drive world fvm
-          (origin, below) ← atWait rig go "quiet" $
-            withNative rig $ \svc lease → (,) <$> digestOfRegion svc lease (RegionCoord 0 0 0) <*> digestOfRegion svc lease (RegionCoord (-1) 0 (-1))
-          edited ← atWait rig go "edited" $ withNative rig $ \svc lease → digestOfRegion svc lease (RegionCoord 0 0 0)
-          printed ← go (elem "done" <$> outLinesSTM world) >> outLines world
-          -- the ore cell at local (3, 5, 9) is element 1 + 3 + 16 * 5 + 256 * 9 of the dense array and its neighbour is air
-          printed `shouldContain` [readLine "region0" origin <> " ore:3 true"]
-          printed `shouldContain` [readLine "region below" below]
-          printed `shouldContain` [readLine "region edited" edited]
-          -- the edit is in the copy that follows it: another version
-          edited `shouldNotBe` origin
-          -- the ramp is a known solid over an unknown void in what Lua read, as it is in the native snapshots
-          [origin, edited] `shouldSatisfy` all ("known/unknown" `Text.isInfixOf`)
+  it "copies one region to a fresh record that equals the native snapshot at the same revisions, before and after an edit, from a gameplay instance" $
+    withRig $ \rig → do
+      host ← openHost rig "main" shapedGround
+      let svc = rgService rig
+          native = digestOfRegion svc (hostLease host)
+          origin = RegionCoord 0 0 0
+          steps =
+            stepsScript
+              (attachNamed "main")
+              reportPrelude
+              ( [quietStep "hidden", readStep "region hidden" "R0"]
+                  <> shaftSteps
+                  <> [ quietStep "quiet"
+                     , Step
+                         "region0"
+                         "return api.terrain.region(A, R0)"
+                         "local o = v.terrain.cells[1 + 3 + 16 * 5 + 256 * 9] local text = report(v) .. ' ' .. o.material .. ':' .. o.corner_mask .. ' ' .. tostring(v.terrain.cells[1 + 4 + 16 * 5 + 256 * 9].air) v.content_revision = 99 o.material = 'junk' v.terrain.cells[1] = nil v.knowledge.cells = nil return text"
+                     , readStep "region again" "R0"
+                     , readStep "region below" "{x = -1, y = 0, z = -1}"
+                     , Step "edit" "return api.terrain.remove(A, {x = 3, y = 1, z = 0})" "return tostring(v.changed)"
+                     , quietStep "edited"
+                     , readStep "region edited" "R0"
+                     ]
+              )
+      withScript rig fixedM1Profile gameplayOver steps $ \world fvm → do
+        let go = tickUntil fvm
+        hidden ← atWait rig go "hidden" (native origin)
+        (opened, below) ← atWait rig go "quiet" ((,) <$> native origin <*> native (RegionCoord (-1) 0 (-1)))
+        edited ← atWait rig go "edited" (native origin)
+        printed ← go (elem "done" <$> outLinesSTM world) >> outLines world
+        printed `shouldContain` [readLine "region hidden" hidden]
+        -- the ore cell at local (3, 5, 9) is element 1 + 3 + 16 * 5 + 256 * 9 of the dense array and its neighbour is air; and what the
+        -- script then did to the record it was given is in no later copy
+        printed `shouldContain` [readLine "region0" opened <> " ore:3 true", readLine "region again" opened]
+        printed `shouldContain` [readLine "region below" below]
+        printed `shouldContain` [readLine "region edited" edited]
+        below `shouldSatisfy` ("T 8192[8192xstone:c15]" `Text.isInfixOf`)
+        -- the cave is air nobody knows of until the shaft opens it
+        hidden `shouldSatisfy` ("none/unknown" `Text.isInfixOf`)
+        opened `shouldSatisfy` (not . ("none/unknown" `Text.isInfixOf`))
+        -- the edit is in the copy that follows it: another version
+        edited `shouldNotBe` opened
+        -- the ramp is a known solid over an unknown void in what Lua read, as it is in the native snapshots
+        [opened, edited] `shouldSatisfy` all ("known/unknown" `Text.isInfixOf`)
 
 -- | A conditional corner edit made natively on the service a Lua instance shares (its Lua submission is another slice), read back by
 -- Lua: the cell and the region it copies answer the corner solid the edit left, equal to the native regional snapshot at the same
@@ -300,10 +294,12 @@ narrowSpec ∷ Spec
 narrowSpec =
   it "reads a native conditional corner edit back as the corner solid it left, on a cell read and a region copy equal to the native snapshot" $
     withRig $ \rig → do
-      let steps =
+      lease ← hostLease <$> openHost rig "main" shapedGround
+      let svc = rgService rig
+          steps =
             stepsScript
-              "SHAPED"
-              (reportPrelude <> shapedPrelude)
+              (attachNamed "main")
+              reportPrelude
               [ quietStep "quiet"
               , readStep "region before" "R0"
               , quietStep "narrowed"
@@ -314,8 +310,8 @@ narrowSpec =
           mask n = either (error . show) id (mkCornerMask n)
       withScript rig fixedM1Profile presentationOver steps $ \world _ → do
         let go = stepUntil world
-        preEdit ← atWait rig go "quiet" $ withNative rig $ \svc lease → digestOfRegion svc lease (RegionCoord 0 0 0)
-        narrowed ← atWait rig go "narrowed" $ withNative rig $ \svc lease → do
+        preEdit ← atWait rig go "quiet" $ digestOfRegion svc lease (RegionCoord 0 0 0)
+        narrowed ← atWait rig go "narrowed" $ do
           observed ← cellValue <$> settledNative svc (cellAt svc lease here)
           let firstCell = maybe (error "not a solid") (\(material, _) → cornerCell material (mask 14)) (cellOccupant observed)
           void (settledNative svc (narrowAt svc lease here observed (mask 14) Nothing))
@@ -328,21 +324,19 @@ narrowSpec =
         narrowed `shouldNotBe` preEdit
         narrowed `shouldSatisfy` ("stone:c8" `Text.isInfixOf`)
 
--- | Corner solids authored from Haskell: two slopes, a full block, a ramp and an authored corner zero side by side at level 5, and a
--- stack at (3, 6) that alternates the full block and the ramp.
-cornerSource ∷ SourceSpec
-cornerSource =
-  SourceSpec
-    ["stone", "slab"]
-    [CornerLayerSpec Nothing (Just 8) "stone" 15]
-    ( [ PatchSpec 3 5 5 6 (SpecCorner "slab" 9)
-      , PatchSpec 4 5 5 6 (SpecCorner "slab" 3)
-      , PatchSpec 5 5 5 6 (SpecCorner "slab" 15)
-      , PatchSpec 6 5 5 6 (SpecCorner "slab" 12)
-      , PatchSpec 7 5 5 6 (SpecCorner "slab" 0)
-      ]
-        <> [PatchSpec 3 6 z (z + 1) c | (z, c) ← zip [5 ..] [SpecCorner "slab" 15, SpecCorner "slab" 12, SpecCorner "slab" 15, SpecCorner "slab" 12]]
-    )
+-- | Corner solids side by side at level 5 of a stone block eight levels deep: two slopes, a full block, a ramp, an air cell and a
+-- diagonal pair; and a stack at (3, 6) that alternates the full block and the ramp up to level 9.
+cornerGround ∷ GeneratorSpec Shaped
+cornerGround = cellGround shapedName Rock (0, 9) (\x y → if (x, y) == (3, 6) then 9 else 8) $ \x y z → case (x, y, z) of
+  (3, 5, 5) → Just (Slab, maskShape 9)
+  (4, 5, 5) → Just (Slab, maskShape 3)
+  (5, 5, 5) → Just (Slab, maskShape 15)
+  (6, 5, 5) → Just (Slab, maskShape 12)
+  (7, 5, 5) → Nothing
+  (8, 5, 5) → Just (Slab, maskShape 5)
+  (3, 6, _) | z >= 5 → Just (Slab, maskShape (if odd z then 15 else 12))
+  _ | z < 8 → Just (Rock, FullBlock)
+  _ → Nothing
 
 -- | A solid replies with @material@ and @corner_mask@ and no @shape@, and air with neither, on a cell, a column, a surface and a region
 -- read alike; the region copy equals the native snapshot's.
@@ -355,18 +349,19 @@ cornerSpec =
           cellStep label x y z = Step label ("return api.terrain.cell(A, {x = " <> n x <> ", y = " <> n y <> ", z = " <> n z <> "})") "return ctext(v)"
           n = Text.pack . show
           steps =
-            stepsScript "nil" (reportPrelude <> cornerPrelude) (
+            stepsScript (attachNamed "shared") (reportPrelude <> cornerPrelude) (
               [ cellStep "corner slope" 3 5 5
               , cellStep "second slope" 4 5 5
               , cellStep "corner block" 5 5 5
               , cellStep "ramp" 6 5 5
-              , cellStep "corner zero" 7 5 5
+              , cellStep "air cell" 7 5 5
+              , cellStep "diagonal pair" 8 5 5
               , Step "column" "return api.terrain.column(A, {x = 3, y = 6, z_min = 4, z_max = 10})" "return runtext(v)"
               , Step "surface" "return api.terrain.surface(A, {x = 3, y = 6})" "return stext(v)"
               , Step "surface of a stone column" "return api.terrain.surface(A, {x = 4, y = 5})" "return stext(v)"
               , readStep "region" "R0"
               ])
-      withHostedArena rig cornerSource steps $ \world creator → do
+      withHostedArena rig cornerGround steps $ \world creator → do
         printed ← finished world
         native ← digestOfRegion svc creator (RegionCoord 0 0 0)
         let line label text = label <> "\tsuccess\t" <> text
@@ -374,7 +369,8 @@ cornerSpec =
         printed `shouldContain` [line "second slope" "false slab nil 3 4"]
         printed `shouldContain` [line "corner block" "false slab nil 15 4"]
         printed `shouldContain` [line "ramp" "false slab nil 12 4"]
-        printed `shouldContain` [line "corner zero" "true nil nil nil 2"]
+        printed `shouldContain` [line "air cell" "true nil nil nil 2"]
+        printed `shouldContain` [line "diagonal pair" "false slab nil 5 4"]
         -- masks 15, 12, 15 and 12 are four runs, never joined
         printed
           `shouldContain` [ line
@@ -390,22 +386,11 @@ cornerSpec =
         native `shouldSatisfy` ("xslab:c12" `Text.isInfixOf`)
         native `shouldSatisfy` ("xslab:c3" `Text.isInfixOf`)
 
--- | A script that attaches the arena the host created, named @shared@, instead of opening one of its own.
-attachShared ∷ Script → Script
-attachShared steps = steps {scInit = ["self.s = 0", "self.q = api.terrain.attach('shared')"]}
-
--- | A Lua instance attached to an arena the host opened from a Haskell source, for the body, which is given the host's own lease on it.
--- The corner form is authored natively here, as a Haskell source; "Test.LuaEngine.Terrain.Corners" authors it from Lua.
-withHostedArena ∷ Rig → SourceSpec → Script → (World → ArenaLease → IO a) → IO a
-withHostedArena rig source steps body = do
-  let svc = rgService rig
-  client ← registerClient svc >>= either (fail . show) pure
-  ( do
-      opening ← openArena svc client (arenaName rig "modules-test" "shared") source >>= either (fail . show) pure
-      creator ← await svc opening >>= either (fail . show) pure
-      withScript rig fixedM1Profile presentationOver (attachShared steps) (\world _ → body world creator)
-    )
-    `finally` endClient svc client
+-- | A presentation instance over an arena the host opened as @shared@, for the body, which is given the host's own lease on it.
+withHostedArena ∷ (Bounded m, Enum m, NFData m) ⇒ Rig → GeneratorSpec m → Script → (World → ArenaLease → IO a) → IO a
+withHostedArena rig ground steps body = do
+  creator ← hostLease <$> openHost rig "shared" ground
+  withScript rig fixedM1Profile presentationOver steps (\world _ → body world creator)
 
 -- | The Lua that reads a corner reply: the discriminators a record carries, and its keys.
 cornerPrelude ∷ [Text]
@@ -440,7 +425,7 @@ overlaidSpec =
               mkReceiptRequest (ArenaId 0) (Revision 0) [ReceiptEntry (place 3 5 20) Air (cornerCell slab (mask 9))]
           steps =
             stepsScript
-              "nil"
+              (attachNamed "shared")
               (reportPrelude <> cornerPrelude)
               [ quietStep "edited"
               , Step
@@ -448,7 +433,7 @@ overlaidSpec =
                   "return api.terrain.region(A, {x = 0, y = 0, z = 0})"
                   ("return report(v) .. ' ' .. " <> index 3 5 20 <> " .. ' ' .. " <> index 6 2 7 <> " .. ' ' .. " <> index 9 4 7 <> " .. ' ' .. " <> index 5 3 20)
               ]
-      withHostedArena rig cornerSource steps $ \world creator → do
+      withHostedArena rig cornerGround steps $ \world creator → do
         let go = stepUntil world
         native ← atWait rig go "edited" $ do
           _ ← settledNative svc (replaceAt svc creator operation request)
@@ -468,14 +453,15 @@ unavailableSpec =
     faults ← newFaults
     seen ← newIORef []
     withRigPort defaultConfig noProbe noTerrainHooks (seamPort faults) $ \rig → do
+      lease ← hostLease <$> openHost rig "main" shapedGround
       let -- one removal in each of the 64 columns beside the region: the knowledge of the region reads their runs and its terrain does not
           ring ∷ [(Int, Int)]
           ring = [(-1, y) | y ← [0 .. 15]] <> [(16, y) | y ← [0 .. 15]] <> [(x, -1) | x ← [0 .. 15]] <> [(x, 16) | x ← [0 .. 15]]
           removals = [Step ("remove " <> Text.pack (show (x, y))) ("return api.terrain.remove(A, {x = " <> Text.pack (show x) <> ", y = " <> Text.pack (show y) <> ", z = 0})") "return ''" | (x, y) ← ring]
           steps =
             stepsScript
-              "SHAPED"
-              (reportPrelude <> shapedPrelude)
+              (attachNamed "main")
+              reportPrelude
               ( removals
                   <> shaftSteps
                   <> [ quietStep "quiet"
@@ -483,7 +469,8 @@ unavailableSpec =
                      , Step "healed" "TEST_WAIT('heal') return api.terrain.region(A, R0)" "return report(v)"
                      ]
               )
-          pagesRead svc lease region = do
+          svc = rgService rig
+          pagesRead region = do
             earlier ← length <$> nativeOps faults
             _ ← digestOfRegion svc lease region
             ops ← drop earlier <$> nativeOps faults
@@ -493,8 +480,8 @@ unavailableSpec =
       withScript rig fixedM1Profile presentationOver steps $ \world _ → do
         let go = stepUntil world
         -- the pages the region's build reads, and what failing each of them alone makes of the native snapshot's two parts
-        outcomes ← atWait rig go "quiet" $ withNative rig $ \svc lease → do
-          pages ← pagesRead svc lease (RegionCoord 0 0 0)
+        outcomes ← atWait rig go "quiet" $ do
+          pages ← pagesRead (RegionCoord 0 0 0)
           pages `shouldSatisfy` (not . Set.null)
           forM_ (Set.toList pages) $ \page → do
             clearRules faults
@@ -509,10 +496,10 @@ unavailableSpec =
           [] → fail ("no page of the region's build leaves the terrain ready and the knowledge unavailable: " <> show outcomes)
         faulted ← atWait rig go "fault" $ do
           failing page
-          withNative rig $ \svc lease → digestOfRegion svc lease (RegionCoord 0 0 0)
+          digestOfRegion svc lease (RegionCoord 0 0 0)
         healed ← atWait rig go "heal" $ do
           clearRules faults
-          withNative rig $ \svc lease → digestOfRegion svc lease (RegionCoord 0 0 0)
+          digestOfRegion svc lease (RegionCoord 0 0 0)
         printed ← go (elem "done" <$> outLinesSTM world) >> outLines world
         printed `shouldContain` [readLine "faulted" faulted]
         printed `shouldContain` [readLine "healed" healed]
@@ -525,35 +512,24 @@ unavailableSpec =
 -- | The worst-case region on the stock profile, and a profile too tight for it.
 limitsSpec ∷ Spec
 limitsSpec = do
-  it "carries a worst-case region on the stock profile: every cell a solid of the longest material, authored from Lua" $
+  it "carries a worst-case region on the stock profile: every cell a corner solid of the longest material" $
     withRig $ \rig → do
-      let steps =
-            stepsScript
-              "FULL"
-              (reportPrelude <> ["local BIG = string.rep('m', 64)", "local FULL = { materials = { BIG }, layers = { { material = BIG, corner_mask = 15 } } }"])
-              [quietStep "quiet", readStep "region" "R0"]
-      withScript rig fixedM1Profile presentationOver steps $ \world _ → do
-        let go = stepUntil world
-        native ← atWait rig go "quiet" $ withNative rig $ \svc lease → digestOfRegion svc lease (RegionCoord 0 0 0)
-        printed ← go (elem "done" <$> outLinesSTM world) >> outLines world
-        printed `shouldContain` [readLine "region" native]
-        -- all 8,192 cells of the terrain part are the one solid
-        native `shouldSatisfy` Text.isInfixOf ("T 8192[8192x" <> Text.replicate 64 "m" <> ":c15]")
-  it "carries a worst-case corner region on the stock profile: every cell a corner solid of the longest material, authored natively" $
-    withRig $ \rig → do
-      let big = replicate 64 'm'
-          steps = stepsScript "nil" reportPrelude [readStep "region" "R0"]
-      withHostedArena rig (SourceSpec [big] [CornerLayerSpec Nothing Nothing big 15] []) steps $ \world creator → do
+      let longest = replicate 64 'm'
+          everywhere = cellGround (\() → longest) () (0, 32) (\_ _ → 32) (\_ _ _ → Just ((), FullBlock))
+          steps = stepsScript (attachNamed "shared") reportPrelude [readStep "region" "R0"]
+      withHostedArena rig everywhere steps $ \world creator → do
         printed ← finished world
         native ← digestOfRegion (rgService rig) creator (RegionCoord 0 0 0)
         printed `shouldContain` [readLine "region" native]
+        -- all 8,192 cells of the terrain part are the one solid
         native `shouldSatisfy` Text.isInfixOf ("T 8192[8192x" <> Text.replicate 64 "m" <> ":c15]")
   it "refuses a region before admission, as an ordinary error that takes no request place, on a profile whose copied-value limits cannot carry the worst reply" $
     withRig $ \rig → do
+      _ ← openHost rig "main" yardGround
       let checks =
             script
               { scPrelude = terrainPrelude
-              , scInit = ["self.open = api.terrain.open('main', DEF)"]
+              , scInit = ["self.open = api.terrain.attach('main')"]
               , scUpdate =
                   [ "if not self.ran then"
                   , "  local t = settle(api, self.open)"
@@ -595,6 +571,7 @@ refusalSpec = do
     terrainCodesFor "terrain_region" `shouldBe` ["arena_closed", "generator_failure"]
   it "refuses every bad address, shape and released handle as an ordinary error before admission, and takes no request place" $
     withRig $ \rig → do
+      mapM_ (\name → openHost rig name yardGround) ["main", "gone"]
       let cases =
             [ Case "colon call" "api.terrain:region(A, R0)" (Refused ["terrain_region"])
             , Case "no arguments" "api.terrain.region()" (Refused ["expected 2 values, found 0"])
@@ -616,7 +593,7 @@ refusalSpec = do
           checks =
             script
               { scPrelude = terrainPrelude <> ["local A, G, R0 = nil, nil, {x = 0, y = 0, z = 0}"]
-              , scInit = ["self.open = api.terrain.open('main', DEF)", "self.gone = api.terrain.open('gone', DEF)"]
+              , scInit = ["self.open = api.terrain.attach('main')", "self.gone = api.terrain.attach('gone')"]
               , scUpdate =
                   [ "if not self.ran then"
                   , "  self.a = self.a or settle(api, self.open)"
@@ -647,10 +624,11 @@ refusalSpec = do
     ]
   it "answers nil and busy, with a place, a lease and a charge left to nobody, when the retained bank cannot make the reservation" $
     withRigConfig defaultConfig {configRetainedBytes = 600000} $ \rig → do
+      _ ← openHost rig "main" yardGround
       let checks =
             script
               { scPrelude = terrainPrelude
-              , scInit = ["self.open = api.terrain.open('main', DEF)"]
+              , scInit = ["self.open = api.terrain.attach('main')"]
               , scUpdate =
                   [ "if not self.ran then"
                   , "  local t = settle(api, self.open)"
@@ -673,11 +651,12 @@ refusalSpec = do
         nothingHeld (rgService rig)
   where
     refusedBy rig reason = do
+      _ ← openHost rig "main" yardGround
       let cases = [Case "region" "api.terrain.region(A, {x = 0, y = 0, z = 0})" (Refused [reason])]
           checks =
             script
               { scPrelude = terrainPrelude <> ["local A"]
-              , scInit = ["self.open = api.terrain.open('main', DEF)"]
+              , scInit = ["self.open = api.terrain.attach('main')"]
               , scUpdate =
                   [ "if not self.ran then"
                   , "  local t = settle(api, self.open)"
@@ -712,7 +691,7 @@ holdless = defaultConfig {configLimits = either (error . ("the hold-less limits 
         , specExtentZ = 32
         , specHoldRegions = 0
         , specCameraRegions = 16384
-        , specChunkBytes = 0
+        , specChunkBytes = toInteger maxPackedChunkBytes
         }
 
 -- | A peer's arena handle is refused as an ordinary error, whatever it names.
@@ -720,10 +699,11 @@ ownershipSpec ∷ Spec
 ownershipSpec =
   it "refuses another instance's arena handle as an ordinary error before admission" $
     withRig $ \rig → do
+      _ ← openHost rig "shared" yardGround
       let peers =
             script
               { scPrelude = terrainPrelude <> ["SHARED = {}"]
-              , scInit = ["self.s = 0", "if api.instance_id == 'inst-1' then self.q = api.terrain.open('shared', DEF) end"]
+              , scInit = ["self.s = 0", "if api.instance_id == 'inst-1' then self.q = api.terrain.attach('shared') end"]
               , scUpdate =
                   [ "if api.instance_id == 'inst-1' then"
                   , "  if self.s == 0 then local t = settle(api, self.q) if t then SHARED.arena = t.value self.s = 1 end end"
@@ -748,14 +728,15 @@ balanceSpec ∷ Spec
 balanceSpec =
   it "gives the borrow back when the request settles, before Lua takes the result, and the taken copy stays coherent through an edit and the arena's closure" $
     withRig $ \rig → do
+      host ← openHost rig "main" shapedGround
       let steps =
             stepsScript
-              "SHAPED"
-              (reportPrelude <> shapedPrelude)
+              (attachNamed "main")
+              reportPrelude
               [ quietStep "quiet"
               , Step "issue" "V.r = api.terrain.region(A, R0) api.request.wait(V.r) TEST_WAIT('settled') return nil" "return ''"
               , Step "edit" "return api.terrain.remove(A, {x = 3, y = 1, z = 0})" "return tostring(v.changed)"
-              , Step "close" "print('release', api.terrain.release(A)) return nil" "return ''"
+              , Step "closed" "TEST_WAIT('close') return api.terrain.cell(A, R0)" "return ''"
               , Step "taken" "return V.r" "return report(v)"
               ]
       withScript rig fixedM1Profile presentationOver steps $ \world _ → do
@@ -765,11 +746,12 @@ balanceSpec =
         -- the request has settled and nobody has taken its result: the borrow is already given back, with its charge
         expected ← atWait rig go "settled" $ do
           balancedAt svc baseline
-          withNative rig $ \_ lease → digestOfRegion svc lease (RegionCoord 0 0 0)
+          digestOfRegion svc (hostLease host) (RegionCoord 0 0 0)
+        atWait rig go "close" (closeHost rig host)
         printed ← go (elem "done" <$> outLinesSTM world) >> outLines world
         -- the copy is the version it was read at, whatever was committed or closed since
         printed `shouldContain` [readLine "taken" expected]
-        printed `shouldContain` ["release\tdone"]
+        printed `shouldContain` ["edit\tsuccess\ttrue", "closed\tfailure\tarena_closed"]
         (length <$> atomically (inspectRegionalSTM svc)) `shouldReturn` 0
 
 -- | The two windows of a borrow, each ended by a script's cancel and by its arena's closure: the copy made and the answer not staged,
@@ -777,19 +759,21 @@ balanceSpec =
 windowSpec ∷ Spec
 windowSpec =
   forM_ [("its copy is made and the answer is not staged", \case PointPrepared _ → True; _ → False), ("its answer is staged and not offered to the arbitration", \case PointBeforeCommit _ → True; _ → False)] $ \(window, selects) →
-    forM_ [("cancels the request", "print('cancel', api.request.cancel(self.r))", False), ("releases the arena", "print('release', api.terrain.release(self.arena))", True)] $ \(action, act, closes) →
-      it ("settles once and gives every charge back when the script " <> action <> " while " <> window) $ do
+    forM_ [("the script cancels the request", "print('cancel', api.request.cancel(self.r))", False), ("the script releases its attachment and the host closes the arena", "print('release', api.terrain.release(self.arena))", True)] $ \(action, act, closes) →
+      it ("settles once and gives every charge back when " <> action <> " while " <> window) $ do
         gate ← newGate
         disarmGate gate
         withRigProbe defaultConfig (gatedProbe selects gate) $ \rig → do
+          vacant ← retainedUse (rgService rig)
+          host ← openHost rig "main" yardGround
           let held =
                 script
                   { scPrelude = terrainPrelude
-                  , scInit = ["self.s = 0", "self.q = api.terrain.open('main', DEF)"]
+                  , scInit = ["self.s = 0", "self.q = api.terrain.attach('main')"]
                   , scUpdate =
                       [ "if self.s == 0 then"
                       , "  local t = settle(api, self.q)"
-                      , "  if t then self.arena = t.value print('opened') self.s = 1 end"
+                      , "  if t then self.arena = t.value print('attached') self.s = 1 end"
                       , "elseif self.s == 1 then"
                       , "  TEST_WAIT('go')"
                       , "  self.r = api.terrain.region(self.arena, {x = 0, y = 0, z = 0})"
@@ -805,7 +789,7 @@ windowSpec =
                   }
               svc = rgService rig
           withScript rig fixedM1Profile presentationOver held $ \world _ → (`finally` openGate gate) $ do
-            untilPrinted world "opened"
+            untilPrinted world "attached"
             baseline ← retainedUse svc
             armGate gate
             signalRig rig "go"
@@ -815,6 +799,7 @@ windowSpec =
             charges ← atomically (inspectRegionalSTM svc)
             length charges `shouldBe` 1
             untilPrinted world "acted"
+            when closes (closeHost rig host)
             openGate gate
             untilPrinted world "done"
             printed ← outLines world
@@ -822,8 +807,10 @@ windowSpec =
             [line | line ← printed, "taken\t" `Text.isPrefixOf` line] `shouldSatisfy` \taken → length taken == 1 && taken /= ["taken\tsuccess"]
             -- a borrow whose request ended while its copy was made is released at the owner's safe point: wait for that release, then read
             bounded (atomically (inspectRegionalSTM svc >>= check . null))
-            -- releasing the creator's lease closes the arena, which returns its receipt table's charge with it; a cancellation leaves the arena open
-            balancedAt svc (if closes then baseline - receiptTableBytes else baseline)
+            -- the host's closure returns what the arena held, its receipt table's charge with it; a cancellation leaves the arena open
+            baseline - vacant `shouldSatisfy` (>= receiptTableBytes)
+            balancedAt svc (if closes then vacant else baseline)
+            limitHeld svc "arenas" `shouldReturn` (if closes then 0 else 1)
 
 -- | A copy staged at the revision ceiling settles with its pinned revisions after the arena has moved past it: the revisions that count
 -- are the snapshot's, never the live arena's.
@@ -831,17 +818,16 @@ ceilingSpec ∷ Spec
 ceilingSpec =
   it "settles a copy staged at the profile's integer ceiling when the arena has advanced past the ceiling before its tick, with the revisions of the copy" $ do
     prepared ← newEmptyMVar
-    answers ← newIORef (0 ∷ Int)
-    let -- the open's answer is the first the Lua endpoints prepare and the region's the second
+    building ← newIORef (Set.empty ∷ Set.Set RequestId)
+    let -- the answer of the request whose regional build the owner has stepped
         probe = Probe $ \point → case point of
-          PointPrepared _ → do
-            n ← atomicModifyIORef' answers (\seen → (seen + 1, seen + 1))
-            when (n == 2) (void (tryPutMVar prepared ()))
+          PointRegionStep rid _ → modifyIORef' building (Set.insert rid)
+          PointPrepared rid → readIORef building >>= \regional → when (Set.member rid regional) (void (tryPutMVar prepared ()))
           _ → pure ()
         reader =
           script
             { scPrelude = terrainPrelude <> reportPrelude
-            , scInit = ["self.s = 0", "self.q = api.terrain.open('main', DEF)"]
+            , scInit = ["self.s = 0", "self.q = api.terrain.attach('main')"]
             , scUpdate =
                 [ "if self.s == 0 then"
                 , "  local t = settle(api, self.q)"
@@ -852,20 +838,34 @@ ceilingSpec =
                 , "end"
                 ]
             }
-    withRigProbe defaultConfig {configFirstRevision = 40} probe $ \rig →
+    withRigProbe defaultConfig {configFirstRevision = 40} probe $ \rig → do
+      host ← openHost rig "main" yardGround
       withWorld (counts [(LuaIntegerMaximum, 40)]) (Layout [("lua/main.lua", scriptSource reader)]) $ \world _ runtime →
         withFvm world runtime (gameplayOver rig) $ \fvm → do
           _ ← spawn world fvm "modules-test" mainPath
           tickUntil fvm (elem "issued" <$> outLinesSTM world)
           -- the copy has been made at revision 40, the ceiling; the arena then moves to 41, which no Lua integer of this VM holds
           bounded (takeMVar prepared)
-          withNative rig $ \svc lease → do
-            removal ← removeAt svc lease (either (error . show) id (tileCoord 0 0 0)) Nothing >>= either (fail . show) pure
-            _ ← await svc removal >>= either (fail . show) pure
-            pure ()
+          moved ← settledNative (rgService rig) (removeAt (rgService rig) (hostLease host) (either (error . show) id (tileCoord 0 0 0)) Nothing)
+          removeRevision moved `shouldBe` Revision 41
           tickUntil fvm (elem "done" <$> outLinesSTM world)
           printed ← outLines world
           [line | line ← printed, "region\tsuccess\t40 " `Text.isPrefixOf` line] `shouldSatisfy` (not . null)
+
+-- | The end of a script in this state: once the example says the borrow is released, reads are asked for until they hold all sixteen of
+-- the instance's request places (a taken request's place comes back at a later boundary), and then @done@.
+refills ∷ Int → [Text]
+refills state =
+  [ "elseif self.s == " <> Text.pack (show state) <> " then"
+  , "  TEST_WAIT('released')"
+  , "  while #self.cells < 16 do"
+  , "    local r = api.terrain.cell(self.arena, {x = #self.cells, y = 0, z = 0})"
+  , "    if r == nil then break end"
+  , "    self.cells[#self.cells + 1] = r"
+  , "  end"
+  , "  if #self.cells == 16 then print('done') self.s = " <> Text.pack (show (state + 1)) <> " end"
+  , "end"
+  ]
 
 -- | A request that ended while its copy was made keeps its place until the service has released its borrow.
 retirementSpec ∷ Spec
@@ -874,14 +874,15 @@ retirementSpec =
     gate ← newGate
     disarmGate gate
     withRigProbe defaultConfig (gatedProbe (\case PointPrepared _ → True; _ → False) gate) $ \rig → do
+      _ ← openHost rig "main" yardGround
       let held =
             script
               { scPrelude = terrainPrelude
-              , scInit = ["self.s = 0", "self.q = api.terrain.open('main', DEF)", "self.cells = {}"]
+              , scInit = ["self.s = 0", "self.q = api.terrain.attach('main')", "self.cells = {}"]
               , scUpdate =
                   [ "if self.s == 0 then"
                   , "  local t = settle(api, self.q)"
-                  , "  if t then self.arena = t.value print('opened') self.s = 1 end"
+                  , "  if t then self.arena = t.value print('attached') self.s = 1 end"
                   , "elseif self.s == 1 then"
                   , "  TEST_WAIT('go')"
                   , "  self.r = api.terrain.region(self.arena, {x = 0, y = 0, z = 0})"
@@ -895,25 +896,27 @@ retirementSpec =
                   , "    if r ~= nil then accepted = accepted + 1 self.cells[accepted] = r end"
                   , "  end"
                   , "  print('accepted while the borrow is held', accepted)"
-                  , "  for _, r in ipairs(self.cells) do api.request.cancel(r) end"
-                  , "  print('done') self.s = 3"
-                  , "end"
+                  , "  for _, r in ipairs(self.cells) do api.request.cancel(r) api.request.take(r) end"
+                  , "  self.cells = {} print('counted') self.s = 3"
                   ]
+                    <> refills 3
               }
           svc = rgService rig
       withScript rig fixedM1Profile presentationOver held $ \world _ → (`finally` openGate gate) $ do
-        untilPrinted world "opened"
+        untilPrinted world "attached"
         baseline ← retainedUse svc
         armGate gate
         signalRig rig "go"
         untilPrinted world "issued"
         awaitReached gate
-        untilPrinted world "done"
+        untilPrinted world "counted"
         printed ← outLines world
         -- the cancelled request's place is not given back while the owner still holds the borrow: one of the sixteen is taken
         printed `shouldContain` ["accepted while the borrow is held\t15"]
         openGate gate
         bounded (atomically (inspectRegionalSTM svc >>= check . null))
+        signalRig rig "released"
+        untilPrinted world "done"
         balancedAt svc baseline
 
 -- | The window between the service's admission of a regional request and the host's record of it: the arena closes there, while the
@@ -949,16 +952,14 @@ admissionSpec =
                   , "      if r ~= nil then accepted = accepted + 1 self.cells[accepted] = r end"
                   , "    end"
                   , "    print('accepted while the borrow is held', accepted)"
-                  , "    for _, r in ipairs(self.cells) do api.request.cancel(r) end"
-                  , "    print('done') self.s = 3"
+                  , "    for _, r in ipairs(self.cells) do api.request.cancel(r) api.request.take(r) end"
+                  , "    self.cells = {} print('counted') self.s = 3"
                   , "  end"
-                  , "end"
                   ]
+                    <> refills 3
               }
-      -- the host creates the arena, whose creator lease is what closes it; the Lua instance attaches
-      client ← registerClient svc >>= either (fail . show) pure
-      opening ← openArena svc client (arenaName rig "modules-test" "shared") (SourceSpec ["soil"] [CornerLayerSpec Nothing (Just 10) "soil" 15] []) >>= either (fail . show) pure
-      creator ← await svc opening >>= either (fail . show) pure
+      -- the host's creator lease is what closes the arena the instance is attached to
+      host ← openHost rig "shared" yardGround
       withScript rig fixedM1Profile presentationOver attached $ \world _ → (`finally` (openGate admitted >> openGate owner)) $ do
         untilPrinted world "attached"
         stepUntil world (elem "entered go" <$> readTVar (rgTrace rig))
@@ -967,11 +968,13 @@ admissionSpec =
         signalRig rig "go"
         -- the service's gather has built the copy and is held; the host has not recorded the request
         awaitReached owner
-        releaseLease svc creator >>= either (fail . show) pure
+        closeHost rig host
         openGate admitted
-        untilPrinted world "done"
+        untilPrinted world "counted"
         printed ← outLines world
         printed `shouldContain` ["taken\tfailure\tarena_closed", "accepted while the borrow is held\t15"]
         openGate owner
         bounded (atomically (inspectRegionalSTM svc >>= check . null))
+        signalRig rig "released"
+        untilPrinted world "done"
         nothingHeld svc
