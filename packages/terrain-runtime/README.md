@@ -217,9 +217,10 @@ as any load does. The read does not wait for the reveal chain: it answers what i
 fails to load settles the read with that chunk's failure, `ChunkThrew` or `ChunkRefused`, naming it. An answer whose content or
 knowledge revision has moved before it settles is read again with the demand it has.
 
-**The request in hand (D-23 as amended).** A knowledge read that asks for a chunk, and an [edit](#edits-of-a-function-arena) that
-asked for its cells' chunks, one or two, are evaluated over analysed chunks, and at most one request of the service holds any. A read
-takes the hand once its whole demand is in memory, an edit once it is the edit its arena would offer for the slot but for its ground
+**The request in hand (D-23 as amended).** A knowledge read that asks for a chunk, an [edit](#edits-of-a-function-arena) that
+asked for its cells' chunks, one or two, and each part of a [regional copy](#a-copy-of-a-function-arena)'s knowledge that reads a chunk
+are evaluated over analysed chunks, and at most one request of the service holds any. A read
+takes the hand once its whole demand is in memory, a copy once every chunk of the part it is in is, an edit once it is the edit its arena would offer for the slot but for its ground
 (every condition of that offer holds and every chunk it asked for is held), so in hand neither waits for a load. Requests that are ready wait for the hand
 in one line: a request waiting there keeps its place, newly ready ones are appended in admission order, and a place is dropped when
 its request stops being ready. Ready is one rule for both (`readyForHand`): the request needs the hand and its next step could run
@@ -228,7 +229,8 @@ aside, as if the hand were free and the request first in line. The owner's choic
 hand decides by it again, and the quiescence reading counts by it. One that waits takes no turn of the owner. In hand, a read's chunks are analysed one after another on
 the generation workers, then its pinned read runs under the gates and the line every pinned read has, each step given the analysed
 chunks and keeping none; an edit has its one or two chunks analysed, one after another, is then offered for the slot as any edit
-is, and plans in the slot's transaction. The hand ends in one step (`endReadHand`), which releases every analysed chunk: a read's at the staging of its answer,
+is, and plans in the slot's transaction; a copy, whose build is already pinned, has its part's chunks analysed and goes on with them,
+keeps those the next part reads too, and gives the hand up by the end of each region, to wait for it again at the back of the line. The hand ends in one step (`endReadHand`), which releases every analysed chunk: a read's at the staging of its answer,
 its end for whatever reason (cancelled, failed, its arena or the service closed) or its admission again; an edit's when its plan's
 transaction ends, published or not, and when it stops being the edit its arena would offer for any reason but a fresh staging
 (settled, cancelled, its arena paused, closed or owing maintenance, its host no longer eligible). While the slot runs the edit's plan
@@ -237,14 +239,14 @@ and no other request takes the hand until that transaction ends, cancelled or no
 analysed chunks, which depend on the chunks alone. Nothing that holds the slot waits for the hand. A request that asks for no
 chunk takes no hand.
 
-The request in hand holds at most four analysed chunks (an edit one or two), one being made counted, apart from the chains' two: neither
+The request in hand holds at most four analysed chunks (an edit one or two, a copy its part's), one being made counted, apart from the chains' two: neither
 waits for the other's. An analysis a worker has claimed when its request ends stays counted until the worker reports, its result is
 dropped, and no other analysis for a request in hand starts before then. One place removes their records (`dropOrphanReadAnalyses`).
 Their memory is a second reservation from the staging bank at construction, 16 MiB when the chunk figure is not zero: four analysed
 chunks of at most 2,601,384 bytes, at
 most about 383 KB of further face openings in each, about 3.42 MB to make one and one packed chunk of 18,008 bytes, about 15.4 MB. With both reservations
 and the default retained allowance the default staging bank leaves the model 83,886,080 bytes, against a minimum of 67,086,480.
-`inspectLimits` has the row "knowledge reads' analysed chunks", which counts an edit's in hand as well, and `inspectInvariants` checks
+`inspectLimits` has the row "knowledge reads' analysed chunks", which counts an edit's and a copy's in hand as well, and `inspectInvariants` checks
 the request in hand, the count, and that at most one is being made.
 
 An analysis whose sky-level function throws settles the read `ChunkThrew` with that chunk, the text logged. The evaluation naming a
@@ -377,8 +379,8 @@ arena's, in its order, and these differences (WGS-5 and WGS-34):
 A later cell, column, surface or knowledge read answers what the kernel answers over the stored changes and the ground, and an edited
 region whose detail or chunk left memory loads again and reads the same, also a region that needs no chunk and holds placed cells;
 only the edited cells' changes are stored, so `editedIn` names no region an edit did not. A cell replaced by its generated cell is
-kept as no change, as the kernel has it, and its region stays an edited region. `requestRegionSnapshot` stays `RefusedInvalid` before
-admission and creates nothing, settlement-seam forms included: what is known is read a cell at a time (regional snapshots are WGS-6).
+kept as no change, as the kernel has it, and its region stays an edited region. `requestRegionSnapshot` copies whole regions of the
+edited ground ([a copy of a function arena](#a-copy-of-a-function-arena)).
 
 `editedIn`, leases, `arenaStatus`, `growArena`, `retryArena` and close work as for a recipe. A native attach, by name or from a lease,
 reaches either kind.
@@ -414,7 +416,7 @@ values.
 | A function arena's chunks (`GenChunks`): those it holds and those a call made that no completion has published | The owner (a completion publishes, a victim drops, a job's end discards); a generation worker writes an arrival; the transaction that lets go of a call after the close | Reads' evaluation on the owner; inspection (`inspectInvariants` checks the held chunks are those the model charges) | Owner, worker | The resident bank's chunk charges; an arrival is paid by the chunk reservations of the jobs that took it | A held chunk until its region or chunk is a victim, or the arena retires; an arrival until it is published or its last taker ends |
 | A function arena's reveal chain (`stateChains`: the chunks owed their staging, the count of wanted chunks the store holds, and the pass: its store version and reader pin, the pieces it has tried, one page of wanted chunks at the version it was read at and the last want tried), the piece in hand (`statePiece`: its target, asks, named chunks and ground) and the line's head (`stateLineHead`) | The owner thread, in transactions of the service's state; and any transaction that applies a model event (a port's admission or view demand whose report drops the piece's ask or fails its load, `applyEvent`) or ends the arena (a lease's release, a client's end, the service's close, a worker's guard: `endChainOf`, `leaveLine`); a chunk's arrival and departure and the model's dropped asks and failed loads mark it | The owner; inspection | Owner | One chain per function arena; one piece in the service, at most three asks | Ends with the arena (`endChainOf`); its piece's asks go with `RetireArena` |
 | Analyses (`stateAnalyses`) and the analysed chunks (the piece in hand's ground) | The owner's chain creates one; a worker claims it and reports it into the piece's ground, or its guard lets it go; the piece's end releases them | The owner, the workers, inspection (`inspectLimits`, `inspectInvariants`) | Any, one transaction at a time | At most two in the service, 8 MiB each reserved from staging | Released when the piece ends, the arena closes or the service closes; a claimed one when its worker reports |
-| The request in hand, a knowledge read or an edit (`stateReadHand`: its request, chunks, attempt and ground, the only holder of its analysed chunks), its analyses (`stateReadAnalyses`) and the places of the requests that wait for it (`stateHandLine`) | The owner: its choice writes the places, a request's preparation takes the hand and asks for each analysis; a worker claims an analysis and reports it into the ground, or its guard lets it go; any transaction that ends the request, admits a read again, ends an edit's plan or finds an edit no longer offered ends the hand (`endReadHand`) | The owner, the workers, inspection (`inspectLimits`, `inspectInvariants`) | Any, one transaction at a time | One request in the service; at most four analyses (an edit one or two), one being made at a time; 16 MiB reserved from staging | Released when a read's answer is staged, the request ends or a read is admitted again, an edit's plan transaction ends or the edit is no longer offered; a claimed analysis when its worker reports |
+| The request in hand, a knowledge read, an edit or a regional copy (`stateReadHand`: its request, chunks, attempt and ground, the only holder of its analysed chunks), its analyses (`stateReadAnalyses`) and the places of the requests that wait for it (`stateHandLine`) | The owner: its choice writes the places, a request's preparation takes the hand and asks for each analysis; a worker claims an analysis and reports it into the ground, or its guard lets it go; any transaction that ends the request, admits a read again, ends an edit's plan, finds an edit no longer offered or ends a copy's build ends the hand (`endReadHand`); a copy's build passes it from one part of a region to the next (`followCopySTM`) | The owner, the workers, inspection (`inspectLimits`, `inspectInvariants`) | Any, one transaction at a time | One request in the service; at most four analyses (an edit one or two), one being made at a time; 16 MiB reserved from staging | Released when a read's answer is staged, the request ends or a read is admitted again, an edit's plan transaction ends or the edit is no longer offered, a copy's region or build ends or its next part's chunks are not all in memory; a claimed analysis when its worker reports |
 | Generation calls (`stateCalls`), takers (`stateTakers`) and each job's kept sky level (one word of the model's job record) | The owner's dispatch creates a call; a worker claims it and lets go by its report or its guard; the owner gives its result to the jobs that wait; the closing transaction removes every unclaimed call | The owner, the workers, inspection | Any, one transaction at a time | One call per region; claimed calls at most the workers; jobs as the model bounds them | A call ends when its result is taken or the close removes it; a claimed one stays until its worker lets go; a job's sky level ends with the job |
 | Running-work record (`RunningWork`: every accepted load job as granted and as its coverage must hold it; the preparation; each borrow's regions; each view description's regions) | The owner thread (running marks, preparation, a job's end) and the port transactions that admit the work (a job's grant, a borrow, a view's demand), each in the transaction of the model event it mirrors | Inspection only (`inspectCensusSTM`); no production decision reads it | Owner and port | What the model bounds (jobs, holds, views) plus one preparation | Each entry ends with the work it describes (a job's report, the owner's safe point, a borrow's release, a view's clearing); the owner's terminal step empties the owner's |
 
@@ -518,7 +520,8 @@ until it starts or is no longer wanted. Of the reads that can start now, the one
 place starts first, and a read with no place starts only when no read with a place can; a read that
 cannot start now holds back none that can. So a freed pin goes to the read of its arena that has
 waited longest, and freed credit or queue room to the read that has waited longest in any arena
-with a pin to spare; while every read is held the line keeps its order. The loads not yet dispatched
+with a pin to spare; a regional copy's build of a function arena finds no pin to spare where its start would leave every pin of the
+arena with such a build, so one pin stays free for other reads (`pinToSpare`), and it holds that pin back from none; while every read is held the line keeps its order. The loads not yet dispatched
 share one place, since the model's round-robin and aging say which load is next. No kind of read goes
 before another, so no read waits for ever while others start. Temporary pressure from the storage service never settles a
 request or ends the owner: the refused caller keeps its place (a request stays waiting, a load
@@ -683,8 +686,9 @@ make its reservation beside that record; the usual authority and closure refusal
 
 **The value** (`RegionSnapshot`, abstract, accessors only): the arena incarnation; the content and
 knowledge revisions of the one committed version it was read from; the residency generation read in the
-transaction that pinned that version; the incarnation's immutable source (shared, never copied: the
-incarnation is its identity); and for each held region two parts, each `PartReady` or `PartUnavailable`
+transaction that pinned that version; its ground (`regionSnapshotGround`), which is the incarnation's immutable recipe
+(`RegionRecipe`, shared, never copied: the incarnation is its identity) or, of a function arena, the ground held by the copy's own chunks
+(`RegionHeld`, see [below](#a-copy-of-a-function-arena)); and for each held region two parts, each `PartReady` or `PartUnavailable`
 (`PartNotHeld` for a region not held):
 
 * terrain (`regionTerrain`): the replacement runs of its 256 columns, clipped to its 32 levels, each air, a nonzero corner mask of
@@ -754,6 +758,41 @@ request over, because the request's own record can be gone while its charge is n
 
 A release is idempotent: the borrow is found and released once, in one place (`releaseRegionalSTM`),
 whichever path finds it first.
+
+#### A copy of a function arena
+
+`requestRegionSnapshot` and `regionsWith` serve an arena whose ground is a function as they do a recipe arena: the same checks in the
+same order, one pinned version, the same two parts a region, the same borrow. What differs:
+
+* **Limits that can never serve one.** Under a query limit of fewer than four regions (`specQueryRegions`), or an edit bank of fewer than
+  two reader pins an arena (`ebsReadersPerArena`), every copy of a function arena is `RefusedInvalid`, decided from the configuration
+  with the region set's validity, before any busy refusal; nothing is created and the generator is not called.
+* **The ground.** The copy holds the packed chunk of each copied region that has a level between the stated ones: the very chunk the
+  arena held, shared, never packed again. `regionSnapshotGround` answers `RegionHeld` with the kernel's `HeldGround` over those chunks,
+  which `cellAt` reads with the region's `regionChanges`; `regionCell` does the same. A chunk the arena lets go of stays alive in the copy.
+  No read of a copy calls the chunk function or the sky-level function, and neither runs for a copy on its caller's thread or the owner's.
+* **The asks.** The build asks for chunks with an explicit query, one part of one region at a time, at most four chunks and no cell: the
+  region's own, and for its knowledge, in eight corner parts, those across the faces a part's cells can lie on. An ask ends with its part, or
+  with the build. What it loads is explicit work, reveals as any load does, and may stay in memory afterwards, also after a copy that
+  failed or was cancelled. An ask refused for room holds nothing and is made again when room is freed; a copy is never refused or failed for it.
+* **Knowledge** is the region query's, one evaluation a tile over the part's analysed chunks, in [the hand](#function-arenas) as above. Its plan
+  is cell by cell, so the build reads no column beside a region ahead of its evaluations.
+* **The pin.** A build keeps its one pin while it waits for chunks, for the hand and for room, with the labels of the version it pinned.
+  It takes the pin only where one pin of the arena is left that no such build holds. There is one exception to the held pin
+  (`copyMove`): a build lets go exactly when its ask was refused for room, its own arena owes maintenance before any other
+  work of the slot, and the store version it pinned is older than the committed one. Its pin could then hold up the maintenance, and the
+  maintenance the work that holds the room. It gives up the pin, what it copied, its ask and the hand in one transaction, and its
+  request is an ordinary read waiting to start: it starts from the beginning in its turn in the line of reads, whether the maintenance has
+  published, is pending or is held up by a pause. The copy carries the version and labels of its last start. A build pinned at the committed
+  version holds no page back, so it waits for room with its pin.
+* **Its charge** is the recipe form's with the chunks: the reservation (`generatedRegionSnapshotReservation`) is a 144-byte record, for each
+  region the 66,832 bytes above, the largest packed chunk and the 80 bytes that hold one in the copy, and one region's build scratch. The footprint counts each chunk's accounted bytes and those 80. The generator's own value is
+  the incarnation's, shared, and not counted. Under the default 16 MiB, beside one idle open arena, the largest copy admitted is 158 regions.
+* **Failure.** A chunk the generator refuses, or a game function that throws for it, settles the copy `Failed (Generator (ChunkRefused …))` or
+  `Failed (Generator (ChunkThrew …))`, and what the request owned returns: its slot, hold, reservation, pin, ask and analysed chunks. A
+  cancellation is decided at once; a claimed call or analysis ends when its worker reports. A page that fails makes parts unavailable, as
+  above. An evaluation that names a chunk its part did not ask for is a defect of the service: the copy settles `HostFailure` and the
+  defect is recorded.
 
 ### Edited regions
 
@@ -952,7 +991,7 @@ the stores only after the borrowers finish.
 | An open on an unqualified filesystem; a reservation that fails; a source past a compile bound | `storage_unsupported` / `reservation_failed` / `source_complexity` (settled), nothing published, the name released |
 | A smaller growth | `storage_size_not_increased`; an equal one succeeds unchanged |
 | Over a function arena: a specification `withGenerated` refuses, or one that throws while the open makes it; a chunk `packChunk` refuses; a function that throws while a chunk is packed; a read's own column's sky level outside the stated levels or throwing | `Generator` (settled) with `SpecificationRefused`, `SpecificationThrew`, `ChunkRefused region failure`, `ChunkThrew region` or `ColumnSkyFailed column`. The model decides which requests of a failed job settle; every credit returns, nothing of the chunk is held, nothing reads as air, the arena is not paused, and a later job gets a new call. An asynchronous exception propagates in the thread it reached instead. The exception's text goes to the log |
-| An open over a generator when the chunk figure is below `maxPackedChunkBytes`; an operation through a function arena's lease that is [not yet](#function-arenas) served | `RefusedInvalid` before admission |
+| An open over a generator when the chunk figure is below `maxPackedChunkBytes`; a regional copy of a function arena under [limits that can never serve one](#a-copy-of-a-function-arena): a query limit under four regions, or fewer than two reader pins an arena | `RefusedInvalid` before admission, nothing created |
 | Preparation failure (unexpected) | `HostFailure` (settled); the previous state is kept |
 | Accounting defect after valid admission | `HostFailure`, a recorded `AccountingDefect`, and the owner ends |
 | Provider defect: a settlement, readiness or eligibility callback that throws | A recorded `ProviderDefect`, nothing committed or staged, every request settled once, and the owner ends |
@@ -984,7 +1023,7 @@ levels apart compiles to 16,777,224 bytes and is `source_complexity`.
 The compile account and the source it compiles are frozen legacy: they gain no feature, are unsupported, and are kept so that existing content runs. The account's own examples are deleted. Until the slices that move fixtures onto a function source reach them, the examples that still open a recipe arena compile it, and some check what the account holds among the service's other books.
 The service gives its model the configured chunk figure (`limitChunkBytes`, `maxPackedChunkBytes` by default), so the model's
 minimum budgets include it, and a configuration whose staging after the retained allowance and the analysed chunks' reservations (two
-of `analysedChunkBytes` for the chains and 16 MiB for the knowledge read in hand, when the chunk figure is not zero) is below that
+of `analysedChunkBytes` for the chains and 16 MiB for the request in hand, when the chunk figure is not zero) is below that
 minimum fails construction.
 A chunk figure of zero starts as before, serves recipe arenas and refuses an open over a generator. The number of generation workers is
 the one figure a function arena adds.
