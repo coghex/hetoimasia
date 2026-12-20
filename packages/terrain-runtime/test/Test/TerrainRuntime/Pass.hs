@@ -94,11 +94,12 @@ spec = describe "The capability setting and guard of the multi-capability pass" 
       sequentialPaths ← examplePaths Concurrent.sequentialSpec
       parallelPaths ← examplePaths Parallel.spec
       (passPaths \\ (sequentialPaths <> parallelPaths)) `shouldBe` passPaths
-      -- what the pass leaves out runs once on one capability, and under no identity in the pass
-      (_, firstPassOnly) ← declaredPaths
+      -- every example of the families, repeated or not, runs once in the sequential order and never in the parallel group; what
+      -- the pass leaves out has no identity in the pass
+      (families, firstPassOnly) ← declaredPaths
       let times path = length . filter (== path)
-      forM_ firstPassOnly $ \path →
-        (path, times path (sequentialPaths <> parallelPaths), times path passPaths + times (Concurrent.passLabel : path) passPaths) `shouldBe` (path, 1, 0)
+      forM_ families $ \path → (path, times path sequentialPaths, times path parallelPaths) `shouldBe` (path, 1, 0)
+      forM_ firstPassOnly $ \path → (path, times path passPaths + times (Concurrent.passLabel : path) passPaths) `shouldBe` (path, 0)
   where
     reasons = \case
       Concurrent.Entry _ (Concurrent.Concurrent why) _ → [why]
