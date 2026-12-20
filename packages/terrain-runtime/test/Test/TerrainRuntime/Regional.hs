@@ -7,7 +7,22 @@
 -- the sky ('expectedKnowledge', below). The accounting is read from the service's own figures and
 -- checked by its invariants after every example. Every wait is a causal gate or a bounded wait for
 -- state; nothing sleeps; every thread is owned; every example builds its own service.
-module Test.TerrainRuntime.Regional (spec, fullSpec, directStore) where
+module Test.TerrainRuntime.Regional
+  ( spec
+  , fullSpec
+  , directStore
+
+    -- * Shared with the copies of a function arena
+  , Borrows
+  , borrowService
+  , guarded
+  , keep
+  , borrowOf
+  , settlementOf
+  , borrowIn
+  , cellsOf
+  , accountsOf
+  ) where
 
 import Control.Concurrent.MVar
 import Control.Concurrent.STM
@@ -186,6 +201,9 @@ settled svc lease = waitDrain $ do
 -- release is idempotent), so a failed expectation fails its example instead of leaving a borrow that
 -- keeps its service's drain waiting. Each example has its own.
 data Borrows = Borrows !Service !(IORef [RegionBorrow])
+
+borrowService ∷ Borrows → Service
+borrowService (Borrows svc _) = svc
 
 guarded ∷ Service → (Borrows → IO a) → IO a
 guarded svc body = do
@@ -480,16 +498,17 @@ convertibilitySpec =
       readiness `shouldBe` [(r, True) | r ← sort regions]
       case changesFromRuns (ChangeLimits maxBound) replacements of
         Left failure → expectationFailure (show failure)
-        Right changes →
+        Right changes | RegionRecipe source ← regionSnapshotGround snapshot →
           take 10
             [ (c, got, want)
             | r ← regions
             , c@(x, y, z) ← cellsOf r
-            , let got = cellMaterial (Q.cellAt (regionSnapshotSource snapshot) changes (tile x y z))
+            , let got = cellMaterial (Q.cellAt source changes (tile x y z))
                   want = expectedMaterial (fxSpec fx) (fxRemovals fx) c
             , got /= want
             ]
             `shouldBe` []
+        Right _ → expectationFailure "a snapshot of a recipe's arena is not over its recipe"
       Map.lookup pristine summaries `shouldBe` Just (Uniform (D.CellKnowledge D.SolidUnknown D.NoVoidHere))
       let known = knownAir (fxSpec fx) (fxRemovals fx) regions
       take 10
@@ -853,6 +872,8 @@ buildPressureSpec =
               BBlocked wait → atomically wait >> toEnd st b'
               BDone copies → pure (b', Right copies)
               BEdited {} → pure (b', Left "an edited probe")
+              BWaits → pure (b', Left "a build over a recipe waited for chunks")
+              BNeedsChunk _ → pure (b', Left "a build over a recipe named a chunk")
               BPressed busy → pure (b', Left ("pressed " <> show busy))
               BFailed h → pure (b', Left ("failed " <> show h))
               BDrained → pure (b', Left "drained")
@@ -895,6 +916,8 @@ buildPressureSpec =
       BPressed b → "pressed " <> show b
       BDone _ → "done"
       BEdited {} → "edited"
+      BWaits → "waits"
+      BNeedsChunk _ → "needs a chunk"
       BFailed h → "failed " <> show h
       BDrained → "drained"
 
@@ -955,6 +978,8 @@ driveBuild io st b0 look = go b0
         BBlocked wait → atomically wait >> go b'
         BDone copies → pure (b', Right copies)
         BEdited {} → pure (b', Left "an edited probe")
+        BWaits → pure (b', Left "a build over a recipe waited for chunks")
+        BNeedsChunk _ → pure (b', Left "a build over a recipe named a chunk")
         BPressed busy → pure (b', Left ("pressed " <> show busy))
         BFailed h → pure (b', Left ("failed " <> show h))
         BDrained → pure (b', Left "drained")

@@ -35,7 +35,6 @@ spec = describe "A function arena" $ do
   failing
   sharing
   lifecycle
-  notYet
 
 -- ---------------------------------------------------------------------------
 -- The open
@@ -464,18 +463,6 @@ lifecycle = do
 
 -- ---------------------------------------------------------------------------
 -- Not yet over a function arena
-
-notYet ∷ Spec
-notYet =
-  it "refuses each operation of a later slice through a function arena's lease as invalid, creating nothing" $ do
-    rig ← newRig
-    withRigService rig defaultConfig $ \svc → do
-      (_, lease) ← openGenerated svc rig "main"
-      held0 ← footprint svc
-      refusedWith <$> requestRegionSnapshot svc lease [region 0 0 0] >>= (`shouldSatisfy` isInvalid)
-      footprint svc `shouldReturn` held0
-      chunkCalls rig `shouldReturn` []
-      settleChecks svc
 
 -- ---------------------------------------------------------------------------
 -- Helpers

@@ -425,6 +425,9 @@ decide svc credit dec = do
             ]
       -- a surface read starts over with the whole demand of its first admission ('restartSurfaceSTM')
       forM_ others (\r → restartSurfaceSTM svc r >> readmitSTM svc r)
+      -- a regional copy is of the version it pinned, whatever commits: only its ask is made again, where the commit ended the work
+      -- that was loading one of its chunks
+      forM_ [r | (r, q) ← sortOn (reqSeq . snd) (Map.toList (stateRequests after)), reqArena q == Just aid, CRegions {} ← [reqCmd q], reqModel q, not (all (chunkHeld after aid . R.demandRegion) (reqDemand q))] (askCopyAgainSTM svc)
     regionGeneration st aid region =
       case [R.regionGeneration r | r ← R.modelRegions (stateModel st), R.regionArena r == aid, R.regionCoord r == region] of
         g : _ → Just g

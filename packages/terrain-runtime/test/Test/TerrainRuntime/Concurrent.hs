@@ -35,6 +35,7 @@ import qualified Test.TerrainRuntime.ViewChunks as ViewChunks
 import qualified Test.TerrainRuntime.FunctionArena as FunctionArena
 import qualified Test.TerrainRuntime.FunctionGround as FunctionGround
 import qualified Test.TerrainRuntime.FunctionEdits as FunctionEdits
+import qualified Test.TerrainRuntime.FunctionRegional as FunctionRegional
 import qualified Test.TerrainRuntime.FunctionReplacements as FunctionReplacements
 import qualified Test.TerrainRuntime.FunctionKnowledge as FunctionKnowledge
 import qualified Test.TerrainRuntime.RevealChain as RevealChain
@@ -151,6 +152,7 @@ entries =
   , Entry "FunctionKnowledge" (Concurrent "knowledge reads over the game's generator: the owner, the generation workers' packing and analyses, and callers' threads, observed at rest") FunctionKnowledge.spec
   , Entry "FunctionEdits" (Concurrent "removal and narrowing over the game's generator: the owner, the generation workers' packing and analyses, and callers' threads, ordered by held calls and observed at rest") FunctionEdits.spec
   , Entry "FunctionReplacements" (Concurrent "replacements over the game's generator: the owner, the generation workers' packing and analyses, and callers' threads, observed at rest") FunctionReplacements.spec
+  , Entry "FunctionRegional" (Concurrent "regional snapshots over the game's generator: the owner, the generation workers' packing and analyses, and callers' threads, ordered by held calls and observed at rest; its heap walk reads one settled copy's own value") FunctionRegional.spec
   , Entry "Oracle" (Concurrent "the service against an independent model, through the owner") Oracle.spec
   , Entry "Interleaving" (Concurrent "orders of the owner's work, ordered by gates") Interleaving.spec
   , Entry "Closure" (Concurrent "closure against pending work, ordered by gates") Closure.spec

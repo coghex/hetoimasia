@@ -65,6 +65,14 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , knowledgeSkies
   , namedSkies
   , knowledgeChunks
+  , copyBuildOf
+  , copyChunks
+  , chunkHeld
+  , askCopySTM
+  , askCopyAgainSTM
+  , endCopyAskSTM
+  , followCopySTM
+  , copyAskWaits
   , editChunksOf
   , editAsksChunk
   , restartSurfaceSTM
@@ -214,10 +222,10 @@ import Hetoimasia.Terrain.Runtime.Internal.Types
 import qualified Hetoimasia.Terrain.Runtime.Backed.Txn as Txn
 import Hetoimasia.Terrain.Runtime.Backed.Fault (StorageFault)
 import Hetoimasia.Terrain.Runtime.Backed.Surface (surfaceProbe)
-import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (regionReservation)
-import Hetoimasia.Terrain.Runtime.Backed.Regional (buildProbing)
+import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (generatedReservation, regionReservation)
+import Hetoimasia.Terrain.Runtime.Backed.Regional (Build, buildAsk, buildChunks, buildInHand, buildProbing)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Condition (..), GrowthDecision (..), buildLive, conditions, proposeGrowth, storeVersion)
-import Hetoimasia.Terrain.Runtime.Store.Internal.State (StoreConfig)
+import Hetoimasia.Terrain.Runtime.Store.Internal.State (StoreConfig, maxReaders)
 import Hetoimasia.Terrain.Source (Source)
 import Hetoimasia.Terrain.Generated (Chunks, GeneratedSource, askedChunks, dropChunk, generatedHighest, generatedLowest, generatedMaterials, holding, readsSky, withSkyLevel)
 
@@ -797,6 +805,27 @@ knowledgeChunks st req = case (reqCmd req, reqArena req >>= \aid → Map.lookup 
   (CGeneratedKnowledge tile skies _, Just (GenSource source _ _)) → [R.demandRegion d | d ← knowledgeDemands source tile skies, R.demandChunk d]
   _ → []
 
+-- | The build of a regional copy of a function arena that a request has in flight, if it has one.
+copyBuildOf ∷ St → RequestId → Maybe Build
+copyBuildOf st rid = case Map.lookup (GatherRequest rid) (stateGathers st) of
+  Just task | RegionalRead b ← gatherRun task, isJust (buildChunks b) → Just b
+  _ → Nothing
+
+-- | The chunks a regional copy's build needs analysed to go on ('buildInHand'): those of the part of a region's knowledge it is in.
+-- None for any other request, or at any other step.
+copyChunks ∷ St → RequestId → [RegionCoord]
+copyChunks st rid = maybe [] buildInHand (copyBuildOf st rid)
+
+-- | Whether a function arena holds a region's chunk and is not letting it go, as the model charges it.
+chunkHeld ∷ St → ArenaId → RegionCoord → Bool
+chunkHeld st aid region =
+  or
+    [ isJust (R.regionChunkBytes r) && not (R.regionEvicting r) && not (R.regionChunkEvicting r)
+    | r ← R.modelRegions (stateModel st)
+    , R.regionArena r == aid
+    , R.regionCoord r == region
+    ]
+
 -- | WHETHER AN EDIT ASKS FOR ITS CELL'S CHUNK: over a function arena, exactly when the cell lies between the stated levels, whatever
 -- its column's sky level, so a cell of open sky between them asks too; below the lowest or at or above the highest it asks for none.
 -- Never over a recipe.
@@ -1260,9 +1289,10 @@ requestRecordBytes limits req
   | otherwise = recordBytesOf limits (reqCmd req)
 
 -- | Command slots the service holds for requests the model has no record of: a
--- settled result not yet taken, and a pending open or attach.
+-- settled result not yet taken, and a pending open or attach. A regional request's is here but while the model holds the ask a
+-- copy of a function arena makes for a part ('askCopySTM'), whose record has the slot then.
 slotsHeldHere ∷ St → Int
-slotsHeldHere st = retainedResults st + pendingAcquisitions st + countReqs waitingReadmission st + countReqs (\req → (isCreatorCommand req || isRegionalReq req || isFixedReq req || isDemandless req) && not (isDone req)) st
+slotsHeldHere st = retainedResults st + pendingAcquisitions st + countReqs waitingReadmission st + countReqs (\req → (isCreatorCommand req || (isRegionalReq req && not (reqModel req)) || isFixedReq req || isDemandless req) && not (isDone req)) st
 
 -- | Opens and attaches admitted and not yet settled. A settled one holds no
 -- acquisition: it either made its arena and lease (and left the table) or failed
@@ -1349,7 +1379,7 @@ limitRows config st =
       | isAcquisition req = 1
       | isCreatorCommand req = 1
       | isFixedReq req = 1
-      | isRegionalReq req = 1
+      | isRegionalReq req = if reqModel req then 0 else 1
       | isDemandless req = 1
       | waitingReadmission req = 1
       | otherwise = 0
@@ -1706,8 +1736,7 @@ decide editStep svc st rid = \case
           command = CEdited (editedUnits prepares (length regions)) regions
   SubRegions lease regions → case liveArena lease of
     Left short → pure (Left short)
-    Right (_, _, _, arena) | functionArena arena → pure notYet
-    Right (lid, ls, aid, _) → case regionsInvalid regions of
+    Right (lid, ls, aid, arena) → case if functionArena arena then copyInvalid <|> regionsInvalid regions else regionsInvalid regions of
       Just why → pure (Left (ShortRefused (RefusedInvalid why)))
       Nothing → case allocate (stateNextHold st) of
         Left refused → pure (Left (ShortRefused refused))
@@ -1729,7 +1758,7 @@ decide editStep svc st rid = \case
                         }
                     pure (Right (Insertion (CRegions regions (HoldId hid)) (Just lid) (leaseClient ls) (Just aid) False [] Nothing))
       where
-        reservation = regionReservation (length regions)
+        reservation = (if functionArena arena then generatedReservation else regionReservation) (length regions)
   SubRemove lease tile precondition → editCommand lease tile precondition (CRemove tile precondition)
   -- A REPLACEMENT: the arena's table decides first (a retained receipt for this very request answers at once, whatever the content
   -- is now and with the table full; the identity held for another request conflicts; one still in flight is refused), then the
@@ -1787,9 +1816,12 @@ decide editStep svc st rid = \case
       | otherwise → editCommand lease tile precondition (CNarrow tile expected target precondition)
   where
     config = serviceConfig svc
-    -- WHAT IS NOT YET SERVED OVER A FUNCTION ARENA is refused before admission and creates nothing: a regional snapshot, until its
-    -- slice
-    notYet = Left (ShortRefused (RefusedInvalid "not yet served over an arena whose ground is a function"))
+    -- WHETHER THE CONFIGURATION CAN NEVER SERVE A COPY OF A FUNCTION ARENA, decided from it alone: a part of a copy asks for up to
+    -- 'readAnalysedChunkLimit' chunks in one query, and one reader pin of the arena is left that no copy's build holds ('pinToSpare')
+    copyInvalid
+      | R.limitQueryRegions (configLimits config) < fromIntegral readAnalysedChunkLimit = Just "the configured query limit holds fewer regions than a part of a function arena's copy asks for"
+      | min (toInteger maxReaders) (A.ebsReadersPerArena (configEditBank config)) < 2 = Just "a copy of a function arena needs two reader pins an arena, and the edit bank is configured for fewer"
+      | otherwise = Nothing
     -- Whether a region set can never be a snapshot: decided before any region is enumerated beyond the
     -- hold's cap, from the request and the configuration alone.
     regionsInvalid regions
@@ -2888,21 +2920,86 @@ readmitSTM svc rid = do
             let admitted = either (const False) (const True) outcome
             modifySt svc $ \s →
               s {stateRequests = Map.insert rid req {reqModel = admitted, reqDemand = demands', reqPhase = Waiting} (stateRequests s)}
-            -- Every refusal is either temporary pressure, which keeps the request
-            -- waiting (charged) to be admitted again, or permanent, which ends it
-            -- with a typed failure; nothing can wait on a refusal that will not clear.
-            case outcome of
-              Right _ → pure ()
-              Left refusal → case refusal of
-                R.Busy _ → pure ()
-                R.RetainedEditsExhausted {} → do
-                  recordDefect svc (AccountingDefect "the model's edit reservation refused a removal: it is sized never to")
-                  terminate svc rid (Failed (HostFailure "the model's edit reservation refused a removal"))
-                R.Invalid reason → terminate svc rid (Failed (Superseded (Text.pack ("no longer admissible: " <> show reason))))
-                R.Stale _ → terminate svc rid (Failed ArenaClosed)
-                R.ContractFailure why → do
-                  recordDefect svc (AccountingDefect (Text.pack (show why)))
-                  terminate svc rid (Failed (HostFailure (Text.pack ("resubmission: " <> show why))))
+            either (refusedDemand svc rid) (const (pure ())) outcome
+
+-- | What the model's refusal of an admitted request's demand comes to. Every refusal is either temporary pressure, which keeps the
+-- request waiting (charged) to be admitted again, or permanent, which ends it with a typed failure; nothing can wait on a refusal
+-- that will not clear.
+refusedDemand ∷ Service → RequestId → R.Refusal → STM ()
+refusedDemand svc rid = \case
+  R.Busy _ → pure ()
+  R.RetainedEditsExhausted {} → do
+    recordDefect svc (AccountingDefect "the model's edit reservation refused a removal: it is sized never to")
+    terminate svc rid (Failed (HostFailure "the model's edit reservation refused a removal"))
+  R.Invalid reason → terminate svc rid (Failed (Superseded (Text.pack ("no longer admissible: " <> show reason))))
+  R.Stale _ → terminate svc rid (Failed ArenaClosed)
+  R.ContractFailure why → do
+    recordDefect svc (AccountingDefect (Text.pack (show why)))
+    terminate svc rid (Failed (HostFailure (Text.pack ("resubmission: " <> show why))))
+
+-- ---------------------------------------------------------------------------
+-- A regional copy's asks
+
+-- | THE ASK A COPY OF A FUNCTION ARENA MAKES FOR ONE PART of a region's work: an explicit query for the part's chunks and no cell, in
+-- place of the one before it, which ends in the same transaction. Refused for room it holds nothing and is made again when room is
+-- freed ('copyAskWaits'); a request is never refused or failed for it. No region ends the ask and makes none.
+askCopySTM ∷ Service → RequestId → [RegionCoord] → STM ()
+askCopySTM svc rid regions = do
+  st ← readSt svc
+  forM_ (Map.lookup rid (stateRequests st)) $ \req →
+    forM_ (reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st)) $ \(aid, arena) → do
+      when (reqModel req) (withdrawRecord svc rid req)
+      let demands = [R.RegionDemand region noCell True | region ← regions]
+      outcome ← if null regions then pure Nothing else Just <$> applyEvent svc (R.SubmitQuery rid aid (arenaRevision arena) demands)
+      let admitted = maybe False (either (const False) (const True)) outcome
+      modifySt svc (\s → s {stateRequests = Map.insert rid req {reqModel = admitted, reqDemand = demands} (stateRequests s)})
+      forM_ outcome (either (refusedDemand svc rid) (const (pure ())))
+  where
+    noCell = let one = either (error . show) R.coverageTile (mkLocalCoord 0 0 0) in R.coverageDifference one one
+
+-- | Whether a request is a copy whose ask for its part's chunks was refused for room: it is made again when room is freed.
+copyAskWaits ∷ Req → Bool
+copyAskWaits req = case reqCmd req of
+  CRegions {} → not (reqModel req) && not (null (reqDemand req))
+  _ → False
+
+-- | Make a copy's ask again, as it stands.
+askCopyAgainSTM ∷ Service → RequestId → STM ()
+askCopyAgainSTM svc rid = do
+  st ← readSt svc
+  forM_ (Map.lookup rid (stateRequests st)) $ \req → askCopySTM svc rid (map R.demandRegion (reqDemand req))
+
+-- | A copy's build is over, whatever ended it: its ask ends, and the hand if it has it.
+endCopyAskSTM ∷ Service → RequestId → STM ()
+endCopyAskSTM svc rid = do
+  st ← readSt svc
+  forM_ (Map.lookup rid (stateRequests st)) $ \req → unless (null (reqDemand req)) (askCopySTM svc rid [])
+  endReadHand svc rid
+
+-- | THE ASK AND THE HAND FOLLOW THE BUILD, in the transaction that keeps its new state: the ask is for the chunks of the part it is in
+-- now ('buildAsk'); and the hand, if the copy has it, goes from one part to the next, every chunk of which is in memory, with the
+-- analysed chunks the two parts share, the others released in this step, and ends with the region's last part, or where the next
+-- part's chunks are not all in memory.
+followCopySTM ∷ Service → RequestId → Build → STM ()
+followCopySTM svc rid b = do
+  before ← readSt svc
+  forM_ (Map.lookup rid (stateRequests before)) $ \req →
+    when (map R.demandRegion (reqDemand req) /= buildAsk b) (askCopySTM svc rid (buildAsk b))
+  st ← readSt svc
+  forM_ (stateReadHand st) $ \hand → when (handRequest hand == rid) $ do
+    let wanted = buildInHand b
+        served = maybe False reqModel (Map.lookup rid (stateRequests st)) && all (chunkHeld st (handArena hand)) wanted
+    if null wanted || not served
+      then endReadHand svc rid
+      else when (handChunks hand /= wanted) (keepInHand hand wanted)
+  where
+    keepInHand hand@ReadHand {handGround = PieceGround _ _ analysedVar} wanted = do
+      modifyTVar' analysedVar (Map.filterWithKey (\region _ → region `elem` wanted))
+      modifySt svc $ \s →
+        s
+          { stateReadHand = Just hand {handChunks = wanted}
+          , stateReadAnalyses = Map.filterWithKey (\(_, region) rec → analysisAttempt rec /= handAttempt hand || region `elem` wanted) (stateReadAnalyses s)
+          }
 
 -- | Give a grant back: its staging and control, and its cache entries (unpinned, then dropped).
 releaseCredit ∷ Grant → Admission → Admission

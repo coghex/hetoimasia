@@ -1,12 +1,13 @@
--- | The request in hand (D-23 as amended): which knowledge read or edit over a function arena holds analysed chunks, and what it
--- does next.
+-- | The request in hand (D-23 as amended): which knowledge read, edit or regional copy over a function arena holds analysed chunks,
+-- and what it does next.
 --
 -- What is known of a cell of a function arena is one evaluation of the kernel's query over the analysed chunks its demand asks for,
 -- at most four; an edit's plan runs over the chunks of its cells analysed, one or two. At most one request of the service holds any at a time. A
 -- read needs the hand when its demand asks for a chunk and all of its demand is in memory, so that it waits in hand for no load and
 -- no room. An edit that asked for chunks needs it while it is the edit its arena would offer for the slot but for its ground,
 -- every chunk it asked for held ("Hetoimasia.Terrain.Runtime.Internal.Backed".'Hetoimasia.Terrain.Runtime.Internal.Backed.editsForHand'). The
--- requests that need it wait in a line of their own ('handLine'), written by the owner's choice, in admission order; a request that
+-- build of a regional copy needs it for each part of a region's knowledge that reads a chunk, once every chunk of the part is in
+-- memory. The requests that need it wait in a line of their own ('handLine'), written by the owner's choice, in admission order; a request that
 -- waits there takes no turn.
 --
 -- In hand, an edit has its chunks analysed on a generation worker, one after another, and is then offered for the slot; its plan
@@ -19,6 +20,10 @@
 -- step of that read is given the ground here ('groundedRun') and keeps none of it, so the hand's end ('endReadHand') releases every
 -- analysed chunk at once, whatever the read still has in flight.
 --
+-- In hand, a copy has the chunks of its part analysed in the same way, and its build, already pinned, is stepped with them
+-- ('copyGround'). It goes from a part to the next with the chunks both read, and gives the hand up by each region's end
+-- ('Hetoimasia.Terrain.Runtime.Internal.Core.followCopySTM'), to wait for it again at the back of the line.
+--
 -- The chains' piece in hand is another holder with a count and a reservation of its own: neither waits for the other.
 module Hetoimasia.Terrain.Runtime.Internal.Hand
   ( HandNeed (..)
@@ -27,6 +32,8 @@ module Hetoimasia.Terrain.Runtime.Internal.Hand
   , handStepSTM
   , readAnalysisCurrent
   , groundedRun
+  , copyGround
+  , copyStandingOf
   , knowledgeRun
   , handChunksFor
   , editEnv
@@ -43,9 +50,13 @@ import Data.Word (Word64)
 import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord)
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Residency (ArenaId, RequestId)
+import qualified Hetoimasia.Terrain.Residency as R
+import Hetoimasia.Terrain.Runtime.Backed.Reads (CopyPart (..), CopyStanding (..))
+import Hetoimasia.Terrain.Runtime.Backed.Regional (buildVersion)
 import Hetoimasia.Terrain.Runtime.Internal.Chain (newAttempt)
 import Hetoimasia.Terrain.Runtime.Internal.Core
 import Hetoimasia.Terrain.Runtime.Internal.Types
+import Hetoimasia.Terrain.Runtime.Store.Internal.Model (storeVersion)
 
 -- | Where a read whose demand is in memory stands with the hand.
 data HandNeed
@@ -63,7 +74,7 @@ data HandNeed
 -- edit, 'HandRead' is its chunk analysed: it may be offered for the slot.
 handNeed ∷ St → RequestId → Req → HandNeed
 handNeed st rid req
-  | null (handChunksFor st req) = HandNone
+  | null (handChunksFor st rid req) = HandNone
   | otherwise = case stateReadHand st of
       Nothing
         | fmap fst (listToMaybe (sortOn snd (Map.toList (stateHandLine st)))) == Just rid → HandStep
@@ -73,9 +84,10 @@ handNeed st rid req
         | all ((== Just (AnalysisEnded AnalysisMade)) . phaseOf st hand) (handChunks hand) → HandRead
         | otherwise → HandStep
 
--- | The chunks a request has analysed in hand: a knowledge read's, or those an edit asked for. None for any other request.
-handChunksFor ∷ St → Req → [RegionCoord]
-handChunksFor st req = knowledgeChunks st req <> editChunksOf st req
+-- | The chunks a request has analysed in hand: a knowledge read's, those an edit asked for, or those of the part a regional copy's
+-- build is in. None for any other request.
+handChunksFor ∷ St → RequestId → Req → [RegionCoord]
+handChunksFor st rid req = knowledgeChunks st req <> editChunksOf st req <> copyChunks st rid
 
 -- | Whether an analysis for a read is unclaimed or on a worker, one whose read has ended included: no other starts until it ends.
 beingMade ∷ St → Bool
@@ -114,7 +126,7 @@ handStepSTM svc rid = do
             Nothing → do
               attempt ← newAttempt svc
               ground ← PieceGround source chunks <$> newTVar Map.empty
-              let hand = ReadHand rid aid (handChunksFor st req) attempt ground
+              let hand = ReadHand rid aid (handChunksFor st rid req) attempt ground
               modifySt svc (\cur → cur {stateReadHand = Just hand, stateHandLine = Map.delete rid (stateHandLine cur)})
               True <$ analyseNext hand
             Just hand → case [(region, result) | region ← handChunks hand, Just (AnalysisEnded result) ← [phaseOf st hand region], result /= AnalysisMade] of
@@ -166,6 +178,42 @@ groundedRun st rid = case (stateReadHand st, Map.lookup rid (stateRequests st)) 
         let ground = foldr D.withChunk D.noGround (Map.elems analysed)
         pure (Just (queryOver (D.mkFunctionEnvWithSkies (D.envLimits (arenaEnv arena)) source (namedSkies tile skies) ground) tile))
   _ → pure Nothing
+
+-- | The environment a step of a regional copy's build is given: the analysed chunks of its part, when the copy has the hand with every
+-- one made; 'Nothing' at any other step.
+copyGround ∷ St → RequestId → STM (Maybe D.Env)
+copyGround st rid = case (stateReadHand st, Map.lookup rid (stateRequests st)) of
+  (Just hand, Just req)
+    | CRegions {} ← reqCmd req
+    , HandRead ← handNeed st rid req
+    , Just arena ← Map.lookup (handArena hand) (stateArenas st)
+    , PieceGround source _ analysedVar ← handGround hand → do
+        analysed ← readTVar analysedVar
+        pure (Just (D.mkFunctionEnvWithSkies (D.envLimits (arenaEnv arena)) source [] (foldr D.withChunk D.noGround (Map.elems analysed))))
+  _ → pure Nothing
+
+-- | WHERE A REGIONAL COPY'S REQUEST STANDS, read from the state: the facts of its one decision ('copyMove'). A build over a recipe is
+-- always served. Over a function's ground one is when it has the chunks of its part in memory and, for the part's evaluations, in
+-- hand.
+copyStandingOf ∷ St → RequestId → CopyStanding
+copyStandingOf st rid =
+  CopyStanding
+    { copyPending = case reqPhase <$> request of Just Waiting → True; _ → False
+    , copyBuild = case gatherRun <$> Map.lookup (GatherRequest rid) (stateGathers st) of
+        Just (RegionalRead b) → Just (buildVersion b, maybe PartServed partOf (request <* copyBuildOf st rid))
+        _ → Nothing
+    , copyMaintenanceOwed = maybe False (`Set.member` stateNeedsMaintenance st) arena
+    , copyCommitted = maybe 0 (storeVersion . arenaStore) (arena >>= \aid → Map.lookup aid (stateArenas st))
+    }
+  where
+    request = Map.lookup rid (stateRequests st)
+    arena = request >>= reqArena
+    partOf req
+      | copyAskWaits req = PartRefused
+      | all (\d → maybe False (\aid → chunkHeld st aid (R.demandRegion d)) (reqArena req)) (reqDemand req)
+      , handNeed st rid req `elem` [HandNone, HandRead] =
+          PartServed
+      | otherwise = PartWaits
 
 -- | THE ENVIRONMENT AN EDIT'S PLAN RUNS OVER: a recipe arena's own; over a function arena the one that calls no function of the game
 -- ('D.mkFunctionEnvWithSkies'), with no level named, and the edit's analysed chunks supplied, every one it asked for, read from its

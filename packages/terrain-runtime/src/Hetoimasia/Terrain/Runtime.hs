@@ -156,7 +156,8 @@ module Hetoimasia.Terrain.Runtime
   , regionSnapshotContentRevision
   , regionSnapshotKnowledgeRevision
   , regionSnapshotGeneration
-  , regionSnapshotSource
+  , RegionGround (..)
+  , regionSnapshotGround
   , regionSnapshotRegions
   , regionTerrain
   , regionKnowledge
@@ -165,6 +166,7 @@ module Hetoimasia.Terrain.Runtime
   , regionCellKnowledge
   , regionSnapshotFootprint
   , regionSnapshotReservation
+  , generatedRegionSnapshotReservation
   , RegionWork
   , regionSnapshotWork
   , workColumnsRead
@@ -303,20 +305,22 @@ import Control.DeepSeq (NFData)
 import Hetoimasia.Terrain.Runtime.Backed.Port (StoragePort (..), storagePort)
 import Hetoimasia.Terrain.Runtime.Backed.Fault (FullWhy (..), IntegritySource (..), StorageFault (..), faultCode)
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy
-  ( RegionPart (..)
+  ( RegionGround (..)
+  , RegionPart (..)
   , RegionSnapshot
   , RegionWork
   , regionCell
   , regionChanges
   , regionCellKnowledge
   , regionKnowledge
+  , generatedReservation
   , regionReservation
   , regionSnapshotContentRevision
   , regionSnapshotGeneration
   , regionSnapshotIncarnation
   , regionSnapshotKnowledgeRevision
   , regionSnapshotRegions
-  , regionSnapshotSource
+  , regionSnapshotGround
   , regionSnapshotWork
   , regionTerrain
   , snapshotFootprint
@@ -867,6 +871,11 @@ withRegionSnapshot svc lease regions body = mask $ \restore →
 regionSnapshotReservation ∷ Int → Word64
 regionSnapshotReservation = regionReservation
 
+-- | The same for a regional snapshot of this many regions of an arena whose ground is a function: its record, the most each region can
+-- hold with its packed chunk and what holds the chunk, and one region's build scratch.
+generatedRegionSnapshotReservation ∷ Int → Word64
+generatedRegionSnapshotReservation = generatedReservation
+
 -- | The accounted bytes a regional snapshot holds, measured on the value: its charge from its settlement
 -- to its release.
 regionSnapshotFootprint ∷ RegionSnapshot → Word64
@@ -990,7 +999,7 @@ inspectInvariants svc = atomically $ do
              , region `notElem` pieceNamed p
                  || fmap (\rec → (analysisAttempt rec, analysisPhase rec)) (Map.lookup (pieceArena p, region) (stateAnalyses st)) /= Just (pieceAttempt p, AnalysisEnded AnalysisMade)
              ]
-  -- the request in hand, a knowledge read or an edit, is a live request of the table, admitted, that asks for the chunks it names (or
+  -- the request in hand, a knowledge read, an edit or a regional copy, is a live request of the table, admitted, that asks for the chunks it names (or
   -- an edit whose plan the slot still runs, whatever has become of the request: its hand ends with the slot), and its ground holds
   -- only those of them whose analysis it made
   let slotRunsRemoval rid = maybe False ((== SlotRemoval rid) . slotWork) (stateSlot st)
@@ -998,7 +1007,7 @@ inspectInvariants svc = atomically $ do
     Nothing → pure []
     Just h@ReadHand {handGround = PieceGround _ _ analysedVar} → do
       analysed <- readTVar analysedVar
-      let asks = maybe [] (\req → if reqModel req then knowledgeChunks st req <> editChunksOf st req else []) (Map.lookup (handRequest h) (stateRequests st))
+      let asks = maybe [] (\req → if reqModel req then knowledgeChunks st req <> editChunksOf st req <> copyChunks st (handRequest h) else []) (Map.lookup (handRequest h) (stateRequests st))
       pure $
         [ "the request in hand, " <> show (handRequest h) <> ", names chunks " <> show (handChunks h) <> " but its request asks for " <> show asks
         | not (slotRunsRemoval (handRequest h))
