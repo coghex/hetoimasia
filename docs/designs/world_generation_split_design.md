@@ -61,7 +61,7 @@ concrete precondition
 - [x] WGS-6. Copy and draw generated ground — [#962]
 - [x] WGS-44. Move the 2D terrain render examples onto function ground — [#960]
 - [ ] WGS-45. Plan regional knowledge by runs over function ground — [deferred]: a measured build of WGS-6 shows the cell-by-cell plan is too slow
-- [ ] WGS-40. Move the regional snapshot examples onto a function arena
+- [x] WGS-40. Move the regional snapshot examples onto a function arena — [#965]
 - [ ] WGS-41. Delete the recipe side of the terrain service's fixtures and the last recipe examples of its suites
 - [x] WGS-7. Read and edit a host-opened generated arena from Lua — [#955]
 - [ ] WGS-11. Move the Lua terrain suites onto a host-opened function arena
