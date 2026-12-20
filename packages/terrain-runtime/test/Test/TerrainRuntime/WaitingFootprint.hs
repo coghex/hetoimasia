@@ -37,7 +37,6 @@ import Hetoimasia.Terrain.Query (Run (..))
 import Hetoimasia.Terrain.Residency (RequestInfo (..), commandRecordBytes, limitHoldRegions, modelRequests)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Settlement
-import Hetoimasia.Terrain.Source (SourceSpec)
 import Test.Hspec
 import Test.TerrainRuntime.Fixtures
 import Test.TerrainRuntime.Heap (Retained (..), retainedDataBeside)
@@ -49,7 +48,7 @@ import Test.TerrainRuntime.Usage (usageSTM)
 -- snapshot), and what its answer must reach for the example to have measured that size.
 data Case = Case
   { caseName ∷ String
-  , caseGround ∷ CaseGround
+  , caseGround ∷ GeneratorSpec Ground
   , caseSubmit ∷ Service → Endpoint → ArenaLease → IO (Either Refused Request)
   , caseDemanded ∷ Int
   , caseSnapshot ∷ Int
@@ -66,9 +65,6 @@ data Case = Case
   -- none for another read.
   }
 
--- | The ground of a case's arena: a function's, or a recipe's for a case that has not moved to one.
-data CaseGround = OverFunction (GeneratorSpec Ground) | OverRecipe SourceSpec
-
 spec ∷ Spec
 spec = describe "A staged read's record, waiting for its host's grant" $
   forM_ cases $ \c → forM_ [False, True] $ \preparing →
@@ -81,11 +77,11 @@ spec = describe "A staged read's record, waiting for its host's grant" $
 -- known of a cell have one size.
 cases ∷ [Case]
 cases =
-  [ Case "a cell" (OverFunction groundSpec) (\svc ep lease → cellWith svc ep lease (tile 3 3 0)) 1 0 [("ACell", 1), ("CornerSolid", 1)] (\case ACell _ → pure (); other → unexpected other) 256 0
-  , Case "a surface" (OverRecipe soilOverStone) (\svc ep lease → surfaceWith svc ep lease (column 3 3)) 1 0 [("ASurface", 1)] (\case ASurface _ → pure (); other → unexpected other) 272 0
-  , Case "what is known of a cell" (OverRecipe soilOverStone) (\svc ep lease → knowledgeWith svc ep lease (tile 3 3 0)) 1 0 [("AKnowledge", 1)] (\case AKnowledge _ → pure (); other → unexpected other) 264 0
-  , Case "a column of one level" (OverFunction groundSpec) (\svc ep lease → columnWith svc ep lease (column 3 3) (range 0 1)) 1 0 [("AColumn", 1), ("Run", 1)] (columnReached (0, 1) 1) (columnBound 1) 1
-  , Case "a column of 8,192 levels over 257 regions answering 1,024 runs" (OverFunction alternating) (\svc ep lease → columnWith svc ep lease (column 0 0) (range 16 8208)) 257 0 [("AColumn", 1), ("Run", 1024)] (columnReached (16, 8208) 1024) (columnBound 1024) 1024
+  [ Case "a cell" groundSpec (\svc ep lease → cellWith svc ep lease (tile 3 3 0)) 1 0 [("ACell", 1), ("CornerSolid", 1)] (\case ACell _ → pure (); other → unexpected other) 256 0
+  , Case "a surface" groundSpec (\svc ep lease → surfaceWith svc ep lease (column 3 3)) 1 0 [("ASurface", 1)] (\case ASurface _ → pure (); other → unexpected other) 312 0
+  , Case "what is known of a cell" groundSpec (\svc ep lease → knowledgeWith svc ep lease (tile 3 3 1)) 1 0 [("AKnowledge", 1)] (\case AKnowledge _ → pure (); other → unexpected other) 296 0
+  , Case "a column of one level" groundSpec (\svc ep lease → columnWith svc ep lease (column 3 3) (range 0 1)) 1 0 [("AColumn", 1), ("Run", 1)] (columnReached (0, 1) 1) (columnBound 1) 1
+  , Case "a column of 8,192 levels over 257 regions answering 1,024 runs" alternating (\svc ep lease → columnWith svc ep lease (column 0 0) (range 16 8208)) 257 0 [("AColumn", 1), ("Run", 1024)] (columnReached (16, 8208) 1024) (columnBound 1024) 1024
   , snapshot [region 0 0 0]
   , -- wholly below the lowest level the ground states, and their face neighbours too: no copy of them asks for a chunk
     snapshot (regions cap)
@@ -121,7 +117,7 @@ cases =
     snapshot named =
       Case
         ("a regional snapshot of " <> show (length named) <> (if length named == 1 then " region" else " regions"))
-        (OverFunction groundSpec)
+        groundSpec
         (\svc ep lease → regionsWith svc ep lease named)
         0
         (length named)
@@ -169,10 +165,7 @@ boundFor preparing c
 measured ∷ Bool → Case → IO ()
 measured preparing c = withServiceUsing config alwaysAdmitting noProbe $ \svc → do
   client ← okOf (registerClient svc)
-  opened ← case caseGround c of
-    OverFunction ground → openGeneratedArena svc client "main" ground
-    OverRecipe source → openArena svc client "main" source
-  lease ← expectRight opened >>= await svc >>= expectSuccess
+  lease ← okOf (openGeneratedArena svc client "main" (caseGround c)) >>= await svc >>= expectSuccess
   host ← newHost False
   counter ← newIORef 0
   runs ← newTVarIO 0
@@ -193,6 +186,17 @@ measured preparing c = withServiceUsing config alwaysAdmitting noProbe $ \svc �
   -- the palette itself, evaluated, so that what the walk leaves out is what the palette holds and nothing the arena holds beside it
   palette ← maybe (fail (caseName c <> ": no arena while it waits")) (evaluate . viewPalette) arena
   (walked, references) ← retainedDataBeside skipped (["PreparedSettlement"] <> dropped <> nameBytes <> map fst (caseAnswer c)) palette record
+  let demanded = [length (requestRegions r) | r ← modelRequests model]
+      backing = sum (map regionalChargeReserved regional)
+      modelCharge = sum [commandRecordBytes (fromIntegral n) | n ← demanded]
+      serviceCharge = retained - base - backing
+      charged = modelCharge + serviceCharge
+  -- the measurement, before anything below can fail
+  printLine
+    ( caseName c <> ", " <> (if preparing then "preparing" else "direct") <> ": waiting record and answer " <> show (retBytes walked)
+        <> " B (bound " <> show (boundFor preparing c) <> " B) against " <> show charged <> " B charged (model " <> show modelCharge
+        <> " B for " <> show (sum demanded) <> " regions, service record " <> show serviceCharge <> " B)"
+    )
   retThunks walked `shouldBe` 0
   -- one delivery, by the record's own references: the answer is referred to once (by the phase, or by the prepared settlement that
   -- holds it), and a prepared settlement once for a preparing host and never otherwise
@@ -212,25 +216,15 @@ measured preparing c = withServiceUsing config alwaysAdmitting noProbe $ \svc �
   -- read is model-backed, and every ledger charges at least what the service holds
   [(censusRegions r, censusSettled r, censusModelRecord r) | r ← censusRequests census] `shouldBe` [(caseDemanded c, False, caseDemanded c > 0)]
   disagreed `shouldBe` []
-  let demanded = [length (requestRegions r) | r ← modelRequests model]
   demanded `shouldBe` [caseDemanded c | caseDemanded c > 0]
   -- a regional snapshot's backing is reserved apart, for the regions it names, and charged to the retained bank beside the record:
   -- the whole reservation, until the settlement replaces it with the footprint
   [(regionalChargeRegions r, regionalChargeReserved r, regionalChargeFootprint r) | r ← regional]
     `shouldBe` [(caseSnapshot c, generatedRegionSnapshotReservation (caseSnapshot c), Nothing) | caseSnapshot c > 0]
-  let backing = sum (map regionalChargeReserved regional)
-      modelCharge = sum [commandRecordBytes (fromIntegral n) | n ← demanded]
-      serviceCharge = retained - base - backing
-      charged = modelCharge + serviceCharge
   -- the retained bank holds the service's record of the request, a read's record, beside the backing
   serviceCharge `shouldBe` serviceRecordBytes c
   -- the record fits its service charge, the model's charge not counted
   fromIntegral (retBytes walked) `shouldSatisfy` (<= serviceCharge)
-  printLine
-    ( caseName c <> ", " <> (if preparing then "preparing" else "direct") <> ": waiting record and answer " <> show (retBytes walked)
-        <> " B (bound " <> show (boundFor preparing c) <> " B) against " <> show charged <> " B charged (model " <> show modelCharge
-        <> " B for " <> show (sum demanded) <> " regions, service record " <> show serviceCharge <> " B)"
-    )
   -- granted, the read settles with the answer that waited, at the size measured, and is taken
   grant host
   _ ← waitFor (readTVar (hostSettled host) >>= check . not . null)
