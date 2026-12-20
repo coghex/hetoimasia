@@ -258,6 +258,23 @@ function. A job created for a view keeps no sky level: its load makes cells from
 (the kernel's `chunkGround`), so nothing of the game runs on the owner. A job it shares with a read keeps the read's checked sky level.
 A view's region is failed exactly when the model's `viewFailed` lists it.
 
+**A view's load failures (#982).** `setViewDemandTracked` is `setViewDemand` (the same transaction, admissions, refusals and
+`DemandReceipt`) that also gives an opaque `ViewDemand` exactly when the model stores a nonempty description, pending regions
+included, and a fresh one on every such replacement, identical input too. A description left empty by normalization and truncation
+withdraws the demand and gives none; a refused replacement leaves the current demand, its handle and its failures as they were.
+`viewLoadFailuresSTM` reads, in one transaction and without consuming anything, calling the game or asking for work, the arena
+incarnation the demand is over and, for each failed region, the content revision its load had and the original `Failure` the job
+failed with: a generator's `ChunkThrew` or `ChunkRefused` with its reason and coordinates, a page read's `StorageFailed` with its
+fault. Its regions are exactly the view's `viewFailed`; an empty map means no failure is recorded and claims nothing about
+readiness. The owner records a failure in the transaction that applies the model's `JobFailedFor`, for exactly the views that report
+names, with the job's arena, region and effective revision taken from the model before the report removes the job; a dropped
+interest left pending, a cancellation's acknowledgement or a discarded result records nothing, and a later edit never relabels a
+recorded fault. The first cause of each region is kept until the demand ends. A successful replacement through either setter,
+`clearViewDemand`, `closeView`, the client's end, the arena's close (whenever the model retires it) and the service's close end the
+handle and drop its failures in the same transaction; a handle read after that answers `RefusedAuthority`, or `RefusedClosed` once
+the service is closed, and another service's handle is always `RefusedAuthority`. A value already read is a snapshot and grants no
+authority over a later demand.
+
 **Snapshots.** `withSnapshot` works as over a recipe: it gives the loaded detail of the regions it pins, with the same charges, and keeps
 no chunk. A pinned region's chunk may still be taken alone as a victim; the snapshot answers every cell it answered, and the chunk is
 generated again when a read or a load needs it.
@@ -406,7 +423,7 @@ values.
 | Request table (`Req`) | The port inserts; whoever finds a request in the table removes and settles it | The owner, the port | Any | 256 accepted commands (model) | Removed in the transaction that settles it; a settled read stays until its result is taken |
 | Staged work (answer, prepared edit or a replacement's verdict), tagged with incarnation and revision | The owner | The commit transaction | The owner | One per request | Published only if the arena still has the tagged revision; otherwise recomputed, never relabeled |
 | Leases, clients, names | The port | The port, the owner | Any | 64 leases, four arenas | Released by `releaseLease`, `endClient`, arena closure or service closure; names freed at arena closure or when a pending open ends |
-| View demand registrations | The port | The owner (`Service` quantum) | Any | Eight views; latest-value descriptions | Cleared by `closeView`, `endClient`, arena or service closure |
+| View demand registrations, and each one's tracked demand (`viewTracked`: an identity, the arena incarnation and each failed region's revision and original `Failure`) | The port (the admitting, withdrawing and closing transactions install and drop a tracked demand); the owner adds a failure in the transaction that applies the model's `JobFailedFor`, for the views it names | The owner (`Service` quantum); `viewLoadFailuresSTM` and inspection read a tracked demand, never writing it | Any | Eight views; latest-value descriptions; one tracked demand per view, holding at most one entry per region of its stored description (the model's camera regions), each the value the job's requests are settled with, whose text, if any, is the service's own message and never an exception's. Bookkeeping like the line of reads: nothing reserved or charged for it in any bank | Cleared by `closeView`, `endClient`, arena or service closure; a tracked demand also by a successful replacement through either setter and by `clearViewDemand` |
 | Snapshot holds and the borrower count | The port acquires and releases | The owner (for closure) | Any | `specHoldRegions` per hold | Released on every exit of `withSnapshot`; closure waits for the count to reach zero |
 | Regional snapshot borrows (`stateRegional`): a copied hold, a retained-bank charge and a borrower each | The port admits, takes and releases; the owner settles (the charge becomes the footprint) and releases a borrow orphaned by its build | Inspection; the owner (closure) | Any | `specHoldRegions` regions each; the retained bank | Released exactly once, by whoever owns it then (see [Regional snapshots](#regional-snapshots)); closure waits for the borrower count |
 | Edited-region reads (`CEdited`): a command slot and the request's record (128 bytes and 128 for each region it names, 128 more when its host prepares its settlement, until the answer is taken, or, once cancelled, until its read has drained), and a reader pin for the read's life | The port admits and settles; the owner reads | Inspection | Any | `specHoldRegions` regions each; no bank beyond the request's record | Settled with the version it read; the pin and its credit are released on every exit (see [Edited regions](#edited-regions)) |
@@ -1070,8 +1087,9 @@ admitted, what holds it, every way it is released and the example that exercises
 that exit. `inspectInvariants` checks the structural rules after every example: the
 model's own invariants and charge rules, the two-way agreement between the request
 table and the model's records, lease and name consistency, no arena both live and
-retiring, the borrower count against the model's holds, and every service-wide limit's
-count against the entities that hold it (retiring arenas included).
+retiring, the borrower count against the model's holds, every tracked view demand's failed
+regions and arena against the model's view (a demand whose arena has closed, or whose view the model no longer holds, keeps
+nothing), and every service-wide limit's count against the entities that hold it (retiring arenas included).
 
 | Item | Admitted by | Held in | Released by | Exercised by |
 | --- | --- | --- | --- | --- |
@@ -1086,6 +1104,7 @@ count against the entities that hold it (retiring arenas included).
 | Victim | An admission's eviction set | The victim queue and the model | The owner discards the detail, then `VictimReleased` | Offload, Budgets |
 | Snapshot hold | `AcquireHold` | The model's hold, the borrower count and the snapshot backing ledger | `ReleaseHold` on every exit of `withSnapshot`; closure waits for zero | Budgets (snapshot), Lifecycle (borrower) |
 | Regional borrow (copied hold, reservation then footprint, borrower) | `SubRegions` in the admission transaction | The model's copied hold, `stateRegional`, the borrower count | `releaseRegionalSTM`, by the owner of the moment (see [Regional snapshots](#regional-snapshots)); closure waits for zero | Regional |
+| Tracked view demand (identity and failures) | `setViewDemandTracked` storing a description | The view's registration (`viewTracked`) | The next successful replacement through either setter, `clearViewDemand`, `closeView`, `endClient`, `closeArena`, `closeService`, each in its own transaction | FunctionGround ("a tracked demand keeps each failed region's original failure", "the views still sharing the held load"), Backed recovery ("view load failure") |
 | Defect | Detection | The bounded defect record | Never; read by inspection | Races, Lifecycle |
 
 ## Tests
@@ -1121,8 +1140,9 @@ outcome and every bank is empty. The fourth family, of four seeds, runs under ti
 service-wide limits (two arenas, five leases, two views, three clients) and, after
 every step including those taken inside a held borrow, requires each limit's count to
 equal the entities of every state that hold it (a closed arena whose snapshot is still
-borrowed included) and never to exceed the limit; the group asserts that it saw
-retiring arenas. The model-backed banks are checked too, in every run, under the owner's
+borrowed included) and never to exceed the limit. `Test.TerrainRuntime.Limits` holds a
+borrowed snapshot across arena closure and checks that the arena still occupies its place
+until the borrow is released. The model-backed banks are checked too, in every run, under the owner's
 accounting rule: **nothing is ever under-charged**. The model must charge at least what the
 service holds, for every bank, slot and arena in every state, and exactly only where the
 issue states an exact charge (a request's record, a removal's reservations, the slots and
