@@ -803,8 +803,8 @@ windowSpec =
             openGate gate
             untilPrinted world "done"
             printed ← outLines world
-            -- one terminal outcome, and not a success: the script ended the request first
-            [line | line ← printed, "taken\t" `Text.isPrefixOf` line] `shouldSatisfy` \taken → length taken == 1 && taken /= ["taken\tsuccess"]
+            -- one terminal outcome, the script's: a release cancels the request as a cancel does, and the host's closure after it changes nothing
+            [line | line ← printed, "taken\t" `Text.isPrefixOf` line] `shouldBe` ["taken\tcancelled"]
             -- a borrow whose request ended while its copy was made is released at the owner's safe point: wait for that release, then read
             bounded (atomically (inspectRegionalSTM svc >>= check . null))
             -- the host's closure returns what the arena held, its receipt table's charge with it; a cancellation leaves the arena open
