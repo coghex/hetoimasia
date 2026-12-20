@@ -2731,6 +2731,22 @@ for the manager's ordering:
 > what is known do it on warm ground, an ended request is held to what
 > it owned and its loaded chunks may stay cached, and a recipe arena's
 > order of refusals is stated as the code has it.
+>
+> Revision 3 of #962 was approved in readiness round 4 (Gemini Class S,
+> 2026-12-20 UTC). Requirement 5 now makes one exception to holding the
+> pin. A build can block reclamation while it waits for room that only
+> the requests behind a blocked edit can free. It lets go exactly when
+> its ask for chunks is refused for room, its arena owes maintenance
+> first and its pin is older than the committed store version. This
+> also applies if the build is already waiting for room.
+>
+> The build drops its partial copy, query interest, hand, pin and reader
+> credit. The request keeps its record, copied hold and reservation. It
+> waits in the ordinary line of reads and can start again even if a
+> pause prevents maintenance. It copies from the first region on the
+> version it pins then. That version supplies every region and label.
+> If room is still short, the build keeps the new pin. Only a later
+> commit can make it old enough to let go again.
 
 - **Outcome:** a regional snapshot of a function arena answers every cell
   and what is known of it, and its readers call neither of the game's
