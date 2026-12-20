@@ -185,6 +185,7 @@ import Hetoimasia.Terrain.Runtime
   , ReplaceAnswer (..)
   , Refused (..)
   , RegionBorrow
+  , RegionGround (..)
   , RegionPart (..)
   , RegionSnapshot
   , Request

@@ -591,8 +591,8 @@ tightProfile = either (error . ("the tight profile is invalid: " <>) . show) id 
 -- | What a script may hand the call, and what the service's own configuration refuses before any bank is asked.
 refusalSpec ∷ Spec
 refusalSpec = do
-  it "declares the arena's closure as the only expected failure of the kind, and no storage code: an unreadable page is an unavailable part" $
-    terrainCodesFor "terrain_region" `shouldBe` ["arena_closed"]
+  it "declares the arena's closure and the generator's failure as the expected failures of the kind, and no storage code: an unreadable page is an unavailable part" $
+    terrainCodesFor "terrain_region" `shouldBe` ["arena_closed", "generator_failure"]
   it "refuses every bad address, shape and released handle as an ordinary error before admission, and takes no request place" $
     withRig $ \rig → do
       let cases =

@@ -661,29 +661,17 @@ spec = describe "host-published arena" $ do
                    , "done"
                    ]
 
-  it "declines a regional copy of a function arena as an ordinary error at the call, with nothing held, and the instance goes on" $
+  it "copies a region of a published function arena: every cell of its ground, with what is known of them ready" $
     withRig $ \rig → do
-      let service = rgService rig
-          held = (,) <$> limitHeld service "leases" <*> (length . censusRequests <$> atomically (inspectCensusSTM service))
-          steps =
-            [ Step "measured" "TEST_WAIT('measured')" "return ''"
-            , Step "region" "try('region', api.terrain.region, A, {x = 0, y = 0, z = 0})" "return ''"
-            , cellStep "after" (0, 0, 5)
-            ]
       host ← publishGenerated rig rockBelowTen
-      withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource (hostSteps steps))]) $ \world _ runtime →
-        withFvm world runtime (presentationWith rig (hostInjection host)) $ \fvm → (`finally` signalRig rig "measured") $ do
-          _ ← spawn world fvm "modules-test" mainPath
-          untilPrinted world "attach\tsuccess\tnil"
-          (leases, requests) ← held
-          signalRig rig "measured"
-          untilPrinted world "done"
-          printed ← outLines world
-          printed `shouldSatisfy` any (Text.isPrefixOf "region => false ; ")
-          printed `shouldContain` ["after\tsuccess\t0 rock:15"]
-          (leasesAfter, requestsAfter) ← held
-          leasesAfter `shouldBe` leases
-          requestsAfter `shouldSatisfy` (<= requests)
+      printed ←
+        printedBy rig host . hostSteps $
+          [ Step
+              "region"
+              "return api.terrain.region(A, {x = 0, y = 0, z = 0})"
+              "local wrong = 0 for z = 0, 31 do for y = 0, 15 do for x = 0, 15 do local c = v.terrain.cells[1 + x + 16 * y + 256 * z] if z < 10 then if c.air or c.material ~= 'rock' or c.corner_mask ~= 15 then wrong = wrong + 1 end elseif not c.air then wrong = wrong + 1 end end end end return v.content_revision .. ' ' .. v.terrain.state .. ' ' .. #v.terrain.cells .. ' wrong ' .. wrong .. ' ' .. v.knowledge.state .. ' ' .. #v.knowledge.cells"
+          ]
+      printed `shouldBe` ["attach\tsuccess\tnil", "region\tsuccess\t0 ready 8192 wrong 0 ready 8192", "done"]
 
   it "refuses a lease that is not a live creator lease of the facade's service when the host publishes it, and acquires nothing" $
     withRig $ \rig → do
