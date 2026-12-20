@@ -5,7 +5,10 @@
 -- not a gate is for discovery, or a function arena's reveal chain, to drain: before knowledge beyond the changed cells is read,
 -- and before a fault, a gate or a reading its work would disturb.
 module Test.TerrainRuntime.Replacements
-  ( spec
+  ( family
+  , besideHeldRead
+  , settledStale
+  , contending
 
     -- * Shared with the replacements of a function arena
   , Edit
@@ -288,8 +291,13 @@ carryOutAt svc lease credits arena revision intent = do
   outcome ← replaced svc lease (intentOperation intent) (requestIn arena revision (intentEdits intent))
   pure (outcome, either (const credits) (const (Map.insert (intentOperation intent) (intentWorth intent) credits)) outcome)
 
-spec ∷ Spec
-spec = describe "A conditional replacement through the live arena" $ do
+-- | The group every example of this module is in; "Test.TerrainRuntime.Concurrent" composes the fragments below in it.
+family ∷ Spec → Spec
+family = describe "A conditional replacement through the live arena"
+
+-- | A committed pair beside a held read.
+besideHeldRead ∷ Spec
+besideHeldRead =
   it "commits a source-only fraction and then a full cell across a region seam, each answered by every read, while a held read keeps the old version" $
     withService defaultConfig $ \svc → do
       (_, lease) ← openGround svc "main"
@@ -314,6 +322,9 @@ spec = describe "A conditional replacement through the live arena" $ do
       topOf svc lease yard >>= (`shouldBe` Just 40)
       settleChecks svc
 
+-- | Stale observations and revisions, read once settled.
+settledStale ∷ Spec
+settledStale =
   it "settles a stale view for a stale destination beside a valid source, for an old revision, and for a request both stale and sealing" $
     withService defaultConfig $ \svc → do
       (_, lease) ← openGround svc "main"
@@ -330,6 +341,9 @@ spec = describe "A conditional replacement through the live arena" $ do
       revisionOf svc lease >>= (`shouldBe` Revision 2)
       settleChecks svc
 
+-- | Pairs overtaken, withheld, cancelled, released or failed while staged, and what their receipts keep.
+contending ∷ Spec
+contending = do
   it "settles a stale view when another edit overtakes a staged pair, for one that would commit" $
     withService defaultConfig $ \svc → do
       (_, lease) ← openGround svc "main"

@@ -3,7 +3,13 @@
 -- never sealing; then the reads that follow it, a knowledge read across a built cell's faces and a surface read
 -- above its sky level among them. Over the labelled generator of "Test.TerrainRuntime.FunctionArena.Rig" and the worlds the examples
 -- state; they assert outcomes against stated values, never order, timing or step counts.
-module Test.TerrainRuntime.FunctionReplacements (spec) where
+module Test.TerrainRuntime.FunctionReplacements
+  ( family
+  , callingThreads
+  , settledPlacements
+  , heldAndOvertaken
+  , settledKnowledge
+  ) where
 
 import Control.Concurrent.STM
 import Control.Exception (finally)
@@ -28,8 +34,13 @@ import Test.TerrainRuntime.Replacements (Edit, answer, asking, op, replaced, til
 import Test.TerrainRuntime.RevealChain (chunksGenerated, restIdle)
 import qualified Test.TerrainRuntime.Storage.Harness as H
 
-spec ∷ Spec
-spec = describe "Replacements of a function arena" $ do
+-- | The group every example of this module is in; "Test.TerrainRuntime.Concurrent" composes the fragments below in it.
+family ∷ Spec → Spec
+family = describe "Replacements of a function arena"
+
+-- | Which threads a replacement calls the game's functions on.
+callingThreads ∷ Spec
+callingThreads =
   it "replaces a solid into open sky and a cell of the ground in two regions, replays it from its receipt, settles a stale view with no revision, answers one that leaves the ground as it is unchanged, moving no revision, and calls no function on the owner or the submitter's thread" $ do
     rig ← newRig
     withRigService rig editConfig $ \svc → do
@@ -49,6 +60,9 @@ spec = describe "Replacements of a function arena" $ do
       onThreads rig (Set.insert submitter owner) `shouldReturn` []
       settleChecks svc
 
+-- | A closed shaft and solids above the sky, read once settled.
+settledPlacements ∷ Spec
+settledPlacements = do
   it "commits a solid placed in the one way out of a shaft as any other, sealing nothing" $ do
     rig ← newRig
     withRigService rig editConfig $ \svc → do
@@ -86,6 +100,9 @@ spec = describe "Replacements of a function arena" $ do
       readTVarIO (rigCalls high) `shouldReturn` []
       settleChecks svc
 
+-- | A cancelled read whose preparation is held, and a replacement overtaken while its analysis is on a worker.
+heldAndOvertaken ∷ Spec
+heldAndOvertaken = do
   it "keeps what a surface read with no demand holds, cancelled while it looks above its sky level, until its preparation ends" $ do
     rig ← newRig
     gate ← newDisarmedGate
@@ -159,6 +176,9 @@ spec = describe "Replacements of a function arena" $ do
         settledOf first `shouldReturn` [Failed StaleView]
         settleChecks svc
 
+-- | Knowledge of a closed solid, and the ground restored, read once settled.
+settledKnowledge ∷ Spec
+settledKnowledge = do
   it "answers a knowledge read of a solid built and closed in at the highest stated level as the kernel does, recording no defect" $ do
     rig ← newRig
     withRigService rig closedConfig $ \svc → do

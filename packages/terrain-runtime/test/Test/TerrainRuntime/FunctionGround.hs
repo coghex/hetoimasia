@@ -3,7 +3,14 @@
 -- ask for and where their loads run, a view's failed region, and a snapshot's pin over a chunk dropped alone. Over the labelled
 -- generator of "Test.TerrainRuntime.FunctionArena.Rig"; the examples assert outcomes and the model's figures, never order or
 -- timing.
-module Test.TerrainRuntime.FunctionGround (spec) where
+module Test.TerrainRuntime.FunctionGround
+  ( family
+  , surfaces
+  , refusedSurfaces
+  , failedSurface
+  , views
+  , snapshots
+  ) where
 
 import Control.Concurrent (ThreadId, myThreadId)
 import Control.Concurrent.STM
@@ -43,11 +50,9 @@ import Test.TerrainRuntime.Fixtures
 import Test.TerrainRuntime.FunctionArena.Rig
 import Test.TerrainRuntime.Usage (usageDisagreements)
 
-spec ∷ Spec
-spec = describe "Surface reads, views and snapshots over a function arena" $ do
-  surfaces
-  views
-  snapshots
+-- | The group every example of this module is in; "Test.TerrainRuntime.Concurrent" composes the fragments below in it.
+family ∷ Spec → Spec
+family = describe "Surface reads, views and snapshots over a function arena"
 
 -- ---------------------------------------------------------------------------
 -- Surface reads
@@ -186,6 +191,9 @@ surfaces = do
       materialOf . cellValue <$> (await svc cell >>= expectSuccess) `shouldReturn` expectedCell 0 0 35
       settleChecks svc
 
+-- | A surface the extent or the limits refuse, before any call.
+refusedSurfaces ∷ Spec
+refusedSurfaces =
   it "refuses a surface of a column outside the extent before any call, and one whose demand meets a level outside a 16-level extent as the column read of its levels is" $ do
     rig ← newRig
     withRigService rig (generatedConfig 1 (256 * 1024 * 1024)) $ \svc → do
@@ -204,6 +212,9 @@ surfaces = do
       surface `shouldBe` columnRead
       settleChecks svc
 
+-- | A surface whose walk meets a failed call on a worker.
+failedSurface ∷ Spec
+failedSurface =
   it "fails a surface whose walk meets a chunk that fails, naming the region" $ do
     rig ← newRig
     withRigService rig defaultConfig $ \svc → do

@@ -5,7 +5,14 @@
 --
 -- Every example decides its race by a gate or a grant, never by a delay, and asserts the outcome
 -- (the cell, the revision, the settlement), never the order or number of steps behind it.
-module Test.TerrainRuntime.Narrowing (spec) where
+module Test.TerrainRuntime.Narrowing
+  ( family
+  , settledEdits
+  , racing
+  , reloaded
+  , failedStaging
+  , taggedRuns
+  ) where
 
 import Control.Concurrent.STM
 import Control.Monad (foldM, forM_, void, when)
@@ -138,8 +145,13 @@ agree found revision expected = do
   seenRegional found `shouldBe` (Revision revision, PartReady expected)
   seenRegionalKnowledge found `shouldBe` (fst (seenKnowledge found), PartReady (snd (seenKnowledge found)))
 
-spec ∷ Spec
-spec = describe "A conditional corner edit through the live arena" $ do
+-- | The group every example of this module is in; "Test.TerrainRuntime.Concurrent" composes the fragments below in it.
+family ∷ Spec → Spec
+family = describe "A conditional corner edit through the live arena"
+
+-- | Edits and refusals read once their outcome is settled, on an idle service.
+settledEdits ∷ Spec
+settledEdits = do
   it "takes a full cell to air in four accepted edits, each answered by every read at its revision" $
     withService defaultConfig $ \svc → do
       (_, lease) ← openSloped svc
@@ -222,6 +234,9 @@ spec = describe "A conditional corner edit through the live arena" $ do
       agree final 3 (left full 8)
       settleChecks svc
 
+-- | Edits overtaken, staged together, withheld by their host, cancelled against their commit, or read beside held copies.
+racing ∷ Spec
+racing = do
   forM_ [("without a revision guard", False), ("with a revision guard", True)] $ \(label, guarded') →
     it ("recomputes a narrowing an unrelated edit overtook " <> label) $
       withService defaultConfig $ \svc → do
@@ -388,6 +403,9 @@ spec = describe "A conditional corner edit through the live arena" $ do
       either (\refused → fail (show refused)) (either (\refused → fail (show refused)) pure) outcome
       settleChecks svc
 
+-- | The narrowed cell read again from the store.
+reloaded ∷ Spec
+reloaded =
   it "answers the narrowed cell after repeated eviction and reload from the arena's store" $
     withService (tightGroundConfig (2, 1, 2) 2 4096) $ \svc → do
       (_, lease) ← openFunction svc
@@ -418,6 +436,9 @@ spec = describe "A conditional corner edit through the live arena" $ do
         check'
       settleChecks svc
 
+-- | A staging read that fails on a storage worker.
+failedStaging ∷ Spec
+failedStaging =
   it "leaves the old version observable when the staging read fails" $ do
     probe ← H.newProbe
     withServiceSeam quiet defaultConfig alwaysAdmitting noProbe (H.seamFor probe) $ \svc → do
@@ -438,6 +459,9 @@ spec = describe "A conditional corner edit through the live arena" $ do
       viewRevision view `shouldBe` Revision 1
       settleChecks svc
 
+-- | The tagged runs of a delivered copy, and the pure packing of a region's terrain.
+taggedRuns ∷ Spec
+taggedRuns = do
   it "gives a regional copy the tagged runs of the arena's replacements" $
     withService defaultConfig $ \svc → do
       (_, lease) ← openSloped svc

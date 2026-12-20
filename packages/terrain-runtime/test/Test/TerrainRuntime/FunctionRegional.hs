@@ -3,7 +3,13 @@
 -- a build that lets go and starts over. Over the labelled generator of "Test.TerrainRuntime.FunctionArena.Rig". The examples assert
 -- outcomes, never an order, a time or a count of steps, loads, analyses or calls; what is compared with the live service is compared
 -- on warm ground, at revisions asserted equal.
-module Test.TerrainRuntime.FunctionRegional (spec) where
+module Test.TerrainRuntime.FunctionRegional
+  ( family
+  , settledCopies
+  , building
+  , settledLimits
+  , interrupted
+  ) where
 
 import Control.Concurrent.STM
 import Control.Exception (evaluate)
@@ -41,8 +47,13 @@ import Test.TerrainRuntime.Replacements (answer, asking, replaced)
 import qualified Test.TerrainRuntime.Storage.Harness as H
 import Test.TerrainRuntime.RevealChain (chunksGenerated, restIdle, threadOf)
 
-spec ∷ Spec
-spec = describe "Regional snapshots of a function arena" $ do
+-- | The group every example of this module is in; "Test.TerrainRuntime.Concurrent" composes the fragments below in it.
+family ∷ Spec → Spec
+family = describe "Regional snapshots of a function arena"
+
+-- | Copies of untouched and of edited ground, read once delivered.
+settledCopies ∷ Spec
+settledCopies = do
   it "copies untouched ground inside and outside the stated levels: every cell as the generator's description says, and what is known of it as the kernel and the service answer" $ do
     rig ← newRig
     withRigService rig defaultConfig $ \svc → guarded svc $ \taken → do
@@ -88,6 +99,9 @@ spec = describe "Regional snapshots of a function arena" $ do
       (map (\(x, y, z) → regionCellKnowledge snapshot (tile x y z)) (concatMap cellsOf regions) == before) `shouldBe` True
       settleChecks svc
 
+-- | Copies while they build: their threads, charges, shared hand, failed and cancelled calls.
+building ∷ Spec
+building = do
   it "calls the game's functions on the generation workers alone while it builds from cold ground, and for no read of the settled copy" $ do
     rig ← newRig
     withRigService rig defaultConfig $ \svc → guarded svc $ \taken → do
@@ -236,6 +250,9 @@ spec = describe "Regional snapshots of a function arena" $ do
       settledOf host `shouldReturn` [Cancelled]
       settleChecks svc
 
+-- | Requests refused before admission, and a copy that needs no chunk.
+settledLimits ∷ Spec
+settledLimits = do
   it "refuses as invalid, creating nothing and calling nothing, a copy its limits can never serve, and the lease still reads" $
     forM_ [defaultConfig {configLimits = limitsOf regionalSpec {specQueryRegions = 3}}, readersConfig 1] $ \config → do
       rig ← newRig
@@ -263,6 +280,9 @@ spec = describe "Regional snapshots of a function arena" $ do
       chunkCalls rig `shouldReturn` []
       settleChecks svc
 
+-- | A copy whose load another read was bringing, and the pins it gives up.
+interrupted ∷ Spec
+interrupted = do
   it "makes its parts unavailable, and settles, when the load of another read that was bringing its chunk fails on a page" $ do
     rig ← newRig
     storage ← H.newProbe

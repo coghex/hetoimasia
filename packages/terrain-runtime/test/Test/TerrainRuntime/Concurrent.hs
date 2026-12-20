@@ -1,23 +1,31 @@
--- | The concurrent set, in ONE place, and why each module is in it or out of it (#685).
+-- | What the multi-capability pass repeats, in ONE place, and why each example is in it or out of it (#685, narrowed by #975).
 --
--- THE SET. A module is /concurrent/ when its examples start a thread, drive the production service (and so its owner thread) or
--- the storage workers, or wait on a gate: the races that only show when two threads execute at the same instant live there. The
--- concurrent modules run twice: in their place in the sequential order, on one capability, where their gated orders are what
--- the existing evidence rests on, and once more, last, in the multi-capability pass ("Test.TerrainRuntime.Isolation", the
--- pass's capability count in "Test.TerrainRuntime.Capabilities"): the very same examples, under the label 'passLabel', beside nothing
--- else and after every other example. Everything else is /alone/ and appears here with its reason; a module is added to this
--- table as one or the other, or not at all.
+-- THE SET. Every module that runs after the parallel group is an entry of 'entries', and every example runs once, in its place in
+-- the sequential order, on one capability, where its gated orders are what the existing evidence rests on. An example runs once
+-- more, last, in the multi-capability pass ("Test.TerrainRuntime.Isolation", the pass's capability count in
+-- "Test.TerrainRuntime.Capabilities") when its guarantee depends on two threads executing at the same instant: independent
+-- progress, contention, an in-flight state, overlapping authority or lifetimes, thread ownership, scheduling, a held gate,
+-- cancellation, a fault or a race of cleanups. It is the very same example, under the label 'passLabel', beside nothing else and
+-- after every other example. A check of a completed value, a stable refusal, a delivered footprint or the state after everything
+-- is at rest runs in the first pass only, though it may drive the real service and its workers: what is given up is the
+-- incidental stress of repeating it.
 --
--- THE RULE. Nothing that measures the process may join the set: a live-heap, allocation or runtime-statistic reading is valid on
--- one capability only (it needs @-T@ and one capability), the examples that compile an external client run the compiler and
--- measure nothing of the runtime but belong to no concurrency, and a pure example starts no thread. The measurements assert it
--- themselves ('Test.TerrainRuntime.Isolation.assertSequential' fails on more than one capability), so a measurement placed in the
--- set fails the pass; the pure families are #681's parallel group ("Test.TerrainRuntime.Parallel") and never run here.
+-- THE SELECTION is made by construction. A module is whole in the pass ('Concurrent') or whole out of it ('Settled', 'Alone'), or
+-- it is 'Split': it exports named fragments, each is declared 'Repeated' or 'FirstPassOnly' here, and both selections are composed
+-- from that one list, in the module's own order and groups. Nothing is selected by a name's text, a position, a time or a number
+-- of examples. "Test.TerrainRuntime.Pass" checks the membership.
+--
+-- THE RULE. Nothing that reads a statistic of the process may join the pass: a live-heap, allocation or runtime-statistic reading
+-- is valid on one capability only (it needs @-T@ and one capability), the examples that compile an external client run the
+-- compiler and measure nothing of the runtime but belong to no concurrency, and a pure example starts no thread. The measurements
+-- assert it themselves ('Test.TerrainRuntime.Isolation.assertSequential' fails on more than one capability), so a measurement
+-- placed in the pass fails it; the pure families are #681's parallel group ("Test.TerrainRuntime.Parallel") and never run here.
 module Test.TerrainRuntime.Concurrent
   ( Disposition (..)
+  , Part (..)
   , Entry (..)
+  , entryModule
   , entries
-  , concurrentEntries
   , sequentialSpec
   , passSpec
   , passLabel
@@ -103,20 +111,36 @@ import qualified Test.TerrainRuntime.Store.Placement as StorePlacement
 import qualified Test.TerrainRuntime.ExactRegional as ExactRegional
 import qualified Test.TerrainRuntime.OverlayMemory as OverlayMemory
 
--- | Whether a module's examples run in the multi-capability pass.
+-- | Whether a whole module's examples run in the multi-capability pass.
 data Disposition
-  = -- | In the set, for this reason.
+  = -- | In the pass, for this reason.
     Concurrent String
-  | -- | Out of the set, for this reason; it runs on one capability, in its place in the order, as before.
+  | -- | Out of the pass, for this reason, though its examples drive the service or the storage workers: each guarantee is about a
+    -- settled result.
+    Settled String
+  | -- | Out of the pass, for this reason: it measures the process, or no thread or gate of the service is its subject.
     Alone String
   deriving (Eq, Show)
 
--- | A module of the sequential order, its disposition and its examples.
-data Entry = Entry
-  { entryModule ∷ String
-  , entryDisposition ∷ Disposition
-  , entrySpec ∷ Spec
-  }
+-- | A part of a module whose examples are not all of one kind.
+data Part
+  = -- | A fragment that runs in both passes.
+    Repeated Spec
+  | -- | A fragment that runs in the first pass only.
+    FirstPassOnly Spec
+  | -- | Parts inside one group of the module.
+    Within (Spec → Spec) [Part]
+
+-- | A module of the sequential order.
+data Entry
+  = -- | A module of one disposition, and its examples.
+    Entry String Disposition Spec
+  | -- | A module of both kinds: why its repeated parts are in the pass, why the others are not, and its parts in their order.
+    Split String String String [Part]
+
+entryModule ∷ Entry → String
+entryModule (Entry name _ _) = name
+entryModule (Split name _ _ _) = name
 
 -- | Every module that runs after the parallel group, in the order it runs.
 entries ∷ [Entry]
@@ -124,14 +148,32 @@ entries =
   [ Entry "Isolation" (Alone "the harness's own examples: they set the capability count to prove their guards") Isolation.spec
   , Entry "OutputSpec" (Alone "the oracle of the printed lines runs nested runners at their own job counts") OutputSpec.spec
   , Entry "ClientBatch" (Alone "the client batch's own examples: nested runners over synthetic clients") ClientBatchSpec.spec
-  , Entry "Basic" (Concurrent "drives the production service: its owner thread and its arbitration") Basic.spec
+  , Entry "Basic" (Settled "reads, removals and the run limit, each answered before the next is asked") Basic.spec
   , Entry "Races" (Concurrent "cancellation and closure against the owner, ordered by gates") Races.spec
   , Entry "Budgets" (Concurrent "concurrent admissions and credits on owned threads") Budgets.spec
-  , Entry "Offload" (Concurrent "the service across repeated eviction and reload") Offload.spec
-  , Entry "Narrowing" (Concurrent "conditional corner edits through the owner, ordered by gates and grants, and across eviction") Narrowing.spec
+  , Entry "Offload" (Settled "what eviction and reload reconstruct, read at rest after each removal") Offload.spec
+  , Split "Narrowing"
+      "conditional corner edits through the owner, overtaken, withheld, cancelled and failed, ordered by gates and grants"
+      "edits, refusals, a reload and a copy's tagged runs read once settled, and the pure packing of a region"
+      [ Within Narrowing.family
+          [ FirstPassOnly Narrowing.settledEdits
+          , Repeated Narrowing.racing
+          , FirstPassOnly Narrowing.reloaded
+          , Repeated Narrowing.failedStaging
+          , FirstPassOnly Narrowing.taggedRuns
+          ]
+      ]
   , Entry "Receipts" (Concurrent "the arena's receipt table through the owner: settlement, replay and acknowledgment, ordered by gates and grants") Receipts.spec
   , Entry "Edited" (Concurrent "whether regions were edited, read from the store's marks through the owner at one committed version, across eviction") Edited.spec
-  , Entry "Replacements" (Concurrent "conditional replacements through the owner, ordered by gates and grants, and across eviction and reopening") Replacements.spec
+  , Split "Replacements"
+      "conditional replacements through the owner, ordered by gates and grants, and across eviction and reopening"
+      "stale observations and revisions refused on an idle service"
+      [ Within Replacements.family
+          [ Repeated Replacements.besideHeldRead
+          , FirstPassOnly Replacements.settledStale
+          , Repeated Replacements.contending
+          ]
+      ]
   , Entry "ReceiptFootprint" (Alone "measures the heap a full table keeps, which is valid on one capability only") ReceiptFootprint.spec
   , Entry "ReadFootprint" (Alone "measures the heap a settled read's record keeps, which is valid on one capability only") ReadFootprint.spec
   , Entry "WaitingFootprint" (Alone "measures the heap a staged read's record keeps while it waits for its grant, which is valid on one capability only") WaitingFootprint.spec
@@ -146,13 +188,65 @@ entries =
   , Entry "Credits" (Concurrent "credits returned at the owner's acknowledgement") Credits.spec
   , Entry "Limits" (Concurrent "the service's limits reached through the owner") Limits.spec
   , Entry "ViewChunks" (Concurrent "view demands through the owner, gated") ViewChunks.spec
-  , Entry "FunctionArena" (Concurrent "an arena over the game's generator: the owner, the generation workers and callers' threads, ordered by held calls and gates") FunctionArena.spec
-  , Entry "FunctionGround" (Concurrent "surface reads, views and snapshots over the game's generator: the owner, the generation workers and callers' threads, ordered by held calls") FunctionGround.spec
-  , Entry "RevealChain" (Concurrent "a function arena's reveal chain: the owner, the generation workers' packing and analyses, and callers' threads, observed at rest") RevealChain.spec
+  , Split "FunctionArena"
+      "an arena over the game's generator: the owner, the generation workers and callers' threads, ordered by held calls and gates"
+      "a refusal before admission: nothing is created and nothing called"
+      [ Within FunctionArena.family
+          [ Repeated FunctionArena.opening
+          , FirstPassOnly FunctionArena.zeroProvision
+          , Repeated FunctionArena.running
+          ]
+      ]
+  , Split "FunctionGround"
+      "surface reads, views and snapshots over the game's generator: the owner, the generation workers and callers' threads, ordered by held calls"
+      "refusals of a surface outside the extent or the limits, before any call"
+      [ Within FunctionGround.family
+          [ Repeated FunctionGround.surfaces
+          , FirstPassOnly FunctionGround.refusedSurfaces
+          , Repeated FunctionGround.failedSurface
+          , Repeated FunctionGround.views
+          , Repeated FunctionGround.snapshots
+          ]
+      ]
+  , Split "RevealChain"
+      "a function arena's reveal chain: the owner, the generation workers' packing and analyses, and callers' threads, observed at rest"
+      "the size of one chunk analysed by itself, with no service"
+      [ Within RevealChain.family
+          [ Repeated RevealChain.revealing
+          , FirstPassOnly RevealChain.analysedSize
+          ]
+      ]
   , Entry "FunctionKnowledge" (Concurrent "knowledge reads over the game's generator: the owner, the generation workers' packing and analyses, and callers' threads, observed at rest") FunctionKnowledge.spec
-  , Entry "FunctionEdits" (Concurrent "removal and narrowing over the game's generator: the owner, the generation workers' packing and analyses, and callers' threads, ordered by held calls and observed at rest") FunctionEdits.spec
-  , Entry "FunctionReplacements" (Concurrent "replacements over the game's generator: the owner, the generation workers' packing and analyses, and callers' threads, observed at rest") FunctionReplacements.spec
-  , Entry "FunctionRegional" (Concurrent "regional snapshots over the game's generator: the owner, the generation workers' packing and analyses, and callers' threads, ordered by held calls and observed at rest; its heap walk reads one settled copy's own value") FunctionRegional.spec
+  , Split "FunctionEdits"
+      "removal and narrowing over the game's generator: the owner, the generation workers' packing and analyses, and callers' threads, ordered by held calls and observed at rest"
+      "the sky, a pocket, the ground under the lowest level and a reloaded region, read once each edit has settled"
+      [ Within FunctionEdits.family
+          [ Repeated FunctionEdits.callingThreads
+          , FirstPassOnly FunctionEdits.settledReads
+          , Repeated FunctionEdits.hands
+          , FirstPassOnly FunctionEdits.committedReads
+          ]
+      ]
+  , Split "FunctionReplacements"
+      "replacements over the game's generator: the owner, the generation workers' packing and analyses, and callers' threads, observed at rest"
+      "what placed solids leave in the reads and the knowledge, read once each replacement has settled"
+      [ Within FunctionReplacements.family
+          [ Repeated FunctionReplacements.callingThreads
+          , FirstPassOnly FunctionReplacements.settledPlacements
+          , Repeated FunctionReplacements.heldAndOvertaken
+          , FirstPassOnly FunctionReplacements.settledKnowledge
+          ]
+      ]
+  , Split "FunctionRegional"
+      "regional snapshots over the game's generator: the owner, the generation workers' packing and analyses, and callers' threads, ordered by held calls and observed at rest; its heap walk reads one settled copy's own value"
+      "delivered copies compared with the settled service, and requests refused before admission"
+      [ Within FunctionRegional.family
+          [ FirstPassOnly FunctionRegional.settledCopies
+          , Repeated FunctionRegional.building
+          , FirstPassOnly FunctionRegional.settledLimits
+          , Repeated FunctionRegional.interrupted
+          ]
+      ]
   , Entry "Oracle" (Concurrent "the service against an independent model, through the owner") Oracle.spec
   , Entry "Interleaving" (Concurrent "orders of the owner's work, ordered by gates") Interleaving.spec
   , Entry "Closure" (Concurrent "closure against pending work, ordered by gates") Closure.spec
@@ -178,8 +272,21 @@ entries =
   , Entry "Backed.Service" (Concurrent "the backed service end to end: owner, workers and gates") BackedService.spec
   , Entry "Backed.Sweep" (Concurrent "a physical-truth sweep after every step of a removal, on the service") BackedSweep.spec
   , Entry "Backed.Txn" (Concurrent "the session's one mutating transaction, on the service") BackedTxn.spec
-  , Entry "Regional exact" (Concurrent "a regional build over a store written by the production planner, on the storage service's workers") ExactRegional.spec
-  , Entry "Regional" (Concurrent "regional snapshots admitted, built, settled, taken and delivered through the owner and the workers, ordered by gates; its retention examples walk a build's own value, not the process's heap") Regional.spec
+  , Entry "Regional exact" (Settled "the answers, packing and sizes of completed builds and reads over a written store, one request at a time") ExactRegional.spec
+  , Split "Regional"
+      "regional snapshots admitted, built, settled, taken and delivered through the owner and the workers, ordered by gates; its retention examples walk a build's own value, not the process's heap"
+      "the answers, refusals, compression and footprint of copies already delivered"
+      [ Within Regional.family
+          [ FirstPassOnly Regional.deliveredSpec
+          , Repeated Regional.buildingSpec
+          , Within Regional.retentionFamily
+              [ Repeated Regional.betweenRegionsSpec
+              , FirstPassOnly Regional.deliveredFootprintSpec
+              , Repeated Regional.replacedWindowSpec
+              ]
+          , Repeated Regional.settlingSpec
+          ]
+      ]
   , Entry "Store.Keys" (Alone pureStore) StoreKeys.spec
   , Entry "Store.Regions" (Alone pureStore) StoreRegions.spec
   , Entry "Store.Memory" (Alone measures) StoreMemory.spec
@@ -202,26 +309,39 @@ entries =
     pureStore = "a pure model: no thread, file, clock or gate"
     measures = "measures the process (a live heap or allocated bytes): valid on one capability, beside nothing"
 
--- | The modules of the multi-capability pass, in their order.
-concurrentEntries ∷ [Entry]
-concurrentEntries = [e | e ← entries, isConcurrent (entryDisposition e)]
+-- | Every example of a module: its part of the sequential order.
+everyExample ∷ Entry → Spec
+everyExample (Entry _ _ examples) = examples
+everyExample (Split _ _ _ parts) = mapM_ every parts
   where
-    isConcurrent (Concurrent _) = True
-    isConcurrent (Alone _) = False
+    every (Repeated examples) = examples
+    every (FirstPassOnly examples) = examples
+    every (Within family inner) = family (mapM_ every inner)
+
+-- | The examples of a module the multi-capability pass repeats.
+repeatedExamples ∷ Entry → Spec
+repeatedExamples (Entry _ (Concurrent _) examples) = examples
+repeatedExamples (Entry _ (Settled _) _) = pure ()
+repeatedExamples (Entry _ (Alone _) _) = pure ()
+repeatedExamples (Split _ _ _ parts) = mapM_ again parts
+  where
+    again (Repeated examples) = examples
+    again (FirstPassOnly _) = pure ()
+    again (Within family inner) = family (mapM_ again inner)
 
 -- | The sequential order: every module, one example at a time, each on one capability behind the isolation guard.
 sequentialSpec ∷ Spec
-sequentialSpec = forM_ entries entrySpec
+sequentialSpec = forM_ entries everyExample
 
 -- | The label of the pass: a fixed text, so that an example's identity is the same at every capability count.
 passLabel ∷ String
 passLabel = "The multi-capability pass"
 
--- | The concurrent modules once more, last: before the first example the pass sets and prints its count; around each example it
+-- | The repeated examples once more, last: before the first example the pass sets and prints its count; around each example it
 -- sets the count, fails if a parallel example is running or the runtime does not report the count, and checks it again at the end.
 passSpec ∷ PassSetting → Spec
 passSpec setting =
   describe passLabel
     $ beforeAll_ (enterPass setting >> passLine setting >>= printLine)
     $ around_ (\example → Isolation.passGuard setting >> inPass setting example)
-    $ forM_ concurrentEntries entrySpec
+    $ forM_ entries repeatedExamples

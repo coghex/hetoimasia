@@ -5,7 +5,7 @@ module Test.TerrainRuntime.Pass (spec) where
 
 import Control.Concurrent (getNumCapabilities, setNumCapabilities)
 import Control.Monad (forM_)
-import Data.List (nub, (\\))
+import Data.List (nub, sort, (\\))
 import Test.Hspec
 import Test.Hspec.Core.Spec (Item (..), SpecTree, Tree (..), runSpecM)
 import Test.TerrainRuntime.Capabilities
@@ -20,6 +20,31 @@ examplePaths s = concatMap (walk []) . snd <$> runSpecM s
     walk prefix (Node label children) = concatMap (walk (prefix <> [label])) children
     walk prefix (NodeWithCleanup _ _ children) = concatMap (walk prefix) children
     walk prefix (Leaf item) = [prefix <> [itemRequirement item]]
+
+-- | Every example of the families the pass repeated whole before #975, and those of them declared to run in the first pass only.
+-- Read from the table's declarations here, and not through the selection "Test.TerrainRuntime.Concurrent" composes the pass with,
+-- so that the two can disagree.
+declaredPaths ∷ IO ([[String]], [[String]])
+declaredPaths = (,) <$> examplePaths (mapM_ whole Concurrent.entries) <*> examplePaths (mapM_ firstOnly Concurrent.entries)
+  where
+    whole, firstOnly ∷ Concurrent.Entry → Spec
+    whole = \case
+      Concurrent.Entry _ (Concurrent.Alone _) _ → pure ()
+      Concurrent.Entry _ _ examples → examples
+      Concurrent.Split _ _ _ parts → mapM_ wholePart parts
+    firstOnly = \case
+      Concurrent.Entry _ (Concurrent.Settled _) examples → examples
+      Concurrent.Entry {} → pure ()
+      Concurrent.Split _ _ _ parts → mapM_ firstOnlyPart parts
+    wholePart, firstOnlyPart ∷ Concurrent.Part → Spec
+    wholePart = \case
+      Concurrent.Repeated examples → examples
+      Concurrent.FirstPassOnly examples → examples
+      Concurrent.Within family parts → family (mapM_ wholePart parts)
+    firstOnlyPart = \case
+      Concurrent.Repeated _ → pure ()
+      Concurrent.FirstPassOnly examples → examples
+      Concurrent.Within family parts → family (mapM_ firstOnlyPart parts)
 
 spec ∷ Spec
 spec = describe "The capability setting and guard of the multi-capability pass" $ do
@@ -55,12 +80,13 @@ spec = describe "The capability setting and guard of the multi-capability pass" 
     it "names every module of the sequential order once, with a reason for being in the set or out of it" $ do
       let names = map Concurrent.entryModule Concurrent.entries
       nub names `shouldBe` names
-      forM_ (map Concurrent.entryDisposition Concurrent.entries) $ \d →
-        (case d of Concurrent.Concurrent r → r; Concurrent.Alone r → r) `shouldNotBe` ""
+      forM_ Concurrent.entries $ \entry → reasons entry `shouldSatisfy` all (not . null)
     it "runs the concurrent modules' examples, every one under the pass's label and none twice" $ do
       passPaths ← examplePaths (Concurrent.passSpec (PassSetting 2 FromDefault 1))
-      concurrentPaths ← examplePaths (forM_ Concurrent.concurrentEntries Concurrent.entrySpec)
-      passPaths `shouldBe` map (Concurrent.passLabel :) concurrentPaths
+      (families, firstPassOnly) ← declaredPaths
+      -- every declared path is a family's, so that taking them away takes every one
+      (firstPassOnly \\ families) `shouldBe` []
+      sort passPaths `shouldBe` sort (map (Concurrent.passLabel :) (families \\ firstPassOnly))
       nub passPaths `shouldBe` passPaths
       length passPaths `shouldSatisfy` (> 0)
     it "gives the pass's examples identities that no example of the one-capability order or the parallel group has" $ do
@@ -68,3 +94,15 @@ spec = describe "The capability setting and guard of the multi-capability pass" 
       sequentialPaths ← examplePaths Concurrent.sequentialSpec
       parallelPaths ← examplePaths Parallel.spec
       (passPaths \\ (sequentialPaths <> parallelPaths)) `shouldBe` passPaths
+      -- every example of the families, repeated or not, runs once in the sequential order and never in the parallel group; what
+      -- the pass leaves out has no identity in the pass
+      (families, firstPassOnly) ← declaredPaths
+      let times path = length . filter (== path)
+      forM_ families $ \path → (path, times path sequentialPaths, times path parallelPaths) `shouldBe` (path, 1, 0)
+      forM_ firstPassOnly $ \path → (path, times path passPaths + times (Concurrent.passLabel : path) passPaths) `shouldBe` (path, 0)
+  where
+    reasons = \case
+      Concurrent.Entry _ (Concurrent.Concurrent why) _ → [why]
+      Concurrent.Entry _ (Concurrent.Settled why) _ → [why]
+      Concurrent.Entry _ (Concurrent.Alone why) _ → [why]
+      Concurrent.Split _ repeated firstOnly _ → [repeated, firstOnly]

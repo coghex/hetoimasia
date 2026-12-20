@@ -4,7 +4,11 @@
 -- "Test.TerrainRuntime.FunctionArena.Rig" and the worlds the examples state; they assert outcomes against stated values, never
 -- order, timing or step counts.
 module Test.TerrainRuntime.FunctionEdits
-  ( spec
+  ( family
+  , callingThreads
+  , settledReads
+  , hands
+  , committedReads
 
     -- * Shared with the replacements of a function arena
   , onThread
@@ -50,8 +54,13 @@ import Test.TerrainRuntime.FunctionArena.Rig
 import Test.TerrainRuntime.RevealChain (caveWorld, restIdle)
 import qualified Test.TerrainRuntime.Storage.Harness as H
 
-spec ∷ Spec
-spec = describe "Edits of a function arena" $ do
+-- | The group every example of this module is in; "Test.TerrainRuntime.Concurrent" composes the fragments below in it.
+family ∷ Spec → Spec
+family = describe "Edits of a function arena"
+
+-- | Which threads an edit calls the game's functions on.
+callingThreads ∷ Spec
+callingThreads =
   it "removes and narrows cells between the stated levels and removes one below the lowest, answering and advancing the revision, with no function on the owner or the editor's thread" $ do
     rig ← newRig
     withRigService rig editConfig $ \svc → do
@@ -69,6 +78,9 @@ spec = describe "Edits of a function arena" $ do
       chunkCallsOf rig (RegionCoord 0 0 (-1)) `shouldReturn` 0
       settleChecks svc
 
+-- | Sky, refusals and a pocket made known, read once settled.
+settledReads ∷ Spec
+settledReads = do
   it "asks for its cell's chunk for open sky between the stated levels and for none at the highest, and is refused where the limits hold no asking cell" $ do
     rig ← newRig
     withRigService rig editConfig $ \svc → do
@@ -98,6 +110,9 @@ spec = describe "Edits of a function arena" $ do
       D.cellVoid <$> readKnowledge svc lease pocket `shouldReturn` D.VoidKnown
       settleChecks svc
 
+-- | The one request in hand: held analyses, cancellation, the owner's end, withheld grants, a failed analysis and overtaken reads.
+hands ∷ Spec
+hands = do
   it "keeps one request in hand: a knowledge read waits while an edit's analysis is held, and a read of another arena answers" $ do
     rig ← newRig
     withRigService rig editConfig {configGenerationWorkers = 3} $ \svc → do
@@ -380,6 +395,9 @@ spec = describe "Edits of a function arena" $ do
       (surfaceRevision answer, summary (surfaceTop answer)) `shouldBe` (Revision 1, Just (34, "dirt"))
       settleChecks svc
 
+-- | What settled edits leave, under the lowest stated level and after a reload.
+committedReads ∷ Spec
+committedReads = do
   it "answers a surface read under ground removed below the lowest stated level with the named material under it" $ do
     rig ← newRig
     withRigService rig editConfig $ \svc → do
