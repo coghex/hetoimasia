@@ -17,7 +17,7 @@ import Hetoimasia.LuaEngine.Terrain (TerrainHooks (..), noTerrainHooks)
 import Hetoimasia.Scripting.Lua.Provider (advanceRequestEpoch)
 import Hetoimasia.Scripting.Lua.Scheduled (scheduledEndpoint)
 import Hetoimasia.Terrain.Residency (RequestId, Revision (..))
-import Hetoimasia.Terrain.Runtime (ArenaStatus (..), GrowAnswer (..), Point (..), Probe (..), RetryAnswer (..), StorageState (..), arenaStatus, await, backedAtRestSTM, growArena, retryArena)
+import Hetoimasia.Terrain.Runtime (ArenaStatus (..), GrowAnswer (..), Point (..), Probe (..), RetryAnswer (..), StorageState (..), arenaStatus, await, backedAtRestSTM, censusRequests, censusSettled, growArena, inspectCensusSTM, retryArena)
 import Control.Concurrent.STM (atomically, check, modifyTVar', newTVarIO, readTVar, readTVarIO)
 import qualified Data.Set as Set
 import Test.Support.Bounded (bounded)
@@ -410,7 +410,7 @@ racesSpec = describe "Terrain races" $ do
       _ ← openHost rig "g" yardGround
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource logical)]) $ \world control runtime →
         withFvm world runtime (gameplayOver rig) $ \logicalVm →
-          withFvm world runtime (presentationOver rig) $ \shown → do
+          withFvm world runtime (presentationOver rig) $ \shown → (`finally` openGate gate) $ do
             _ ← spawn world logicalVm "modules-test" mainPath
             _ ← spawn world shown "modules-test" mainPath
             -- tick 1: the attachment settles at its position, and the update issues the removal (due tick 2)
@@ -444,7 +444,7 @@ racesSpec = describe "Terrain races" $ do
     withRigProbe defaultConfigForRaces probe $ \rig → do
       _ ← openHost rig "main" yardGround
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource cancelling)]) $ \world _ runtime →
-        withFvm world runtime (presentationOver rig) $ \fvm → do
+        withFvm world runtime (presentationOver rig) $ \fvm → (`finally` openGate gate) $ do
           _ ← spawn world fvm "modules-test" mainPath
           untilPrinted world "issued"
           -- the removal is staged and the owner holds it at the commit, inside its transaction (slot granted, writes
@@ -481,7 +481,7 @@ arbitration = describe "Terrain arbitration" $
     withRigHooks defaultConfigForRaces probe noTerrainHooks {hookCancelling = holdAt tellGate} $ \rig → do
       _ ← openHost rig "main" yardGround
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource cancelling)]) $ \world _ runtime →
-        withFvm world runtime (presentationOver rig) $ \fvm → do
+        withFvm world runtime (presentationOver rig) $ \fvm → (`finally` (openGate commitGate >> openGate tellGate)) $ do
           _ ← spawn world fvm "modules-test" mainPath
           untilPrinted world "issued"
           awaitReached commitGate
@@ -491,6 +491,11 @@ arbitration = describe "Terrain arbitration" $
           awaitReached tellGate
           -- the owner attempts the commit now: the request is settled in the host, so it is not eligible and nothing is committed
           openGate commitGate
+          -- the owner was held inside the removal's transaction, at its decision: that transaction has ended only once the decision is
+          -- made. The service still has the request, which nobody has told it is cancelled, and the cell is as it was
+          bounded (atomically (backedAtRestSTM (rgService rig) >>= check))
+          (any (not . censusSettled) . censusRequests <$> atomically (inspectCensusSTM (rgService rig))) `shouldReturn` True
+          observeCell rig (arenaName rig "modules-test" "main") (0, 0, 0) `shouldReturn` (0, Just "soil")
           -- the telling goes on and the script reads the cell: no edit was made
           openGate tellGate
           untilPrinted world "done"

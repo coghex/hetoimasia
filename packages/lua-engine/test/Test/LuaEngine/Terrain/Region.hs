@@ -325,7 +325,7 @@ narrowSpec =
         narrowed `shouldSatisfy` ("stone:c8" `Text.isInfixOf`)
 
 -- | Corner solids side by side at level 5 of a stone block eight levels deep: two slopes, a full block, a ramp, an air cell and a
--- diagonal pair; and a stack at (3, 6) that alternates the full block and the ramp up to level 9.
+-- diagonal pair; and a stack at (3, 6) of a full block, the two slopes and the ramp, one above another up to level 9.
 cornerGround ∷ GeneratorSpec Shaped
 cornerGround = cellGround shapedName Rock (0, 9) (\x y → if (x, y) == (3, 6) then 9 else 8) $ \x y z → case (x, y, z) of
   (3, 5, 5) → Just (Slab, maskShape 9)
@@ -334,7 +334,10 @@ cornerGround = cellGround shapedName Rock (0, 9) (\x y → if (x, y) == (3, 6) t
   (6, 5, 5) → Just (Slab, maskShape 12)
   (7, 5, 5) → Nothing
   (8, 5, 5) → Just (Slab, maskShape 5)
-  (3, 6, _) | z >= 5 → Just (Slab, maskShape (if odd z then 15 else 12))
+  (3, 6, 5) → Just (Slab, maskShape 15)
+  (3, 6, 6) → Just (Slab, maskShape 9)
+  (3, 6, 7) → Just (Slab, maskShape 3)
+  (3, 6, 8) → Just (Slab, maskShape 12)
   _ | z < 8 → Just (Rock, FullBlock)
   _ → Nothing
 
@@ -371,11 +374,11 @@ cornerSpec =
         printed `shouldContain` [line "ramp" "false slab nil 12 4"]
         printed `shouldContain` [line "air cell" "true nil nil nil 2"]
         printed `shouldContain` [line "diagonal pair" "false slab nil 5 4"]
-        -- masks 15, 12, 15 and 12 are four runs, never joined
+        -- one material with the masks 15, 9, 3 and 12, three of them slopes one above another, is four runs, never joined
         printed
           `shouldContain` [ line
                               "column"
-                              "4:5:false:stone:nil:15:5 5:6:false:slab:nil:15:5 6:7:false:slab:nil:12:5 7:8:false:slab:nil:15:5 8:9:false:slab:nil:12:5 9:10:true:nil:nil:nil:3"
+                              "4:5:false:stone:nil:15:5 5:6:false:slab:nil:15:5 6:7:false:slab:nil:9:5 7:8:false:slab:nil:3:5 8:9:false:slab:nil:12:5 9:10:true:nil:nil:nil:3"
                           ]
         printed `shouldContain` [line "surface" "true 8 slab nil 12 5"]
         -- a column that tops out at the stone layer reports its corner mask

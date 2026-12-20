@@ -664,6 +664,9 @@ spec = describe "Terrain replacement" $ do
         -- the script read both cells, what is known of them and the revisions before and after, and read what the native client reads
         forM_ [("before", seen), ("after", sealed)] $ \(at, observed) →
           forM_ observed $ \(what, found) → printed `shouldContain` [at <> " " <> what <> "\tsuccess\t" <> found]
+        -- the later edit, the replays and the acknowledgment changed neither cell
+        nativeCell service lease 15 0 `shouldReturn` "air"
+        nativeCell service lease 16 0 `shouldReturn` "soil:15"
         -- what both read: the exchange moved the block into the doorway, and each cell is known
         (take 2 seen, take 2 sealed)
           `shouldBe` ( [("west", "soil:15/known/none"), ("east", "air/none/known")]
@@ -764,6 +767,8 @@ spec = describe "Terrain replacement" $ do
           signalRig rig "io"
           entered rig world "retried"
           slots (rgService rig) (hostLease host) `shouldReturn` Just (0, 0)
+          nativeCell (rgService rig) (hostLease host) 15 0 `shouldReturn` "soil:15"
+          nativeCell (rgService rig) (hostLease host) 16 1 `shouldReturn` "air"
           retryHost rig host
           signalRig rig "retried"
           printed ← finished world
