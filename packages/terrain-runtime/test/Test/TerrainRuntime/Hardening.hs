@@ -764,7 +764,8 @@ spec = describe "Accounting and lifetime hardening" $ do
     -- them, however long they keep coming, may keep the removal from committing.
     gate <- newDisarmedGate
     stop <- newTVarIO False
-    replaced <- newTVarIO (0 ∷ Int)
+    admitted <- newTVarIO (0 ∷ Int)
+    cancelled <- newTVarIO (0 ∷ Int)
     withGatedServiceUsing (gatedProbe (\p → case p of PointCaptured {} → True; _ → False) gate) gate $ \svc → do
       (_, lease) <- openGround svc "main"
       _ <- readCell svc lease (tile 1 1 1)
@@ -776,7 +777,8 @@ spec = describe "Accounting and lifetime hardening" $ do
       _ <- okOf (cellWith svc (hostEndpoint svc Nothing first') lease (tile 1 1 1))
       awaitReached gate
       grant removal
-      -- A producer replaces a cache-hit read with another, over and over, until told to stop.
+      -- A producer replaces a cache-hit read with another, over and over, until told to stop. It retires each one it replaces, so that
+      -- a read that settled before its cancellation gives its slot back too.
       let produce previous = do
             stopped <- readTVarIO stop
             if stopped
@@ -784,22 +786,24 @@ spec = describe "Accounting and lifetime hardening" $ do
               else do
                 host <- newHost True
                 fresh <- cellWith svc (hostEndpoint svc Nothing host) lease (tile 1 1 1)
-                forM_ previous (void . cancel svc)
-                case (previous, fresh) of
-                  (Just _, Right _) → atomically (modifyTVar' replaced (+ 1))
-                  _ → pure ()
+                either (const (pure ())) (const (atomically (modifyTVar' admitted (+ 1)))) fresh
+                forM_ previous $ \old → do
+                  found <- cancel svc old
+                  retire svc old
+                  when (found == CancelWon) (atomically (modifyTVar' cancelled (+ 1)))
                 yield
                 produce (either (const Nothing) Just fresh)
-          -- it has replaced another read since
-          producing = do
-            seen <- readTVarIO replaced
-            waitFor (readTVar replaced >>= check . (> seen))
+          -- one more has been counted since
+          another count = do
+            seen <- readTVarIO count
+            waitFor (readTVar count >>= check . (> seen))
       withOwnedThread (produce Nothing) $ \_ stopProducer -> do
-        -- at work before the owner goes on, and still at work once the removal has committed
-        producing
+        -- reads are admitted and cancelled before the owner goes on, and still admitted once the removal has committed
+        another admitted
+        another cancelled
         openGate gate
         waitFor (readTVar (hostSettled removal) >>= \x → check (not (null x)))
-        producing
+        another admitted
         atomically (writeTVar stop True)
         stopProducer
       settledOf removal >>= \case
@@ -809,7 +813,7 @@ spec = describe "Accounting and lifetime hardening" $ do
 
   it "gives a queued load its turn while ready requests keep arriving elsewhere" $ do
     -- The owner itself submits one more ready read at every capture until the cold read has settled, so ready work never runs out
-    -- before the load has had its turn.
+    -- before the load has had its turn. It first retires those that have settled, so that every one it submits finds a slot.
     gate <- newDisarmedGate
     stream <- newTVarIO (Nothing ∷ Maybe (IO ()))
     loads <- newTVarIO ([] ∷ [(ArenaId, RegionCoord)])
@@ -827,13 +831,20 @@ spec = describe "Accounting and lifetime hardening" $ do
       -- the hot cell's region is resident and the cold arena holds none
       map regionArena . modelRegions <$> inspectModel svc `shouldReturn` [cellIncarnation warmed]
       outstanding <- newTVarIO (0 ∷ Int)
+      refusals <- newTVarIO (0 ∷ Int)
+      unretired <- newTVarIO ([] ∷ [(Host, Request)])
       coldSettled <- newTVarIO (Nothing ∷ Maybe (Settlement, Int))
       let hit = do
+            (done, waiting) <- readTVarIO unretired >>= partitionM (\(host, _) → not . null <$> readTVarIO (hostSettled host))
+            forM_ done (retire svc . snd)
             host <- newHost True
             let ep = hostEndpoint svc Nothing host
             atomically (modifyTVar' outstanding (+ 1))
-            admitted <- cellWith svc ep {endpointSettle = \s → endpointSettle ep s >> modifyTVar' outstanding (subtract 1)} hot (tile 1 1 1)
-            either (const (atomically (modifyTVar' outstanding (subtract 1)))) (const (pure ())) admitted
+            submitted <- cellWith svc ep {endpointSettle = \s → endpointSettle ep s >> modifyTVar' outstanding (subtract 1)} hot (tile 1 1 1)
+            case submitted of
+              Right request → atomically (writeTVar unretired ((host, request) : waiting))
+              Left _ → atomically (modifyTVar' outstanding (subtract 1) >> modifyTVar' refusals (+ 1) >> writeTVar unretired waiting)
+          partitionM holds = fmap (\marked → ([x | (True, x) ← marked], [x | (False, x) ← marked])) . mapM (\x → (,x) <$> holds x)
       armGate gate
       hit
       awaitReached gate
@@ -853,6 +864,8 @@ spec = describe "Accounting and lifetime hardening" $ do
           readTVarIO loads >>= (`shouldBe` [(cellIncarnation answer, region 0 0 0)])
         other → expectationFailure ("the cold read: " <> show other)
       ready `shouldSatisfy` (> 0)
+      -- and the stream never failed to add one
+      readTVarIO refusals `shouldReturn` 0
       waitDrain (readTVar outstanding >>= check . (== 0))
       settleChecks svc
 

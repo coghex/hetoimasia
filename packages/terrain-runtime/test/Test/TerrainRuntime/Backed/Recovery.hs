@@ -14,8 +14,8 @@
 module Test.TerrainRuntime.Backed.Recovery (spec) where
 
 import Control.Concurrent.STM
-import Control.Exception (finally)
-import Control.Monad (void, when)
+import Control.Exception (finally, mask_)
+import Control.Monad (unless, void, when)
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Coordinate (TileCoord)
 import Hetoimasia.Terrain.Residency (modelJobs)
@@ -325,12 +325,19 @@ spec = describe "Recovery decided like publication" $ do
     probe ← H.newProbe
     -- from the opening's last commit on, every grant of discovery (one unit of it per transaction) puts a gate on the writes made under
     -- it. The slot is one, so the next grant of any kind says that the one before has ended: a gate no write of it reached is let go
-    -- there, and a gate reached holds a write of the discovery granted last
+    -- there, and a gate reached holds a write of the discovery granted last. Once the example has shut the gates, for good, none is put
+    -- in place: one the owner was making at that moment is let go as it is made
     commits ← newTVarIO (0 ∷ Int)
     armed ← newTVarIO False
     current ← newTVarIO Nothing
     published ← newTVarIO (0 ∷ Int)
-    let letGo = atomically (swapTVar current Nothing) >>= mapM_ H.openGate
+    shut ← newTVarIO False
+    let letGo = mask_ (atomically (swapTVar current Nothing) >>= mapM_ H.openGate)
+        shutGates = atomically (writeTVar shut True)
+        install = mask_ $ do
+          gate ← H.addGate probe isWrite
+          late ← atomically (readTVar shut >>= \closed → closed <$ unless closed (writeTVar current (Just gate)))
+          when late (H.openGate gate)
         owner = Probe $ \case
           PointCommitted {} → atomically $ do
             modifyTVar' commits (+ 1)
@@ -339,17 +346,17 @@ spec = describe "Recovery decided like publication" $ do
           PointDiscoveryCommitted _ → atomically (modifyTVar' published (+ 1))
           PointGranted {} → letGo
           PointDiscoveryGranted _ → do
-            now ← readTVarIO armed
-            when now (H.addGate probe isWrite >>= atomically . writeTVar current . Just)
+            now ← atomically ((&&) <$> readTVar armed <*> (not <$> readTVar shut))
+            when now install
           _ → pure ()
-    withServiceSeam quiet defaultConfig {configDiscovery = limitsWith 1} alwaysAdmitting owner (H.seamFor probe) $ \svc → flip finally (atomically (writeTVar armed False) >> letGo) $ do
+    withServiceSeam quiet defaultConfig {configDiscovery = limitsWith 1} alwaysAdmitting owner (H.seamFor probe) $ \svc → flip finally (shutGates >> letGo) $ do
       client ← okOf (registerClient svc)
       lease ← okOf (openGeneratedArena svc client "cave" (groundGenerator twoOpeningsGround)) >>= await svc >>= expectSuccess
       mapM_ (\(x, y, z) → removeCell' svc lease (tile x y z)) openingA
       held ← waitFor $ do
         gate ← readTVar current >>= maybe retry pure
         gate <$ (readTVar (H.gReached gate) >>= check . (>= 1))
-      atomically (writeTVar armed False)
+      shutGates
       flip finally (H.openGate held) $ do
         -- the opening left discovery obligations behind, more than one transaction's worth, and the held one has published none
         status ← arenaStatus svc lease >>= expectRight
