@@ -11,6 +11,7 @@
 module Test.TerrainRuntime.RecordCharge (spec) where
 
 import Control.Concurrent.STM
+import Control.Exception (finally)
 import Control.Monad (forM_)
 import Data.IORef (newIORef)
 import Data.Text (Text)
@@ -162,13 +163,14 @@ spec = describe "A read's record charge" $ do
         borrow ← settlementOf host >>= \case
           Succeeded (ARegions borrow) → pure borrow
           other → expectationFailure ("settled as " <> show other) >> fail "unreachable"
-        let footprint = regionSnapshotFootprint (regionBorrowSnapshot borrow)
-        charged svc >>= (`shouldBe` (base + footprint + settledRegional, []))
-        -- taken, the footprint is its holder's until it is released
-        atomically (takeSTM svc request) >>= (`shouldBe` Taken)
-        regionalCharges svc >>= (`shouldBe` [(1, reservation, Just footprint, True)])
-        charged svc >>= (`shouldBe` (base + footprint, []))
-        releaseRegionBorrow svc borrow
+        -- released on every exit, or the service could never close
+        flip finally (releaseRegionBorrow svc borrow) $ do
+          let footprint = regionSnapshotFootprint (regionBorrowSnapshot borrow)
+          charged svc >>= (`shouldBe` (base + footprint + settledRegional, []))
+          -- taken, the footprint is its holder's until it is released
+          atomically (takeSTM svc request) >>= (`shouldBe` Taken)
+          regionalCharges svc >>= (`shouldBe` [(1, reservation, Just footprint, True)])
+          charged svc >>= (`shouldBe` (base + footprint, []))
         charged svc >>= (`shouldBe` (base, []))
         settleChecks svc
 

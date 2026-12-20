@@ -167,48 +167,72 @@ topOf svc lease (x, y, _) = do
 carveDoorway ∷ Service → ArenaLease → IO ()
 carveDoorway svc lease = forM_ [(16, 0, 39), (16, 0, 38)] (void . removeCell' svc lease . tileOf)
 
--- | Holds, at its first write, the discovery publication by which an arena first learns of a gallery just opened. Once 'learningFrom' is set the
--- next publication is let through: it prepares what the one after learns from, and advances no knowledge (the example checks that the
--- one held does). Between the two the slot also serves maintenance, whose writes are not held.
+-- | Holds, at its first write, the discovery publication by which an arena first learns of a gallery just opened, and reads the arena's
+-- revisions as that publication commits. Once told to ('learnsAfterOne') it lets the next publication through: that one prepares what the
+-- one after learns from, and advances no knowledge. Between the two the slot also serves maintenance, whose writes are not held.
 data Learning = Learning
   { learningStorage ∷ H.Probe
-  , learningFrom ∷ TVar From
-  , learningGate ∷ TVar (Maybe H.Gate)
-  -- ^ The gate on the writes of the discovery in the slot.
+  , learningStage ∷ TVar Stage
   , learningHeld ∷ TMVar H.Gate
+  -- ^ The gate, once the publication has reached its first write.
+  , learningLearnt ∷ TMVar (Revision, Revision)
+  -- ^ The content and knowledge revisions as it committed, read before the owner did anything else.
   }
 
-data From = Unheld | AfterOne | Now
-  deriving stock (Eq)
+-- | Where the holder stands; each stage after the first carries how to read the arena's content and knowledge revisions.
+data Stage
+  = Unheld
+  | -- | One publication is still to pass.
+    AfterOne (IO (Revision, Revision))
+  | -- | The next discovery the slot is granted to is held if it writes; the gate on its writes, once it has the slot.
+    Next (IO (Revision, Revision)) (Maybe H.Gate)
+  | -- | It writes: the next discovery to commit is this one.
+    Writing (IO (Revision, Revision)) H.Gate
 
 newLearning ∷ H.Probe → IO Learning
-newLearning storage = Learning storage <$> newTVarIO Unheld <*> newTVarIO Nothing <*> newEmptyTMVarIO
+newLearning storage = Learning storage <$> newTVarIO Unheld <*> newEmptyTMVarIO <*> newEmptyTMVarIO
+
+learnsAfterOne ∷ Learning → IO (Revision, Revision) → IO ()
+learnsAfterOne learning = atomically . writeTVar (learningStage learning) . AfterOne
 
 -- | Every step runs on the owner's thread and returns at once: what waits is the storage's worker.
 holdsLearning ∷ Learning → Probe
 holdsLearning learning = Probe $ \case
-  PointDiscoveryCommitted _ → atomically (modifyTVar' (learningFrom learning) (\from → if from == AfterOne then Now else from))
-  PointDiscoveryGranted _ → do
-    from ← readTVarIO (learningFrom learning)
-    when (from == Now) $ do
+  PointDiscoveryCommitted _ → readTVarIO stage >>= \case
+    AfterOne revisions → moveFrom (\case AfterOne _ → True; _ → False) (Next revisions Nothing)
+    Writing revisions _ → do
+      learnt ← revisions
+      atomically (writeTMVar (learningLearnt learning) learnt)
+      moveFrom (const True) Unheld
+    _ → pure ()
+  PointDiscoveryGranted _ → readTVarIO stage >>= \case
+    Next revisions Nothing → do
       gate ← H.addGate (learningStorage learning) (\case OpWriteAt {} → True; _ → False)
-      atomically (writeTVar (learningGate learning) (Just gate))
-  PointSlotStepped _ phase → readTVarIO (learningGate learning) >>= \case
-    Just gate
-      | phase == "writing" → atomically $ do
-          writeTVar (learningGate learning) Nothing
-          writeTVar (learningFrom learning) Unheld
-          writeTMVar (learningHeld learning) gate
-      | phase == "over" → atomically (writeTVar (learningGate learning) Nothing) >> H.openGate gate
+      -- an example that ended meanwhile has opened what it saw, which was not this gate
+      kept ← atomically $ readTVar stage >>= \case
+        Next _ Nothing → True <$ writeTVar stage (Next revisions (Just gate))
+        _ → pure False
+      unless kept (H.openGate gate)
+    _ → pure ()
+  PointSlotStepped _ phase → readTVarIO stage >>= \case
+    Next revisions (Just gate)
+      | phase == "writing" → atomically $ readTVar stage >>= \case
+          Next _ (Just _) → writeTVar stage (Writing revisions gate) >> writeTMVar (learningHeld learning) gate
+          _ → pure ()
+      | phase == "over" → moveFrom (\case Next _ _ → True; _ → False) (Next revisions Nothing) >> H.openGate gate
     _ → pure ()
   _ → pure ()
+  where
+    stage = learningStage learning
+    moveFrom from to = atomically (readTVar stage >>= \now → when (from now) (writeTVar stage to))
 
--- | Hold nothing from here on.
+-- | Hold nothing from here on: the stage ends and the gate it had is read in one transaction, so a gate made after it is opened by its maker.
 letLearn ∷ Learning → IO ()
-letLearn learning = do
-  atomically (writeTVar (learningFrom learning) Unheld)
-  readTVarIO (learningGate learning) >>= mapM_ H.openGate
-  atomically (tryReadTMVar (learningHeld learning)) >>= mapM_ H.openGate
+letLearn learning =
+  atomically (swapTVar (learningStage learning) Unheld) >>= \case
+    Next _ (Just gate) → H.openGate gate
+    Writing _ gate → H.openGate gate
+    _ → pure ()
 
 -- | A host that grants only what needs no new revision, with what it was told when asked.
 refusing ∷ Service → IO (Endpoint, TVar (Maybe Request), TVar [(StagedEffect, Maybe Bool)], TVar [Settlement])
@@ -346,7 +370,8 @@ spec = describe "A conditional replacement through the live arena" $ do
       was ← views svc lease [far, beside]
       map D.cellVoid (take 1 (snd (seenKnowledge was))) `shouldBe` [D.VoidUnknown]
       map D.cellSolid (drop 1 (snd (seenKnowledge was))) `shouldBe` [D.SolidUnknown]
-      atomically (writeTVar (learningFrom learning) AfterOne)
+      let revisions = (,) <$> revisionOf svc lease <*> knowledgeRevisionOf svc lease
+      learnsAfterOne learning revisions
       -- the source removal opens the gallery; the destination is in the open yard
       replaced svc lease 1 (asking 2 [(floor', soil, Air), (yard, Air, soil)]) >>= (`shouldBe` Right (answer 1 3 True))
       -- discovery has the slot to publish what it learns of the gallery, and its first write is held at the storage
@@ -356,11 +381,13 @@ spec = describe "A conditional replacement through the live arena" $ do
         waiting ← okOf (replaceWith svc (hostEndpoint svc Nothing host) lease (op 2) (asking 3 [(source, observed, Air), ((17, 0, 40), Air, soil)]))
         waitFor (readTVar (hostReady host) >>= check . (>= 1))
         -- nothing it learnt is published yet
-        staged ← knowledgeRevisionOf svc lease
+        (content, knowledge) ← revisions
+        content `shouldBe` Revision 3
         -- discovery now publishes knowledge, and no content, after the pair was staged: it is compared and checked again
         H.openGate writes
+        (content', knowledge') ← waitFor (readTMVar (learningLearnt learning))
+        (content', knowledge' > knowledge) `shouldBe` (content, True)
         waitFor (readTVar (hostReady host) >>= check . (>= 2))
-        knowledgeRevisionOf svc lease >>= (`shouldSatisfy` (> staged))
         unless eligible $ do
           revisionOf svc lease >>= (`shouldBe` Revision 3)
           settledOf host >>= (`shouldBe` [])

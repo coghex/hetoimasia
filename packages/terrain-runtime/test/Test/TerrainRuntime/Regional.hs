@@ -225,12 +225,11 @@ keep (Borrows _ ref) borrow = borrow <$ atomicModifyIORef' ref (\bs → (borrow 
 borrowOf ∷ Borrows → ArenaLease → [RegionCoord] → IO RegionBorrow
 borrowOf taken@(Borrows svc _) lease regions = okOf (requestRegionSnapshot svc lease regions) >>= await svc >>= expectSuccess >>= keep taken
 
--- | Bring in the chunks a copy of these regions reads: they are copied once and the borrow released, and what loading them teaches the arena is
+-- | Bring in the chunks a copy of these regions reads: they are copied once and the copy let go, and what loading them teaches the arena is
 -- published before this returns. A copy taken next, and reads of its cells, are of one settled version.
-bringIn ∷ Borrows → ArenaLease → [RegionCoord] → IO ()
-bringIn taken lease regions = do
-  let svc = borrowService taken
-  borrowOf taken lease regions >>= releaseRegionBorrow svc
+bringIn ∷ Service → ArenaLease → [RegionCoord] → IO ()
+bringIn svc lease regions = do
+  withRegionSnapshot svc lease regions (either (fail . show) (const (pure ()))) >>= either (fail . show) pure
   settled svc lease
 
 -- | A host's one settlement, once it has one.
@@ -409,7 +408,7 @@ oracleSpec =
   it "answers every cell of the region holding every fixture's shape as the independent expectation says, and each shape's cells, the cells beside them and a plain column as cellAt and knowledgeAt do at its revisions" $
     withService defaultConfig $ \svc → guarded svc $ \taken → do
       lease ← prepared svc sideBySide
-      bringIn taken lease (fxHeld sideBySide)
+      bringIn svc lease (fxHeld sideBySide)
       borrow ← borrowOf taken lease (fxHeld sideBySide)
       let snapshot = regionBorrowSnapshot borrow
       regionSnapshotRegions snapshot `shouldBe` sort (fxHeld sideBySide)
@@ -438,7 +437,7 @@ fullSpec ∷ Spec
 fullSpec = describe "Regional snapshots (full depth): every cell of every region each fixture holds is what cellAt and knowledgeAt answer at its revisions, and what the independent expectation says" $
   forM_ fixtures $ \fx → it (fxName fx) $ withService defaultConfig $ \svc → guarded svc $ \taken → do
     lease ← prepared svc fx
-    bringIn taken lease (fxHeld fx)
+    bringIn svc lease (fxHeld fx)
     borrow ← borrowOf taken lease (fxHeld fx)
     let snapshot = regionBorrowSnapshot borrow
     regionSnapshotRegions snapshot `shouldBe` sort (fxHeld fx)
@@ -588,7 +587,7 @@ compressionSpec = describe "compression" $ do
       -- stacked shaped cells never connect between levels
       let stack = [((2, 2, z), Just (Slab, RampS)) | z ← [0 .. 7]]
       (_, lease) ← openWith svc (ground stack) []
-      bringIn taken lease [region 0 0 0]
+      bringIn svc lease [region 0 0 0]
       borrow ← borrowOf taken lease [region 0 0 0]
       let snapshot = regionBorrowSnapshot borrow
       readMismatches svc lease snapshot [(x, y, z) | x ← [1 .. 3], y ← [1 .. 3], z ← [0 .. 9]] >>= (`shouldBe` [])
@@ -607,7 +606,7 @@ coherenceSpec = describe "coherence" $ do
     withServiceSeam quiet defaultConfig alwaysAdmitting (gatedProbe isStep gate) (H.seamFor storage) $ \svc → flip finally (openGate gate) . guarded svc $ \taken → do
       let before = openingA
       (_, lease) ← openWith svc (ground (fxStated twoOpenings)) before
-      bringIn taken lease [region 0 0 0]
+      bringIn svc lease [region 0 0 0]
       host ← newHost False
       armGate gate
       request ← okOf (regionsWith svc (hostEndpoint svc Nothing host) lease [region 0 0 0])
