@@ -316,6 +316,8 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
          in \pno → either (error . show) id (encodePage ident0 (Page tree level (PageNo pno) body))
       entriesOf bs = either (error . show) (\pg → case pgBody pg of Leaf es → length es; Inner es → length es; List _ ps → length ps) (decodePage ident0 total (PageNo 1) bs)
       nFacts = maxReadFactBytes `div` recordFactBytes
+      -- the separately numbered pages of a shape whose parsed nodes are walked
+      hotPages = 16 ∷ Int
   rows ← runIO $ do
     -- WINDOW PAGE: a validated 4,096-byte buffer; what the page says does not change what a window keeps. The walk counts the window's own
     -- 4,096-byte copy of each page ('windowInsert' copies the bytes it is given) with the map entry that holds it; the caller's buffer
@@ -458,13 +460,14 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
     -- buffers are charged by 'ramDecodedCopies' (the plan's @windowB@), so counting one in each node would charge it twice. The walk
     -- therefore leaves out the page buffers the nodes share with the window pages (the fixture holds them outside the measured
     -- structure, as the window does) and counts everything else reachable from the nodes: the slices' own headers, the entry lists, the
-    -- pairs, the page numbers, and a copy of a buffer should a node make one.
+    -- pairs, the page numbers, and a copy of a buffer should a node make one. The nodes of a shape are independent and equally dense, so
+    -- 'hotPages' of them are a sample: what they share is divided by fewer of them, so a smaller sample never understates a node.
     mHot ← lazily "Memory.mHot" $ sequence
       [ do
           let sup' = take 400 sup
               bs0 = densePage tree inner sup' 1
-              pages = [(fromIntegral i, densePage tree inner sup' (fromIntegral i)) | i ← ints 300]
-          v ← walkedBeyond ("Memory.mHot: " <> (nm <> (if inner then ", internal, " else ", leaf, ") <> show (entriesOf bs0) <> " entries")) 300 pages (BS.length . snd) snd (\bufs → pure [(PageNo pno, either (error . show) id (decodePage ident0 total (PageNo pno) bs >>= parsedNode)) | (pno, bs) ← bufs]) (\ns → evaluate (sum [parsedNodeWeight n | (_, n) ← ns]))
+              pages = [(fromIntegral i, densePage tree inner sup' (fromIntegral i)) | i ← ints hotPages]
+          v ← walkedBeyond ("Memory.mHot: " <> (nm <> (if inner then ", internal, " else ", leaf, ") <> show (entriesOf bs0) <> " entries")) hotPages pages (BS.length . snd) snd (\bufs → pure [(PageNo pno, either (error . show) id (decodePage ident0 total (PageNo pno) bs >>= parsedNode)) | (pno, bs) ← bufs]) (\ns → evaluate (sum [parsedNodeWeight n | (_, n) ← ns]))
           pure (Variant (nm <> (if inner then ", internal, " else ", leaf, ") <> show (entriesOf bs0) <> " entries") v Nothing)
       | (tree, nm, sup, inner) ← pageShapes
       ]
