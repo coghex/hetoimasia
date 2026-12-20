@@ -86,6 +86,9 @@ data Phase
     -- own arbitration gives back an extra it obtained, unless the reservation had finished first: then
     -- the prepared extra is the owner's, and it gives it back as from 'Prepared').
     Withdrawing !Ticket
+  | -- | The owner decided against an obtained extra, and the storage service refused its give-back for
+    -- temporary pressure: the run keeps the token, and gives the extra back once capacity has changed.
+    Relinquishing !PreparedGrowth
   | -- | The owner decided against an obtained extra: it is being given back.
     Abandoning !Ticket
   | -- | An extra left pending by an earlier growth must be released first; then the growth (if
@@ -110,6 +113,7 @@ growthTicket (GrowthRun phase) = case phase of
   Withdrawing t → Just t
   Abandoning t → Just t
   ReleasingPending _ t → Just t
+  Relinquishing _ → Nothing
   ReleaseFirst _ → Nothing
   Begin _ → Nothing
   Prepared _ → Nothing
@@ -120,6 +124,7 @@ growthDraining ∷ GrowthRun → Bool
 growthDraining (GrowthRun phase) = case phase of
   Withdrawing _ → True
   Abandoning _ → True
+  Relinquishing _ → True
   Ended → True
   Begin _ → False
   Reserving _ → False
@@ -134,6 +139,7 @@ growthPhaseName (GrowthRun phase) = case phase of
   Prepared _ → "prepared"
   Withdrawing _ → "withdrawing"
   Abandoning _ → "abandoning"
+  Relinquishing _ → "relinquishing"
   ReleaseFirst _ → "release-first"
   ReleasingPending _ _ → "releasing-pending"
   Ended → "ended"
@@ -167,6 +173,8 @@ advanceGrowth ∷ Io → Closing → Store → GrowthRun → IO (Store, GrowthRu
 advanceGrowth io closing store (GrowthRun phase) = case phase of
   Ended → pure (store, GrowthRun Ended, GrowthOver GrowthWithdrawn)
   Prepared prepared → pure (store, GrowthRun phase, GrowthReady prepared)
+  -- decided against already: only the give-back is left
+  Relinquishing _ → abandonGrowth io store (GrowthRun phase)
   Begin proposal
     -- an extra left pending by an earlier growth is released before another growth begins
     | gvReleasing (growthView store) → yieldTo store (ReleaseFirst (Just proposal)) GrowthMore
@@ -261,15 +269,8 @@ abandonGrowth io store (GrowthRun phase) = case phase of
   -- the obtained extra did not commit: the store now holds it as being released (#662's
   -- 'growthFailed'), so its release ends the growth ('growthReleased') and a failed one keeps it
   -- pending ('growthReleaseFailed')
-  Prepared prepared → do
-    releasing ← evaluate (growthFailed store)
-    submitAbandon (ioService io) (ioBacking io) prepared >>= \case
-      Right ticket → pure (releasing, GrowthRun (Abandoning ticket), GrowthBlocked (awaitTicket (ioService io) ticket))
-      Left failure → case classifyFailure OwnerClosing JkRelease failure of
-        -- refused for temporary pressure: the backend still holds the prepared extra in its growth slot,
-        -- and only this run can give it back. It keeps it, and abandons it again once capacity moves
-        HandleRetryLater _ → pure (store, GrowthRun phase, GrowthPressed)
-        handling → ended io (growthReleaseFailed releasing) (GrowthLeftPending (Just handling))
+  Prepared prepared → relinquish prepared
+  Relinquishing prepared → relinquish prepared
   -- nothing submitted yet: the pending extra stays pending
   ReleaseFirst _ → ended io store GrowthWithdrawn
   -- a release in flight is taken as it ends (released, or left pending), and nothing begins after it
@@ -282,3 +283,13 @@ abandonGrowth io store (GrowthRun phase) = case phase of
   -- already decided against: wait for its job and take the outcome, as 'advanceGrowth' does
   Withdrawing _ → advanceGrowth io OwnerClosing store (GrowthRun phase)
   Abandoning _ → advanceGrowth io OwnerClosing store (GrowthRun phase)
+  where
+    relinquish prepared = do
+      releasing ← evaluate (growthFailed store)
+      submitAbandon (ioService io) (ioBacking io) prepared >>= \case
+        Right ticket → pure (releasing, GrowthRun (Abandoning ticket), GrowthBlocked (awaitTicket (ioService io) ticket))
+        Left failure → case classifyFailure OwnerClosing JkRelease failure of
+          -- refused for temporary pressure: the backend still holds the prepared extra in its growth slot,
+          -- and only this run can give it back. It keeps it, draining, and abandons it again once capacity moves
+          HandleRetryLater _ → pure (store, GrowthRun (Relinquishing prepared), GrowthPressed)
+          handling → ended io (growthReleaseFailed releasing) (GrowthLeftPending (Just handling))
