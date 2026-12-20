@@ -83,7 +83,8 @@ data Phase
   | -- | The extra is obtained and held, not spendable: the owner decides.
     Prepared !PreparedGrowth
   | -- | The owner decided against a running reservation: it is stopped and drained (the backend's
-    -- own arbitration gives back an extra it obtained).
+    -- own arbitration gives back an extra it obtained, unless the reservation had finished first: then
+    -- the prepared extra is the owner's, and it gives it back as from 'Prepared').
     Withdrawing !Ticket
   | -- | The owner decided against an obtained extra: it is being given back.
     Abandoning !Ticket
@@ -202,14 +203,20 @@ advanceGrowth io closing store (GrowthRun phase) = case phase of
       Just (GotMismatch why) → over store (GrowthFailedWith (HandleDefect why))
       Just other → over store (GrowthFailedWith (HandleDefect (Text.pack ("a pending release answered " <> show other))))
       Nothing → over store . GrowthFailedWith =<< lost
-  Withdrawing ticket → waitThen ticket $ do
-    -- the running reservation stopped: the backend's own arbitration gave back an extra it had
-    -- obtained, or kept it pending if that failed; the store follows what the backing reports
-    _ ← withOutcome (ioService io) ticket (\_ → pure ())
-    pending ← atomically (backingView (ioService io) (ioBacking io))
-    case pending >>= bvPendingReservation of
-      Just _ → over (growthReleaseFailed (growthFailed store)) (GrowthLeftPending Nothing)
-      Nothing → over (growthFailed store) GrowthWithdrawn
+  Withdrawing ticket → waitThen ticket $
+    withOutcome (ioService io) ticket (\outcome → evaluate $! reactTo closing JkGrowth outcome) >>= \case
+      -- the reservation finished before the cancellation reached it: the backend holds the prepared extra
+      -- for this run alone, so it is given back as an obtained extra the owner decided against is
+      Just (GotGrowthPrepared prepared _) → case growthReserved store of
+        Right reserved → abandonGrowth io reserved (GrowthRun (Prepared prepared))
+        Left refusal → over store (GrowthFailedWith (HandleDefect (Text.pack ("the store refused an obtained growth: " <> show refusal))))
+      -- the running reservation stopped: the backend's own arbitration gave back an extra it had
+      -- obtained, or kept it pending if that failed; the store follows what the backing reports
+      _ → do
+        pending ← atomically (backingView (ioService io) (ioBacking io))
+        case pending >>= bvPendingReservation of
+          Just _ → over (growthReleaseFailed (growthFailed store)) (GrowthLeftPending Nothing)
+          Nothing → over (growthFailed store) GrowthWithdrawn
   Abandoning ticket → waitThen ticket $
     withOutcome (ioService io) ticket (\outcome → evaluate $! reactTo closing JkRelease outcome) >>= \case
       Just GotReleased → over (growthReleased store) GrowthWithdrawn
