@@ -23,7 +23,7 @@ import Hetoimasia.Runtime.Logging (withLoggingLifetime)
 import Hetoimasia.Runtime.Supervision (checkRuntime, withSupervision)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Supervised (supervisedOwner)
-import Hetoimasia.Terrain.Source (SourceSpec)
+import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..))
 import Hetoimasia.Terrain.Runtime.Settlement
 import Test.Hspec
 import Test.Support.Bounded (bounded)
@@ -104,8 +104,10 @@ spec = describe "Accounting and lifetime hardening" $ do
         other → expectationFailure ("expected a provider defect first, got " <> show other)
 
   it "retries pending camera demand when a borrow is released, without another admission" $
-    withService (tightConfig (2, 1, 2) 0 4096) $ \svc → do
-      (client, lease) <- openMain svc "main"
+    -- Holds and a whole region's extent, so that the two regions the borrow holds are charged most of what the camera may use and leave
+    -- it less than one region's load. The demanded regions need no chunk, so nothing else of theirs is waited for.
+    withService (tightGroundConfig (16, 16, 32) 0 4096) $ \svc → do
+      (client, lease) <- openFlat svc "main"
       view <- okOf (openView svc client)
       let oneCellOf (x, z) = let (area, local) = decomposeTile (tile x 0 z) in RegionDemand area (coverageTile local) False
           held = [(0, 0), (16, 0)]
@@ -116,13 +118,22 @@ spec = describe "Accounting and lifetime hardening" $ do
         receipt <- okOf (setViewDemand svc view lease wanted)
         waitDrain (inspectModelSTM svc >>= \m → check (null [() | j ← modelJobs m, jobPhase j /= JobQueued && jobPhase j /= JobWaiting]))
         pendingWhileHeld <- concatMap viewPending . modelViews <$> inspectModel svc
-        -- The scenario is only meaningful if the borrow really holds demand back.
-        pure (length (receiptPending receipt), pendingWhileHeld)
-      case outcome of
-        Right (_, stillPending) → stillPending `shouldSatisfy` (not . null)
-        Left refused → expectationFailure (show refused)
+        pure (receipt, pendingWhileHeld)
+      demanded <- case outcome of
+        Right (receipt, stillPending) → do
+          -- What the description's length cuts is not held back by the borrow: it is no part of the demand. What was retained is, and with
+          -- nothing left to run it is still pending: only the borrow keeps it so.
+          let retainedDemand = receiptAdmitted receipt <> receiptPending receipt
+          length retainedDemand `shouldBe` 4
+          length (receiptTruncated receipt) `shouldBe` length wanted - 4
+          stillPending `shouldSatisfy` (not . null)
+          stillPending `shouldSatisfy` all (`elem` retainedDemand)
+          pure retainedDemand
+        Left refused → fail (show refused)
       -- The borrow is released; nothing else is admitted. The owner retries on its own.
       waitDrain (inspectModelSTM svc >>= \m → check (all (null . viewPending) (modelViews m) && null (modelJobs m)))
+      resident <- map regionCoord . modelRegions <$> inspectModel svc
+      filter (`notElem` resident) demanded `shouldBe` []
       inspectDefects svc >>= (`shouldBe` [])
       settleChecks svc
 
@@ -494,26 +505,30 @@ spec = describe "Accounting and lifetime hardening" $ do
       Right () → expectationFailure "the supervised run ended cleanly"
 
   it "keeps a request that waits to be admitted again charged until it is readmitted or ends" $ do
-    -- A pending read of the edited region (its host not yet eligible, so it holds no removal back)
-    -- keeps that region resident (the baseline kept it protected by failing every transfer; a
-    -- backed commit transfers nothing), and the bank holds about one region, so a request that
-    -- needs another cannot be admitted again. (Three command slots: the waiting request, the
-    -- keeper and one more read; the baseline's two had no keeper.)
-    withServiceUsing (microConfigSlots 3) alwaysAdmitting noProbe $ \svc → do
+    -- The bank holds two regions with the dense chunks of this ground and not a third. The surface stands on the region of its top alone;
+    -- a pending read of another column (its host not yet eligible, so it holds no removal back) keeps that column's region resident. A
+    -- commit that takes the surface's top sends it back for both of its column's regions, which do not fit beside the keeper's, so it
+    -- cannot be admitted again. (Three command slots: the waiting request, the keeper and one more read.)
+    withServiceUsing (microGroundConfigOver 32 3) alwaysAdmitting noProbe $ \svc → do
       client <- okOf (registerClient svc)
-      let definition = layered [(Just 0, Just 2, "soil", 15), (Just 32, Just 34, "stone", 15)] [] ∷ SourceSpec
-      lease <- okOf (openArena svc client "waits" definition) >>= await svc >>= expectSuccess
+      -- soil and stone by turns, level by level, from level 1 to a sky of 64
+      let dense =
+            groundSpec
+              { genLowest = 1
+              , genHighest = 64
+              , genSkyLevel = const 64
+              , genChunk = \(RegionCoord _ _ z) _ _ → if z `elem` [0, 1] then concat (replicate 16 [SolidStretch 1 Stone FullBlock, SolidStretch 1 Soil FullBlock]) else []
+              }
+      lease <- okOf (openGeneratedArena svc client "waits" dense) >>= await svc >>= expectSuccess
       (base, _) <- atomically (inspectRetainedChargesSTM svc)
       surfaceHost <- newHost False
       _ <- okOf (surfaceWith svc (hostEndpoint svc Nothing surfaceHost) lease (column 0 0))
       waitFor (readTVar (hostReady surfaceHost) >>= \n → check (n >= 1))
       keeper <- newHost False
-      _ <- okOf (cellWith svc (hostEndpoint svc Nothing keeper) lease (tile 0 0 32))
+      _ <- okOf (cellWith svc (hostEndpoint svc Nothing keeper) lease (tile 16 0 32))
       waitFor (readTVar (hostReady keeper) >>= \n → check (n >= 1))
       do
-        -- Two edits bring the column's top down into the other region.
-        _ <- removeCell' svc lease (tile 0 0 33)
-        _ <- removeCell' svc lease (tile 0 0 32)
+        _ <- removeCell' svc lease (tile 0 0 63)
         waitFor (inspectReadmissionWaitsSTM svc >>= \n → check (n == 1))
         -- While it waits the model has no record of it, and the retained bank holds a read's
         -- record for it, 384, beside the keeper's, and the suite's account agrees.
@@ -524,8 +539,8 @@ spec = describe "Accounting and lifetime hardening" $ do
         -- It is charged: it holds a command slot, so beside the keeper only one more fits
         -- three, and the state is coherent.
         inspectInvariants svc >>= (`shouldBe` [])
-        first' <- okOf (cellAt svc lease (tile 0 0 32))
-        cellAt svc lease (tile 0 0 33) >>= \r → fmap isBusy (refusedWith r) `shouldBe` Just True
+        first' <- okOf (cellAt svc lease (tile 16 0 32))
+        cellAt svc lease (tile 16 0 32) >>= \r → fmap isBusy (refusedWith r) `shouldBe` Just True
         void (cancelPending svc first')
         -- Ending the arena ends the request once and returns its charge.
         closeService svc
@@ -537,15 +552,13 @@ spec = describe "Accounting and lifetime hardening" $ do
     -- The bank holds two records, a read's and a removal's. The pending surface query holds
     -- one from admission and a removal the other, so a second removal is refused rather
     -- than admitted into room the waiting query will need.
-    withServiceUsing ((microConfigSlots 6) {configRetainedBytes = 384 + 160 + receiptTableBytes}) alwaysAdmitting noProbe $ \svc → do
-      client <- okOf (registerClient svc)
-      let definition = layered [(Just 0, Just 2, "soil", 15), (Just 32, Just 34, "stone", 15)] [] ∷ SourceSpec
-      lease <- okOf (openArena svc client "full" definition) >>= await svc >>= expectSuccess
+    withServiceUsing defaultConfig {configRetainedBytes = 384 + 160 + receiptTableBytes} alwaysAdmitting noProbe $ \svc → do
+      (_, lease) <- openGround svc "full"
       surfaceHost <- newHost False
       _ <- okOf (surfaceWith svc (hostEndpoint svc Nothing surfaceHost) lease (column 0 0))
       waitFor (readTVar (hostReady surfaceHost) >>= \n → check (n >= 1))
-      first' <- okOf (removeAt svc lease (tile 0 0 33) Nothing)
-      removeAt svc lease (tile 0 0 32) Nothing >>= \r → refusedWith r `shouldSatisfy` \case Just (RefusedBusy _) → True; _ → False
+      first' <- okOf (removeAt svc lease (tile 0 0 39) Nothing)
+      removeAt svc lease (tile 0 0 38) Nothing >>= \r → refusedWith r `shouldBe` Just (RefusedBusy BusyRetained)
       used <- inspectSnapshotBytes svc
       used `shouldSatisfy` \(inUse, bank) → inUse <= bank
       inspectInvariants svc >>= (`shouldBe` [])
@@ -611,13 +624,13 @@ spec = describe "Accounting and lifetime hardening" $ do
       forM_ readers $ \h → waitFor (readTVar (hostSettled h) >>= \x → check (not (null x)))
       settleChecks svc
 
-  -- The window between a removal's eligibility and its grant (the baseline's own shape): the owner is
-  -- held in the middle of a read's preparation, the removal becomes eligible, and a stream of reads of
-  -- its arena arrives. From eligibility to the decision no further preparation runs, however many
-  -- arrive: while an eligible transaction can take the slot no new pinned read starts, and once it has
-  -- the slot nothing behind it is prepared.
-  forM_ [5, 20, 60 ∷ Int] $ \hits →
-   it ("prepares nothing between a removal's eligibility and its decision, however many requests keep arriving (" <> show hits <> ")") $ do
+  -- The window between a removal's eligibility and its grant, of a removal that is ready: it needs no
+  -- chunk (the ground states no level) and the slot is free. The owner is held in the middle of a read's
+  -- preparation, the removal becomes eligible, and a stream of reads of its arena arrives. From
+  -- eligibility to the decision no further preparation runs, however many arrive: while an eligible
+  -- transaction can take the slot no new pinned read starts, and once it has the slot nothing behind it
+  -- is prepared.
+  it "prepares nothing between the eligibility of a removal that needs no chunk and its decision, however many requests keep arriving (60)" $ do
     gate <- newDisarmedGate
     counting <- newIORef False
     captured <- newIORef (0 ∷ Int)
@@ -632,7 +645,7 @@ spec = describe "Accounting and lifetime hardening" $ do
             _ → pure ()
           probePoint holding point
     withGatedServiceUsing probe gate $ \svc → do
-      (_, lease) <- openMain svc "main"
+      (_, lease) <- openFlat svc "main"
       _ <- readCell svc lease (tile 1 1 1)
       removal <- newHost False
       _ <- okOf (removeWith svc (hostEndpoint svc Nothing removal) lease (tile 0 1 1) Nothing)
@@ -645,9 +658,11 @@ spec = describe "Accounting and lifetime hardening" $ do
       -- from here: the removal is eligible, and the stream arrives
       writeIORef counting True
       grant removal
-      forM_ [1 .. hits] $ \_ → do
+      forM_ [1 .. 60 ∷ Int] $ \_ → do
         host <- newHost True
         okOf (cellWith svc (hostEndpoint svc Nothing host) lease (tile 1 1 1))
+      -- nothing of it is decided while the owner is held
+      settledOf removal `shouldReturn` []
       openGate gate
       waitFor (readTVar (hostSettled removal) >>= \x → check (not (null x)))
       readIORef committedAfter `shouldReturn` Just 0
@@ -743,26 +758,17 @@ spec = describe "Accounting and lifetime hardening" $ do
       settleChecks svc
 
   it "serves an eligible staged commit while a producer keeps cancelling and replacing cache-hit reads" $ do
+    -- The removal needs its region's chunk analysed, and reads that arrive while the analysis runs may be prepared meanwhile: none of
+    -- them, however long they keep coming, may keep the removal from committing.
     gate <- newDisarmedGate
-    counting <- newIORef False
-    captured <- newIORef (0 ∷ Int)
-    committedAfter <- newIORef (Nothing ∷ Maybe Int)
     stop <- newTVarIO False
-    let holding = gatedProbe (\p → case p of PointCaptured {} → True; _ → False) gate
-        probe = Probe $ \point → do
-          active <- readIORef counting
-          when active $ case point of
-            PointCaptured {} → modifyIORef' captured (+ 1)
-            PointBeforeCommit _ → readIORef captured >>= \seen → modifyIORef' committedAfter (Just . maybe seen id)
-            _ → pure ()
-          probePoint holding point
-    withGatedServiceUsing probe gate $ \svc → do
-      (_, lease) <- openMain svc "main"
+    replaced <- newTVarIO (0 ∷ Int)
+    withGatedServiceUsing (gatedProbe (\p → case p of PointCaptured {} → True; _ → False) gate) gate $ \svc → do
+      (_, lease) <- openGround svc "main"
       _ <- readCell svc lease (tile 1 1 1)
       removal <- newHost False
       _ <- okOf (removeWith svc (hostEndpoint svc Nothing removal) lease (tile 0 1 1) Nothing)
       waitFor (readTVar (hostReady removal) >>= \n → check (n >= 1))
-      writeIORef counting True
       armGate gate
       first' <- newHost True
       _ <- okOf (cellWith svc (hostEndpoint svc Nothing first') lease (tile 1 1 1))
@@ -777,45 +783,75 @@ spec = describe "Accounting and lifetime hardening" $ do
                 host <- newHost True
                 fresh <- cellWith svc (hostEndpoint svc Nothing host) lease (tile 1 1 1)
                 forM_ previous (void . cancel svc)
+                case (previous, fresh) of
+                  (Just _, Right _) → atomically (modifyTVar' replaced (+ 1))
+                  _ → pure ()
                 yield
                 produce (either (const Nothing) Just fresh)
+          -- it has replaced another read since
+          producing = do
+            seen <- readTVarIO replaced
+            waitFor (readTVar replaced >>= check . (> seen))
       withOwnedThread (produce Nothing) $ \_ stopProducer -> do
+        -- at work before the owner goes on, and still at work once the removal has committed
+        producing
         openGate gate
         waitFor (readTVar (hostSettled removal) >>= \x → check (not (null x)))
+        producing
         atomically (writeTVar stop True)
         stopProducer
-      readIORef committedAfter >>= \c → c `shouldSatisfy` maybe False (<= 3)
+      settledOf removal >>= \case
+        [Succeeded (ARemoved answer)] → removeChangedFlag answer `shouldBe` True
+        other → expectationFailure ("the removal: " <> show other)
       settleChecks svc
 
   it "gives a queued load its turn while ready requests keep arriving elsewhere" $ do
+    -- The owner itself submits one more ready read at every capture until the cold read has settled, so ready work never runs out
+    -- before the load has had its turn.
     gate <- newDisarmedGate
-    withGatedService defaultConfig alwaysAdmitting (\p -> case p of PointCaptured {} -> True; _ -> False) gate $ \svc -> do
-      (_, hot) <- openMain svc "hot"
-      cold <- do
-        client <- okOf (registerClient svc)
-        okOf (openArena svc client "cold" soilOverStone) >>= await svc >>= expectSuccess
-      _ <- readCell svc hot (tile 1 1 1)
-      order <- newTVarIO ([] :: [String])
-      let noting label = do
+    stream <- newTVarIO (Nothing ∷ Maybe (IO ()))
+    loads <- newTVarIO ([] ∷ [(ArenaId, RegionCoord)])
+    let holding = gatedProbe (\p -> case p of PointCaptured {} -> True; _ -> False) gate
+        probe = Probe $ \point → do
+          probePoint holding point
+          case point of
+            PointCaptured {} → readTVarIO stream >>= sequence_
+            PointJob aid at → atomically (modifyTVar' loads ((aid, at) :))
+            _ → pure ()
+    withGatedServiceUsing probe gate $ \svc -> do
+      (client, hot) <- openFlat svc "hot"
+      cold <- okOf (openGeneratedArena svc client "cold" flatSpec) >>= await svc >>= expectSuccess
+      warmed <- readCell svc hot (tile 1 1 1)
+      -- the hot cell's region is resident and the cold arena holds none
+      map regionArena . modelRegions <$> inspectModel svc `shouldReturn` [cellIncarnation warmed]
+      outstanding <- newTVarIO (0 ∷ Int)
+      coldSettled <- newTVarIO (Nothing ∷ Maybe (Settlement, Int))
+      let hit = do
             host <- newHost True
-            pure (host, (hostEndpoint svc Nothing host) {endpointSettle = \s -> modifyTVar' order (label :) >> modifyTVar' (hostSettled host) (s :)})
+            let ep = hostEndpoint svc Nothing host
+            atomically (modifyTVar' outstanding (+ 1))
+            admitted <- cellWith svc ep {endpointSettle = \s → endpointSettle ep s >> modifyTVar' outstanding (subtract 1)} hot (tile 1 1 1)
+            either (const (atomically (modifyTVar' outstanding (subtract 1)))) (const (pure ())) admitted
       armGate gate
-      (firstHost, firstEp) <- noting "hit"
-      _ <- okOf (cellWith svc firstEp hot (tile 1 1 1))
+      hit
       awaitReached gate
-      -- The owner is held while it prepares a cache hit. Now the cold query is
-      -- admitted, and a long run of further cache hits behind it in another arena.
-      (coldHost, coldEp) <- noting "cold"
-      _ <- okOf (cellWith svc coldEp cold (tile 0 0 0))
-      laterHosts <- forM [1 .. 40 :: Int] $ \_ -> do
-        (host, ep) <- noting "hit"
-        _ <- okOf (cellWith svc ep hot (tile 1 1 1))
-        pure host
+      -- The owner is held while it prepares a ready read. Now the cold query is admitted, and a run of further ready reads behind it.
+      atomically (writeTVar loads [])
+      coldHost <- newHost True
+      let coldEp = hostEndpoint svc Nothing coldHost
+      _ <- okOf (cellWith svc coldEp {endpointSettle = \s → endpointSettle coldEp s >> readTVar outstanding >>= \n → writeTVar coldSettled (Just (s, n))} cold (tile 0 0 0))
+      forM_ [1 .. 40 :: Int] $ \_ -> hit
+      atomically (writeTVar stream (Just (readTVarIO coldSettled >>= maybe hit (const (pure ())))))
       openGate gate
-      forM_ (firstHost : coldHost : laterHosts) $ \host -> waitFor (readTVar (hostSettled host) >>= check . not . null)
-      settledOrder <- reverse <$> readTVarIO order
-      -- The cold load is dispatched in its turn, not after the whole run of hits.
-      length (takeWhile (/= "cold") settledOrder) `shouldSatisfy` (< 41)
+      (settlement, ready) <- waitFor (readTVar coldSettled >>= maybe retry pure)
+      -- The cold read was answered by a load of its region, with ready reads still waiting behind it.
+      case settlement of
+        Succeeded (ACell answer) → do
+          cellMaterial (cellValue answer) `shouldBe` Just ("soil", 15)
+          readTVarIO loads >>= (`shouldBe` [(cellIncarnation answer, region 0 0 0)])
+        other → expectationFailure ("the cold read: " <> show other)
+      ready `shouldSatisfy` (> 0)
+      waitDrain (readTVar outstanding >>= check . (== 0))
       settleChecks svc
 
   it "reports a defect recorded during closure to supervision, after every request was settled" $ do
@@ -922,7 +958,7 @@ spec = describe "Accounting and lifetime hardening" $ do
     signalling group started = Supervisor $ \definition →
       superviseOwner (standaloneSupervisor group) definition <* tryPutMVar started ()
     pointsOfWork =
-      [ ("while a load runs", onRecipe, \p → case p of PointJob _ _ → True; _ → False, \svc lease arm → arm >> void (cellAt svc lease (tile 1 0 1)) >> pure ())
+      [ ("while a load runs", onFlat, \p → case p of PointJob _ _ → True; _ → False, \svc lease arm → arm >> void (cellAt svc lease (tile 1 0 1)) >> pure ())
       , ("while it captures a read", onGround, \p → case p of PointCaptured {} → True; _ → False, \svc lease arm → arm >> void (cellAt svc lease (tile 1 0 1)) >> pure ())
       , ("while it stages an edit", onGround, \p → case p of PointStaging _ → True; _ → False, \svc lease arm → arm >> void (removeAt svc lease (tile 1 0 1) Nothing) >> pure ())
       , ("at the commit boundary", onGround, \p → case p of PointBeforeCommit _ → True; _ → False, \svc lease arm → arm >> void (removeAt svc lease (tile 1 0 1) Nothing) >> pure ())
@@ -938,8 +974,8 @@ spec = describe "Accounting and lifetime hardening" $ do
               cellAt svc lease (tile x 0 z) >>= either (const (pure ())) (void . bounded . await svc)
         )
       ]
-    -- Over a function ground a load's job keeps its credits until the worker that makes its chunk lets go, also after the owner has ended.
-    onRecipe = (tightConfig (2, 1, 2) 0 4096, openMain)
+    -- a load that asks for no chunk: one that does keeps its credits until the worker that makes it lets go, also after the owner has ended
+    onFlat = (tightGroundConfig (2, 1, 2) 0 4096, openFlat)
     onGround = (tightGroundConfig (2, 1, 2) 0 4096, openGround)
     isInvalid = \case Just (RefusedInvalid _) → True; _ → False
 

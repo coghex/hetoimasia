@@ -445,9 +445,10 @@ spec = describe "An arena's edit receipts" $ do
         settleChecks svc
 
   it "gives discovery its turn while removals refused for capacity are still queued, so later ones commit" $
-    -- a batch large enough that one discovery turn clears a removal's obligation
+    -- a batch large enough that one discovery turn clears a removal's obligation, over a ground whose discovery waits for no chunk, so
+    -- that the writer's every internal turn can clear it
     withService defaultConfig {configDiscovery = either (error . show) id (mkDiscoveryLimits (DiscoverySpec 64 100000 100000 1048576 4194304 1 50331648 1024))} $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openFlat svc "main"
       hosts ← forM [0, 3 .. 33] $ \x → do
         host ← newHost False
         _ ← okOf (removeWith svc (hostEndpoint svc Nothing host) lease (tile x 0 5) Nothing)

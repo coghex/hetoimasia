@@ -15,9 +15,10 @@ module Test.TerrainRuntime.Backed.Recovery (spec) where
 
 import Control.Concurrent.STM
 import Control.Exception (finally)
-import Control.Monad (void)
+import Control.Monad (void, when)
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Coordinate (TileCoord)
+import Hetoimasia.Terrain.Residency (modelJobs)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Settlement
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (NativeOp (..))
@@ -27,7 +28,7 @@ import Test.Hspec
 import Test.Support.Bounded (bounded)
 import Test.TerrainRuntime.Fixtures hiding (limitsWith)
 import qualified Test.TerrainRuntime.Storage.Harness as H
-import Test.TerrainRuntime.Store.Scenes (Scene (..), limitsWith, openingA, twoOpenings)
+import Test.TerrainRuntime.Store.Scenes (GroundScene (..), limitsWith, openingA, twoOpeningsGround)
 
 mib ∷ Word64
 mib = 1024 * 1024
@@ -322,28 +323,39 @@ spec = describe "Recovery decided like publication" $ do
 
   it "does not publish discovery that was in flight when its arena paused" $ do
     probe ← H.newProbe
-    -- once armed, the next grant to discovery (one unit of it per transaction) installs a gate on every
-    -- write, so that transaction's write is held at the seam
+    -- from the opening's last commit on, every grant of discovery (one unit of it per transaction) puts a gate on the writes made under
+    -- it. The slot is one, so the next grant of any kind says that the one before has ended: a gate no write of it reached is let go
+    -- there, and a gate reached holds a write of the discovery granted last
+    commits ← newTVarIO (0 ∷ Int)
     armed ← newTVarIO False
-    gateVar ← newEmptyTMVarIO
+    current ← newTVarIO Nothing
     published ← newTVarIO (0 ∷ Int)
-    let owner = Probe $ \case
+    let letGo = atomically (swapTVar current Nothing) >>= mapM_ H.openGate
+        owner = Probe $ \case
+          PointCommitted {} → atomically $ do
+            modifyTVar' commits (+ 1)
+            n ← readTVar commits
+            when (n == length openingA) (writeTVar armed True)
           PointDiscoveryCommitted _ → atomically (modifyTVar' published (+ 1))
+          PointGranted {} → letGo
           PointDiscoveryGranted _ → do
-            now ← atomically ((&&) <$> readTVar armed <*> isEmptyTMVar gateVar)
-            if now then H.addGate probe isWrite >>= atomically . putTMVar gateVar else pure ()
+            now ← readTVarIO armed
+            when now (H.addGate probe isWrite >>= atomically . writeTVar current . Just)
           _ → pure ()
-    withServiceSeam quiet defaultConfig {configDiscovery = limitsWith 1} alwaysAdmitting owner (H.seamFor probe) $ \svc → do
+    withServiceSeam quiet defaultConfig {configDiscovery = limitsWith 1} alwaysAdmitting owner (H.seamFor probe) $ \svc → flip finally (atomically (writeTVar armed False) >> letGo) $ do
       client ← okOf (registerClient svc)
-      lease ← okOf (openArena svc client "cave" (sceneSpec twoOpenings)) >>= await svc >>= expectSuccess
-      -- the opening leaves discovery obligations behind, more than one transaction's worth
+      lease ← okOf (openGeneratedArena svc client "cave" (groundGenerator twoOpeningsGround)) >>= await svc >>= expectSuccess
       mapM_ (\(x, y, z) → removeCell' svc lease (tile x y z)) openingA
-      status ← arenaStatus svc lease >>= expectRight
-      (statusDiscovery status, statusPendingItems status >= 2) `shouldBe` (DiscoveryPending, True)
-      atomically (writeTVar armed True)
-      held ← atomically (readTMVar gateVar)
+      held ← waitFor $ do
+        gate ← readTVar current >>= maybe retry pure
+        gate <$ (readTVar (H.gReached gate) >>= check . (>= 1))
+      atomically (writeTVar armed False)
       flip finally (H.openGate held) $ do
-        H.awaitReached held 1
+        -- the opening left discovery obligations behind, more than one transaction's worth, and the held one has published none
+        status ← arenaStatus svc lease >>= expectRight
+        (statusDiscovery status, statusPendingItems status >= 2) `shouldBe` (DiscoveryPending, True)
+        -- no load is left to read a page: the next read of the file is the failed cell read's
+        waitDrain (inspectModelSTM svc >>= check . null . modelJobs)
         statusBefore ← arenaStatus svc lease >>= expectRight
         publishedBefore ← readTVarIO published
         -- a read of the arena fails: it pauses while discovery's write is in flight

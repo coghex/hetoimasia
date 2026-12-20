@@ -41,7 +41,7 @@ spec = describe "A function arena" $ do
 
 opening ∷ Spec
 opening = do
-  it "opens with a lease and calls neither function; a refused or throwing specification settles typed and claims no name; the definition bytes are counted as a recipe's" $ do
+  it "opens with a lease and calls neither function; a refused or throwing specification settles typed and claims no name; the definition is held to its bytes, a header, each material's record and its name" $ do
     rig ← newRig
     withRigService rig defaultConfig $ \svc → do
       client ← okOf (registerClient svc)
@@ -67,20 +67,11 @@ opening = do
       okOf (openGeneratedArena svc client "over" (generator rig)) >>= await svc >>= (`shouldBe` Left (Failed (Definition (DefinitionTooLarge (toInteger count) (count - 1))))) . void'
       okOf (attachArena svc client "over") >>= await svc >>= (`shouldBe` Left (Failed NotFound)) . void'
 
-  it "is refused before admission when the chunk figure is zero, where a recipe arena opens and reads" $ do
+  it "is refused before admission when the chunk figure is zero, and calls neither function" $ do
     rig ← newRig
     withRigService rig (configWith id) $ \svc → do
-      (_, lease) ← openMain svc "recipe"
-      void (readCell svc lease (tile 0 0 0))
       client ← okOf (registerClient svc)
       refusedWith <$> openGeneratedArena svc client "generated" (generator rig) >>= (`shouldSatisfy` isInvalid)
-      chunkCalls rig `shouldReturn` []
-
-  it "records no call on a generation worker in a service that opens only a recipe arena" $ do
-    rig ← newRig
-    withRigService rig defaultConfig $ \svc → do
-      (_, lease) ← openMain svc "recipe"
-      void (readCell svc lease (tile 0 0 0))
       readTVarIO (rigCalls rig) `shouldReturn` []
 
 -- ---------------------------------------------------------------------------

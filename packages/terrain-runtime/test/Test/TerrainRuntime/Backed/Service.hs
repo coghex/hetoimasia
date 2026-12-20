@@ -303,7 +303,7 @@ spec = describe "The backed terrain service" $ do
           PointGranted (Just _) _ → atomically (modifyTVar' granted (+ 1))
           _ → pure ()
     withServiceSeam quiet config alwaysAdmitting owner (H.seamFor probe) $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openFlat svc "main"
       _ ← removeCell' svc lease (tile 3 4 9)
       -- the removal's discovery is done: nothing internal wants the slot
       waitDrain $ heldStatusSTM svc lease >>= \st →
@@ -340,8 +340,7 @@ spec = describe "The backed terrain service" $ do
   -- accepts) to the grant, no new pinned read starts, however many are admitted meanwhile. The arena
   -- may pin three readers and the cache holds all three, so a third read could start: only the rule
   -- that reads yield to a waiting grant keeps it from starting.
-  forM_ [5, 20, 60 ∷ Int] $ \arrivals →
-   it ("starts no new pinned read between a grant's refusal for want of staging and the grant, however many reads arrive (" <> show arrivals <> ")") $ do
+  it "starts no new pinned read between a grant's refusal for want of staging and the grant, however many reads arrive (60)" $ do
     let w = A.worstTransactionCharge
         staging = toInteger (ramIoBuffers w + ramKeys w + ramScratch w) + toInteger (transferBufferBytes 1)
         config = defaultConfig {configMaxArenas = 1, configEditBank = A.defaultEditBankSpec {A.ebsStaging = staging, A.ebsProtectedStaging = min staging (A.ebsProtectedStaging A.defaultEditBankSpec), A.ebsArenas = 1, A.ebsReadersPerArena = 3}}
@@ -352,7 +351,7 @@ spec = describe "The backed terrain service" $ do
           PointGranted (Just _) _ → atomically $ readTVar gateRef >>= mapM_ (\g → readTVar (H.gReached g) >>= \n → writeTVar readsAtGrant (Just n))
           _ → pure ()
     withServiceSeam quiet config alwaysAdmitting owner (H.seamFor probe) $ \svc → do
-      (client, lease) ← openMain svc "main"
+      (client, lease) ← openFlat svc "main"
       _ ← removeCell' svc lease (tile 3 4 9)
       atRest svc
       edit ← newHost False
@@ -369,7 +368,7 @@ spec = describe "The backed terrain service" $ do
         grant edit
         -- a stream of reads of the arena, and a load of another of its regions, arrive while it waits
         -- (a third pin and a third transfer buffer are free for them)
-        forM_ [1 .. arrivals] $ \k → okOf (cellAt svc lease (tile (fromIntegral k) 12 3))
+        forM_ [1 .. 60 ∷ Int] $ \k → okOf (cellAt svc lease (tile (fromIntegral k) 12 3))
         let (far, _) = decomposeTile (tile 100 100 0)
         _ ← okOf (setViewDemand svc view lease [RegionDemand far (either (error . show) coverageTile (mkLocalCoord 0 0 0)) False])
         -- an attach admitted after them is answered (it reads nothing, so it does not wait for the

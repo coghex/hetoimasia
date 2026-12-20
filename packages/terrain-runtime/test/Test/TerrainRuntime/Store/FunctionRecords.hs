@@ -40,7 +40,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
 import Test.Hspec
 import Test.TerrainRuntime.Store.Harness
 import Test.TerrainRuntime.Store.Reference (diskRead, le16', le32', le64', refCrc32c)
-import Test.TerrainRuntime.Store.Scenes (envFor, limitsWith, twoOpenings)
+import Test.TerrainRuntime.Store.Scenes (limitsWith)
 
 must ∷ Either String a → IO a
 must = either (\e → expectationFailure e >> fail e) pure
@@ -449,12 +449,6 @@ spec = describe "a function source's records in the store" $ do
     must (compareRecords expectedRecords hC)
     model ← must (foldM (stageModel full) freshModel [first] >>= drainModel full >>= \r → foldM (stageModel full) r (drop 1 caveChunks) >>= drainModel full)
     must (compareRecords (retainedRecords model) hC)
-
-  it "refuses to plan a chunk over a recipe as invalid, changing nothing" $ do
-    let env = envFor (limitsWith 64) twoOpenings
-        h = newH smallSpec ident0
-    (p, _, _) ← must (fillRetry h (\w → planChunk env (hStore h) w (regionAt (0, 0, 0))))
-    p `shouldBe` Refused (Invalid Plan.ChunkOverRecipe)
 
   it "rebuilds knowledge, obligations and owed members equal to the model's from records read back from the pages part-way through the queue" $ do
     -- one update a batch, so the store and the model take the same steps and a list of owed members is seen part-way
