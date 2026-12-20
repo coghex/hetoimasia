@@ -87,11 +87,12 @@ cases =
   , Case "a column of one level" (OverFunction groundSpec) (\svc ep lease → columnWith svc ep lease (column 3 3) (range 0 1)) 1 0 [("AColumn", 1), ("Run", 1)] (columnReached (0, 1) 1) (columnBound 1) 1
   , Case "a column of 8,192 levels over 257 regions answering 1,024 runs" (OverFunction alternating) (\svc ep lease → columnWith svc ep lease (column 0 0) (range 16 8208)) 257 0 [("AColumn", 1), ("Run", 1024)] (columnReached (16, 8208) 1024) (columnBound 1024) 1024
   , snapshot [region 0 0 0]
-  , snapshot (regions cap)
+  , -- wholly below the lowest level the ground states, and their face neighbours too: no copy of them asks for a chunk
+    snapshot (regions cap)
   ]
   where
     cap = limitHoldRegions (configLimits defaultConfig)
-    regions n = [region (toInteger i) 0 0 | i ← [0 .. n - 1]] ∷ [RegionCoord]
+    regions n = [region (toInteger i) 0 (-3) | i ← [0 .. n - 1]] ∷ [RegionCoord]
     -- stone over the 8,192 levels from 16, a region's half above a region boundary, so the levels span 257 regions, with air in the
     -- lower half of every 16 levels: 1,024 runs, the run limit
     alternating =
@@ -120,7 +121,7 @@ cases =
     snapshot named =
       Case
         ("a regional snapshot of " <> show (length named) <> (if length named == 1 then " region" else " regions"))
-        (OverRecipe soilOverStone)
+        (OverFunction groundSpec)
         (\svc ep lease → regionsWith svc ep lease named)
         0
         (length named)
@@ -144,7 +145,7 @@ serviceRecordBytes c = 128 + 2 * 128 + 96 * caseRunsCharged c
 -- closure, an air cell's and what is known of a cell's included), and a regional snapshot's backing, which its own reservation covers.
 skipped ∷ [String]
 skipped =
-  ["Endpoint", "Done", "False", "True", "[]", "Nothing", "RegionSnapshot", "Air"]
+  ["Endpoint", "Done", "False", "True", "[]", "Nothing", "GeneratedSnapshot", "Air"]
     <> ["NoSolid", "SolidKnown", "SolidUnknown", "NoVoidHere", "VoidKnown", "VoidUnknown"]
 
 -- | A string's characters: a material's name is the palette's, and the walk of a record that reaches none counts no name bytes.
@@ -166,7 +167,7 @@ boundFor preparing c
 -- | Sample the waiting record with the answer it keeps alive, print its bytes against the bytes that state is charged, then grant
 -- the read and take its answer.
 measured ∷ Bool → Case → IO ()
-measured preparing c = withServiceUsing funded alwaysAdmitting noProbe $ \svc → do
+measured preparing c = withServiceUsing config alwaysAdmitting noProbe $ \svc → do
   client ← okOf (registerClient svc)
   opened ← case caseGround c of
     OverFunction ground → openGeneratedArena svc client "main" ground
@@ -181,8 +182,8 @@ measured preparing c = withServiceUsing funded alwaysAdmitting noProbe $ \svc �
   request ← okOf (caseSubmit c svc endpoint lease)
   -- staged and its host told it is ready, the grant withheld, and the read's delivery over, so the reader credit that covered it is
   -- returned and what is left is the state that can wait for the grant indefinitely: the record and every ledger read in one
-  -- transaction
-  (found, kept', arena, census, model, (retained, _), regional, disagreed) ← waitFor $ do
+  -- transaction. A copy's build goes through every cell of the regions it names, so its wait has no bound
+  (found, kept', arena, census, model, (retained, _), regional, disagreed) ← (if caseSnapshot c > 0 then waitDrain else waitFor) $ do
     readTVar (hostReady host) >>= check . (>= 1)
     backedAtRestSTM svc >>= check
     (,,,,,,,) <$> inspectRequestSTM svc request <*> inspectStagedReadSTM svc request <*> inspectArenaSTM svc lease <*> inspectCensusSTM svc
@@ -216,7 +217,7 @@ measured preparing c = withServiceUsing funded alwaysAdmitting noProbe $ \svc �
   -- a regional snapshot's backing is reserved apart, for the regions it names, and charged to the retained bank beside the record:
   -- the whole reservation, until the settlement replaces it with the footprint
   [(regionalChargeRegions r, regionalChargeReserved r, regionalChargeFootprint r) | r ← regional]
-    `shouldBe` [(caseSnapshot c, regionSnapshotReservation (caseSnapshot c), Nothing) | caseSnapshot c > 0]
+    `shouldBe` [(caseSnapshot c, generatedRegionSnapshotReservation (caseSnapshot c), Nothing) | caseSnapshot c > 0]
   let backing = sum (map regionalChargeReserved regional)
       modelCharge = sum [commandRecordBytes (fromIntegral n) | n ← demanded]
       serviceCharge = retained - base - backing
@@ -243,6 +244,8 @@ measured preparing c = withServiceUsing funded alwaysAdmitting noProbe $ \svc �
     other → expectationFailure (caseName c <> " settled as " <> show other)
   settleChecks svc
   where
-    -- the default bank cannot reserve a snapshot of the default cap's regions: this one can. Beside it half the default allowance,
-    -- which leaves the staging bank what the service's own reservations need
-    funded = defaultConfig {configRetainedBytes = configRetainedBytes defaultConfig `div` 2 + regionSnapshotReservation (fromIntegral (limitHoldRegions (configLimits defaultConfig)))}
+    cap = fromIntegral (limitHoldRegions (configLimits defaultConfig))
+    config = if caseSnapshot c == cap then fundedWith generatedRegionSnapshotReservation else fundedWith regionSnapshotReservation
+    -- the default bank cannot reserve a snapshot of the default cap's regions: the cap's case has one that can. Beside it half the
+    -- default allowance, which leaves the staging bank what the service's own reservations need
+    fundedWith reservation = defaultConfig {configRetainedBytes = configRetainedBytes defaultConfig `div` 2 + reservation cap}

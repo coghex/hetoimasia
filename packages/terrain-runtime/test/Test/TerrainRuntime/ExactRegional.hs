@@ -26,7 +26,6 @@ import Hetoimasia.Terrain.Runtime.Backed.Backend (Closing (..))
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (RegionCopy (..), unpackKnowledge, unpackTerrain)
 import Hetoimasia.Terrain.Runtime.Backed.Gather (GProgress (..), PackedRuns (..), chunkRuns, gatherPinLimit, chunkList, keepRuns, packedRunCount, packedRunList, startGatherChanges, startGatherFloored, stepGather)
 import Hetoimasia.Terrain.Runtime.Backed.Query (QProgress (..), queryCharge, queryOnPin, queryWindow, stepQuery)
-import Hetoimasia.Terrain.Runtime.Backed.Regional (BProgress (..), Build, startBuild, stepBuild)
 import Hetoimasia.Terrain.Runtime.Backed.Surface (changesOfGathered, surfaceCursorAt, surfaceHighest, surfaceProbe, surfaceProbeTop, surfaceStepDown)
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Io (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Service (Backing)
@@ -48,6 +47,7 @@ import Test.TerrainRuntime.Heap (Retained (..), retainedBy)
 import Test.Hspec hiding (after, before)
 import qualified Test.TerrainRuntime.Storage.Harness as H
 import Test.TerrainRuntime.Store.Harness (H (..), fillPlan, newH, runPlanned, smallSpec)
+import Test.TerrainRuntime.Store.GroundBuild (finishOver, startOver)
 import qualified Test.TerrainRuntime.Store.Scenes as Scenes
 
 tile ∷ Integer → Integer → Integer → TileCoord
@@ -86,23 +86,31 @@ stages =
   , [(tile 4 4 32, stone)]
   ]
 
--- | A history through the file: the pure runs of each stage, placed by the production planner, and the planner's own plans (the records, the
+-- | A history through the file over the recipe, for the surface windows.
+versionsWith ∷ H.Env → (StoreIdentity → Io → Scenes.Run → Store → IO a) → IO (StoreIdentity, [(Scenes.Run, a)])
+versionsWith env = versionsOver env (Scenes.identFor Scenes.yard) (cellAt source) (Scenes.newRun smallSpec Scenes.yard 64)
+
+-- | The same history over the function's ground.
+groundVersionsWith ∷ H.Env → Scenes.GroundScene → (StoreIdentity → Io → Scenes.Run → Store → IO a) → IO (StoreIdentity, [(Scenes.Run, a)])
+groundVersionsWith env scene = versionsOver env (Scenes.groundIdent scene) (Scenes.groundCell scene) (Scenes.newGroundRun smallSpec scene 64)
+
+-- | A history through the file: the pure runs of each stage, placed by the production planner over the ground the first run stands on, whose
+-- cells under a history's changes are read as given, and the planner's own plans (the records, the
 -- header with its replacement flag and the revisions) written through the storage service one after another. The function is applied to each
 -- version as it is committed, with the next commit still to come, so what it returns was read while later versions did not yet exist and is
 -- held across them.
-versionsWith ∷ H.Env → (StoreIdentity → Io → Scenes.Run → Store → IO a) → IO (StoreIdentity, [(Scenes.Run, a)])
-versionsWith env look = do
-  let ident = Scenes.identFor Scenes.yard
-      h0 = newH smallSpec ident
+versionsOver ∷ H.Env → StoreIdentity → (Changes → TileCoord → Cell) → Scenes.Run → (StoreIdentity → Io → Scenes.Run → Store → IO a) → IO (StoreIdentity, [(Scenes.Run, a)])
+versionsOver env ident cellOf firstRun look = do
+  let h0 = newH smallSpec ident
   backing ← H.openBacking env ident (hCfg h0)
   let io = Io (H.envSvc env) backing ExplicitWork
       stage (run, done) entries = do
-        let observed = [CellReplacement t (cellAt source (overlayOf (Scenes.runRef run)) t) final | (t, final) ← entries]
+        let observed = [CellReplacement t (cellOf (overlayOf (Scenes.runRef run)) t) final | (t, final) ← entries]
         placed ← either fail pure (Scenes.placeCells run observed)
         case placed of
           Scenes.Placed run' → pure (run', done <> [run'])
           other → fail ("a stage was not placed: " <> show other)
-  (lastRun, runs) ← foldM stage (Scenes.newRun smallSpec Scenes.yard 64, []) stages
+  (lastRun, runs) ← foldM stage (firstRun, []) stages
   let plans = reverse (Scenes.runPlans lastRun)
   length plans `shouldBe` length runs
   let commit (store, seen) (run, plan) = do
@@ -194,9 +202,10 @@ surfaceSpec = describe "a surface read over a store that holds exact runs" $ do
           let column = either (error . show) id (mkColumn x y)
           (n, x, y, read') `shouldBe` (n, x, y, axisValue . Q.occupiedLevel <$> Q.highestOccupied source changes column)
 
--- | A copy of some regions, against the pure model's answers for the same history: every cell's terrain and knowledge at the given tiles.
-judged ∷ StoreIdentity → Source → D.Env → D.Retained → [TileCoord] → [(RegionCoord, RegionCopy)] → IO ()
-judged ident src denv ref tiles copies =
+-- | A copy of some regions, against the pure model's answers for the same history over the function's ground: every cell's terrain and
+-- knowledge at the given tiles.
+judged ∷ StoreIdentity → Scenes.GroundScene → D.Env → D.Retained → [TileCoord] → [(RegionCoord, RegionCopy)] → IO ()
+judged ident scene denv ref tiles copies =
   forM_ copies $ \(region, copy) → do
     terrain ← maybe (fail "no terrain part") pure (rcTerrain copy)
     runsHere ← maybe (fail "a terrain part is malformed") pure (unpackTerrain (siPalette ident) region terrain)
@@ -204,24 +213,9 @@ judged ident src denv ref tiles copies =
     knowledge ← maybe (fail "no knowledge part") pure (rcKnowledge copy)
     rk ← maybe (fail "a knowledge part is malformed") pure (unpackKnowledge region knowledge)
     forM_ [t | t ← tiles, fst (decomposeTile t) == region] $ \t → do
-      (t, cellAt src mine t) `shouldBe` (t, cellAt src (overlayOf ref) t)
-      (t, D.regionKnowledgeAt rk t) `shouldBe` (t, either (const Nothing) Just (D.observedValue (D.queryCell denv (D.retainedProvider ref) t)))
-
--- | Run a build that has begun, over the store it is pinned in.
-finishBuild ∷ Io → Store → Build → IO [(RegionCoord, RegionCopy)]
-finishBuild io pinned b = do
-  (b', p) ← stepBuild io OwnerRunning pinned b
-  case p of
-    BMore → finishBuild io pinned b'
-    BNoted _ → finishBuild io pinned b'
-    BBlocked wait → atomically wait >> finishBuild io pinned b'
-    BDone copies → pure copies
-    BEdited {} → fail "an edited probe"
-    BWaits → fail "a build over a recipe waited for chunks"
-    BNeedsChunk _ → fail "a build over a recipe named a chunk"
-    BPressed busy → fail ("pressed " <> show busy)
-    BFailed handling → fail ("failed " <> show handling)
-    BDrained → fail "drained"
+      (t, Scenes.groundCell scene mine t) `shouldBe` (t, Scenes.groundCell scene (overlayOf ref) t)
+      known ← either (\missing → fail ("the model lacks " <> show missing <> " for " <> show t)) pure (D.observedValue (D.queryCell denv (D.retainedProvider ref) t))
+      (t, D.regionKnowledgeAt rk t) `shouldBe` (t, Just known)
 
 -- | Run a query over a store's committed version, as the arena's owner does, using no more pages of credit than given.
 queryWithin ∷ Int → Io → Store → (D.Provider → D.Observed a) → IO a
@@ -256,7 +250,7 @@ carrySpec ∷ Spec
 carrySpec = describe "a pinned query of more lookups than its credit holds" $
   it "drops its pages, carries its answers, and answers as the version it pinned" $
     H.withEnv $ \env → do
-      let ident = Scenes.identFor Scenes.yard
+      let ident = Scenes.groundIdent Scenes.yardGround
           h0 = newH smallSpec ident
           column = either (error . show) id (mkColumn 5 5)
           cellAtLevel ∷ Int64 → Cell
@@ -295,19 +289,22 @@ runtimeSpec ∷ Spec
 runtimeSpec = describe "a regional build over a store that holds exact runs" $
   it "copies the terrain and the knowledge the pure model answers, for every committed version, across the boundaries between regions" $
     H.withEnv $ \env → do
-      let denv = Scenes.envFor (Scenes.limitsWith 64) Scenes.yard
+      let limits = Scenes.limitsWith 64
+          -- the chunks across the copied regions' far faces beside those about the origin
+          scene = Scenes.supplying [tile 32 0 0] Scenes.yardGround
+          denv = Scenes.groundEnv limits scene
           regions = [RegionCoord x 0 z | x ← [0, 1], z ← [0, 1]]
       -- each version is copied as it is committed; the copies, completed, are held across every later commit and judged at the end
-      (ident, seen) ← versionsWith env (\_ io _ store → buildOver io store denv regions)
+      (ident, seen) ← groundVersionsWith env scene (\_ io _ store → buildOver io store limits scene regions)
       forM_ seen $ \(run, copies) → do
         length copies `shouldBe` length regions
-        judged ident source denv (Scenes.runRef run) window copies
+        judged ident scene denv (Scenes.runRef run) window copies
       -- the versions differ: the last holds records the first does not
       map (length . D.retainedRecords . Scenes.runRef . fst) seen `shouldSatisfy` (\sizes → and (zipWith (<=) sizes (drop 1 sizes)) && take 1 sizes /= take 1 (reverse sizes))
   where
-    buildOver io store denv regions = do
-      (pinned, b) ← either (fail . show) pure (startBuild store denv regions)
-      finishBuild io pinned b
+    buildOver io store limits scene regions = do
+      (pinned, b, supply) ← startOver limits scene store regions
+      finishOver supply io pinned b
 
 -- | Write records to a real file and publish them, as one commit.
 commitRecords ∷ H.Env → Backing → (H, Store) → [(D.RecordKey, Maybe D.Record)] → IO (H, Store)
@@ -331,7 +328,7 @@ densitySpec ∷ Spec
 densitySpec = describe "a gather of a dense exact column" $
   it "returns every run as the file holds it, and a load builds the overlay those runs make" $
     H.withEnv $ \env → do
-      let ident = Scenes.identFor Scenes.yard
+      let ident = Scenes.groundIdent Scenes.yardGround
           h0 = newH smallSpec ident
           few = either (error . show) id (mkColumn 5 5)
           many = either (error . show) id (mkColumn 6 6)
@@ -359,7 +356,7 @@ densitySpec = describe "a gather of a dense exact column" $
 chunkSpec ∷ Spec
 chunkSpec = describe "the chunks a gather keeps its runs in" $
   it "hold a column of n runs in at most ceiling (n / chunkRuns) chunks of at most chunkRuns runs, at every batch size, and return every run in order" $ do
-    let pal = siPalette (Scenes.identFor Scenes.yard)
+    let pal = siPalette (Scenes.groundIdent Scenes.yardGround)
         columns = [either (error . show) id (mkColumn x 1) | x ← [1 .. 3]]
         cellAtLevel ∷ Int → Cell
         cellAtLevel z = if even z then stone else slab
@@ -383,7 +380,7 @@ chunkSpec = describe "the chunks a gather keeps its runs in" $
 recordSpec ∷ Spec
 recordSpec = describe "the record a gather's step holds decoded" $
   it "is within its 1,024 bytes when it is the widest: an exact cell naming a three-parameter source component" $ do
-    let pal = siPalette (Scenes.identFor Scenes.yard)
+    let pal = siPalette (Scenes.groundIdent Scenes.yardGround)
         column = either (error . show) id (mkColumn 7 7)
         axis n = either (error . show) id (axisFromInteger n)
         origin = SrcNode (maybe (error "key") id (mkComponentKey (either (error . show) id (tileCoord 1000000 2000000 3000)) [(AxisX, axis 500000), (AxisY, axis 600000), (AxisZ, axis 7000)]))

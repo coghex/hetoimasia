@@ -44,6 +44,7 @@ module Test.TerrainRuntime.Store.Scenes
   , withGround
   , supplying
   , newGroundRun
+  , stoneBut
   , twoOpeningsGround
   , sealedStackGround
   , mixedFamiliesGround

@@ -5,7 +5,12 @@
 --
 -- Every order here is set by the host's grant, a removal awaited before it, or a gate; how many times a preparing host's preparation
 -- ran is an outcome its host observes, and is counted.
-module Test.TerrainRuntime.StagedReads (spec) where
+module Test.TerrainRuntime.StagedReads
+  ( spec
+
+    -- * Shared with the conditional replacements
+  , gallery
+  ) where
 
 import Control.Concurrent.STM
 import Control.Exception (finally)
@@ -119,7 +124,7 @@ staleReads =
 unexpected ∷ Answer → Expectation
 unexpected other = expectationFailure ("an answer of another kind: " <> show other)
 
--- | Soil up to level 40 with a sealed gallery of air at level 36 ('Test.TerrainRuntime.Replacements'): digging down at x 20 opens it,
+-- | Soil up to level 40 with a sealed gallery of air at level 36, from x = 20 to 24: digging down at x 20 opens it,
 -- and discovery of it then advances what is known, and nothing else.
 gallery ∷ GeneratorSpec Ground
 gallery =
@@ -142,13 +147,15 @@ waitingReads ∷ [Waiting]
 waitingReads =
   [ Waiting "a cell" (\svc ep lease → cellWith svc ep lease (tile 3 3 0)) 1 openGround nothingMore
   , -- it gave up the loads under the top it found; one a generation worker is making keeps its credits until the worker's call ends
-    Waiting "a surface" (\svc ep lease → surfaceWith svc ep lease (column 3 3)) 1 openGround (\svc → waitDrain (inspectModelSTM svc >>= check . null . modelJobs))
+    Waiting "a surface" (\svc ep lease → surfaceWith svc ep lease (column 3 3)) 1 openGround jobless
   , -- a tile inside its chunk, away from its sides: one at a side is charged for the chunk across it too
     Waiting "what is known of a cell" (\svc ep lease → knowledgeWith svc ep lease (tile 3 3 1)) 1 openGround nothingMore
   , Waiting "a column over four regions" (\svc ep lease → columnWith svc ep lease (column 3 3) (range (-40) 40)) 4 openGround nothingMore
-  , Waiting "a regional snapshot" (\svc ep lease → regionsWith svc ep lease [region 0 0 0 ∷ RegionCoord]) 0 openMain nothingMore
+  , -- its copy's charge goes with its borrow, and the loads it asked for once their workers report
+    Waiting "a regional snapshot" (\svc ep lease → regionsWith svc ep lease [region 0 0 0 ∷ RegionCoord]) 0 openGround (\svc → jobless svc >> waitDrain (inspectRegionalSTM svc >>= check . null))
   ]
   where
+    jobless svc = waitDrain (inspectModelSTM svc >>= check . null . modelJobs)
     nothingMore _ = pure ()
 
 spec ∷ Spec
@@ -206,7 +213,7 @@ spec = describe "A staged read waiting for its grant" $ forM_ [False, True] $ \p
 
   it ("settles a regional snapshot staged before a commit at the version it pinned, its charge its footprint: " <> hostOf preparing) $
     withService defaultConfig $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       r ← reader svc preparing
       request ← okOf (regionsWith svc (readerEndpoint r) lease [region 0 0 0])
       staged r
@@ -228,7 +235,7 @@ spec = describe "A staged read waiting for its grant" $ forM_ [False, True] $ \p
   when preparing $
     it "settles a regional snapshot at the footprint its staged read kept, for a host whose preparation keeps only the pinned version, as for one settling directly; retired untaken, it gives every credit back" $
       withService defaultConfig $ \svc → do
-        (_, lease) ← openMain svc "main"
+        (_, lease) ← openGround svc "main"
         -- the footprint of the same region's snapshot at the same version, settled directly and taken
         direct ← reader svc False
         directRequest ← okOf (regionsWith svc (readerEndpoint direct) lease [region 0 0 0])

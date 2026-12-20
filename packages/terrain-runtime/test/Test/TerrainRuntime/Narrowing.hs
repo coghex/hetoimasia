@@ -25,25 +25,14 @@ import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (packTerrain, regionEntryByt
 import Hetoimasia.Terrain.Runtime.Settlement
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (NativeOp (..))
 import Hetoimasia.Terrain.Shape (CornerMask, mkCornerMask)
-import Hetoimasia.Terrain.Source (CellSpec (..), PatchSpec (..), SourceSpec)
 import Test.Hspec
 import Test.TerrainRuntime.Fixtures
+import Test.TerrainRuntime.RevealChain (restIdle)
 import qualified Test.TerrainRuntime.Storage.Harness as H
 
--- | Column (0, 0) is stone up to level 5, its surface; (1, 0, 0) is a corner-family full solid and (2, 0, 0) a slope;
--- column (3, 0) is stone up to level 31 and soil from 32, a material boundary on a region seam.
-narrowSource ∷ SourceSpec
-narrowSource =
-  layered
-    [(Nothing, Just 32, "stone", 15), (Just 32, Just 40, "soil", 15)]
-    [ PatchSpec 0 0 6 40 SpecAir
-    , PatchSpec 1 0 0 1 (SpecCorner "stone" 15)
-    , PatchSpec 2 0 0 1 (SpecCorner "stone" 5)
-    ]
-
--- | The cells of 'narrowSource' in columns (0, 0) and (1, 0) and in every column beside them, stated by a function from level 0 up,
--- stone being the named material below: stone to level 31 and soil from 32 to 39, the sky from level 40, and from level 6 in column
--- (0, 0). It has no slope at (2, 0, 0).
+-- | Stone to level 31 and soil from 32 to 39 in every column, a material boundary on a region seam, stated by a function from level 0
+-- up, stone being the named material below. The sky is from level 40, and from level 6 in column (0, 0), whose surface is level 5. It
+-- has no slope.
 narrowGround ∷ GeneratorSpec Ground
 narrowGround =
   groundSpec
@@ -55,6 +44,14 @@ narrowGround =
         (0, False) → [SolidStretch 32 Stone FullBlock]
         (1, False) → [SolidStretch 8 Soil FullBlock]
         _ → []
+    }
+
+-- | 'narrowGround' with a slope at (2, 0, 0), two opposite corners raised: mask 5. (1, 0, 0) beside it is a full block.
+slopedGround ∷ GeneratorSpec Ground
+slopedGround =
+  narrowGround
+    { genChunk = \here@(RegionCoord rx ry rz) lx ly →
+        if (rx, ry, rz, lx, ly) == (0, 0, 0, 2, 0) then [SolidStretch 1 Stone SaddleNWSE, SolidStretch 31 Stone FullBlock] else genChunk narrowGround here lx ly
     }
 
 type At = (Integer, Integer, Integer)
@@ -103,11 +100,17 @@ data Seen = Seen
   , seenKnowledge ∷ (Revision, D.CellKnowledge)
   }
 
+-- | 'Seen' of a cell once its ground is in. The reads load the chunks of the cell's region and of those across its faces, and a load can
+-- advance what is known, so the region's knowledge is read and a copy of it taken and released first, and the arena's reveal chain runs
+-- out before the reads that are kept.
 views ∷ Service → ArenaLease → At → IO Seen
 views svc lease at@(x, y, z) = do
-  quiet' svc lease
   let here = tileOf at
       (held, _) = decomposeTile here
+  void (okOf (knowledgeAt svc lease here) >>= await svc >>= expectSuccess)
+  withRegionSnapshot svc lease [held] (either (fail . show) (const (pure ()))) >>= either (fail . show) pure
+  quiet' svc lease
+  restIdle svc lease
   found ← readCell svc lease here
   runs ← okOf (columnAt svc lease (column x y) (range z (z + 1))) >>= await svc >>= expectSuccess
   resident ← withSnapshot svc lease [held] (\snapshot → pure (snapshotRevision snapshot, snapshotCell snapshot here)) >>= either (fail . show) pure
@@ -139,7 +142,7 @@ spec ∷ Spec
 spec = describe "A conditional corner edit through the live arena" $ do
   it "takes a full cell to air in four accepted edits, each answered by every read at its revision" $
     withService defaultConfig $ \svc → do
-      (_, lease) ← openMain' svc
+      (_, lease) ← openSloped svc
       full ← cellNow svc lease (0, 0, 5)
       cellMaterial full `shouldBe` Just ("stone", 15)
       (_, topBefore) ← topOf svc lease (column 0 0)
@@ -165,7 +168,7 @@ spec = describe "A conditional corner edit through the live arena" $ do
 
   it "narrows an intermediate corner cell in its own family and a cell across a material boundary, leaving every neighbour alone" $
     withService defaultConfig $ \svc → do
-      (_, lease) ← openMain' svc
+      (_, lease) ← openSloped svc
       corner ← cellNow svc lease (1, 0, 0)
       boundary ← cellNow svc lease (3, 0, 32)
       below ← cellNow svc lease (3, 0, 31)
@@ -187,7 +190,7 @@ spec = describe "A conditional corner edit through the live arena" $ do
 
   it "settles a duplicate, a changed observation and a stale pick as stale_view, and refuses what is no narrowing" $
     withService defaultConfig $ \svc → do
-      (_, lease) ← openMain' svc
+      (_, lease) ← openSloped svc
       full ← cellNow svc lease (0, 0, 3)
       soil ← cellNow svc lease (3, 0, 32)
       slope ← cellNow svc lease (2, 0, 0)
@@ -222,7 +225,7 @@ spec = describe "A conditional corner edit through the live arena" $ do
   forM_ [("without a revision guard", False), ("with a revision guard", True)] $ \(label, guarded') →
     it ("recomputes a narrowing an unrelated edit overtook " <> label) $
       withService defaultConfig $ \svc → do
-        (_, lease) ← openMain' svc
+        (_, lease) ← openSloped svc
         full ← cellNow svc lease (0, 0, 3)
         host ← newHost False
         let pick = if guarded' then Just (Precondition (ArenaId 0) (Revision 0)) else Nothing
@@ -252,7 +255,7 @@ spec = describe "A conditional corner edit through the live arena" $ do
 
   it "commits two narrowings of one cell in admission order, the second observing what the first leaves, though both were prepared before the first published" $
     withService defaultConfig $ \svc → do
-      (_, lease) ← openMain' svc
+      (_, lease) ← openSloped svc
       full ← cellNow svc lease (0, 0, 3)
       hostA ← newHost False
       hostB ← newHost False
@@ -275,7 +278,7 @@ spec = describe "A conditional corner edit through the live arena" $ do
 
   it "settles stale_view for a narrowing whose cell an earlier edit changed while it waited" $
     withService defaultConfig $ \svc → do
-      (_, lease) ← openMain' svc
+      (_, lease) ← openSloped svc
       full ← cellNow svc lease (0, 0, 3)
       host ← newHost False
       _ ← okOf (narrowWith svc (hostEndpoint svc Nothing host) lease (tileOf (0, 0, 3)) full (mask 14) Nothing)
@@ -300,7 +303,7 @@ spec = describe "A conditional corner edit through the live arena" $ do
 
   it "lets a host that cannot publish the next revision still receive stale_view for a duplicate, and withholds a genuine change" $
     withService defaultConfig $ \svc → do
-      (_, lease) ← openMain' svc
+      (_, lease) ← openSloped svc
       full ← cellNow svc lease (0, 0, 3)
       narrow svc lease (0, 0, 3) full 14 Nothing >>= (`shouldBe` Right (RemoveAnswer (ArenaId 0) (Revision 1) True))
       -- the host's largest representable revision is 1: it grants an edit that advances the arena only while revision 2 would fit
@@ -337,7 +340,7 @@ spec = describe "A conditional corner edit through the live arena" $ do
     it "leaves the cell and the revision when the cancellation wins before the commit" $ do
       gate ← newDisarmedGate
       withGatedService defaultConfig alwaysAdmitting (\p → case p of PointBeforeCommit _ → True; _ → False) gate $ \svc → do
-        (_, lease) ← openMain' svc
+        (_, lease) ← openSloped svc
         full ← cellNow svc lease (0, 0, 3)
         armGate gate
         host ← newHost True
@@ -353,7 +356,7 @@ spec = describe "A conditional corner edit through the live arena" $ do
     it "answers already settled, and the edit stands, when the commit wins" $ do
       gate ← newDisarmedGate
       withGatedService defaultConfig alwaysAdmitting (\p → case p of PointCommitted _ _ → True; _ → False) gate $ \svc → do
-        (_, lease) ← openMain' svc
+        (_, lease) ← openSloped svc
         full ← cellNow svc lease (0, 0, 3)
         armGate gate
         host ← newHost True
@@ -368,7 +371,7 @@ spec = describe "A conditional corner edit through the live arena" $ do
 
   it "holds a resident snapshot and a taken regional copy on the cell they were taken at, while fresh reads answer the narrowed one" $
     withService defaultConfig $ \svc → do
-      (_, lease) ← openMain' svc
+      (_, lease) ← openSloped svc
       full ← cellNow svc lease (0, 0, 3)
       let here = tileOf (0, 0, 3)
           (held, _) = decomposeTile here
@@ -437,7 +440,7 @@ spec = describe "A conditional corner edit through the live arena" $ do
 
   it "gives a regional copy the tagged runs of the arena's replacements" $
     withService defaultConfig $ \svc → do
-      (_, lease) ← openMain' svc
+      (_, lease) ← openSloped svc
       corner ← cellNow svc lease (1, 0, 0)
       full ← cellNow svc lease (0, 0, 3)
       void (narrow svc lease (1, 0, 0) corner 7 Nothing)
@@ -506,11 +509,11 @@ spec = describe "A conditional corner edit through the live arena" $ do
       SBS.length packedWidest `shouldBe` 256 * (2 + terrainRunBytes * 32)
       regionEntryBytes + shortBytes (SBS.length packedWidest) + knowledgeWorst `shouldBe` worstRegionBytes
 
--- | A client with a named arena over 'narrowSource'.
-openMain' ∷ Service → IO (Client, ArenaLease)
-openMain' svc = do
+-- | A client with a named arena over 'slopedGround'.
+openSloped ∷ Service → IO (Client, ArenaLease)
+openSloped svc = do
   client ← okOf (registerClient svc)
-  lease ← okOf (openArena svc client "main" narrowSource) >>= await svc >>= expectSuccess
+  lease ← okOf (openGeneratedArena svc client "main" slopedGround) >>= await svc >>= expectSuccess
   pure (client, lease)
 
 -- | The same over 'narrowGround'.

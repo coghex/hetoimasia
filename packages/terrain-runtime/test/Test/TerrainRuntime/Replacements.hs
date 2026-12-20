@@ -35,9 +35,10 @@ import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (NativeOp (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (Errno (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo (..), pageSizeW)
 import Hetoimasia.Terrain.Shape (mkCornerMask)
-import Hetoimasia.Terrain.Source (CellSpec (..), PatchSpec (..), SourceSpec)
 import Test.Hspec
 import Test.TerrainRuntime.Fixtures
+import Test.TerrainRuntime.RevealChain (restIdle)
+import Test.TerrainRuntime.StagedReads (gallery)
 import Test.TerrainRuntime.Usage (usageSTM)
 import qualified Test.TerrainRuntime.Storage.Harness as H
 
@@ -53,7 +54,7 @@ soil, fraction ∷ Cell
 soil = CornerSolid (either (error . show) id (mkMaterialId "soil")) (either (error . show) id (mkCornerMask 15))
 fraction = CornerSolid (either (error . show) id (mkMaterialId "soil")) (either (error . show) id (mkCornerMask 14))
 
--- | Soil fills every column up to level 40 ('groundSpec', and 'soilOverStone'): 'source' is the top soil cell on one side of a
+-- | Soil fills every column up to level 40 ('groundSpec'): 'source' is the top soil cell on one side of a
 -- region seam, and 'yard' the air above the flat surface on the other.
 source, yard ∷ At
 source = (15, 0, 39)
@@ -100,6 +101,9 @@ slots svc lease = atomically (inspectReceiptsSTM svc lease)
 revisionOf ∷ Service → ArenaLease → IO Revision
 revisionOf svc lease = maybe (fail "the arena is gone") (pure . viewRevision) =<< inspectArena svc lease
 
+knowledgeRevisionOf ∷ Service → ArenaLease → IO Revision
+knowledgeRevisionOf svc lease = maybe (fail "the arena is gone") (pure . viewKnowledgeRevision) =<< inspectArena svc lease
+
 -- | Wait until discovery (over a function arena, its reveal chain) and reclamation have drained, so that content and knowledge are
 -- of one pair of revisions.
 drained ∷ Service → ArenaLease → IO ()
@@ -123,12 +127,17 @@ data Seen = Seen
   deriving stock (Eq, Show)
 
 -- | Read the cells through the point, column, resident and regional reads, which must agree on content, and through the
--- point and regional knowledge reads, which must agree on knowledge.
+-- point and regional knowledge reads, which must agree on knowledge. The reads load the chunks of the cells' regions and of those across
+-- their faces, and a load can advance what is known, so the knowledge is read and a copy of the regions taken and released first, and the
+-- arena's reveal chain runs out before the reads that are compared.
 views ∷ Service → ArenaLease → [At] → IO Seen
 views svc lease ats = do
-  drained svc lease
   let tiles = map tileOf ats
       held = nub (map (fst . decomposeTile) tiles)
+  forM_ tiles $ \at → okOf (knowledgeAt svc lease at) >>= await svc >>= expectSuccess
+  withRegionSnapshot svc lease held (either (fail . show) (const (pure ()))) >>= either (fail . show) pure
+  drained svc lease
+  restIdle svc lease
   points ← mapM (readCell svc lease) tiles
   columns ← forM ats $ \(x, y, z) → okOf (columnAt svc lease (column x y) (range z (z + 1))) >>= await svc >>= expectSuccess
   knowledge ← forM tiles $ \at → okOf (knowledgeAt svc lease at) >>= await svc >>= expectSuccess
@@ -158,14 +167,72 @@ topOf svc lease (x, y, _) = do
 carveDoorway ∷ Service → ArenaLease → IO ()
 carveDoorway svc lease = forM_ [(16, 0, 39), (16, 0, 38)] (void . removeCell' svc lease . tileOf)
 
--- | Soil to level 40 with a closed gallery at level 36, from x = 20 to 24.
-gallerySource ∷ SourceSpec
-gallerySource = layered [(Nothing, Just 40, "soil", 15)] [PatchSpec x 0 36 37 SpecAir | x ← [20 .. 24]]
+-- | Holds, at its first write, the discovery publication by which an arena first learns of a gallery just opened, and reads the arena's
+-- revisions as that publication commits. Once told to ('learnsAfterOne') it lets the next publication through: that one prepares what the
+-- one after learns from, and advances no knowledge. Between the two the slot also serves maintenance, whose writes are not held.
+data Learning = Learning
+  { learningStorage ∷ H.Probe
+  , learningStage ∷ TVar Stage
+  , learningHeld ∷ TMVar H.Gate
+  -- ^ The gate, once the publication has reached its first write.
+  , learningLearnt ∷ TMVar (Revision, Revision)
+  -- ^ The content and knowledge revisions as it committed, read before the owner did anything else.
+  }
 
-openWith ∷ Service → SourceSpec → IO ArenaLease
-openWith svc spec' = do
-  client ← okOf (registerClient svc)
-  okOf (openArena svc client "main" spec') >>= await svc >>= expectSuccess
+-- | Where the holder stands; each stage after the first carries how to read the arena's content and knowledge revisions.
+data Stage
+  = Unheld
+  | -- | One publication is still to pass.
+    AfterOne (IO (Revision, Revision))
+  | -- | The next discovery the slot is granted to is held if it writes; the gate on its writes, once it has the slot.
+    Next (IO (Revision, Revision)) (Maybe H.Gate)
+  | -- | It writes: the next discovery to commit is this one.
+    Writing (IO (Revision, Revision)) H.Gate
+
+newLearning ∷ H.Probe → IO Learning
+newLearning storage = Learning storage <$> newTVarIO Unheld <*> newEmptyTMVarIO <*> newEmptyTMVarIO
+
+learnsAfterOne ∷ Learning → IO (Revision, Revision) → IO ()
+learnsAfterOne learning = atomically . writeTVar (learningStage learning) . AfterOne
+
+-- | Every step runs on the owner's thread and returns at once: what waits is the storage's worker.
+holdsLearning ∷ Learning → Probe
+holdsLearning learning = Probe $ \case
+  PointDiscoveryCommitted _ → readTVarIO stage >>= \case
+    AfterOne revisions → moveFrom (\case AfterOne _ → True; _ → False) (Next revisions Nothing)
+    Writing revisions _ → do
+      learnt ← revisions
+      atomically (writeTMVar (learningLearnt learning) learnt)
+      moveFrom (const True) Unheld
+    _ → pure ()
+  PointDiscoveryGranted _ → readTVarIO stage >>= \case
+    Next revisions Nothing → do
+      gate ← H.addGate (learningStorage learning) (\case OpWriteAt {} → True; _ → False)
+      -- an example that ended meanwhile has opened what it saw, which was not this gate
+      kept ← atomically $ readTVar stage >>= \case
+        Next _ Nothing → True <$ writeTVar stage (Next revisions (Just gate))
+        _ → pure False
+      unless kept (H.openGate gate)
+    _ → pure ()
+  PointSlotStepped _ phase → readTVarIO stage >>= \case
+    Next revisions (Just gate)
+      | phase == "writing" → atomically $ readTVar stage >>= \case
+          Next _ (Just _) → writeTVar stage (Writing revisions gate) >> writeTMVar (learningHeld learning) gate
+          _ → pure ()
+      | phase == "over" → moveFrom (\case Next _ _ → True; _ → False) (Next revisions Nothing) >> H.openGate gate
+    _ → pure ()
+  _ → pure ()
+  where
+    stage = learningStage learning
+    moveFrom from to = atomically (readTVar stage >>= \now → when (from now) (writeTVar stage to))
+
+-- | Hold nothing from here on: the stage ends and the gate it had is read in one transaction, so a gate made after it is opened by its maker.
+letLearn ∷ Learning → IO ()
+letLearn learning =
+  atomically (swapTVar (learningStage learning) Unheld) >>= \case
+    Next _ (Just gate) → H.openGate gate
+    Writing _ gate → H.openGate gate
+    _ → pure ()
 
 -- | A host that grants only what needs no new revision, with what it was told when asked.
 refusing ∷ Service → IO (Endpoint, TVar (Maybe Request), TVar [(StagedEffect, Maybe Bool)], TVar [Settlement])
@@ -225,7 +292,7 @@ spec ∷ Spec
 spec = describe "A conditional replacement through the live arena" $ do
   it "commits a source-only fraction and then a full cell across a region seam, each answered by every read, while a held read keeps the old version" $
     withService defaultConfig $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       cellsNow svc lease [source, yard] >>= (`shouldBe` [soil, Air])
       replaced svc lease 1 (asking 0 [(source, soil, fraction)]) >>= (`shouldBe` Right (answer 1 1 True))
       was ← views svc lease [source, yard]
@@ -291,31 +358,35 @@ spec = describe "A conditional replacement through the live arena" $ do
     $ \(label, eligible, observed) →
    it ("compares a pair again when its arena publishes knowledge alone after it was staged, joining the gallery opened before it, for " <> label) $ do
     storage ← H.newProbe
-    gate ← newDisarmedGate
-    withServiceSeam quiet defaultConfig alwaysAdmitting (gatedProbe (\case PointDiscoveryGranted _ → True; _ → False) gate) (H.seamFor storage) $ \svc → flip finally (openGate gate) $ do
-      lease ← openWith svc gallerySource
+    learning ← newLearning storage
+    withServiceSeam quiet defaultConfig alwaysAdmitting (holdsLearning learning) (H.seamFor storage) $ \svc → flip finally (letLearn learning) $ do
+      client ← okOf (registerClient svc)
+      lease ← okOf (openGeneratedArena svc client "main" gallery) >>= await svc >>= expectSuccess
       let far = (24, 0, 36)
           beside = (21, 0, 37)
           floor' = (20, 0, 37)
       forM_ [(20, 0, 39), (20, 0, 38)] (void . removeCell' svc lease . tileOf)
+      -- the closed gallery is loaded by these reads, and nothing is known of it
       was ← views svc lease [far, beside]
       map D.cellVoid (take 1 (snd (seenKnowledge was))) `shouldBe` [D.VoidUnknown]
       map D.cellSolid (drop 1 (snd (seenKnowledge was))) `shouldBe` [D.SolidUnknown]
-      armGate gate
+      let revisions = (,) <$> revisionOf svc lease <*> knowledgeRevisionOf svc lease
+      learnsAfterOne learning revisions
       -- the source removal opens the gallery; the destination is in the open yard
       replaced svc lease 1 (asking 2 [(floor', soil, Air), (yard, Air, soil)]) >>= (`shouldBe` Right (answer 1 3 True))
-      -- discovery of the gallery has the slot and has published nothing: its first write is held at the storage
-      awaitReached gate
-      writes ← H.addGate storage (\case OpWriteAt {} → True; _ → False)
+      -- discovery has the slot to publish what it learns of the gallery, and its first write is held at the storage
+      writes ← waitFor (readTMVar (learningHeld learning))
       flip finally (H.openGate writes) $ do
-        disarmGate gate
-        openGate gate
-        H.awaitReached writes 1
         host ← newHost eligible
         waiting ← okOf (replaceWith svc (hostEndpoint svc Nothing host) lease (op 2) (asking 3 [(source, observed, Air), ((17, 0, 40), Air, soil)]))
         waitFor (readTVar (hostReady host) >>= check . (>= 1))
+        -- nothing it learnt is published yet
+        (content, knowledge) ← revisions
+        content `shouldBe` Revision 3
         -- discovery now publishes knowledge, and no content, after the pair was staged: it is compared and checked again
         H.openGate writes
+        (content', knowledge') ← waitFor (readTMVar (learningLearnt learning))
+        (content', knowledge' > knowledge) `shouldBe` (content, True)
         waitFor (readTVar (hostReady host) >>= check . (>= 2))
         unless eligible $ do
           revisionOf svc lease >>= (`shouldBe` Revision 3)
@@ -475,7 +546,7 @@ spec = describe "A conditional replacement through the live arena" $ do
   it "publishes neither cell when cancellation wins, and keeps a success that won, which replays after a later edit whatever the entry order" $ do
     gate ← newDisarmedGate
     withGatedService defaultConfig alwaysAdmitting (\case PointBeforeCommit _ → True; _ → False) gate $ \svc → do
-      (_, lease) ← openMain svc "main"
+      (_, lease) ← openGround svc "main"
       was ← views svc lease [source, yard]
       armGate gate
       cancelled ← okOf (replaceAt svc lease (op 1) (asking 0 intoYard))

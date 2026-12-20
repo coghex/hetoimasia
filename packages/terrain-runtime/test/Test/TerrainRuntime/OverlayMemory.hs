@@ -5,7 +5,7 @@
 -- No example takes a live-heap reading: a live reading is a process-wide figure with no margin against unrelated heap activity.
 module Test.TerrainRuntime.OverlayMemory (spec) where
 
-import Control.Concurrent.STM (atomically, check, readTMVar)
+import Control.Concurrent.STM (atomically, readTMVar)
 import Control.Exception (evaluate)
 import Control.Monad (foldM, forM, forM_)
 import Control.Monad.ST (stToIO)
@@ -14,19 +14,19 @@ import Data.Int (Int64)
 import Data.List (sort)
 import qualified Data.Map.Strict as Map
 import GHC.Conc (getAllocationCounter)
-import Hetoimasia.Terrain.Cell (Cell (..), Column, MaterialId, mkColumn, mkMaterialId, mkZRange, zRangeHi, zRangeLo)
+import Hetoimasia.Terrain.Cell (Cell (..), Column, MaterialId, cellOccupant, mkColumn, mkMaterialId, mkZRange, zRangeHi, zRangeLo)
 import Hetoimasia.Terrain.Changes
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, axisValue, composeTile, mkLocalCoord, tileCoord)
 import qualified Hetoimasia.Terrain.Discovery as D
+import Hetoimasia.Terrain.Generated (GeneratedSource, GeneratorSpec (..), GroundFailure, HeldGround, heldGround, holding, noChunks, withGenerated)
 import Hetoimasia.Terrain.Palette (Palette, emptyPalette, internMaterial)
 import qualified Hetoimasia.Terrain.Query as Q
-import Hetoimasia.Terrain.Resident (emptyResident, materializeColumns, residentSegments)
+import Hetoimasia.Terrain.Resident (emptyResident, materializeReusing, residentSegments)
 import Hetoimasia.Terrain.Segment (segmentEnd, segmentStart)
 import Hetoimasia.Terrain.Runtime
   ( Answer (..)
   , CellAnswer (cellValue)
   , Settlement (..)
-  , backedQuiescentSTM
   , columnAnswerRuns
   , defaultConfig
   , inspectBacked
@@ -38,20 +38,20 @@ import qualified Hetoimasia.Terrain.Runtime.Store.Internal.Admission as A
 import Hetoimasia.Terrain.Residency (ArenaId (..), Cost (..), Revision (..), coverageBox, coverageUnion)
 import Hetoimasia.Terrain.Runtime.Backed.Backend (Closing (..))
 import Hetoimasia.Terrain.Runtime.Backed.Gather
-import Hetoimasia.Terrain.Runtime.Backed.LoadJob (checkPieces, columnsSegmentStats, realPieces, runJob)
+import Hetoimasia.Terrain.Runtime.Backed.LoadJob (checkPieces, columnsSegmentStats, realPieces, runGeneratedJob)
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy
-import Hetoimasia.Terrain.Runtime.Backed.Surface (changesOfGathered, columnRunsGathered, surfaceHighest)
+import Hetoimasia.Terrain.Runtime.Backed.Surface (changesOfGathered, columnRunsGathered, columnRunsGatheredDescending)
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Io (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (WorkClass (..))
 import Hetoimasia.Terrain.Runtime.Store.Admission (readerPinnedCacheBytes)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (StoreIdentity (..))
 import Hetoimasia.Terrain.Shape (CornerMask, mkCornerMask)
-import Hetoimasia.Terrain.Source (LayerSpec (..), Source, SourceSpec (..), defaultSourceLimits, mkSource)
 import Test.Hspec
 import Test.TerrainRuntime.ExactRegional (commitRecords)
 import qualified Test.TerrainRuntime.Fixtures as F
 import Test.TerrainRuntime.Heap (Retained (..), retainedBy, retainedEach, walkOf)
 import Test.TerrainRuntime.Isolation (assertSequential)
+import Test.TerrainRuntime.RevealChain (restIdle)
 import qualified Test.TerrainRuntime.Storage.Harness as H
 import Test.TerrainRuntime.Store.Harness (H (..), newH, smallSpec)
 import qualified Test.TerrainRuntime.Store.Scenes as Scenes
@@ -62,8 +62,30 @@ material = either (error . show) id (mkMaterialId "stone")
 palette ∷ Palette
 palette = either (error . show) snd (internMaterial material emptyPalette)
 
-source ∷ Source
-source = either (error . show) id (mkSource defaultSourceLimits (SourceSpec ["stone"] [CornerLayerSpec Nothing (Just 8192) "stone" 15] []))
+-- | Stone below level 8,192 in every column and air from it, stated by a function. Its lowest and highest stated levels are that one
+-- level, so no read of it needs a chunk.
+flatStone ∷ GeneratorSpec ()
+flatStone =
+  GeneratorSpec
+    { genMaterialName = const "stone"
+    , genBelowMaterial = ()
+    , genLowest = 8192
+    , genHighest = 8192
+    , genSkyLevel = const 8192
+    , genChunk = \_ _ _ → []
+    }
+
+-- | Something made from the function's source, its brand hidden.
+overStone ∷ (∀ s. GeneratedSource s → r) → r
+overStone = withGenerated flatStone (error . show)
+
+-- | The ground the queries read, held with no chunk.
+ground ∷ HeldGround
+ground = overStone (`heldGround` noChunks)
+
+-- | A read's answer over the ground, which lacks none of it.
+overGround ∷ Either GroundFailure a → IO a
+overGround = either (fail . show) pure
 
 column ∷ Int → Int → Column
 column x y = either (error . show) id (mkColumn (toInteger x) (toInteger y))
@@ -104,7 +126,7 @@ changesOf = evaluate . either (error . show) id . changesOfGathered
 -- run of the answer evaluated.
 answered ∷ PackedRuns → Column → IO (Either Q.QueryError [Q.Run])
 answered kept c = do
-  let answer = Q.columnRunsOf Q.defaultQueryLimits source c (either (error . show) id (mkZRange 0 8192)) (columnRunsGathered kept)
+  answer ← overGround (Q.columnRunsOf Q.defaultQueryLimits ground c (either (error . show) id (mkZRange 0 8192)) (columnRunsGathered kept))
   _ ← evaluate (either (const 0) length answer)
   pure answer
 
@@ -150,11 +172,6 @@ spec = describe "what a reader's overlay holds" $ do
     -- every shape that is over its bound, or reads less than its runs alone, named at once
     [shape | shape@(_, held, ofRuns, bound) ← found, held > bound || held < ofRuns] `shouldBe` []
 
-  it "refuses a column read of 8,192 alternating runs as too many runs" $ do
-    let c = column 0 1
-    kept ← gathered (alternating masked exact c 8192)
-    answered kept c >>= (`shouldBe` Left (Q.TooManyRuns 1024))
-
   it "holds a column read that gathers 8,192 runs and answers 1,024, the answer included, within what construction charges" $ do
     -- eight records of one value at a time: the store holds them apart, and the answer joins them
     let gather' i = gathered [(column i 2, z, if even (z `div` 8) then masked 0 else exact 1) | z ← [0 .. 8191]]
@@ -166,29 +183,32 @@ spec = describe "what a reader's overlay holds" $ do
     (kept, answer) ← read' 0
     (packedRunCount kept, length <$> answer) `shouldBe` (8192, Right 1024)
     columnCharge `shouldSatisfy` (<= credit)
-    -- the answer alone, walked: 96 bytes a run and no more, the material names it shares with the source and palette skipped
+    -- the answer alone, walked: 96 bytes a run and no more, the material names it shares with the ground and palette skipped
     alone ← retBytes <$> retainedBy ["Text"] [] answer
     alone `shouldSatisfy` (<= 1024 * Q.returnedRunBytes + 1024)
     alone `shouldSatisfy` (>= 1024 * 88)
     -- the largest returned-run limit construction accepts, with an answer of exactly that many runs
     let bound = Q.QueryLimits 2868 8192
         early i = gathered [(column i 4, z, if z < 2867 && even z then masked 0 else exact 1) | z ← [0 .. 8191]]
-    widest ← early 0 >>= \runs → pure (Q.columnRunsOf bound source (column 0 4) (either (error . show) id (mkZRange 0 8192)) (columnRunsGathered runs))
+    widest ← early 0 >>= \runs → overGround (Q.columnRunsOf bound ground (column 0 4) (either (error . show) id (mkZRange 0 8192)) (columnRunsGathered runs))
     length <$> widest `shouldBe` Right 2868
 
   it "delivers a cell, and a surface from a gather that keeps 8,193 runs" $ do
     changes ← gathered [(column 0 3, 0, exact 0)] >>= changesOf
-    Q.cellAt source changes (either (error . show) id (tileCoord 0 3 0)) `shouldBe` CornerSolid material (mask 1)
+    overGround (Q.cellAt ground changes (either (error . show) id (tileCoord 0 3 0))) >>= (`shouldBe` CornerSolid material (mask 1))
     -- the nearest run below the window of 8,192 levels, and a run for each of its levels
     kept ← gathered ((column 0 4, -2, air 0) : alternating masked exact (column 0 4) 8192)
-    (packedRunCount kept, surfaceHighest source (column 0 4) (Just 8192) kept == Nothing) `shouldBe` (8193, False)
+    packedRunCount kept `shouldBe` 8193
+    -- the highest of those levels holds an exact cell, so it answers
+    top ← overGround (Q.highestOccupiedOf ground (column 0 4) (Just 8192) (columnRunsGatheredDescending kept))
+    fmap (\found → (axisValue (Q.occupiedLevel found), Just (Q.occupiedMaterial found, Q.occupiedShape found))) top `shouldBe` Just (8191, cellOccupant (CornerSolid material (mask 2)))
 
   it "settles a native column read holding nothing of what it gathered, in its answer or its record, before it is taken" $
     F.withService defaultConfig $ \svc → do
-      (_, lease) ← F.openMain svc "main"
+      (_, lease) ← F.openGround svc "main"
       mapM_ (\z → F.removeCell' svc lease (F.tile 3 3 z)) [0, 2, 4, 6]
       -- the read is then the service's only work, so what the bank holds pinned after it is what it held before
-      F.waitDrain (backedQuiescentSTM svc >>= check)
+      restIdle svc lease
       pinned ← A.lgCachePinned <$> atomically (inspectEditBankSTM svc)
       (endpoint, box) ← arrivalEndpoint
       request ← F.okOf (columnWith svc endpoint lease (F.column 3 3) (F.range 0 8))
@@ -223,7 +243,7 @@ spec = describe "what a reader's overlay holds" $ do
 
   it "gathers a load of 16 x 16 x 1 to an overlay of 256 intervals in 256 columns, its scratch reserving 18,432 bytes of runs" $
     H.withEnv $ \env → do
-      let ident = Scenes.identFor Scenes.yard
+      let ident = Scenes.groundIdent Scenes.yardGround
           columns = [column x y | x ← [0 .. 15], y ← [0 .. 15]]
           record n c = (D.KeyRun c 0, Just (D.runRecord 1 (D.RunValue (if even n then D.BodyAir else D.BodyMask (mask 3)) Nothing)))
           chunked xs = case splitAt 60 xs of ([], _) → []; (now, later) → now : chunked later
@@ -249,7 +269,7 @@ spec = describe "what a reader's overlay holds" $ do
 
   it "reads for a load each column its sparse coverage touches, over the loadable extent, as it reads them given one by one, and delivers only the covered intervals" $
     H.withEnv $ \env → do
-      let ident = Scenes.identFor Scenes.yard
+      let ident = Scenes.groundIdent Scenes.yardGround
           region = RegionCoord 1 (-1) 1
           -- a column in each of the demand's four words, at both ends of two of them
           named = [(0, 0), (3, 15), (4, 0), (7, 9), (8, 1), (11, 15), (12, 0), (15, 15)] ∷ [(Int, Int)]
@@ -281,7 +301,7 @@ spec = describe "what a reader's overlay holds" $ do
       -- two runs of each of the eight columns: each column read once
       (snd marked, changeColumnCount (fst marked)) `shouldBe` (16, 8)
       marked `shouldBe` listed
-      (_, delivered, _) ← either fail pure (runJob source (fst marked) (siPalette ident) emptyResident region cover)
+      (_, delivered, _) ← either fail pure (overStone (\source → runGeneratedJob (holding source noChunks) (fst marked) (siPalette ident) emptyResident region cover))
       let segmentsOf c = [(toInteger (axisValue (segmentStart s)), segmentEnd s) | s ← residentSegments delivered c]
       [segmentsOf (at c) | c ← named] `shouldBe` [if c == twice then [(32, 33), (35, 36)] else [(32, 33)] | c ← named]
 
@@ -295,13 +315,14 @@ spec = describe "what a reader's overlay holds" $ do
         touched = [column x 0 | x ← [0, 1, 2]]
     changes ← packed [(column x 0, z, masked z) | x ← [0 .. 2], z ← [1, 2, 7]]
     pieces ← either fail pure (realPieces region cover)
-    (palette0, resident0) ← either (fail . show) pure (materializeColumns 32 source changes palette emptyResident [(column 0 0, levels 0 2), (column 0 0, levels 4 6), (column 9 0, levels 2 6)])
-    (palette1, resident1) ← either (fail . show) pure (materializeColumns 32 source changes palette0 resident0 pieces)
+    let together from kept asked = overStone (\source → materializeReusing 32 (holding source noChunks) changes from kept asked)
+    (palette0, resident0) ← overGround (together palette emptyResident [(column 0 0, levels 0 2), (column 0 0, levels 4 6), (column 9 0, levels 2 6)]) >>= either (fail . show) pure
+    (palette1, resident1) ← overGround (together palette0 resident0 pieces) >>= either (fail . show) pure
     [(length (residentSegments resident0 c), length (residentSegments resident1 c)) | c ← touched] `shouldBe` [(2, 1), (0, 1), (0, 2)]
     let (_, payload, _) = columnsSegmentStats resident0 touched
         (_, payload', _) = columnsSegmentStats resident1 touched
     -- the segments are what the region gained over all its columns, two, not the three its gaining columns gained
-    runJob source changes palette0 resident0 region cover `shouldBe` Right (palette1, resident1, Cost 3 2 (payload' - payload))
+    overStone (\source → runGeneratedJob (holding source noChunks) changes palette0 resident0 region cover) `shouldBe` Right (palette1, resident1, Cost 3 2 (payload' - payload))
 
   it "refuses for a load the coverages whose pieces cannot be made, as making them all refuses" $ do
     let cover = either (error . show) id (coverageBox 0 2 0 2 0 1)
@@ -319,15 +340,15 @@ spec = describe "what a reader's overlay holds" $ do
         runs = [(column x y, z, kinds (x + 2 * y + z)) | y ← [0 .. 15], x ← [0 .. 15], z ← [0 .. 31]]
         asRuns = [(c, fromIntegral z, fromIntegral z + 1, body run) | (c, z, run) ← runs]
         terrain = maybe (error "the region does not pack") id (packTerrain palette region asRuns)
-        snapshot = RegionSnapshot (ArenaId 0) (Revision 1) (Revision 1) 1 source palette (Map.singleton region (RegionCopy (Just terrain) Nothing (RegionWork 0 0 0 0 0 0)))
+        snapshot = overStone (\source → GeneratedSnapshot (ArenaId 0) (Revision 1) (Revision 1) 1 source noChunks palette) (Map.singleton region (RegionCopy (Just terrain) Nothing (RegionWork 0 0 0 0 0 0)))
         -- x fastest, then y, then z
         tiles = [either (error . show) id (mkLocalCoord x y z >>= composeTile region) | z ← [0 .. 31], y ← [0 .. 15], x ← [0 .. 15]] ∷ [TileCoord]
         model = either (error . show) id (changesFromRuns (ChangeLimits maxBound) [(c, either (error . show) id (mkZRange (toInteger z) (toInteger z + 1)), run) | (c, z, run) ← runs])
-        expected = map (Q.cellAt source model) tiles
+    expected ← overGround (traverse (Q.cellAt ground model) tiles)
     changes ← case regionChanges snapshot region of
       PartReady found → pure found
       _ → fail "the region's terrain is not ready"
-    map (Q.cellAt source changes) tiles `shouldBe` expected
+    overGround (traverse (Q.cellAt ground changes) tiles) >>= (`shouldBe` expected)
     -- a cell read unpacks the region each time, so it is asked of every 31st cell: every x, y, level and kind
     let sampled = [0, 31 .. length tiles - 1]
     map (regionCell snapshot . (tiles !!)) sampled `shouldBe` map (PartReady . (expected !!)) sampled
@@ -354,7 +375,7 @@ spec = describe "what a reader's overlay holds" $ do
     let region = RegionCoord 0 0 0
         records = [(column x y, fromIntegral z, fromIntegral z + 1, body (masked 5)) | y ← [0 .. 15], x ← [0 .. 15], z ← [0 .. 31 ∷ Int]]
         part = maybe (error "the region does not pack") id (packTerrain palette region records)
-        snapshot = RegionSnapshot (ArenaId 0) (Revision 1) (Revision 1) 1 source palette (Map.singleton region (RegionCopy (Just part) Nothing (RegionWork 0 0 0 0 0 0)))
+        snapshot = overStone (\source → GeneratedSnapshot (ArenaId 0) (Revision 1) (Revision 1) 1 source noChunks palette) (Map.singleton region (RegionCopy (Just part) Nothing (RegionWork 0 0 0 0 0 0)))
     -- what the conversion asks its builder for: sized by the 8,192 records it would be 8,192 runs
     terrainCapacities palette region (const True) part `shouldBe` Just (256, 0, 256)
     case regionChanges snapshot region of

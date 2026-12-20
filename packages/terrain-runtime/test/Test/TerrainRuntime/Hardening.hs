@@ -864,7 +864,7 @@ spec = describe "Accounting and lifetime hardening" $ do
     logged <- newIORef []
     let capturing = mkLogger defaultLogFilter (callbackSink (\entry → atomicModifyIORef' logged (\es → (entry : es, ()))))
     arena <- withServiceLogged capturing defaultConfig alwaysAdmitting noProbe $ \svc → do
-      (_, lease) <- openMain svc "main"
+      (_, lease) <- openGround svc "main"
       top <- okOf (surfaceAt svc lease (column 0 0)) >>= await svc >>= expectSuccess
       forM_ [1, 0] $ \x → okOf (surfaceAt svc lease (column x 0)) >>= await svc >>= expectSuccess
       forM_ [1 :: Int, 2] $ \_ → do
