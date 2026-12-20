@@ -562,34 +562,29 @@ that loading grants no knowledge (`T:831-834` at `e23421ae`).
   under an arch or an overhang, in a cave, around floating rock. Nothing is
   named or declared by the generator.
 - **The reveal chain.** Covered air becomes known when touching air connects
-  it to known air. The chain runs when a chunk loads and when an edit opens a
-  connection. It reveals every connected air cell it can reach through chunks
-  that have been loaded, stops at the edge of what has been loaded, and
-  carries on when the next chunk loads. A cave with no opening stays hidden
-  until a dig breaks into it; then the same chain runs.
-- **"Loaded" is any reason** the engine brings a chunk's ground into memory:
-  a view, a unit's path read, an edit's look at its neighbours. The owner
-  accepts that mechanical incidentals then decide when a cave is revealed.
-  (D-14 is the one exception the chain needs in order to stop.)
-- **Revealed stays revealed.** What the chain learns is stored with the edits,
-  one small record per connected space and never per cell, and survives the
-  chunk's unloading. The result depends on which chunks have ever been
-  loaded, not on the order they loaded in.
-- **Rules may read it, for now.** A unit may be allowed onto a cell only
-  because a camera move loaded a chunk that revealed it. That makes simulation
-  results depend on what was loaded, which the vision's determinism
-  requirement (`docs/vision.md:231-241`) does not allow. The owner accepts
-  this for the present mechanics stage: a player-facing fog of war, cleared
-  only by player-controlled units, will be designed later and settles it.
+  it to known air. A chunk can arrive for a view, a read, an edit or the
+  chain itself. The chain joins pockets across staged chunks and follows
+  connections opened by edits. A sealed cave stays hidden until a dig
+  connects it to known air. D-14 and D-15 describe where the chain stops
+  and which neighbours it can ask for.
+- **When a load counts (owner LF, 2026-12-20).** For the load-order
+  guarantee throughout this design, a chunk counts when the reveal chain
+  successfully stages it. Eviction before staging cancels the work owed
+  for that arrival. The chunk counts if a later arrival stages it. A
+  stored request for a neighbour survives separately.
+- **Eventual equality.** For fixed terrain and edits, the same set of
+  successfully staged chunks yields the same knowledge in any load order
+  once the chain drains with room to work and the required loads succeed.
+  Intermediate answers can differ. The chain stores what it learns with
+  the edits, by connected space, and eviction preserves that knowledge.
+- **Game rules (owner IJ, 2026-12-19).** Game rules use only knowledge
+  produced by simulation ticks. Terrain loaded by the camera is for
+  display only. This supersedes the earlier permission for camera loads
+  to influence game rules. Player-facing fog of war remains separate.
 
-Noted 2026-12-19, as the manager relayed it: the owner confirmed that game
-rules use the knowledge the simulation's ticks produce only, and that terrain
-a camera loads is for display only. That is the direction the later design
-named above takes. No slice of this arc changes with this note.
-
-Rejected: no covered air in generated ground (D-2); caves named by the
-generator (it rules out raw 3D functions and puts the burden on the game);
-revealing only on a camera view; forgetting on unload.
+The owner rejected forbidding covered air (D-2), asking the generator to
+name caves (which rules out raw 3D functions), revealing only on a camera
+view and forgetting on unload.
 
 ### D-14. A loading chunk is compared only with chunks that already exist
 
