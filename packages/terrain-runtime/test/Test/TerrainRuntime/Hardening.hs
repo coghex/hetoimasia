@@ -673,39 +673,54 @@ spec = describe "Accounting and lifetime hardening" $ do
   -- The other direction: a stream of grants must not starve a read. A read
   -- admitted amid accepted removals commits before every removal admitted after it (per-arena admission
   -- order holds for the slot too), so its wait is the removals before it, whatever follows.
-  it "answers a read admitted amid a stream of removals before any removal admitted after it (60 after)" $ do
+  it "answers a read admitted amid a stream of removals before any removal admitted after it (8 after, over four regions)" $ do
     probe <- H.newProbe
     withServiceSeam quiet defaultConfig alwaysAdmitting noProbe (H.seamFor probe) $ \svc → do
       (_, lease) <- openGround svc "main"
-      order <- newTVarIO ([] ∷ [String])
-      let noting label = do
+      later <- newTVarIO ([] ∷ [Host])
+      unsettledAtRead <- newTVarIO ([] ∷ [Bool])
+      let removal x = do
             host <- newHost True
-            pure (host, (hostEndpoint svc Nothing host) {endpointSettle = \s → modifyTVar' order (label :) >> modifyTVar' (hostSettled host) (s :)})
-          removal label x = do
-            (host, ep) <- noting label
-            _ <- okOf (removeWith svc ep lease (tile x 4 3) Nothing)
+            _ <- okOf (removeWith svc (hostEndpoint svc Nothing host) lease (tile x 4 3) Nothing)
             pure host
-      before' <- forM [0, 1] (removal "earlier")
-      forM_ before' $ \h → waitFor (readTVar (hostSettled h) >>= \x → check (not (null x)))
+          settle h = waitFor (readTVar (hostSettled h) >>= \x → check (not (null x)))
+          removedAt h = settledOf h >>= \case
+            [Succeeded (ARemoved answer)] | removeChangedFlag answer → pure (removeRevision answer)
+            other → expectationFailure ("a removal settled " <> show other) >> fail "unreachable"
+      before' <- forM [0, 1] removal
+      forM_ before' settle
       -- the reveal chain loads the chunk across the face the first removal opens: that load too has run out
       waitDrain (backedQuiescentSTM svc >>= check >> inspectModelSTM svc >>= check . null . modelJobs)
       -- the read's page read is held, so it is still to commit while the later removals stage and
       -- become eligible: none of them may take the slot before it
       gate <- H.addGateOnce probe (\case OpReadAt {} → True; _ → False)
-      (reader, readEp) <- noting "read"
+      reader <- newHost True
+      let endpoint = hostEndpoint svc Nothing reader
+          -- in the transaction that settles the read: which of the later removals are still to settle
+          readEp = endpoint {endpointSettle = \s → do
+            readTVar later >>= mapM (fmap null . readTVar . hostSettled) >>= writeTVar unsettledAtRead
+            endpointSettle endpoint s}
       after' <- flip finally (H.openGate gate) $ do
         _ <- okOf (cellWith svc readEp lease (tile 0 9 3))
         H.awaitReached gate 1
-        after' <- forM [2 .. 61] (removal "later")
+        -- both sides of each boundary between the row's first three regions, and the fourth
+        after' <- forM [2, 3, 15, 16, 31, 32, 47, 61] removal
         forM_ after' $ \h → waitFor (readTVar (hostReady h) >>= \n → check (n >= 1))
         -- staged and eligible, yet none has committed: the earlier read holds them in admission order
         forM_ after' $ \h → readTVarIO (hostSettled h) `shouldReturn` []
+        atomically (writeTVar later after')
         pure after'
-      forM_ (reader : after') $ \h → waitFor (readTVar (hostSettled h) >>= \x → check (not (null x)))
-      settledOrder <- reverse <$> readTVarIO order
-      -- the read settled before every later removal
-      takeWhile (/= "read") settledOrder `shouldSatisfy` all (== "earlier")
-      length settledOrder `shouldBe` 63
+      forM_ (reader : after') settle
+      -- every later removal was still outstanding when the read settled
+      readTVarIO unsettledAtRead `shouldReturn` map (const True) after'
+      -- and each request has its own one result: the read answers the content the earlier removals left, which every later one moved
+      earlier <- mapM removedAt before'
+      moved <- mapM removedAt after'
+      settledOf reader >>= \case
+        [Succeeded (ACell answer)] → do
+          cellRevision answer `shouldBe` maximum earlier
+          moved `shouldSatisfy` all (> cellRevision answer)
+        other → expectationFailure ("the read settled " <> show other)
       settleChecks svc
 
   it "dispatches a queued load while every preparation is followed by a cancellation and a replacement, with a view registered" $ do

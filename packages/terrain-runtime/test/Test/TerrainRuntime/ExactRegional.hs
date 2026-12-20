@@ -67,29 +67,36 @@ overlayOf ref = either (error . show) id (changesFromRuns (ChangeLimits maxBound
 window ∷ [TileCoord]
 window = [tile x y z | x ← [14 .. 17], y ← [1 .. 4], z ← [2 .. 6] <> [30 .. 34]] <> [tile 3 3 z | z ← [2 .. 8]] <> [tile 4 4 z | z ← [29 .. 34]]
 
--- | A history of final cells, a stage each, each stage a committed version: a pile that fills one cell beside its narrowed source across
+-- | The four regions the history touches, on either side of x 16 and of level 32, and the one its column (3, 3) is in.
+fourRegions, originRegion ∷ [RegionCoord]
+fourRegions = [RegionCoord x 0 z | x ← [0, 1], z ← [0, 1]]
+originRegion = [RegionCoord 0 0 0]
+
+-- | A history of final cells, a stage each, each stage a committed version, with the regions copied from that version: all four at the
+-- first and the last, between them the regions the stage's edit can change (the origin's for the edits of column (3, 3), and both sides of
+-- level 32 for the cell under it). The cells are a pile that fills one cell beside its narrowed source across
 -- a region boundary, alternating payloads up one column, and two exact cells in another column on either side of the level where two
 -- regions meet (one run across the boundary).
-stages ∷ [[(TileCoord, Cell)]]
+stages ∷ [([(TileCoord, Cell)], [RegionCoord])]
 stages =
-  [ [(tile 15 2 3, stoneCorner), (tile 16 2 4, stone)]
-  , [(tile 3 3 4, stone)]
-  , [(tile 3 3 5, slab)]
-  , [(tile 3 3 6, stone)]
-  , [(tile 4 4 31, stone)]
-  , [(tile 4 4 32, stone)]
+  [ ([(tile 15 2 3, stoneCorner), (tile 16 2 4, stone)], fourRegions)
+  , ([(tile 3 3 4, stone)], originRegion)
+  , ([(tile 3 3 5, slab)], originRegion)
+  , ([(tile 3 3 6, stone)], originRegion)
+  , ([(tile 4 4 31, stone)], [RegionCoord 0 0 0, RegionCoord 0 0 1])
+  , ([(tile 4 4 32, stone)], fourRegions)
   ]
 
 -- | A history through the file over the function's ground.
-groundVersionsWith ∷ H.Env → Scenes.GroundScene → (StoreIdentity → Io → Scenes.Run → Store → IO a) → IO (StoreIdentity, [(Scenes.Run, a)])
+groundVersionsWith ∷ H.Env → Scenes.GroundScene → (Io → [RegionCoord] → Store → IO a) → IO (StoreIdentity, [(Scenes.Run, a)])
 groundVersionsWith env scene = versionsOver env (Scenes.groundIdent scene) (Scenes.groundCell scene) (Scenes.newGroundRun smallSpec scene 64)
 
 -- | A history through the file: the pure runs of each stage, placed by the production planner over the ground the first run stands on, whose
 -- cells under a history's changes are read as given, and the planner's own plans (the records, the
 -- header with its replacement flag and the revisions) written through the storage service one after another. The function is applied to each
--- version as it is committed, with the next commit still to come, so what it returns was read while later versions did not yet exist and is
--- held across them.
-versionsOver ∷ H.Env → StoreIdentity → (Changes → TileCoord → Cell) → Scenes.Run → (StoreIdentity → Io → Scenes.Run → Store → IO a) → IO (StoreIdentity, [(Scenes.Run, a)])
+-- version, with the regions its stage names, as it is committed, with the next commit still to come, so what it returns was read while
+-- later versions did not yet exist and is held across them.
+versionsOver ∷ H.Env → StoreIdentity → (Changes → TileCoord → Cell) → Scenes.Run → (Io → [RegionCoord] → Store → IO a) → IO (StoreIdentity, [(Scenes.Run, a)])
 versionsOver env ident cellOf firstRun look = do
   let h0 = newH smallSpec ident
   backing ← H.openBacking env ident (hCfg h0)
@@ -100,15 +107,15 @@ versionsOver env ident cellOf firstRun look = do
         case placed of
           Scenes.Placed run' → pure (run', done <> [run'])
           other → fail ("a stage was not placed: " <> show other)
-  (lastRun, runs) ← foldM stage (firstRun, []) stages
+  (lastRun, runs) ← foldM stage (firstRun, []) (map fst stages)
   let plans = reverse (Scenes.runPlans lastRun)
   length plans `shouldBe` length runs
-  let commit (store, seen) (run, plan) = do
+  let commit (store, seen) (run, plan, regions) = do
         txn ← H.runTxn env backing store plan
         store' ← H.finishPublish txn
-        seen' ← look ident io run store'
+        seen' ← look io regions store'
         pure (store', seen <> [(run, seen')])
-  (_, seen) ← foldM commit (hStore h0, []) (zip runs plans)
+  (_, seen) ← foldM commit (hStore h0, []) (zip3 runs plans (map snd stages))
   pure (ident, seen)
 
 -- | The runs a floored gather reads over some ranges of a version, keeping at most @cap@.
@@ -245,11 +252,13 @@ runtimeSpec = describe "a regional build over a store that holds exact runs" $
           -- the chunks across the copied regions' far faces beside those about the origin
           scene = Scenes.supplying [tile 32 0 0] Scenes.yardGround
           denv = Scenes.groundEnv limits scene
-          regions = [RegionCoord x 0 z | x ← [0, 1], z ← [0, 1]]
       -- each version is copied as it is committed; the copies, completed, are held across every later commit and judged at the end
-      (ident, seen) ← groundVersionsWith env scene (\_ io _ store → buildOver io store limits scene regions)
-      forM_ seen $ \(run, copies) → do
-        length copies `shouldBe` length regions
+      (ident, seen) ← groundVersionsWith env scene (\io regions store → buildOver io store limits scene regions)
+      length seen `shouldBe` length stages
+      forM_ (zip stages seen) $ \((edits, regions), (run, copies)) → do
+        map fst copies `shouldMatchList` regions
+        -- every cell the stage edited is one the copies are compared at
+        [t | (t, _) ← edits, t `notElem` window || fst (decomposeTile t) `notElem` regions] `shouldBe` []
         judged ident scene denv (Scenes.runRef run) window copies
       -- the versions differ: the last holds records the first does not
       map (length . D.retainedRecords . Scenes.runRef . fst) seen `shouldSatisfy` (\sizes → and (zipWith (<=) sizes (drop 1 sizes)) && take 1 sizes /= take 1 (reverse sizes))

@@ -6,8 +6,9 @@
 -- production reader from pages alone, are compared with a plain 'Data.Map' the test
 -- maintains, while the independent traversal of "Test.TerrainRuntime.Store.Reference"
 -- decides from the bytes that every tree is ordered, bounded, a quarter full and
--- that the pages partition the page space. Every sequence names its seed.
-module Test.TerrainRuntime.Store.Trees (spec, fullSpec, drive, growAndShrink, growSide) where
+-- that the pages partition the page space. Every sequence names its seed, and prints what it
+-- did as the @EVIDENCE@ lines of the TRA-20 record ("Test.TerrainRuntime.Store.Evidence").
+module Test.TerrainRuntime.Store.Trees (spec, fullSpec) where
 
 import Control.Monad (forM_, when)
 import qualified Data.Map.Strict as Map
@@ -18,7 +19,9 @@ import Hetoimasia.Terrain.Residency (ArenaId (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
+import Hetoimasia.Terrain.Runtime.Store.Internal.State (Roots (rHw), txnRamLimit)
 import Test.Hspec
+import Test.TerrainRuntime.Output (printLine)
 import Test.TerrainRuntime.Store.Depth (Depth (..), atDepth)
 import Test.TerrainRuntime.Store.Harness
 import Test.TerrainRuntime.Store.Reference
@@ -57,18 +60,31 @@ growSide ∷ Depth → Int
 growSide depth = atDepth depth 16 20
 
 specAt ∷ Depth → Spec
-specAt depth = describe "copy-on-write indexes against a reference map" $ do
+specAt depth = describe "copy-on-write indexes against a reference map" $ describe "TRA-20 evidence" $ do
   forM_ (atDepth depth [(11, 400)] [(11, 400), (29, 400), (47, 400)]) $ \(seed, steps) →
     it ("agrees with the reference map and the independent traversal through inserts, replacements and deletions (seed " <> show seed <> ")") $
       case drive seed steps 30 50 of
         Left e → expectationFailure e
         Right (h, ref) → do
+          let m = hMaxes h
+              ArenaId a = siArena (hIdent h)
+              o = ownership a (siSource (hIdent h)) (hStore h) (diskRead (hDisk h))
+          printLine ("EVIDENCE trees seed=" <> show seed <> " steps=" <> show steps <> " records=" <> show (Map.size ref) <> " commits=" <> show (mxPlans m)
+                <> " totalPageWrites=" <> show (mxWrites m) <> " maxPagesPerTransaction=" <> show (mxPages m)
+                <> " maxRam=" <> show (mxRam m) <> " maxWindowPages=" <> show (mxWindow m) <> " maxReadSteps=" <> show (mxSteps m)
+                <> " maxClaim=" <> show (mxClaim m))
+          printLine ("EVIDENCE trees seed=" <> show seed <> " heights=" <> show (owHeights o)
+                <> " live=" <> show (length (owLive o)) <> " retired=" <> show (length (owRetired o)) <> " free=" <> show (length (owFree o)) <> " loose=" <> show (length (owLoose o))
+                <> " highWater=" <> show (rHw (storeRoots (hStore h))) <> " violations=" <> show (length (owViolations o)))
           Map.size ref `shouldSatisfy` (> 200)
-          mxPages (hMaxes h) `shouldSatisfy` (<= 256)
+          owViolations o `shouldBe` []
+          mxPages m `shouldSatisfy` (<= 256)
+          mxRam m `shouldSatisfy` (<= txnRamLimit)
   it "splits leaves, internal pages and the root, and merges them back, as the traversal sees (seed 5)" $
     case growAndShrink (growSide depth) 5 of
       Left e → expectationFailure e
       Right (grown, shrunk) → do
+        printLine ("EVIDENCE growAndShrink seed=5 runsTreeHeightAtPeak=" <> show grown <> " rootAfterDeletingEverything=" <> (if shrunk == 0 then "empty" else "present"))
         grown `shouldSatisfy` (>= 3)
         shrunk `shouldBe` 0
 

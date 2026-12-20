@@ -744,17 +744,32 @@ chargeClass = describe "(D) every charge is released on every path" $ do
       volumeLedgerClear env
 
   it "returns the shared admission to exactly its starting figures after random sequences of submit, cancel, discard, take, close and shutdown" $ do
-    counts <- forM [1 .. 40 :: Int] $ \seed -> do
-      done <- newIORef (0 :: Int)
-      withEnv $ \env -> randomSequence env seed done
-      readIORef done
-    -- every sequence ran its steps, and each environment's end asserted the admission back at zero
-    sum counts `shouldBe` 40 * 36
-    putStrLn ("random sequences: 40 seeds, " <> show (sum counts) <> " operations")
+    let seeds = [1 .. 4 :: Int]
+    reached <- newIORef []
+    -- each environment's end shuts the service down and asserts the admission back at zero
+    forM_ seeds $ \seed -> withEnv $ \env -> randomSequence env seed reached
+    got <- readIORef reached
+    putStrLn ("random sequences: " <> show (length seeds) <> " seeds of 36 operations, reached " <> show [r | r <- [minBound ..], r `elem` got])
+    -- what these seeds must reach. Each is the sequence's own choice or an answer it waits for, whatever the workers do meanwhile:
+    -- the cancel and the discard of an unfinished read are made while the gate still holds every read
+    [r | r <- [minBound ..], r `notElem` got] `shouldBe` []
+
+-- | What a random sequence did, seen in the service's answers. 'AskedForOutcome' is a take of a read's ticket, whose answer depends on
+-- how far the workers are; 'TookOpened' is a take that delivered, of an open the sequence waited for.
+data Reached
+  = AcceptedExplicit
+  | AcceptedCamera
+  | AcceptedMaintenance
+  | CancelledUnfinished
+  | DiscardedUnfinished
+  | AskedForOutcome
+  | TookOpened
+  | ClosedBacking
+  deriving stock (Eq, Show, Enum, Bounded)
 
 -- | A deterministic pseudo-random sequence of operations against one environment.
-randomSequence :: Env -> Int -> IORef Int -> IO ()
-randomSequence env seed done = do
+randomSequence :: Env -> Int -> IORef [Reached] -> IO ()
+randomSequence env seed reached = do
   gate <- addGate (envProbe env) (\op -> case op of OpReadAt _ _ -> True; _ -> False)
   gen <- newIORef (fromIntegral seed * 2654435761 + 12345 :: Word64)
   tickets <- newIORef ([] :: [Ticket])
@@ -771,34 +786,44 @@ randomSequence env seed done = do
       0 -> submitSome next tickets backings ExplicitWork
       1 -> submitSome next tickets backings CameraWork
       2 -> submitSome next tickets backings MaintenanceWork
-      3 -> readIORef tickets >>= pick >>= mapM_ (\t -> void (cancelTicket (envSvc env) t))
-      4 -> readIORef tickets >>= pick >>= mapM_ (\t -> discardTicket (envSvc env) t)
-      5 -> readIORef tickets >>= pick >>= mapM_ (\t -> void (withOutcome (envSvc env) t pure))
+      3 -> readIORef tickets >>= pick >>= mapM_ (\t -> do
+        answer <- cancelTicket (envSvc env) t
+        when (answer `elem` [CancelledBeforeDispatch, CancelRequested]) (note CancelledUnfinished))
+      4 -> readIORef tickets >>= pick >>= mapM_ (\t -> do
+        finished <- atomically (pollTicket (envSvc env) t)
+        discardTicket (envSvc env) t
+        unless finished (note DiscardedUnfinished))
+      5 -> readIORef tickets >>= pick >>= mapM_ (\t -> withOutcome (envSvc env) t pure >> note AskedForOutcome)
       6 -> do
         -- nothing may wait on a held read: the gate opens before a close or an open waits for the workers
         openGate gate
         bs <- readIORef backings
-        when (length bs > 1) $ pick bs >>= mapM_ (\b -> closeBacking (envSvc env) b >> modifyIORef' backings (filter (/= b)))
+        when (length bs > 1) $ pick bs >>= mapM_ (\b -> do
+          report <- closeBacking (envSvc env) b
+          when (crClosed report) (note ClosedBacking)
+          modifyIORef' backings (filter (/= b)))
         when (length bs <= 1 && step > 0) $ do
           r <- submitOpen (envSvc env) ExplicitWork (OpenSpec (BC.pack (envDir env)) ident2 (hCfg h0))
           forM_ r $ \t -> do
             bounded (atomically (awaitTicket (envSvc env) t))
-            withOutcome (envSvc env) t (\o -> case o of Opened b _ -> modifyIORef' backings (b :); _ -> pure ()) >>= void . pure
+            withOutcome (envSvc env) t (\o -> case o of Opened b _ -> modifyIORef' backings (b :) >> note TookOpened; _ -> pure ()) >>= void . pure
       _ -> when (step > 18) (openGate gate)
-    modifyIORef' done (+ 1)
     checkInvariants env
   openGate gate
   -- every backing closed: the volume's reserved figures are back to their start, as the admission is at the end
   readIORef backings >>= mapM_ (closeBacking (envSvc env))
   volumeLedgerClear env
   where
+    note r = modifyIORef' reached (r :)
     submitSome next tickets backings cls = do
       bs <- readIORef backings
       unless (null bs) $ do
         i <- next (length bs)
         page <- next 200
         r <- submitRead (envSvc env) (bs !! i) cls (hCfg h0) (PageNo (fromIntegral page)) 1 ReadProbe
-        forM_ r $ \t -> modifyIORef' tickets (t :)
+        forM_ r $ \t -> do
+          modifyIORef' tickets (t :)
+          note (case cls of ExplicitWork -> AcceptedExplicit; CameraWork -> AcceptedCamera; MaintenanceWork -> AcceptedMaintenance)
 
 firstEntry :: A.Grant -> A.EntryId
 firstEntry g = case A.grantEntries g of

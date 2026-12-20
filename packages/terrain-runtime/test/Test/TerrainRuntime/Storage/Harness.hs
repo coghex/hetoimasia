@@ -48,6 +48,7 @@ module Test.TerrainRuntime.Storage.Harness
   , rulesConsumed
   , addRule
   , addRuleAfter
+  , clearRules
   , addBeforeRule
   , addBeforeRuleAfter
   , addErrnoAfterRule
@@ -216,6 +217,10 @@ newProbe = Probe <$> newTVarIO [] <*> newTVarIO [] <*> newTVarIO [] <*> newTVarI
 -- | Apply a rule to the next @n@ matching calls (negative: all of them).
 addRule ∷ Probe → Int → (NativeOp → Bool) → Act → IO ()
 addRule p = addRuleAfter p 0
+
+-- | Take back every rule of the BEFORE side: the calls from now on go through, until another rule is added.
+clearRules ∷ Probe → IO ()
+clearRules p = atomically (writeTVar (pRules p) [])
 
 -- | 'addRule' after the first @skip@ matching calls have passed.
 addRuleAfter ∷ Probe → Int → Int → (NativeOp → Bool) → Act → IO ()

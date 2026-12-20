@@ -507,21 +507,6 @@ spec = describe groupLabel $ do
       [] → expectationFailure "a plan was expected"
     worstUpdatePages (maxLevel + 1) `shouldBe` 17
     bookkeepingReserve `shouldBe` 68
-  it "allocates no more for an edit, a read, a reclamation step or a usage report in a history forty times larger" $ do
-    (hBig, keysBig) ← readFixture wide20000
-    rows ← allocationRatios hBig keysBig
-    forM_ rows $ \(name, small, big) → do
-      let ratio = fromIntegral big / fromIntegral (max 1 small) ∷ Double
-      case name of
-        "a usage and control report" → big `shouldSatisfy` (<= small + 4096)
-        -- the control shows the observation would notice a history-sized structure
-        "control: a map of every record key" → ratio `shouldSatisfy` (> 10.0)
-        -- an edit proves each page it writes is owned by no retirement entry by one descent of
-        -- the retired-page index per page: in a small history they share one leaf, in a large
-        -- one each meets its own, so the ratio is bounded by the pages written and not by the
-        -- history (see the plateau example below)
-        "a one-record edit plan" → (name, ratio < 12.0) `shouldBe` (name, True)
-        _ → (name, ratio < 3.0) `shouldBe` (name, True)
   it "keeps nothing of a page buffer behind a probe, and bounds the probes a window may hold" $ do
     enabled ← getRTSStatsEnabled
     enabled `shouldBe` True

@@ -9,8 +9,9 @@
 -- version; and at checkpoints the independent traversal decides from the bytes that
 -- the pages still partition the page space and the records equal the reference map.
 -- At the end every reader is released, reclamation drains, nothing remains retired and
--- the same committed version reads back from pages alone.
-module Test.TerrainRuntime.Store.Cycles (spec, fullSpec, cycleSeeds, runCycles, CycleReport (..)) where
+-- the same committed version reads back from pages alone. Each sequence prints its report as an
+-- @EVIDENCE@ line of the TRA-20 record ("Test.TerrainRuntime.Store.Evidence").
+module Test.TerrainRuntime.Store.Cycles (spec, fullSpec) where
 
 import Control.Monad (foldM, forM_)
 import qualified Data.ByteString as BS
@@ -21,6 +22,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
 import Hetoimasia.Terrain.Runtime.Store.Internal.State
 import Test.Hspec
+import Test.TerrainRuntime.Output (printLine)
 import Test.TerrainRuntime.Store.Depth (Depth (..), atDepth)
 import Test.TerrainRuntime.Store.Harness
 import Test.TerrainRuntime.Store.Reference
@@ -207,12 +209,13 @@ spec = specAt Routine
 fullSpec = specAt Full
 
 specAt ∷ Depth → Spec
-specAt depth = describe "repeated update, abort, publish, read and reclaim cycles" $
+specAt depth = describe "repeated update, abort, publish, read and reclaim cycles" $ describe "TRA-20 evidence" $
   forM_ (cycleSeeds depth) $ \seed →
     it ("keeps every pinned version, the partition and the reference through the cycles (seed " <> show seed <> ")") $
       case runCycles seed 450 of
         Left e → expectationFailure e
         Right (_, r) → do
+          printLine ("EVIDENCE cycles " <> show r)
           crCommits r `shouldSatisfy` (> 100)
           crAborts r `shouldSatisfy` (> 10)
           crFailedWrites r `shouldSatisfy` (> 3)
