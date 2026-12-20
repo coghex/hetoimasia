@@ -791,7 +791,8 @@ same order, one pinned version, the same two parts a region, the same borrow. Wh
 * **Failure.** A chunk the generator refuses, or a game function that throws for it, settles the copy `Failed (Generator (ChunkRefused …))` or
   `Failed (Generator (ChunkThrew …))`, and what the request owned returns: its slot, hold, reservation, pin, ask and analysed chunks. A
   cancellation is decided at once; a claimed call or analysis ends when its worker reports. A page that fails makes parts unavailable, as
-  above. An evaluation that names a chunk its part did not ask for is a defect of the service: the copy settles `HostFailure` and the
+  above, also where it fails the load of another request that was bringing the copy's chunk: the copy asks for the chunk again, in a load that
+  reads no page, and its own reads decide what is unavailable. An evaluation that names a chunk its part did not ask for is a defect of the service: the copy settles `HostFailure` and the
   defect is recorded.
 
 ### Edited regions
