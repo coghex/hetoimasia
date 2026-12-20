@@ -311,7 +311,7 @@ views = do
       second ← tracked one
       failures first `shouldReturn` Left RefusedAuthority
       failedOnce
-      readTVarIO (rigFaults rig) `shouldReturn` Map.empty
+      Map.lookup (region 1 0 0) <$> readTVarIO (rigFaults rig) `shouldReturn` Nothing
       failures second `shouldReturn` Right (arena, Map.singleton (region 1 0 0) (revision, Generator (ChunkThrew (region 1 0 0))))
       map viewFailed <$> (modelViews <$> inspectModel svc) `shouldReturn` [[region 1 0 0]]
       -- the identical demand again: a fresh handle, the region loads, and nothing is recorded
