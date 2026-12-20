@@ -23,8 +23,16 @@ checks merged work and changed issues against it and resumes from
   `terrain-render-2d`, `terrain-render-2d-vulkan`). The game-side terrain work
   of epic #636 (views, the authored arena) moved to the consumer project on
   2026-11-23; its designs are in [removed records](docs/removed_records.md).
-- Rendering: the [2D renderer design](docs/removed_records.md) is delivered
-  except deferred #446; [GPU backend contract](docs/gpu_backend.md);
+  The [world-generation split](docs/designs/world_generation_split_design.md)
+  (epic #841) is delivered except deferred WGS-45: a game supplies its ground as
+  a function, the engine generates chunks on workers and keeps edits and
+  discovery on top, and the recipe is frozen for playtests (D-8). Owner
+  2026-12-19: game rules use simulation-tick knowledge only; camera-loaded
+  terrain is display only. Owner 2026-12-20: cave knowledge is equal for the
+  same successfully staged chunks (D-13).
+- Rendering: the [2D renderer design](docs/removed_records.md) is delivered.
+  #446 closed 2026-11-24 without a consumer; #868 delivered the narrower
+  `copyTargetToTexture`. [GPU backend contract](docs/gpu_backend.md);
   [samples](samples/README.md).
 - Runtime and windowing contracts: [resources](docs/resources.md),
   [supervision](docs/supervision.md), [workers](docs/workers.md),
@@ -90,8 +98,6 @@ checks merged work and changed issues against it and resumes from
   macOS from any future untrusted-mod targets.
 - [Runtime tracing](docs/runtime_tracing_design.md): backend, viewer and cost
   choices; RTC-1 unprocessed.
-- #446, sampling an offscreen pass's target: deferred; Q-10 is settled before it
-  is specified.
 
 ## Facts not worth rediscovering
 
