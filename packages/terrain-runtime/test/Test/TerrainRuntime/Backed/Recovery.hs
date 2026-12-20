@@ -11,6 +11,7 @@
 -- * A probe's own failure keeps its classification: a worker failure reaches supervision.
 -- * A growth that ends before it is prepared, its extra's give-back failed, leaves the store
 --   releasing exactly what the backend keeps pending, and the status counts that extra once.
+-- * A growth cancelled when its reservation has already finished gives the prepared extra back.
 module Test.TerrainRuntime.Backed.Recovery (spec) where
 
 import Control.Concurrent.STM
@@ -33,11 +34,10 @@ import Test.TerrainRuntime.Store.Scenes (GroundScene (..), limitsWith, openingA,
 mib ∷ Word64
 mib = 1024 * 1024
 
-isRead, isWrite, isReserve, isSetLength ∷ NativeOp → Bool
+isRead, isWrite, isReserve ∷ NativeOp → Bool
 isRead = \case OpReadAt {} → True; _ → False
 isWrite = \case OpWriteAt {} → True; _ → False
 isReserve = \case OpReserveRange {} → True; _ → False
-isSetLength = \case OpSetFileLength {} → True; _ → False
 
 -- | A read of this page's offset.
 readAt ∷ Word64 → NativeOp → Bool
@@ -410,14 +410,21 @@ spec = describe "Recovery decided like publication" $ do
   describe "a pending extra's one owner" $ do
     it "leaves the store releasing exactly what the backend keeps when a growth cancelled after its allocation fails to give it back, and a retry releases it" $
       withArena $ \probe svc lease → do
+        H.clearEvents probe
         reserved ← H.addGateAfter probe 0 isReserve
         host ← newHost True
         growth ← flip finally (H.openGate reserved) $ do
           growth ← okOf (growWith svc (hostEndpoint svc Nothing host) lease (toInteger (128 * mib)))
           H.awaitReached reserved 1
+          -- the held reservation starts at the file's old length: giving it back sets that length again, and nothing else of
+          -- the growth does (reserving and the release's own first step both raise the length)
+          held ← H.events probe
+          from ← case [start | OpReserveRange start _ ← held] of
+            [start] → pure start
+            starts → expectationFailure ("expected one reservation, got those starting at " <> show starts) >> fail "unreachable"
           cancel svc growth `shouldReturn` CancelWon
-          -- the give-back is the next length set: it fails
-          H.addRule probe 1 isSetLength (H.FailWith (Errno 5))
+          -- the give-back fails, wherever the cancellation finds the growth
+          H.addRule probe 1 (\case OpSetFileLength n → n == from; _ → False) (H.FailWith (Errno 5))
           pure growth
         waitDrain (backedQuiescentSTM svc >>= check)
         pendingExtra ← atomically (inspectPendingExtraSTM svc lease)
@@ -434,3 +441,48 @@ spec = describe "Recovery decided like publication" $ do
         grown ← growArena svc lease (toInteger (128 * mib)) >>= expectRight >>= bounded . await svc
         fmap grownAllowance grown `shouldBe` Right (128 * mib)
         void (pure growth)
+
+    it "gives the extra back when a growth is cancelled after its reservation finished and before the owner took it, and the arena then grows" $ do
+      probe ← H.newProbe
+      armed ← newTVarIO False
+      ownerHeld ← newTVarIO False
+      ownerGo ← newTVarIO False
+      -- once armed, the owner is held as it takes the next request's read
+      let points = Probe $ \case
+            PointGathered _ → do
+              holds ← atomically $ do
+                now ← readTVar armed
+                when now (writeTVar armed False >> writeTVar ownerHeld True)
+                pure now
+              when holds (atomically (readTVar ownerGo >>= check))
+            _ → pure ()
+      withServiceSeam quiet defaultConfig alwaysAdmitting points (H.seamFor probe) $ \svc → do
+        (_, lease) ← openGround svc "main"
+        (_, other) ← openGround svc "other"
+        _ ← removeCell' svc other (tile 3 4 5)
+        waitDrain (backedQuiescentSTM svc >>= check)
+        old ← arenaStatus svc lease >>= expectRight
+        reserved ← H.addAfterGate probe isReserve
+        host ← newHost True
+        flip finally (H.openGate reserved >> atomically (writeTVar ownerGo True)) $ do
+          growth ← okOf (growWith svc (hostEndpoint svc Nothing host) lease (toInteger (128 * mib)))
+          H.awaitReached reserved 1
+          atomically (writeTVar armed True)
+          reading ← okOf (cellAt svc other (tile 3 4 6))
+          waitFor (readTVar ownerHeld >>= check)
+          -- the reservation finishes while the owner cannot take it, and only then is the growth cancelled
+          H.openGate reserved
+          waitFor (inspectPreparedGrowthJobSTM svc >>= check)
+          cancel svc growth `shouldReturn` CancelWon
+          atomically (writeTVar ownerGo True)
+          void (await svc reading >>= expectSuccess)
+        waitDrain (backedQuiescentSTM svc >>= check)
+        settledOf host `shouldReturn` [Cancelled]
+        cancelled ← arenaStatus svc lease >>= expectRight
+        (statusReservedBytes cancelled, statusPendingReservedBytes cancelled) `shouldBe` (statusReservedBytes old, 0)
+        atomically (inspectPendingExtraSTM svc lease) `shouldReturn` Nothing
+        -- nothing is left in the way of the next growth, with no retry between
+        grown ← growArena svc lease (toInteger (128 * mib)) >>= expectRight >>= await svc
+        fmap grownAllowance grown `shouldBe` Right (128 * mib)
+        waitDrain (backedQuiescentSTM svc >>= check)
+        settleChecks svc

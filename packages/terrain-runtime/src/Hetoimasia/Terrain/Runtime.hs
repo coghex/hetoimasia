@@ -186,6 +186,7 @@ module Hetoimasia.Terrain.Runtime
   , inspectIdleRepeatsSTM
   , inspectRequestScratchSTM
   , inspectStorageJobsSTM
+  , inspectPreparedGrowthJobSTM
   , inspectMaintenanceFirstSTM
   , inspectPendingExtraSTM
   , inspectStagedOverlaySTM
@@ -1089,6 +1090,10 @@ inspectStagedOverlaySTM svc = do
 -- Read-only, for verification.
 inspectStorageJobsSTM ∷ Service → STM Int
 inspectStorageJobsSTM svc = length . Storage.snJobs <$> Storage.snapshotOf (serviceStorage svc)
+
+-- | Whether the storage service holds a finished growth whose prepared extra nobody has taken yet. Read-only, for verification.
+inspectPreparedGrowthJobSTM ∷ Service → STM Bool
+inspectPreparedGrowthJobSTM svc = any (isJust . Storage.jsPrepared) . Storage.snJobs <$> Storage.snapshotOf (serviceStorage svc)
 
 -- | Whether a caller of the storage service was refused for temporary pressure and nothing the
 -- service or the edit bank holds has changed since: the owner starts no new storage work until it
