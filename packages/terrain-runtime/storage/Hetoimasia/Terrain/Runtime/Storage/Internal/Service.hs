@@ -549,7 +549,7 @@ data Phase = Running | Closing | Stopped | Sealed
 -- | state                      | events                                                     |
 -- +============================+============================================================+
 -- | 'GIdle'                    | submit growth: 'GRunning' (admission); submit release of a |
--- |                            | pending reservation: 'GReleasing' 'Nothing'; commit and   |
+-- |                            | pending reservation: 'GReleasing' 'Nothing'; commit and    |
 -- |                            | abandon: refused                                           |
 -- | 'GRunning'                 | prepare publishes (cancellation arbitrated in the same     |
 -- |                            | step): 'GPrepared', or the extra is released and 'GIdle'   |
@@ -559,7 +559,7 @@ data Phase = Running | Closing | Stopped | Sealed
 -- |                            | attempt's): 'GIdle' and the cap rises; abandon p:          |
 -- |                            | 'GReleasing' (commit authority revoked in the same step);  |
 -- |                            | a second growth: refused; close: released with the file    |
--- | 'GReleasing'               | the release finishes: 'GIdle' (or 'GIdle' with the extra  |
+-- | 'GReleasing'               | the release finishes: 'GIdle' (or 'GIdle' with the extra   |
 -- |                            | pending when the release failed); commit, a second         |
 -- |                            | release, a growth: refused                                 |
 -- +----------------------------+------------------------------------------------------------+
