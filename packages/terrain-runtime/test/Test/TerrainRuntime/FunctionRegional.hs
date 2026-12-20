@@ -8,6 +8,8 @@ module Test.TerrainRuntime.FunctionRegional (spec) where
 import Control.Concurrent.STM
 import Control.Exception (evaluate)
 import Control.Monad (forM, forM_, void)
+import qualified Data.ByteString.Short as SBS
+import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Word (Word64)
 import GHC.Clock (getMonotonicTime)
@@ -21,13 +23,12 @@ import qualified Hetoimasia.Terrain.Query as Q
 import Hetoimasia.Terrain.Residency (Limits, LimitsSpec (..), Revision (..), mkLimits, modelRegions, modelRequests, regionChunkBytes, regionCoord)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Backed.Reads
-import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (RegionSnapshot (..))
+import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (RegionCopy (..), RegionSnapshot (..))
 import Hetoimasia.Terrain.Runtime.Backed.Port (StoragePort (..))
 import Hetoimasia.Terrain.Runtime.Settlement
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (NativeOp (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (Errno (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (EditBankSpec (..), defaultEditBankSpec)
-import Hetoimasia.Terrain.Source (Source, defaultSourceLimits, mkSource)
 import Test.Hspec hiding (after, before)
 import Test.TerrainRuntime.Fixtures
 import Test.TerrainRuntime.FunctionArena.Rig
@@ -147,8 +148,8 @@ spec = describe "Regional snapshots of a function arena" $ do
       snapshot ← evaluate (regionBorrowSnapshot borrow)
       let footprint = regionSnapshotFootprint snapshot
       retained svc `shouldReturn` idle + footprint
-      (recipeForm, chunkBytes, holding) ← chunksIn snapshot
-      footprint `shouldSatisfy` (>= recipeForm + chunkBytes)
+      (chunkBytes, holding) ← chunksIn snapshot
+      footprint `shouldSatisfy` (>= partBytes snapshot + chunkBytes)
       footprint `shouldSatisfy` (<= generatedRegionSnapshotReservation 4)
       -- nothing of the cache keeps the copy's chunks: what it keeps alive is its own
       forget svc lease regions
@@ -478,26 +479,30 @@ largestAdmitted idle = length (takeWhile fits [1 ..])
   where
     fits n = idle + pendingRecord + generatedRegionSnapshotReservation n <= configRetainedBytes defaultConfig
 
--- | Of a copy of a function arena: the footprint its parts would have over a recipe, the accounted bytes of its chunks, and the bytes
--- measured on the heap of what holds them, the chunks apart.
-chunksIn ∷ RegionSnapshot → IO (Word64, Word64, Int)
+-- | The least a copy's parts can hold, its chunks apart, stated here from the heap objects of the value and not read from the library: 128
+-- bytes of the copy's own, 200 for each region's entry, and for each part it has 32 and its bytes rounded up to a word. A part it lacks is
+-- nothing.
+partBytes ∷ RegionSnapshot → Word64
+partBytes snapshot = 128 + sum [200 + part (rcTerrain c) + part (rcKnowledge c) | c ← Map.elems (rsRegions snapshot)]
+  where
+    part = maybe 0 (\bytes → 32 + 8 * ((fromIntegral (SBS.length bytes) + 7) `div` 8))
+
+-- | Of a copy of a function arena: the accounted bytes of its chunks, and the bytes measured on the heap of what holds them, the chunks
+-- apart.
+chunksIn ∷ RegionSnapshot → IO (Word64, Int)
 chunksIn = \case
-  GeneratedSnapshot {rsArena = arena, rsContent = content, rsKnowledge = known, rsGeneration = generation, rsChunks = chunks, rsPalette = palette, rsRegions = regions} → do
+  GeneratedSnapshot {rsChunks = chunks} → do
     let each = [chunk | r ← heldRegions chunks, Just chunk ← [heldChunk r chunks]]
     whole ← retBytes <$> retainedBy [] [] chunks
     apart ← sum <$> mapM (fmap retBytes . retainedBy [] []) each
-    pure (regionSnapshotFootprint (RegionSnapshot arena content known generation anySource palette regions), sum (map (fromIntegral . packedChunkBytes) each), whole - apart)
-  RegionSnapshot {} → expectationFailure "a copy of a function arena is over a recipe" >> fail "unreachable"
+    pure (sum (map (fromIntegral . packedChunkBytes) each), whole - apart)
+  RegionSnapshot {} → expectationFailure "the copy holds no ground of a function arena" >> fail "unreachable"
 
 -- | The regions whose chunk a copy holds.
 heldIn ∷ RegionSnapshot → [RegionCoord]
 heldIn = \case
   GeneratedSnapshot {rsChunks = chunks} → heldRegions chunks
   RegionSnapshot {} → []
-
--- | Any recipe: a footprint does not count it.
-anySource ∷ Source
-anySource = either (error . show) id (mkSource defaultSourceLimits soilOverStone)
 
 -- ---------------------------------------------------------------------------
 -- Limits

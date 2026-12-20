@@ -1,6 +1,6 @@
 -- | Replacements of a function arena: one or two observed cells exchanged over generated ground. A replacement asks for the chunk
--- of each of its cells between the stated levels, is judged from the held chunks, plans in hand over them analysed and commits as
--- over a recipe arena, never sealing; then the reads that follow it, a knowledge read across a built cell's faces and a surface read
+-- of each of its cells between the stated levels, is judged from the held chunks, plans in hand over them analysed and commits,
+-- never sealing; then the reads that follow it, a knowledge read across a built cell's faces and a surface read
 -- above its sky level among them. Over the labelled generator of "Test.TerrainRuntime.FunctionArena.Rig" and the worlds the examples
 -- state; they assert outcomes against stated values, never order, timing or step counts.
 module Test.TerrainRuntime.FunctionReplacements (spec) where
@@ -49,7 +49,7 @@ spec = describe "Replacements of a function arena" $ do
       onThreads rig (Set.insert submitter owner) `shouldReturn` []
       settleChecks svc
 
-  it "commits a solid placed in the one way out of a shaft, which a recipe arena would seal, as any other" $ do
+  it "commits a solid placed in the one way out of a shaft as any other, sealing nothing" $ do
     rig ← newRig
     withRigService rig editConfig $ \svc → do
       lease ← openOver svc rig "main" shaftWorld

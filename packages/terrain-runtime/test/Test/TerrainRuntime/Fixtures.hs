@@ -13,7 +13,6 @@ module Test.TerrainRuntime.Fixtures
   , withStoragePort
   , withServicePort
   , quiet
-  , soilOverStone
   , tile
   , column
   , range
@@ -23,9 +22,12 @@ module Test.TerrainRuntime.Fixtures
   , Ground (..)
   , groundSpec
   , openGround
+  , flatSpec
+  , openFlat
   , expectedGround
   , tightGroundConfig
   , microGroundConfigSlots
+  , microGroundConfigOver
   , groundConfigWith
 
     -- * Gates
@@ -48,19 +50,10 @@ module Test.TerrainRuntime.Fixtures
   , settledOf
   , seenAtSettle
 
-    -- * Budgets and the independent model
-  , tightConfig
-  , tightConfigStaging
-  , microConfig
-  , microConfigSlots
-  , microConfigWith
-  , layered
+    -- * What a cell holds
   , cellMaterial
-  , expectedMaterial
-  , localCells
 
     -- * Doing things
-  , openMain
   , readCell
   , readCellPatient
   , removeCell'
@@ -90,7 +83,6 @@ import Control.Concurrent.STM
 import Control.DeepSeq (NFData (..))
 import Hetoimasia.Foundation.Log (Logger, callbackSink, defaultLogFilter, mkLogger)
 import Hetoimasia.Foundation.Worker (withWorkerGroup)
-import Data.Maybe (fromMaybe, listToMaybe)
 import Data.Text (Text)
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (Cell (..), Column, ZRange, mkColumn, mkZRange, materialIdString)
@@ -101,7 +93,6 @@ import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), St
 import Hetoimasia.Terrain.Residency (Bank (..), BusyReason (..), Limits, LimitsSpec (..), RequestId, Revision (..), limitBytes, minimumBytes, mkLimits)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Settlement
-import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), SourceSpec (..))
 import qualified Data.ByteString.Char8 as BC
 import Hetoimasia.Terrain.Runtime.Backed.Port (StoragePort (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (Seam, productionSeam)
@@ -165,19 +156,6 @@ smallestStore config
   | configStore config == defaultStoreSpec = config {configStore = defaultStoreSpec {specAllowanceBytes = toInteger minAllowanceBytes}}
   | otherwise = config
 
--- | Stone below level -3, soil from -3 to 40: cells of the first two vertical
--- regions are solid, the rest air.
-soilOverStone ∷ SourceSpec
-soilOverStone =
-  SourceSpec
-    { specMaterials = ["soil", "stone"]
-    , specLayers =
-        [ CornerLayerSpec {layerMin = Nothing, layerMax = Just (-3), layerMaterial = "stone", layerCorner = 15}
-        , CornerLayerSpec {layerMin = Just (-3), layerMax = Just 40, layerMaterial = "soil", layerCorner = 15}
-        ]
-    , specPatches = []
-    }
-
 tile ∷ Integer → Integer → Integer → TileCoord
 tile x y z = either (error . show) id (tileCoord x y z)
 
@@ -200,7 +178,7 @@ data Ground = Soil | Stone
 instance NFData Ground where
   rnf material = material `seq` ()
 
--- | The ground of 'soilOverStone', stated by a function: the same in every column, stone below level -3, soil from level -3 to
+-- | A ground that is the same in every column: stone below level -3, soil from level -3 to
 -- level 39, air from level 40. Level -3 is the lowest stated level, and level 40 the sky level of every column and the highest
 -- stated level. So a region's chunk is stated for levels -32 to 63, the stretches below level -3 being the named material's.
 groundSpec ∷ GeneratorSpec Ground
@@ -227,6 +205,18 @@ openGround svc name = do
   lease ← okOf (openGeneratedArena svc client name groundSpec) >>= await svc >>= expectSuccess
   pure (client, lease)
 
+-- | Soil at every level below a sky of 40 in every column, with no level stated: the lowest and the highest stated level are both
+-- 40. So no read, no load and no edit of an arena over it waits for a chunk: an edit is ready as soon as its own reads are.
+flatSpec ∷ GeneratorSpec Ground
+flatSpec = groundSpec {genBelowMaterial = Soil, genLowest = 40, genHighest = 40, genChunk = \_ _ _ → []}
+
+-- | 'openGround' over 'flatSpec'.
+openFlat ∷ Service → Text → IO (Client, ArenaLease)
+openFlat svc name = do
+  client ← okOf (registerClient svc)
+  lease ← okOf (openGeneratedArena svc client name flatSpec) >>= await svc >>= expectSuccess
+  pure (client, lease)
+
 -- | What a cell of the function ground should hold after the removals listed, worked out from the ground's description alone:
 -- nothing here is read from 'groundSpec'.
 expectedGround ∷ [(Integer, Integer, Integer)] → (Integer, Integer, Integer) → Maybe (String, Int)
@@ -235,24 +225,30 @@ expectedGround removed at'@(_, _, z)
   | z < -3 = Just ("stone", 15)
   | otherwise = Just ("soil", 15)
 
--- | 'tightConfig' for a function arena: its limits with the chunk figure, and the smallest resident bank the minimum budgets
--- accept with it, plus room for @spare@ one-cell regions of 'groundSpec', each with its chunk. The staging bank and the retained
+-- | Validated tight limits of a function arena, for a small extent: the chunk figure, and the smallest resident bank the minimum
+-- budgets accept with it, plus room for @spare@ one-cell regions of 'groundSpec', each with its chunk. The edit bank is a parameter.
+-- Queries name at most four regions, holds two and camera descriptions four. The staging bank and the retained
 -- allowance are the default configuration's, since the analysed chunks' fixed reservations come out of the staging bank.
 tightGroundConfig ∷ (Integer, Integer, Integer) → Integer → Integer → Config
 tightGroundConfig extent spare edit = defaultConfig {configLimits = either (error . show) id (mkLimits (spec residentBank))}
   where
-    spec bytes = tightSpec extent edit chunkFigure bytes (toInteger (limitBytes (configLimits defaultConfig) StagingBank))
+    spec bytes = tightSpec extent edit bytes (toInteger (limitBytes (configLimits defaultConfig) StagingBank))
     residentBank = minimumBytes (spec 0) ResidentBank + spare * (404 + chunkCharge)
     -- the largest chunk of 'groundSpec', two runs in each of its 256 columns
     chunkCharge = 2648
 
--- | 'microConfigSlots' for a function arena: its limits with the chunk figure, queries of two regions (the fewest at which a
--- one-cell edit that asks for its chunk is admitted), and the smallest resident bank the minimum budgets accept with them, plus the
--- same 100 bytes. The staging bank is the default configuration's, as 'tightGroundConfig's is.
+-- | Small validated limits of a function arena with a given number of command slots: a single-cell-wide extent of two levels, queries of
+-- two regions (the fewest at which a one-cell edit that asks for its chunk is admitted), one load job, no holds and no camera, and the
+-- smallest resident bank the minimum budgets accept with them, plus 100 bytes. The staging bank is the default configuration's, as
+-- 'tightGroundConfig's is.
 microGroundConfigSlots ∷ Int → Config
-microGroundConfigSlots slots = defaultConfig {configLimits = either (error . show) id (mkLimits (spec residentBank)), configRetainedBytes = microRetainedBytes}
+microGroundConfigSlots = microGroundConfigOver 2
+
+-- | 'microGroundConfigSlots' over a single-cell-wide extent of the given levels.
+microGroundConfigOver ∷ Integer → Int → Config
+microGroundConfigOver levels slots = defaultConfig {configLimits = either (error . show) id (mkLimits (spec residentBank)), configRetainedBytes = microRetainedBytes}
   where
-    spec bytes = microSpec slots 2 chunkFigure bytes (toInteger (limitBytes (configLimits defaultConfig) StagingBank))
+    spec bytes = microSpec levels slots bytes (toInteger (limitBytes (configLimits defaultConfig) StagingBank))
     residentBank = minimumBytes (spec 0) ResidentBank + 100
 
 -- | 'configWith' for a function arena: the approved profile with the chunk figure, with some figures changed.
@@ -364,31 +360,11 @@ seenAtSettle ∷ Host → IO [Maybe (Integer, Bool)]
 seenAtSettle host = reverse <$> readTVarIO (hostSeen host)
 
 -- ---------------------------------------------------------------------------
--- Budgets and the independent model
+-- The figures of the small configurations
 
--- | Validated tight limits for a small extent: the smallest resident bank the
--- approved minimum-budget rule accepts, plus room for @spare@ one-cell regions,
--- and a staging bank three times its minimum (rounded up to a thousand). The edit
--- bank is a parameter. Queries name at most four regions, holds two and camera
--- descriptions four.
-tightConfig ∷ (Integer, Integer, Integer) → Integer → Integer → Config
-tightConfig = tightConfigStaging 3
-
--- | 'tightConfig' with a staging bank of the given multiple of its minimum.
-tightConfigStaging ∷ Integer → (Integer, Integer, Integer) → Integer → Integer → Config
-tightConfigStaging factor extent spare edit = defaultConfig {configLimits = limits, configRetainedBytes = fromInteger (stagingFor residentBank) + receiptTableBytes}
-  where
-    spec = tightSpec extent edit 0
-    valid bytes staging = either (const Nothing) Just (mkLimits (spec bytes staging))
-    smallest = fromMaybe (error "no resident bank satisfies the minimum budgets") (listToMaybe [r | r <- [100, 200 .. 4000000], Just _ <- [valid r 1000000]])
-    stagingFor bytes = fromMaybe (error "no staging bank satisfies the minimum budgets") (listToMaybe [t | t <- [1000, 2000 .. 4000000], Just _ <- [valid bytes t]])
-    residentBank = smallest + spare * 404
-    -- the receipt table is charged in the retained bank, which the staging bank carries: both grow by it, so the rest is as it was
-    limits = fromMaybe (error "tight limits are invalid") (valid residentBank (factor * stagingFor residentBank + toInteger receiptTableBytes))
-
--- | The limits of a tight configuration: an extent, an edit bank, a chunk figure, a resident bank and a staging bank.
-tightSpec ∷ (Integer, Integer, Integer) → Integer → Integer → Integer → Integer → LimitsSpec
-tightSpec (ex, ey, ez) edit chunk resident staging =
+-- | The limits of a tight configuration: an extent, an edit bank, a resident bank and a staging bank.
+tightSpec ∷ (Integer, Integer, Integer) → Integer → Integer → Integer → LimitsSpec
+tightSpec (ex, ey, ez) edit resident staging =
   LimitsSpec
     { specResidentBytes = resident
     , specEditBytes = edit
@@ -403,39 +379,16 @@ tightSpec (ex, ey, ez) edit chunk resident staging =
     , specExtentZ = ez
     , specHoldRegions = 2
     , specCameraRegions = 4
-    , specChunkBytes = chunk
+    , specChunkBytes = chunkFigure
     }
-
--- | The smallest validated limits for a single-cell-wide extent of two levels, one
--- region per query, two commands and no holds or camera: a resident bank that
--- holds about one region, so a region that cannot be evicted leaves no room for
--- another.
-microConfig ∷ Config
-microConfig = microConfigSlots 2
-
--- | The same with a given number of command slots.
-microConfigSlots ∷ Int → Config
-microConfigSlots slots = microConfigWith slots 4000
-
--- | The same with a given number of command slots and bytes of staging above the
--- smallest valid bank.
-microConfigWith ∷ Int → Integer → Config
-microConfigWith slots headroom = defaultConfig {configLimits = limits, configRetainedBytes = microRetainedBytes}
-  where
-    spec = microSpec slots 1 0
-    valid resident staging = either (const Nothing) Just (mkLimits (spec resident staging))
-    smallest = fromMaybe (error "no micro bank") (listToMaybe [r | r <- [100, 150 .. 100000], Just _ <- [valid r 1000000]])
-    stagingFor resident = fromMaybe (error "no micro staging") (listToMaybe [t | t <- [500, 1000 .. 1000000], Just _ <- [valid resident t]])
-    -- the receipt table is charged in the retained bank, which the staging bank carries: both grow by it, so the rest is as it was
-    limits = fromMaybe (error "micro limits are invalid") (valid (smallest + 100) (stagingFor smallest + headroom + toInteger receiptTableBytes))
 
 -- | The retained allowance of a micro configuration.
 microRetainedBytes ∷ Word64
 microRetainedBytes = 2000 + receiptTableBytes
 
--- | The limits of a micro configuration: command slots, the regions of a query, a chunk figure, a resident bank and a staging bank.
-microSpec ∷ Int → Integer → Integer → Integer → Integer → LimitsSpec
-microSpec slots query chunk resident staging =
+-- | The limits of a micro configuration: its extent's levels, its command slots, a resident bank and a staging bank.
+microSpec ∷ Integer → Int → Integer → Integer → LimitsSpec
+microSpec levels slots resident staging =
   LimitsSpec
     { specResidentBytes = resident
     , specEditBytes = 4096
@@ -444,23 +397,13 @@ microSpec slots query chunk resident staging =
     , specQueuedCommands = fromIntegral slots
     , specPinsPerView = 1
     , specAgingQuanta = 3
-    , specQueryRegions = query
+    , specQueryRegions = 2
     , specExtentX = 1
     , specExtentY = 1
-    , specExtentZ = 2
+    , specExtentZ = levels
     , specHoldRegions = 0
     , specCameraRegions = 0
-    , specChunkBytes = chunk
-    }
-
--- | A source from layers @(min, max, material, shape)@ and patches, for an
--- independent expectation.
-layered ∷ [(Maybe Integer, Maybe Integer, String, Int)] → [PatchSpec] → SourceSpec
-layered layers patches =
-  SourceSpec
-    { specMaterials = foldr (\m acc → if m `elem` acc then acc else m : acc) [] [m | (_, _, m, _) ← layers]
-    , specLayers = [CornerLayerSpec lo hi m shape | (lo, hi, m, shape) ← layers]
-    , specPatches = patches
+    , specChunkBytes = chunkFigure
     }
 
 -- | The material and corner mask of a cell, or nothing for air.
@@ -469,34 +412,8 @@ cellMaterial = \case
   Air → Nothing
   CornerSolid m mask → Just (materialIdString m, cornerMaskValue mask)
 
--- | What a cell should hold, worked out from the definition and the removed
--- cells alone, sharing no code with the library.
-expectedMaterial ∷ SourceSpec → [(Integer, Integer, Integer)] → (Integer, Integer, Integer) → Maybe (String, Int)
-expectedMaterial spec removed at'@(x, y, z)
-  | at' `elem` removed = Nothing
-  | otherwise = case [value | PatchSpec px py lo hi value ← specPatches spec, px == x, py == y, lo <= z, z < hi] of
-      (SpecAir : _) → Nothing
-      (SpecCorner m mask : _) → if mask == 0 then Nothing else Just (m, mask)
-      [] → case [layerValue l | l ← specLayers spec, maybe True (<= z) (layerMin l), maybe True (z <) (layerMax l)] of
-        (found : _) → found
-        [] → Nothing
-  where
-    layerValue l = if layerCorner l == 0 then Nothing else Just (layerMaterial l, layerCorner l)
-
--- | The four cells a tight extent of 2 x 1 x 2 allows in a region, as world tiles.
-localCells ∷ RegionCoord → [(Integer, Integer, Integer)]
-localCells (RegionCoord rx ry rz) =
-  [(toInteger rx * 16 + lx, toInteger ry * 16, toInteger rz * 32 + lz) | lx ← [0, 1], lz ← [0, 1]]
-
 -- ---------------------------------------------------------------------------
 -- Doing things
-
--- | A client with a named arena over the soil-over-stone source.
-openMain ∷ Service → Text → IO (Client, ArenaLease)
-openMain svc name = do
-  client <- okOf (registerClient svc)
-  lease <- okOf (openArena svc client name soilOverStone) >>= await svc >>= expectSuccess
-  pure (client, lease)
 
 readCell ∷ Service → ArenaLease → TileCoord → IO CellAnswer
 readCell svc lease at = okOf (cellAt svc lease at) >>= await svc >>= expectSuccess

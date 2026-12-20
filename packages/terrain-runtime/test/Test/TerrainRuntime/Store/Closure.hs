@@ -1,25 +1,22 @@
--- | The boundaries a store's records name, as ordinary edits leave them over any source: their counts, the changes held beside the counts
--- and the maintenance that folds those in.
---
--- The first example stands on function ground. The second, of forged counts, stands on a recipe: it also holds a case of a closure (an
--- area one wrote), built by "Test.TerrainRuntime.Store.Building", and is not about the closure's build itself.
+-- | The boundaries a store's records name, as ordinary edits over function ground leave them: their counts, the changes held beside the
+-- counts, the maintenance that folds those in, and what is refused of a count or a change that is not sound.
 module Test.TerrainRuntime.Store.Closure (spec) where
 
 import Control.Monad (foldM)
 import qualified Data.ByteString as BS
 import Data.List (isInfixOf)
-import Data.Maybe (listToMaybe)
+import qualified Data.Map.Strict as Map
 import Hetoimasia.Terrain.Connectivity (Axis (..))
-import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisValue, tileCoord)
+import Hetoimasia.Terrain.Coordinate (TileCoord)
 import Hetoimasia.Terrain.Discovery hiding (Ordinary, Pending)
-import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
+import Hetoimasia.Terrain.Residency (ArenaId (..))
 import Hetoimasia.Terrain.Runtime.Backed.Gather (gatherPinLimit)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo (..), TreeId (TreeOrder), StoreIdentity (siArena, siSource))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Page (Body (Inner, Leaf), Child (..), Page (..), decodePage)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
 import Hetoimasia.Terrain.Runtime.Store.Internal.Ranges (Field (..), fieldRange)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Records (encodeBoundChange, encodeBoundCount)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Records (decodeBoundChange, decodeBoundCount, encodeBound, encodeBoundChange, encodeBoundCount)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (Roots (rOrder, rPending), cfgUsablePages)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
 import Test.Hspec hiding (after)
@@ -86,7 +83,7 @@ beforeAll' ∷ RecordKey
 beforeAll' = KeyArea (tile (-4000) (-4000) 0)
 
 spec ∷ Spec
-spec = describe "closures through the page-resident store" $ do
+spec = describe "boundary maintenance through the page-resident store" $ do
   it "folds boundary changes in smaller batches when the first would write more than the allowance" $ do
     let spread = [tile (20 + 37 * i `mod` 1999) (61 * i `mod` 1999) 4 | i ← [1 ..]]
     run ← workedGround (take 200 spread)
@@ -111,12 +108,18 @@ spec = describe "closures through the page-resident store" $ do
     areasFrom after (RangeFloor beforeAll') `shouldBe` Right []
 
   it "refuses a stored count of the order, or a change held for one, that is above its bound, and an addition that would pass it" $ do
-    run ← worked
-    (cut, _) ← seal brisk run [(tile 8 8 4, stone)]
-    -- the first changes held are to boundaries the order already counts
-    let env = runEnv cut
-        spread from = [tile (20 + 37 * i `mod` 1999) (61 * i `mod` 1999) 4 | i ← [from ..]]
-    full ← must (crowd env (runH cut) (spread 1) >>= foldHeld >>= \h → crowd env h (spread 1000))
+    -- two waves of edits, each begun by a cell whose minimum X no other cell is under, at two different Y: the boundary it names is
+    -- counted once the first wave is folded, and the second holds a change to it, the first of all changes held
+    let shared y = tile (-40) y 4
+        lowest = encodeBound Content AxisX (-40)
+        spread from = take 200 [tile (20 + 37 * i `mod` 1999) (61 * i `mod` 1999) 4 | i ← [from ..]]
+        first = shared 100 : spread 1
+        second = shared 300 : spread 1000
+        late = tile 1500 1500 4
+    run ← workedGround (late : first <> second)
+    let env = runEnv run
+    full ← must (crowd env (runH run) first >>= foldHeld >>= \h → crowd env h second)
+    upkeepOwed (hStore full) `shouldBe` True
     let ArenaId arena = siArena (hIdent full)
         -- every leaf of a tree, its values changed
         forge = forgeAll full
@@ -125,10 +128,22 @@ spec = describe "closures through the page-resident store" $ do
             raise h n = case decodePage (hIdent h) (cfgUsablePages (hCfg h)) (PageNo n) <$> diskRead (hDisk h) (PageNo n) of
               Just (Right page@(Page _ _ _ (Leaf es))) → forgePage h (PageNo n) page {pgBody = Leaf [(k, change k v) | (k, v) ← es]}
               _ → Right h
+        -- every entry of a tree that is one boundary's
+        bounds h root = Map.fromList [(k, v) | n ← twPages (walkTree arena (siSource (hIdent h)) (diskRead (hDisk h)) ((\(PageNo p) → p) <$> root (storeRoots (hStore h)))), Just (Right (Page _ _ _ (Leaf es))) ← [decodePage (hIdent h) (cfgUsablePages (hCfg h)) (PageNo n) <$> diskRead (hDisk h) (PageNo n)], (k, v) ← es, BS.length k == 9]
+        -- the nearest boundary at or past the shared one, from below it and from it
+        nearest h = [fromRecords (\prov → fetchBound prov Content AxisX up v) h | (up, v) ← [(True, -1000), (False, -40)]]
         -- the order's counts have the keys of nine bytes
         most = fromInteger (snd (fieldRange BoundaryCount))
         counting n k v = if BS.length k == 9 then encodeBoundCount n else v
         maintained h = (\(planned, _, _) → planned) <$> fillWith h (planMaintenance (hStore h))
+    -- sound, the shared boundary is counted, one more is held for it, the first batch of maintenance folds that change, and a lookup
+    -- finds it: each forgery below meets it
+    (Map.lookup lowest (bounds full rOrder) >>= decodeBoundCount) `shouldBe` Just 1
+    (Map.lookup lowest (bounds full rPending) >>= decodeBoundChange) `shouldBe` Just 1
+    nearest full `shouldBe` [Right (Just (-40)), Right (Just (-40))]
+    batch ← must (maintained full >>= \case Planned plan → commitPlan full plan; other → Left (take 300 (show other)))
+    (Map.lookup lowest (bounds batch rOrder) >>= decodeBoundCount) `shouldBe` Just 2
+    Map.member lowest (bounds batch rPending) `shouldBe` False
     greatest ← must (forge rOrder (counting most))
     above ← must (forge rOrder (counting (most + 1)))
     wrapping ← must (forge rOrder (counting maxBound))
@@ -136,28 +151,17 @@ spec = describe "closures through the page-resident store" $ do
     maintained greatest `shouldBe` Right (Refused (Integrity (RecordsContradict TreeOrder)))
     map maintained [above, wrapping, changed] `shouldSatisfy` all (either (isInfixOf "MalformedValue") (const False))
     -- nor is a lookup answered from one
-    map (fromRecords (\prov → fetchBound prov Content AxisZ True 5)) [above, wrapping, changed] `shouldSatisfy` all (either (isInfixOf "MalformedValue") (const False))
+    concatMap nearest [above, wrapping, changed] `shouldSatisfy` all (either (isInfixOf "MalformedValue") (const False))
     -- a change no edit left there would take the room of the next edit, which maintenance does not owe
     ready ← must (foldHeld full)
     crowded ← must (forgeHeld ready)
-    either id (const "an edit") (edit env crowded (tile 1500 1500 4)) `shouldSatisfy` isInfixOf "MalformedValue"
+    either id (const "an edit") (edit env crowded late) `shouldSatisfy` isInfixOf "MalformedValue"
     -- nor is a count at its bound answered with a change held for it
     risen ← must (forge rOrder (counting most) >>= \h → forgeAll h rPending (\_ _ → encodeBoundChange 1))
-    [either id (const "") (fromRecords (\prov → fetchBound prov Content AxisZ up v) risen) | up ← [True, False], v ← [0 .. 9]] `shouldSatisfy` any (isInfixOf "TreeOrder")
+    map (either id (const "a boundary")) (nearest risen) `shouldSatisfy` all (isInfixOf "TreeOrder")
     -- the changes held are one leaf
     at ← maybe (fail "no changes are held") pure (rPending (storeRoots (hStore ready)))
     let deeper = \case Page t _ n (Leaf es@((k, _) : (k', _) : _)) → Page t 1 n (Inner [(k, Child at 0), (k', Child (PageNo 9) (fromIntegral (length es)))]); page → page
     page ← must (maybe (Left "no page") Right (diskRead (hDisk ready) at) >>= either (Left . show) Right . decodePage (hIdent ready) (cfgUsablePages (hCfg ready)) at)
     tall ← must (forgePage ready at (deeper page))
-    either id (const "an edit") (edit env tall (tile 1500 1500 4)) `shouldSatisfy` isInfixOf "BadLevel"
-    -- the areas of a shape: one more like one there is
-    let hdr = storeHeader (hStore greatest)
-        Authority a (Revision c) k (Revision st) = hAuthority hdr
-        next = hdr {hAuthority = Authority a (Revision (c + 1)) k (Revision (st + 1))}
-    (lower, (x1, y1, z1), node) ← maybe (fail "no area") pure (listToMaybe [(lower, upper, node) | (KeyArea lower, RecArea upper node) ← retainedRecords (runRef cut)])
-    let TileCoord x y z = lower
-        beside = either (error . show) id (tileCoord (toInteger' x - 4096) (toInteger' y) (toInteger' z))
-    (_, outcome) ← must (commitDelta greatest Ordinary (Delta (hAuthority hdr) next True False 1 [(KeyArea beside, Just (RecArea (x1 - 4096, y1, z1) node))]))
-    show outcome `shouldSatisfy` isInfixOf "RecordsContradict TreeOrder"
-  where
-    toInteger' = toInteger . axisValue
+    either id (const "an edit") (edit env tall late) `shouldSatisfy` isInfixOf "BadLevel"

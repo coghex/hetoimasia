@@ -16,17 +16,14 @@ import qualified Data.Map.Strict as Map
 import Hetoimasia.Terrain.Cell (Cell (..), Column, mkColumn, mkMaterialId)
 import Hetoimasia.Terrain.Residency (Revision (..))
 import Hetoimasia.Terrain.Changes (CellReplacement (..), ChangeLimits (..), Changes, ChangeRun (..), changesFromRuns)
-import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, axisValue, decomposeTile, tileCoord)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, decomposeTile, tileCoord)
 import qualified Hetoimasia.Terrain.Discovery as D
-import qualified Hetoimasia.Terrain.Query as Q
-import Hetoimasia.Terrain.Query (cellAt)
 import Hetoimasia.Terrain.Shape (mkCornerMask)
-import Hetoimasia.Terrain.Source (Source, defaultSourceLimits, mkSource)
 import Hetoimasia.Terrain.Runtime.Backed.Backend (Closing (..))
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (RegionCopy (..), unpackKnowledge, unpackTerrain)
 import Hetoimasia.Terrain.Runtime.Backed.Gather (GProgress (..), PackedRuns (..), chunkRuns, gatherPinLimit, chunkList, keepRuns, packedRunCount, packedRunList, startGatherChanges, startGatherFloored, stepGather)
 import Hetoimasia.Terrain.Runtime.Backed.Query (QProgress (..), queryCharge, queryOnPin, queryWindow, stepQuery)
-import Hetoimasia.Terrain.Runtime.Backed.Surface (changesOfGathered, surfaceCursorAt, surfaceHighest, surfaceProbe, surfaceProbeTop, surfaceStepDown)
+import Hetoimasia.Terrain.Runtime.Backed.Surface (changesOfGathered, surfaceCursorAt)
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Io (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Service (Backing)
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (WorkClass (..))
@@ -58,9 +55,6 @@ stone = CornerSolid (either (error . show) id (mkMaterialId "stone")) (either (e
 stoneCorner = CornerSolid (either (error . show) id (mkMaterialId "stone")) (either (error . show) id (mkCornerMask 7))
 slab = CornerSolid (either (error . show) id (mkMaterialId "slab")) (either (error . show) id (mkCornerMask 9))
 
-source ∷ Source
-source = either (error . show) id (mkSource defaultSourceLimits (Scenes.sceneSpec Scenes.yard))
-
 -- | The overlay a reference's runs make: exact cells and tagged runs together.
 overlayOf ∷ D.Retained → Changes
 overlayOf ref = either (error . show) id (changesFromRuns (ChangeLimits maxBound) (exact <> tagged))
@@ -86,11 +80,7 @@ stages =
   , [(tile 4 4 32, stone)]
   ]
 
--- | A history through the file over the recipe, for the surface windows.
-versionsWith ∷ H.Env → (StoreIdentity → Io → Scenes.Run → Store → IO a) → IO (StoreIdentity, [(Scenes.Run, a)])
-versionsWith env = versionsOver env (Scenes.identFor Scenes.yard) (cellAt source) (Scenes.newRun smallSpec Scenes.yard 64)
-
--- | The same history over the function's ground.
+-- | A history through the file over the function's ground.
 groundVersionsWith ∷ H.Env → Scenes.GroundScene → (StoreIdentity → Io → Scenes.Run → Store → IO a) → IO (StoreIdentity, [(Scenes.Run, a)])
 groundVersionsWith env scene = versionsOver env (Scenes.groundIdent scene) (Scenes.groundCell scene) (Scenes.newGroundRun smallSpec scene 64)
 
@@ -121,11 +111,7 @@ versionsOver env ident cellOf firstRun look = do
   (_, seen) ← foldM commit (hStore h0, []) (zip runs plans)
   pure (ident, seen)
 
--- | The runs a floored gather reads over some ranges of a version.
-gatherRuns ∷ Io → Store → [(Column, Int64, Int64)] → IO PackedRuns
-gatherRuns io store ranges = gatherRunsCapped (length ranges * 64 + length ranges) io store ranges
-
--- | 'gatherRuns' keeping at most @cap@ runs.
+-- | The runs a floored gather reads over some ranges of a version, keeping at most @cap@.
 gatherRunsCapped ∷ Int → Io → Store → [(Column, Int64, Int64)] → IO PackedRuns
 gatherRunsCapped cap io store ranges = do
   (pinned, g0) ← either (fail . show) pure (startGatherFloored gatherPinLimit cap store ranges)
@@ -151,24 +137,6 @@ gatherOverlay io store ranges = do
           other → fail ("a gather ended unexpectedly: " <> show (const () <$> Just other))
   loop g0
 
--- | A surface read through a version as the service reads it: the first read finds where the windows start, and each window steps down.
-surfaceThrough ∷ Io → Store → Column → IO (Maybe Int64)
-surfaceThrough io store column = start
-  where
-    levels = 8
-    start = do
-      runs ← gatherRuns io store [(column, fst surfaceProbe, snd surfaceProbe)]
-      case surfaceProbeTop source column runs of
-        Nothing → pure (level (surfaceHighest source column Nothing runs))
-        Just top → slide (top - levels, top)
-    slide (lo, hi) = do
-      runs ← gatherRuns io store [(column, lo, hi)]
-      let found = level (surfaceHighest source column (Just hi) runs)
-      case surfaceStepDown found lo runs of
-        Nothing → pure found
-        Just top → let top' = min lo top in slide (top' - 2 * (hi - lo), top')
-    level = fmap (axisValue . Q.occupiedLevel)
-
 spec ∷ Spec
 spec = do
   runtimeSpec
@@ -178,29 +146,13 @@ spec = do
   chunkSpec
   recordSpec
 
--- | The columns a surface is read of: the pile beside its narrowed support, the alternating column, the two exact cells either side of the
--- boundary between two regions vertically, an empty column and a column the history never touches.
-surfaceColumns ∷ [(Integer, Integer)]
-surfaceColumns = [(16, 2), (15, 2), (3, 3), (4, 4), (7, 7), (14, 1)]
-
--- | The surface of a column of each version, read by windows over the exact runs as the service reads it, equals the pure query's.
+-- | When a surface read goes on from the window of the read before.
 surfaceSpec ∷ Spec
-surfaceSpec = describe "a surface read over a store that holds exact runs" $ do
+surfaceSpec = describe "a surface read over a store that holds exact runs" $
   it "goes on with a window only at the content revision its predecessor was read at, and starts over at any other" $ do
     surfaceCursorAt (Revision 3) (Just (Revision 3, (8, 16))) `shouldBe` Just (8, 16)
     surfaceCursorAt (Revision 4) (Just (Revision 3, (8, 16))) `shouldBe` Nothing
     surfaceCursorAt (Revision 3) Nothing `shouldBe` Nothing
-  it "finds the highest occupied cell of a column as the pure query does, for every committed version" $
-    H.withEnv $ \env → do
-      (_, seen) ← versionsWith env $ \_ io _ store →
-        forM surfaceColumns $ \(x, y) → do
-          let column = either (error . show) id (mkColumn x y)
-          (,) (x, y) <$> surfaceThrough io store column
-      forM_ (zip [1 ∷ Int ..] seen) $ \(n, (run, reads')) → do
-        let changes = overlayOf (Scenes.runRef run)
-        forM_ reads' $ \((x, y), read') → do
-          let column = either (error . show) id (mkColumn x y)
-          (n, x, y, read') `shouldBe` (n, x, y, axisValue . Q.occupiedLevel <$> Q.highestOccupied source changes column)
 
 -- | A copy of some regions, against the pure model's answers for the same history over the function's ground: every cell's terrain and
 -- knowledge at the given tiles.

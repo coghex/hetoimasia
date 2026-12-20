@@ -72,7 +72,7 @@ heldCase ending = do
   -- the storage service reports every kept close failure when its scope ends: the held closes are
   -- reported there, after the body has passed
   ended ← try $ withServiceSeam quiet config alwaysAdmitting noProbe (H.seamFor probe) $ \svc → do
-    (client, lease) ← openMain svc "main"
+    (client, lease) ← openFlat svc "main"
     waitDrain (backedQuiescentSTM svc >>= check)
     -- the removal is staged first, while there is room, and waits for its host
     host ← newHost False
@@ -82,7 +82,7 @@ heldCase ending = do
     H.addRule probe (-1) isClose H.Throw
     cycles ← newIORef (0 ∷ Int)
     let freeControl = (\l → A.lgControlLimit l - A.lgControlReserved l) <$> atomically (inspectEditBankSTM svc)
-        openOther = okOf (openArena svc client "other" soilOverStone) >>= await svc >>= expectSuccess
+        openOther = okOf (openGeneratedArena svc client "other" flatSpec) >>= await svc >>= expectSuccess
         cycleOnce = do
           other ← openOther
           okOf (releaseLease svc other)

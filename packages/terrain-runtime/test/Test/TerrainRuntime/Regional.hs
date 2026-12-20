@@ -1,5 +1,5 @@
 -- | Regional terrain-and-knowledge snapshots (#690) through the real service, store and storage
--- backend, over grounds stated by a function. Two examples of what a build retains still build over a recipe ('retentionSpec').
+-- backend, over grounds stated by a function.
 --
 -- A snapshot's every cell is compared with the service's existing reads ('cellAt' and 'knowledgeAt' at
 -- the snapshot's revisions) and with this suite's own independent expectations, which share no code
@@ -47,14 +47,11 @@ import Hetoimasia.Terrain.Runtime.Settlement
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (NativeOp (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (Errno (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (minAllowanceBytes)
-import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), SourceSpec (..))
 import Hetoimasia.Terrain.Runtime.Backed.Backend (Closing (..))
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (RegionCopy (..))
-import Hetoimasia.Terrain.Connectivity (defaultConnectivityLimits, prepareConnectivity)
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (regionEntryBytes, shortBytes)
 import Hetoimasia.Terrain.Runtime.Backed.Regional (BProgress (..), Build, buildCopies, buildDraining, buildRegionsDone, buildVersion, endBuild, startBuild, startBuildWith, stepBuild)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Planned (..), TxClass (..))
-import Hetoimasia.Terrain.Source (defaultSourceLimits, mkSource)
 import qualified Data.ByteString.Short as SBS
 import Test.TerrainRuntime.Heap (Retained (..), retainedBy, retainedEach, walkOf)
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Io (..))
@@ -512,7 +509,7 @@ convertibilitySpec =
       changes ← either (fail . show) pure (changesFromRuns (ChangeLimits maxBound) replacements)
       held ← case regionSnapshotGround snapshot of
         RegionHeld held → pure held
-        RegionRecipe _ → fail "a snapshot of a function arena is over a recipe"
+        _ → fail "the snapshot holds no ground of a function arena"
       -- every read of the held ground answers: one that lacked a chunk would end this
       cells ← forM (concatMap cellsOf regions) $ \c@(x, y, z) → either (\missing → fail (show c <> ": " <> show missing)) (pure . (c,)) (Q.cellAt held changes (tile x y z))
       take 10 [(c, cellMaterial got, terrain c) | (c, got) ← cells, cellMaterial got /= terrain c] `shouldBe` []
@@ -897,35 +894,10 @@ directStore env removed = do
       [] → []
       xs → let (now, later) = splitAt 64 xs in now : chunks later
 
--- | The definition two examples below still stand on ('retentionSpec'): the ground of 'sideBySide' stated by a recipe, with the same cells
--- removed.
-data Authored = Authored
-  { fxSpec ∷ SourceSpec
-  , fxRemovals ∷ [Cell3]
-  }
-
-together ∷ Authored
-together =
-  Authored
-    ( SourceSpec ["stone", "slab"] [CornerLayerSpec Nothing (Just 8) "stone" 15] $
-        patchRow 0 5 2 6
-          <> patchRow 3 5 2 8
-          <> patchRow 7 5 1 7
-          <> [PatchSpec 4 6 5 6 (SpecCorner "slab" 12), PatchSpec 12 9 5 6 SpecAir, PatchSpec 12 10 5 6 SpecAir]
-          <> patchRow 12 5 2 8
-          <> [PatchSpec 5 y 5 6 SpecAir | y ← [13 .. 15]]
-    )
-    sideBySideRemovals
-  where
-    patchRow y z x0 x1 = [PatchSpec x y z (z + 1) SpecAir | x ← [x0 .. x1]]
-
--- | A definition's discovery environment.
-envOf ∷ SourceSpec → D.Env
-envOf definition = case mkSource defaultSourceLimits definition of
-  Left e → error ("source refused: " <> show e)
-  Right src → case prepareConnectivity defaultConnectivityLimits src of
-    Left e → error ("compilation refused: " <> show e)
-    Right (conn, _) → D.mkEnv (Scenes.limitsWith 64) src conn
+-- | The environment of 'sideBySide's ground, with every chunk supplied that a copy of its region, the one beside it at x 1 or the one below
+-- them reads: theirs and those across their faces, edges and corners. No other layer of regions has a stated level.
+besideEnv ∷ D.Env
+besideEnv = Scenes.groundEnv (Scenes.limitsWith 64) (Scenes.groundScene "side by side" (ground (fxStated sideBySide)) [(x, y, 0) | x ← [-1 .. 2], y ← [-1 .. 1]])
 
 -- | Step a build to its end, looking at it after every quantum (and whether the quantum ended waiting for a
 -- page).
@@ -941,8 +913,8 @@ driveBuild io st b0 look = go b0
         BBlocked wait → atomically wait >> go b'
         BDone copies → pure (b', Right copies)
         BEdited {} → pure (b', Left "an edited probe")
-        BWaits → pure (b', Left "a build over a recipe waited for chunks")
-        BNeedsChunk _ → pure (b', Left "a build over a recipe named a chunk")
+        BWaits → pure (b', Left "a build given its whole environment waited for chunks")
+        BNeedsChunk at → pure (b', Left ("a chunk was not supplied: " <> show at))
         BPressed busy → pure (b', Left ("pressed " <> show busy))
         BFailed h → pure (b', Left ("failed " <> show h))
         BDrained → pure (b', Left "drained")
@@ -955,9 +927,9 @@ retentionSpec = describe "what a regional build retains" $ do
     H.withEnv $ \env → do
       -- the complex region of every fixture's shape, the region below it its shaft crosses into, and a
       -- pristine one
-      (store, io) ← directStore env (fxRemovals together)
+      (store, io) ← directStore env (fxRemoved sideBySide)
       let regions = [region 0 0 0, region 0 0 (-1), region 1 0 0]
-      (pinned, b) ← either (fail . show) pure (startBuild store (envOf (fxSpec together)) regions)
+      (pinned, b) ← either (fail . show) pure (startBuild store besideEnv regions)
       seen ← newIORef []
       (b', done) ← driveBuild io pinned b $ \_ now → do
         before ← length <$> readIORef seen
@@ -967,6 +939,7 @@ retentionSpec = describe "what a regional build retains" $ do
       _ ← pure (endBuild pinned b')
       copied ← either fail pure done
       boundaries ← reverse <$> readIORef seen
+      sort [(r, isJust (rcTerrain c), isJust (rcKnowledge c)) | (r, c) ← copied] `shouldBe` [(r, True, True) | r ← sort regions]
       -- the first region is the complex one: its plan and answers are what a lazy copy would keep
       fmap (\(_, c) → workOf (rcWork c)) (listToMaybe copied) `shouldSatisfy` maybe False (\(_, _, classes, _, evaluations, _) → classes > 1 && evaluations > 100)
       map (\(n, _, _, _, _) → n) boundaries `shouldBe` [1, 2, 3]
@@ -1014,7 +987,7 @@ retentionSpec = describe "what a regional build retains" $ do
       (store, io) ← directStore env dense
       -- a pin of a few pages, a fraction of what the region's reads touch (the store holds ninety-odd leaves), so that the reads
       -- must start afresh many times; at the reader's whole credit the fixture's tree fits one window and none would
-      (pinned, b) ← either (fail . show) pure (startBuildWith smallPin store (envOf (fxSpec together)) [region 0 0 0])
+      (pinned, b) ← either (fail . show) pure (startBuildWith smallPin store besideEnv [region 0 0 0])
       waits ← newIORef (0 ∷ Int)
       counts ← newIORef []
       (b', done) ← driveBuild io pinned b $ \waiting now → when waiting $ do

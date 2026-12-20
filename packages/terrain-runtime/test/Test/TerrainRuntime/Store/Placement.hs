@@ -301,10 +301,7 @@ boundsSpec = describe "the joint edit's bounds, counted from the one explicit-ed
 -- that meets it, never a cell, a void or the pristine source.
 integritySpec ∷ Spec
 integritySpec = describe "records that break the rules of their history" $ do
-  -- the recipe side's identity, for the one example over a recipe's environment: a function source's root lookup refuses the hidden class
-  -- of its last step, whose records name no next
-  let ident = identFor yard
-      overGround = groundIdent yardGround
+  let overGround = groundIdent yardGround
       col = either (error . show) id (mkColumn 3 3)
       stoneRun hi = RecRunWith hi (RunValue (BodyExact stone) Nothing)
       born n = BornNode (Revision n) (tile 1 2 3)
@@ -357,15 +354,16 @@ integritySpec = describe "records that break the rules of their history" $ do
       h ← commitWith True (newH smallSpec overGround) [(k, r)]
       readTree h (\s tok w → readerLookup s tok w k) >>= (`shouldSatisfy` either (const False) (const True))
   it "follows a child to a stored root only: a child whose parent has no record is an integrity result at the read, not an unknown void" $ do
-    let env = envFor (limitsWith 64) yard
+    let env = groundEnv (limitsWith 64) yardGround
         parent = born 1
         child = RunNode col 0
     -- the parent is born in the version's own revision, so the node is allowed, and it has no root record
-    h ← commitWith True (newH smallSpec ident) [(KeyLink child, Just (RecChild parent))]
+    h ← commitWith True (newH smallSpec overGround) [(KeyLink child, Just (RecChild parent))]
     knowledgeThrough h (\prov → queryNodeClass env prov child) `shouldSatisfy` either (isInfixOf "MalformedRecord") (const False)
-    -- a node with no record at all is the implicit root of its own class, and a stored root is found
+    -- a node with no record at all is the implicit root of its own class, and a stored root is found: a known one, since every record of
+    -- a hidden class names the next of its ring
     knowledgeThrough h (\prov → queryNodeClass env prov (RunNode col 9)) `shouldBe` Right (RunNode col 9)
-    h2 ← commitWith True h [(KeyLink parent, Just (RecRoot (Root 2 False)))]
+    h2 ← commitWith True h [(KeyLink parent, Just (RecRoot (Root 2 True)))]
     knowledgeThrough h2 (\prov → queryNodeClass env prov child) `shouldBe` Right parent
   it "refuses runs that overlap across a boundary between two leaves, at the floor read and the range read that meet them" $ do
     -- two hundred plain runs in one column fill two leaves; the last run of the first leaf then reaches past the first run of the second

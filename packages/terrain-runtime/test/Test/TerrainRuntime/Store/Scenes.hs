@@ -7,33 +7,22 @@
 -- itself produces from its own in-memory records; after every committed step the
 -- store's records, read back from pages, must equal the reference's.
 --
--- Each scene is stated on two sides. The recipe side ('Scene') is a source of layers and patches. The function side
--- ('GroundScene') states the same cells as a function specification, held with the packed chunks an example's cells lie in or
--- that its queries read. A 'Run' and its drivers work over either.
+-- Each scene ('GroundScene') states its cells as a function specification, held with the packed chunks an example's cells lie in or
+-- that its queries read.
 module Test.TerrainRuntime.Store.Scenes
-  ( Scene (..)
-  , twoOpenings
-  , openingA
+  ( -- * The scenes
+    openingA
   , openingB
-  , sealedStack
-  , mixedFamilies
   , mixedWallA
   , mixedWallB
   , limitsWith
   , limitsSpec
-  , envFor
   , Run (..)
-  , newRun
   , removeCell
   , narrowCell
   , Placement (..)
   , placeCells
   , placeUnplanned
-  , identFor
-  , yard
-  , rooms
-
-    -- * The function side
   , Rock (..)
   , GroundScene (..)
   , CellRegion
@@ -70,15 +59,13 @@ import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
 import qualified Data.Set as Set
 import Hetoimasia.Terrain.Cell (Cell)
-import Hetoimasia.Terrain.Connectivity (defaultConnectivityLimits, prepareConnectivity)
 import Hetoimasia.Terrain.Changes (CellReplacement, Changes)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord (..), axisValue)
 import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratedSource, GeneratorSpec (..), HeldSource, PackedChunk, Stretch (..), generatedMaterials, holdChunk, holding, noChunks, packChunk, withGenerated)
-import Hetoimasia.Terrain.Palette (emptyPalette, internMaterial, internSourceMaterials)
+import Hetoimasia.Terrain.Palette (emptyPalette, internMaterial)
 import Hetoimasia.Terrain.Query (cellAt)
 import Hetoimasia.Terrain.Shape (CornerMask)
 import Hetoimasia.Terrain.Discovery
-import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), SourceSpec (..), defaultSourceLimits, mkSource)
 import Hetoimasia.Terrain.Residency (ArenaId (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (StoreIdentity (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
@@ -89,53 +76,12 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
 import Test.TerrainRuntime.Store.Harness
 import Test.TerrainRuntime.Store.Reference (diskRead)
 
--- | A source and the cells the specs remove.
-data Scene = Scene
-  { sceneName ∷ String
-  , sceneSpec ∷ SourceSpec
-  }
-
--- | A cave along X with a side branch, sealed in stone below a sky at level 8: the
--- two ends are opened by removing the wall and shaft cells at either end.
-twoOpenings ∷ Scene
-twoOpenings =
-  Scene "two openings" $
-    SourceSpec
-      ["stone", "slab"]
-      [CornerLayerSpec Nothing (Just 8) "stone" 15]
-      ([PatchSpec x 0 5 6 SpecAir | x ← [2 .. 8]] <> [PatchSpec 5 y 5 6 SpecAir | y ← [1 .. 3]])
-
+-- | The wall and shaft cells at either end of the cave of 'twoOpeningsGround': removing them opens it there.
 openingA, openingB ∷ [(Integer, Integer, Integer)]
 openingA = [(1, 0, z) | z ← [5 .. 7]]
 openingB = [(9, 0, z) | z ← [5 .. 7]]
 
--- | Solid ground to a sky at level 8 with no cave: a stack of cells removed in one
--- column makes a shaft that joins runs.
-sealedStack ∷ Scene
-sealedStack = Scene "sealed stack" (SourceSpec ["stone", "slab"] [CornerLayerSpec Nothing (Just 8) "stone" 15] [])
-
--- | The cave of 'twoOpenings' with both families authored into its walls and floor: a corner block, a
--- side ramp and a corner slope in the west wall, a corner slope and an authored corner zero (air) in the
--- east wall, and a NW-high corner bank under the cave floor.
-mixedFamilies ∷ Scene
-mixedFamilies =
-  Scene "mixed families" $
-    SourceSpec
-      ["stone", "slab"]
-      [CornerLayerSpec Nothing (Just 8) "stone" 15]
-      ( [PatchSpec x 0 5 6 SpecAir | x ← [2 .. 8]]
-          <> [PatchSpec 5 y 5 6 SpecAir | y ← [1 .. 3]]
-          <> [ PatchSpec 1 0 5 6 (SpecCorner "stone" 15)
-             , PatchSpec 1 0 6 7 (SpecCorner "slab" 3)
-             , PatchSpec 1 0 7 8 (SpecCorner "slab" 9)
-             , PatchSpec 9 0 6 7 (SpecCorner "slab" 6)
-             , PatchSpec 9 0 7 8 (SpecCorner "slab" 0)
-             , PatchSpec 4 0 4 5 (SpecCorner "slab" 1)
-             ]
-      )
-
--- | The west and east wall cells of 'mixedFamilies'; the last east cell is an authored corner zero, which
--- is air, so removing it changes nothing.
+-- | The west and east wall cells of 'mixedFamiliesGround'; the last east cell is air, so removing it changes nothing.
 mixedWallA, mixedWallB ∷ [(Integer, Integer, Integer)]
 mixedWallA = [(1, 0, z) | z ← [5 .. 7]]
 mixedWallB = [(9, 0, z) | z ← [5 .. 7]]
@@ -156,13 +102,6 @@ limitsSpec batch =
     , specBoundaryFaces = 1024
     }
 
-envFor ∷ DiscoveryLimits → Scene → Env
-envFor limits scene = case mkSource defaultSourceLimits (sceneSpec scene) of
-  Left e → error ("source refused: " <> show e)
-  Right src → case prepareConnectivity defaultConnectivityLimits src of
-    Left e → error ("compilation refused: " <> show e)
-    Right (conn, _) → mkEnv limits src conn
-
 -- | The store, its disk, the plain reference and the environment.
 data Run = Run
   { runH ∷ H
@@ -173,20 +112,6 @@ data Run = Run
   , runEnv ∷ Env
   , runPlans ∷ [Plan]
   }
-
--- | A fresh store and reference for a scene, with the batch size of its
--- environment.
-newRun ∷ StoreSpec → Scene → Integer → Run
-newRun spec scene batch = Run (newH spec (identFor scene)) (newRetained (ArenaId 1)) (`envFor` scene) batch (envFor (limitsWith batch) scene) []
-
--- | The identity of a scene's store: its arena and source numbers and the palette of the scene's own materials, interned in authored order
--- as an arena interns its source.
-identFor ∷ Scene → StoreIdentity
-identFor scene = case mkSource defaultSourceLimits (sceneSpec scene) of
-  Left e → error ("source refused: " <> show e)
-  Right src → case internSourceMaterials src emptyPalette of
-    Left e → error ("palette refused: " <> show e)
-    Right palette → ident0 {siPalette = palette}
 
 -- | Remove one cell through the store's planner and apply the reference candidate.
 removeCell ∷ Run → TileCoord → Either String Run
@@ -288,19 +213,10 @@ compareKnowledge run tiles = foldM one () tiles
       actual ← knowledgeThrough (runH run) (\p → queryCell env p t)
       if expected == Right actual then Right () else Left ("knowledge differs at " <> show t <> ": " <> show (expected, actual))
 
--- | Stone below level 4 and open sky above it: a flat yard where a pile can stand anywhere.
-yard ∷ Scene
-yard = Scene "yard" (SourceSpec ["stone", "slab"] [CornerLayerSpec Nothing (Just 4) "stone" 15] [])
-
--- | Two rooms of one level at level 2, x 1 to 4 and x 6 to 9, over y 1 to 13, joined through the wall at x 5 by the doorways given by
--- their y. Everything else is stone, up to the top of the world.
-rooms ∷ [Integer] → Scene
-rooms doors = Scene "rooms" (SourceSpec ["stone", "slab"] [CornerLayerSpec Nothing Nothing "stone" 15] ([PatchSpec x y 2 3 SpecAir | x ← [1 .. 4] <> [6 .. 9], y ← [1 .. 13]] <> [PatchSpec 5 y 2 3 SpecAir | y ← doors]))
-
 -- ---------------------------------------------------------------------------
--- The function side
+-- The scenes' grounds
 
--- | The materials of the function side, in the order it declares them: those the recipe side names.
+-- | The materials of the scenes, in the order they declare them.
 data Rock = Stone | Slab
   deriving stock (Bounded, Enum, Eq, Show)
 
@@ -355,7 +271,7 @@ groundIdent ∷ GroundScene → StoreIdentity
 groundIdent (GroundScene {groundSource = source}) =
   ident0 {siPalette = either (\e → error ("palette refused: " <> show e)) id (foldM (\palette m → snd <$> internMaterial m palette) emptyPalette (generatedMaterials source))}
 
--- | 'newRun' over a scene's function side.
+-- | A fresh store and reference for a scene, with the batch size of its environment.
 newGroundRun ∷ StoreSpec → GroundScene → Integer → Run
 newGroundRun spec scene batch = Run (newH spec (groundIdent scene)) (newRetained (ArenaId 1)) (`groundEnv` scene) batch (groundEnv (limitsWith batch) scene) []
 
@@ -394,15 +310,17 @@ air cells = [(cell, Nothing) | cell ← cells]
 caveCells ∷ [(Integer, Integer, Integer)]
 caveCells = [(x, 0, 5) | x ← [2 .. 8]] <> [(5, y, 5) | y ← [1 .. 3]]
 
--- | The cells of 'twoOpenings'.
+-- | A cave along X with a side branch, sealed in stone below a sky at level 8: the two ends are opened by removing the wall and shaft
+-- cells at either end.
 twoOpeningsGround ∷ GroundScene
 twoOpeningsGround = groundScene "two openings" (stoneBut 8 (air caveCells)) (aroundOrigin [0])
 
--- | The cells of 'sealedStack'.
+-- | Solid ground to a sky at level 8 with no cave: a stack of cells removed in one column makes a shaft that joins runs.
 sealedStackGround ∷ GroundScene
 sealedStackGround = groundScene "sealed stack" (stoneBut 8 []) (aroundOrigin [0])
 
--- | The cells of 'mixedFamilies'; the corner zero of its east wall is air.
+-- | The cave of 'twoOpeningsGround' with shaped cells in its walls and floor: a full block and two ramps in the west wall, a ramp and an
+-- air cell in the east wall, and a peak under the cave floor. Its side branch is the same.
 mixedFamiliesGround ∷ GroundScene
 mixedFamiliesGround = groundScene "mixed families" (stoneBut 8 (air caveCells <> shaped)) (aroundOrigin [0])
   where
@@ -415,7 +333,7 @@ mixedFamiliesGround = groundScene "mixed families" (stoneBut 8 (air caveCells <>
       , ((4, 0, 4), Just (Slab, PeakNW))
       ]
 
--- | The cells of 'yard'.
+-- | Stone below level 4 and open sky above it: a flat yard where a pile can stand anywhere.
 yardGround ∷ GroundScene
 yardGround = groundScene "yard" (stoneBut 4 []) (aroundOrigin [0])
 
@@ -423,7 +341,8 @@ yardGround = groundScene "yard" (stoneBut 4 []) (aroundOrigin [0])
 rockTop ∷ Integer
 rockTop = 96
 
--- | The cells of 'rooms' up to 'rockTop'.
+-- | Two rooms of one level at level 2, x 1 to 4 and x 6 to 9, over y 1 to 13, joined through the wall at x 5 by the doorways given by
+-- their y. Everything else is stone, up to 'rockTop'.
 roomsGround ∷ [Integer] → GroundScene
 roomsGround doors = groundScene "rooms" (stoneBut rockTop (air cells)) (aroundOrigin [0 .. 2])
   where

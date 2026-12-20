@@ -16,7 +16,7 @@ import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Settlement
 import Test.Hspec
 import Test.TerrainRuntime.Fixtures hiding (limitsWith)
-import Test.TerrainRuntime.Store.Scenes (Scene (..), limitsWith, openingA, twoOpenings)
+import Test.TerrainRuntime.Store.Scenes (GroundScene (..), limitsWith, openingA, twoOpeningsGround)
 
 -- | 'internalTurn' of the owner: explicit grants before internal work gets one while explicit work waits.
 turn ∷ Int
@@ -34,7 +34,7 @@ spec = describe "The mutation slot's fairness" $ do
           _ → pure ()
     withServiceUsing defaultConfig {configDiscovery = limitsWith 1} alwaysAdmitting probe $ \svc → do
       client ← okOf (registerClient svc)
-      lease ← okOf (openArena svc client "cave" (sceneSpec twoOpenings)) >>= await svc >>= expectSuccess
+      lease ← okOf (openGeneratedArena svc client "cave" (groundGenerator twoOpeningsGround)) >>= await svc >>= expectSuccess
       -- an opening leaves discovery obligations behind: internal work that keeps wanting the slot
       forM_ openingA $ \(x, y, z) → removeCell' svc lease (tile x y z)
       -- nine removals of solid cells, admitted and staged, none eligible yet
@@ -93,8 +93,8 @@ spec = describe "The mutation slot's fairness" $ do
           _ → pure ()
     withServiceUsing defaultConfig {configDiscovery = limitsWith 1} alwaysAdmitting probe $ \svc → flip finally (openGate opened) $ do
       client ← okOf (registerClient svc)
-      stream ← okOf (openArena svc client "stream" soilOverStone) >>= await svc >>= expectSuccess
-      cave ← okOf (openArena svc client "cave" (sceneSpec twoOpenings)) >>= await svc >>= expectSuccess
+      stream ← okOf (openGeneratedArena svc client "stream" groundSpec) >>= await svc >>= expectSuccess
+      cave ← okOf (openGeneratedArena svc client "cave" (groundGenerator twoOpeningsGround)) >>= await svc >>= expectSuccess
       caveId ← maybe (fail "cave vanished") (pure . viewIncarnation) =<< inspectArena svc cave
       -- twelve removals: four internal turns (one after every three explicit grants) within the stream,
       -- as many as there are (arena, kind) pairs to rotate over; staged, none eligible yet

@@ -9,8 +9,8 @@
 --   keeps at most its range's levels / 2 + 1 runs (coalesced runs are a level apart), its window pins
 --   the pin credit less those runs' bytes, and keeping more is a defect at any step.
 --
--- * OVER A RECIPE, A SURFACE READS A WINDOW OF AT MOST 'limitRangeLevels' LEVELS AT A TIME: while the levels read hold
---   no occupied cell, the next read is the window below, and nothing of the one above is kept.
+-- * A SURFACE READS ONE REGION'S LEVELS AT A TIME: while the levels read hold no occupied cell, the next read is of the region
+--   below, and nothing of the one above is kept.
 module Test.TerrainRuntime.Backed.Ranges (spec) where
 
 import Control.Concurrent.STM
@@ -26,7 +26,6 @@ import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), St
 import Hetoimasia.Terrain.Cell (zRangeHi, zRangeLo)
 import Hetoimasia.Terrain.Query (Occupied (..), QueryLimits (..), Run (..), defaultQueryLimits)
 import Hetoimasia.Terrain.Residency (JobInfo (..), LimitsSpec (..), RegionDemand (..), coverageBox, coverageCells, coverageUnion, mkLimits, modelJobs)
-import Hetoimasia.Terrain.Source (CellSpec (..), PatchSpec (..))
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Backed.Gather (gatherPinLimit)
 import Test.TerrainRuntime.Heap (Retained (..), retainedBy)
@@ -67,6 +66,22 @@ smallStone =
     , genHighest = 8
     , genSkyLevel = const 8
     , genChunk = \(RegionCoord _ _ z) _ _ → [SolidStretch 8 Stone FullBlock | z == 0]
+    }
+
+-- | Stone at every level from 0 to a sky level, but for the odd levels of column (3, 3), which are air: its solid cells are the even
+-- levels, no two of them touching.
+combed ∷ Integer → GeneratorSpec Ground
+combed sky =
+  groundSpec
+    { genLowest = 0
+    , genHighest = sky
+    , genSkyLevel = const sky
+    , genChunk = \(RegionCoord x y z) lx ly →
+        let levels = max 0 (min 32 (sky - 32 * toInteger z))
+            solid count = [SolidStretch (fromInteger count) Stone FullBlock | count > 0]
+         in if (x, y, lx, ly) == (0, 0, 3, 3) && z >= 0
+              then concat (replicate (fromInteger (levels `div` 2)) (solid 1 <> [AirStretch 1]))
+              else solid (if z < 0 then 32 else levels)
     }
 
 spec ∷ Spec
@@ -155,14 +170,13 @@ spec = describe "What a request keeps of a column" $ do
       fmap (axisValue . occupiedLevel) (surfaceTop answer) `shouldBe` Just (-21)
 
   -- stone at the even levels 0 to 22 of one column, every one removed: twelve removed runs, a level
-  -- apart, each merging with the source's air around it
+  -- apart, each merging with the ground's air around it
   it "keeps every removed run a column query's range holds, inside its pin credit, and answers one air run where an answer may return four" $ do
     windows ← newTVarIO []
     let config = defaultConfig {configQueryLimits = defaultQueryLimits {limitReturnedRuns = 4}}
-        source = layered [(Just 0, Just 24, "stone", 15)] [PatchSpec 3 3 (2 * k + 1) (2 * k + 2) SpecAir | k ← [0 .. 11]]
     withServiceUsing config alwaysAdmitting (recordWindows windows) $ \svc → do
       client ← okOf (registerClient svc)
-      lease ← okOf (openArena svc client "combed" source) >>= await svc >>= expectSuccess
+      lease ← okOf (openGeneratedArena svc client "combed" (combed 24)) >>= await svc >>= expectSuccess
       mapM_ (\z → removeCell' svc lease (tile 3 3 z)) [0, 2 .. 22]
       atomically (writeTVar windows [])
       answer ← okOf (columnAt svc lease (column 3 3) (range 0 24)) >>= bounded . await svc >>= expectSuccess
@@ -171,84 +185,45 @@ spec = describe "What a request keeps of a column" $ do
       readTVarIO windows >>= (`shouldBe` [(12, 24, [(0, 24)])]) . map (\(_, _, kept, cap, levels) → (kept, cap, levels))
       readTVarIO windows >>= mapM_ (\(_, pin, _, cap, levels) → contained pin cap (length levels))
 
-  -- stone at the even levels 0 to 46 of one column, those from 8 up removed: the first occupied cell is
-  -- at 6, five windows of 8 levels below the source's top (47)
-  it "answers a surface whose first occupied cell lies several windows down, reading one window of at most the range limit at a time and keeping at most what it holds" $ do
-    windows ← newTVarIO []
-    let config = defaultConfig {configQueryLimits = defaultQueryLimits {limitRangeLevels = 8}}
-        source = layered [(Just 0, Just 48, "stone", 15)] [PatchSpec 4 4 (2 * k + 1) (2 * k + 2) SpecAir | k ← [0 .. 23]]
-    withServiceUsing config alwaysAdmitting (recordWindows windows) $ \svc → do
-      client ← okOf (registerClient svc)
-      lease ← okOf (openArena svc client "dug" source) >>= await svc >>= expectSuccess
-      mapM_ (\z → removeCell' svc lease (tile 4 4 z)) [8, 10 .. 46]
-      atomically (writeTVar windows [])
-      answer ← okOf (surfaceAt svc lease (column 4 4)) >>= bounded . await svc >>= expectSuccess
-      fmap (axisValue . occupiedLevel) (surfaceTop answer) `shouldBe` Just 6
-      read' ← reverse <$> readTVarIO windows
-      -- the first read is the probe for the column's last run (its floor lookup at the topmost level); the windows then slid down 8 levels at a time, and each kept at most the 8 runs 8 levels can hold (the
-      -- answer's demand, at 6, differs from the one admitted, at the source's top: the request is admitted
-      -- again and reads the same windows once more)
-      nub [levels | (_, _, _, _, levels) ← read'] `shouldBe` [firstRead, [(39, 47)], [(31, 39)], [(23, 31)], [(15, 23)], [(7, 15)], [(-1, 7)]]
-      -- each window keeps what its 8 levels can hold and the nearest run below it, the first read the run of its one level and the last run
-      [kept | (_, _, kept, _, _) ← read'] `shouldSatisfy` all (<= 9)
-      [cap | (_, _, _, cap, _) ← read'] `shouldSatisfy` all (`elem` [2, 9])
-      mapM_ (\(_, pin, _, cap, levels) → contained pin cap (length levels)) read'
-
-  -- the same column as above: between two of its windows the owner keeps the next window's two numbers and nothing of the window it just read
-  it "keeps nothing of a surface window's runs once the next window is stored: two evaluated numbers, with the read's credit returned" $ do
+  -- stone at the even levels 0 to 70 of one column, those from 8 up removed: the first solid cell is at 6, two regions below the one
+  -- that holds the top of the ground. Between two of its steps the owner keeps the next step's levels and nothing of what it just read
+  it "keeps nothing of a surface step's runs once the next step is stored, two evaluated numbers with the read's credit returned, down three regions of removed runs to the column's true top" $ do
     seen ← newTVarIO []
+    windows ← newTVarIO []
     svcRef ← newTVarIO Nothing
-    let config = defaultConfig {configQueryLimits = defaultQueryLimits {limitRangeLevels = 8}}
-        source = layered [(Just 0, Just 48, "stone", 15)] [PatchSpec 4 4 (2 * k + 1) (2 * k + 2) SpecAir | k ← [0 .. 23]]
-        probe = Probe $ \case
-          -- the request is about to be prepared again: the delivery that stored its window has ended
-          PointPreparing _ → readTVarIO svcRef >>= mapM_ (\svc → do
-            windows ← atomically (inspectSurfaceWindowsSTM svc)
-            unless (Map.null windows) $ do
-              held ← retainedBy [] ["PackedRuns", "SBS"] windows
-              pinned ← A.lgCachePinned <$> atomically (inspectEditBankSTM svc)
-              atomically (modifyTVar' seen ((retThunks held, Map.findWithDefault 0 "PackedRuns" (retConstructors held) + Map.findWithDefault 0 "SBS" (retConstructors held), pinned) :)))
-          _ → pure ()
-    withServiceUsing config alwaysAdmitting probe $ \svc → do
+    let Probe record = recordWindows windows
+        probe = Probe $ \point → do
+          record point
+          case point of
+            -- the request is about to be prepared again: the delivery that stored its cursor has ended
+            PointPreparing _ → readTVarIO svcRef >>= mapM_ (\svc → do
+              cursors ← atomically (inspectSurfaceWindowsSTM svc)
+              unless (Map.null cursors) $ do
+                held ← retainedBy [] ["PackedRuns", "SBS"] cursors
+                pinned ← A.lgCachePinned <$> atomically (inspectEditBankSTM svc)
+                atomically (modifyTVar' seen ((retThunks held, Map.findWithDefault 0 "PackedRuns" (retConstructors held) + Map.findWithDefault 0 "SBS" (retConstructors held), pinned) :)))
+            _ → pure ()
+    withServiceUsing defaultConfig alwaysAdmitting probe $ \svc → do
       atomically (writeTVar svcRef (Just svc))
-      client ← okOf (registerClient svc)
-      lease ← okOf (openArena svc client "dug" source) >>= await svc >>= expectSuccess
-      mapM_ (\z → removeCell' svc lease (tile 4 4 z)) [8, 10 .. 46]
+      lease ← dug svc
       waitDrain (backedQuiescentSTM svc >>= check)
+      atomically (writeTVar windows [])
       baseline ← A.lgCachePinned <$> atomically (inspectEditBankSTM svc)
-      answer ← okOf (surfaceAt svc lease (column 4 4)) >>= bounded . await svc >>= expectSuccess
+      answer ← okOf (surfaceAt svc lease (column 3 3)) >>= bounded . await svc >>= expectSuccess
       fmap (axisValue . occupiedLevel) (surfaceTop answer) `shouldBe` Just 6
       between ← readTVarIO seen
-      -- several windows were stored, each held as evaluated numbers, with no packed runs and no read's credit left behind
+      -- several steps were stored, each held as evaluated numbers, with no packed runs and no read's credit left behind
       length between `shouldSatisfy` (>= 4)
       [thunks | (thunks, _, _) ← between] `shouldSatisfy` all (== 0)
       [runs | (_, runs, _) ← between] `shouldSatisfy` all (== 0)
       [pinned | (_, _, pinned) ← between] `shouldSatisfy` all (<= baseline)
-
-  -- stone at level 0 of every column, and in column (4, 4) solid patches far above it, removed: the
-  -- surface reads down to 0 across the empty gap below them
-  it "answers a surface across an empty gap below removed cells in as many reads whatever the gap's width, and goes on below a removed cell the gap ends at" $ do
-    let readsFor patches = do
-          windows ← newTVarIO []
-          let source = layered [(Just 0, Just 1, "stone", 15)] [PatchSpec 4 4 z (z + 1) (SpecCorner "stone" 15) | z ← patches]
-          withServiceUsing defaultConfig alwaysAdmitting (recordWindows windows) $ \svc → do
-            client ← okOf (registerClient svc)
-            lease ← okOf (openArena svc client "far" source) >>= await svc >>= expectSuccess
-            mapM_ (\z → removeCell' svc lease (tile 4 4 z)) patches
-            atomically (writeTVar windows [])
-            answer ← okOf (surfaceAt svc lease (column 4 4)) >>= bounded . await svc >>= expectSuccess
-            recorded ← readTVarIO windows
-            pure (fmap (axisValue . occupiedLevel) (surfaceTop answer), nub [levels | (_, _, _, _, levels) ← reverse recorded])
-        far = 10 ^ (12 ∷ Int)
-    -- a gap of a thousand levels: the window holding the removed patch, then the one ending at 0 + 1
-    (near, nearWindows) ← readsFor [1000]
-    (near, nearWindows) `shouldBe` (Just 0, [firstRead, [(969, 1001)], [(-63, 1)]])
-    -- a gap of 10^12 levels: as many reads
-    (atFar, farWindows) ← readsFor [far]
-    (atFar, length farWindows) `shouldBe` (Just 0, length nearWindows)
-    -- the gap ends at a removed cell (100): the next window lands on it and goes on below
-    (below, windows) ← readsFor [100, far]
-    (below, windows) `shouldBe` (Just 0, [firstRead, [(fromInteger far + 1 - 32, fromInteger far + 1)], [(37, 101)], [(-127, 1)]])
+      -- what each read kept of the levels it asked, and the most it could: the first finds the column's last run from its topmost level
+      -- and may keep that run beside its one level's; each step keeps the removed runs of its region's levels, one a level at the
+      -- most; and the last is the one tile the answer stands on
+      read' ← reverse <$> readTVarIO windows
+      nub [(kept, cap, levels) | (_, _, kept, cap, levels) ← read']
+        `shouldBe` [(1, 2, firstRead), (4, 8, [(64, 72)]), (16, 32, [(32, 64)]), (12, 32, [(0, 32)]), (0, 1, [(6, 7)])]
+      mapM_ (\(_, pin, _, cap, levels) → contained pin cap (length levels)) read'
 
   -- column (3, 4) resident over two vertical regions, one segment each: two removals in the first, a
   -- third in the second
@@ -324,22 +299,18 @@ spec = describe "What a request keeps of a column" $ do
           -- and the model's scratch for the job charges at least that beside its frame and two bytes a cell
           map (\(scratch, cells) → toInteger scratch - 256 - 2 * toInteger cells) charged `shouldSatisfy` \rest → not (null rest) && all (>= kept) rest
 
-  -- the same dug column: the surface's window slides, and the request ends as its next read is prepared
-  it "keeps no window for a surface cancelled after its window slid, nor for one whose arena closed" $
+  -- the same dug column: the surface's walk has stored where it goes on, and the request ends as its next read is prepared
+  it "keeps no cursor for a surface cancelled with its walk under way, nor for one whose arena closed" $
     mapM_
       ( \ending → do
           hold ← preparationHold fst
-          let config = defaultConfig {configQueryLimits = defaultQueryLimits {limitRangeLevels = 8}}
-              source = layered [(Just 0, Just 48, "stone", 15)] [PatchSpec 4 4 (2 * k + 1) (2 * k + 2) SpecAir | k ← [0 .. 23]]
-          withServiceUsing config alwaysAdmitting (holdProbe hold) $ \svc → do
+          withServiceUsing defaultConfig alwaysAdmitting (holdProbe hold) $ \svc → do
             holdService hold svc
-            client ← okOf (registerClient svc)
-            lease ← okOf (openArena svc client "dug" source) >>= await svc >>= expectSuccess
-            mapM_ (\z → removeCell' svc lease (tile 4 4 z)) [8, 10 .. 46]
+            lease ← dug svc
             host ← newHost True
-            request ← okOf (surfaceWith svc (hostEndpoint svc Nothing host) lease (column 4 4))
+            request ← okOf (surfaceWith svc (hostEndpoint svc Nothing host) lease (column 3 3))
             flip finally (holdRelease hold) $ do
-              -- held as the read after the first slide is prepared: the window is kept for it
+              -- held as a read that goes on from an earlier one is prepared: the cursor is kept for it
               holdReached hold
               length . fst <$> atomically (inspectRequestScratchSTM svc) `shouldReturn` 1
               if ending == "cancelled"
@@ -352,6 +323,12 @@ spec = describe "What a request keeps of a column" $ do
       )
       ["cancelled", "its arena closed" ∷ String]
   where
+    -- an arena whose column (3, 3) is dug out from level 8 to the sky at 72, over stone at the even levels 0 to 6
+    dug svc = do
+      client ← okOf (registerClient svc)
+      lease ← okOf (openGeneratedArena svc client "dug" (combed 72)) >>= await svc >>= expectSuccess
+      mapM_ (\z → removeCell' svc lease (tile 3 3 z)) [8, 10 .. 70]
+      pure lease
     recordWindows windows = Probe $ \case
       PointGatherWindow _ peak pin kept cap levels → atomically (modifyTVar' windows ((peak, pin, kept, cap, levels) :))
       _ → pure ()
