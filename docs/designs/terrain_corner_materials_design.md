@@ -31,15 +31,43 @@ Status legend: `[ ]` unprocessed · `[#N]` linked to issue N · `[no-issue]` rev
 - **Users and operators:** Game authors, terrain service hosts and maintainers of the terrain, terrain-runtime and lua-engine packages.
 - **Arc label:** None proposed.
 
+## Decisions
+
+The owner answered Q-1 through Q-3 directly in the het-manager tab at
+`2026-12-21T19:14:49Z`. Het-manager relayed the answers in
+`#het-ws-materials` (message `yzpc5m9gxd7gbd7g4hqg48znns`).
+
+The implementation details below remain proposals. The epic and all slices
+stay unfiled pending owner authorization and Widdershins’ visual signoff.
+
+### D-1. Preserve exact contents at each raised corner
+
+Each raised corner holds one material and either full or one of 15 exact
+partial amounts. The game defines the amounts. This resolves Q-1 (LT).
+
+### D-2. Limit one strike to three distinct cells
+
+Count the source against the three-cell cap. Refuse the whole strike
+before mutation if the plan exceeds it. This resolves Q-2 (LW).
+
+### D-3. Allow atomic strikes across region seams
+
+A strike may span regions. Publish all changes at one content revision
+under one receipt, or leave every cell unchanged with no debit or partial
+receipt. This resolves Q-3 (LZ).
+
 ## Open questions
+
+None outstanding. The resolved questions retain the rationale and alternatives.
 
 ### Q-1. How much detail should a shovel be able to recover from one raised corner?
 
-Recommend **one material and either full or one of 15 exact partial amounts**.
-The game defines what the numbers mean. A shovel can recover a tiny remainder
-even when the ground looks full. Give native code and Lua the same complete
-cell in the usual reads and replacements, enabled by the host when opening
-the arena. This costs eight value bytes for an exceptional cell plus sparse
+Resolved by D-1.
+
+A shovel can recover a tiny remainder even when the ground looks full.
+The proposed interface gives native code and Lua the same complete cell
+in the usual reads and replacements, enabled by the host when opening
+the arena. The proposed encoding costs eight value bytes for an exceptional cell plus sparse
 indexing and requires readers to understand mixed ground. A separate corner
 query would preserve old signatures but could mix observations from different
 revisions and leave old clients guessing a material.
@@ -56,9 +84,10 @@ Affects MAT-1 through MAT-7 and the request sizes in MAT-8 through MAT-11.
 
 ### Q-2. How many tiles may one strike change together?
 
-Recommend **three distinct cells including the source, with whole-strike
-refusal above the cap**. This covers ordinary piling at the lowest cost.
-It can leave a miner blocked at a fragmented pile even with room for all
+Resolved by D-2.
+
+Three cells cover ordinary piling at the lowest cost of the options below.
+The cap can leave a miner blocked at a fragmented pile even with room for all
 the gravel. Four admits a third destination but still leaves that problem.
 Six covers every distribution of this strike on the game's current grid.
 
@@ -108,16 +137,12 @@ The service independently enforces its cap. Affects MAT-8 through MAT-11.
 
 ### Q-3. Should a miner be able to strike across a region seam?
 
-Recommend **yes, all three changes together under one receipt**. If any
-destination fails, leave the granite and both destinations alone. The cheaper
-alternative is to refuse the whole three-cell strike whenever it crosses a
-seam. It makes an invisible grid affect where mining works. Preserve today's
-cross-region pairs either way. Affects MAT-8 through MAT-11.
+Resolved by D-3.
 
-## Decisions
-
-None signed off for this proposal. The delivery plan is conditional on the
-answers above. No issue processing or implementation is authorized here.
+If either destination fails, the miner keeps the granite and both landing
+cells stay as they were. Refusing every three-cell strike across a seam
+would make an invisible grid affect where mining works. Today's cross-region
+pairs remain supported. Affects MAT-8 through MAT-11.
 
 ## Verified current state
 
@@ -377,7 +402,7 @@ fixtures. Fold overlapping cases into these guarantees.
 - **Scope / Out of scope:** Terrain types and affected native matches. Keep input disabled. No rendering policy.
 - **Phase & ordering:** 1, critical path
 - **Depends on:** none
-- **Relevant decisions & open questions:** Q-1
+- **Relevant decisions & open questions:** D-1
 - **Acceptance signals:** Canonical values preserve all 15 mask projections.
 
 ### MAT-2. Retain exact edits and compare whole cells
@@ -386,7 +411,7 @@ fixtures. Fold overlapping cases into these guarantees.
 - **Scope / Out of scope:** Replace, narrow, remove, exact runs and mask-only obligations. No service admission.
 - **Phase & ordering:** 1, critical path
 - **Depends on:** MAT-1
-- **Relevant decisions & open questions:** Q-1
+- **Relevant decisions & open questions:** D-1
 - **Acceptance signals:** Surviving corners and void identities are exact, including source restoration.
 
 ### MAT-3. Preserve sparse values in resident segments
@@ -395,7 +420,7 @@ fixtures. Fold overlapping cases into these guarantees.
 - **Scope / Out of scope:** Cache, snapshots of resident data and charges. No page change.
 - **Phase & ordering:** 1, critical path
 - **Depends on:** MAT-2
-- **Relevant decisions & open questions:** Q-1
+- **Relevant decisions & open questions:** D-1
 - **Acceptance signals:** Ordinary layout holds and the last exception leaves no detail.
 
 ### MAT-4. Encode exact runs and private work on storage pages
@@ -404,7 +429,7 @@ fixtures. Fold overlapping cases into these guarantees.
 - **Scope / Out of scope:** Private codecs, validators and charges for existing edit sizes. No save format.
 - **Phase & ordering:** 1, independent of MAT-3
 - **Depends on:** MAT-2
-- **Relevant decisions & open questions:** Q-1
+- **Relevant decisions & open questions:** D-1
 - **Acceptance signals:** Valid records fit and corrupt records fail closed.
 
 ### MAT-5. Carry exact cells through native reads and copies
@@ -413,7 +438,7 @@ fixtures. Fold overlapping cases into these guarantees.
 - **Scope / Out of scope:** Runtime readers, holds, scratch and copy accounting. No new writers.
 - **Phase & ordering:** 1, critical path
 - **Depends on:** MAT-3, MAT-4
-- **Relevant decisions & open questions:** Q-1
+- **Relevant decisions & open questions:** D-1
 - **Acceptance signals:** Equal-version answers agree across cache loss within funded bounds.
 
 ### MAT-6. Admit sparse replacements and retain exact receipts
@@ -422,7 +447,7 @@ fixtures. Fold overlapping cases into these guarantees.
 - **Scope / Out of scope:** Profiles, service staging, receipts and recovery. No larger group.
 - **Phase & ordering:** 1, critical path
 - **Depends on:** MAT-5
-- **Relevant decisions & open questions:** Q-1
+- **Relevant decisions & open questions:** D-1
 - **Acceptance signals:** A fill-only change survives reload and distinguishes replay from conflict.
 
 ### MAT-7. Expose exact corner reads and edits to Lua
@@ -431,7 +456,7 @@ fixtures. Fold overlapping cases into these guarantees.
 - **Scope / Out of scope:** Schemas, regional decoder, copied-value bounds and adapter. No game rules.
 - **Phase & ordering:** 1, independent of MAT-8
 - **Depends on:** MAT-6
-- **Relevant decisions & open questions:** Q-1
+- **Relevant decisions & open questions:** D-1
 - **Acceptance signals:** Native and Lua values agree within the existing VM profile.
 
 ### MAT-8. Bound a three-cell candidate and its resource demands
@@ -440,7 +465,7 @@ fixtures. Fold overlapping cases into these guarantees.
 - **Scope / Out of scope:** Terrain changes, discovery, closure input and residency reserves. Service stays capped at two.
 - **Phase & ordering:** 2, critical path
 - **Depends on:** MAT-6
-- **Relevant decisions & open questions:** Q-2, Q-3
+- **Relevant decisions & open questions:** D-2, D-3
 - **Acceptance signals:** The complete candidate fits funded profiles and oversize requests have no effect.
 
 ### MAT-9A. Bound and encode private three-cell work
@@ -449,7 +474,7 @@ fixtures. Fold overlapping cases into these guarantees.
 - **Scope / Out of scope:** Work and root codecs, function keys, validation and transaction feasibility. No planner activation.
 - **Phase & ordering:** 2, critical path
 - **Depends on:** MAT-8
-- **Relevant decisions & open questions:** Q-1, Q-2, Q-3
+- **Relevant decisions & open questions:** D-1, D-2, D-3
 - **Acceptance signals:** The widest request and its minimal work unit fit all charged bounds.
 
 ### MAT-9B. Prepare a three-cell store candidate privately
@@ -458,7 +483,7 @@ fixtures. Fold overlapping cases into these guarantees.
 - **Scope / Out of scope:** Store planner, private publication and reclamation for both grounds. No public admission.
 - **Phase & ordering:** 2, critical path
 - **Depends on:** MAT-9A
-- **Relevant decisions & open questions:** Q-1, Q-2, Q-3
+- **Relevant decisions & open questions:** D-1, D-2, D-3
 - **Acceptance signals:** Old pins remain coherent and the candidate fits validated transaction ceilings.
 
 ### MAT-10. Commit one native replacement across three regions
@@ -467,7 +492,7 @@ fixtures. Fold overlapping cases into these guarantees.
 - **Scope / Out of scope:** Admission, retained extension, region demands, publication and recovery. No Lua changes.
 - **Phase & ordering:** 2, critical path
 - **Depends on:** MAT-9B
-- **Relevant decisions & open questions:** Q-2, Q-3
+- **Relevant decisions & open questions:** D-2, D-3
 - **Acceptance signals:** The strike commits whole or leaves no debit and no receipt.
 
 ### MAT-11. Qualify the strike and recovery from Lua
@@ -476,5 +501,5 @@ fixtures. Fold overlapping cases into these guarantees.
 - **Scope / Out of scope:** Adapter limits and shared recovery fixture. Consumer adoption stays separate.
 - **Phase & ordering:** 2, critical path
 - **Depends on:** MAT-7, MAT-10
-- **Relevant decisions & open questions:** Q-2, Q-3
+- **Relevant decisions & open questions:** D-2, D-3
 - **Acceptance signals:** Both endpoints agree on the exact result, refusal and retained identity.
