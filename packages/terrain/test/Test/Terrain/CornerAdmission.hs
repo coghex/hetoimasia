@@ -21,7 +21,7 @@ import Data.Maybe (fromMaybe)
 import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Changes (CellReplacement (..), ChangeLimits (..), ChangeRun (..), Changes, NarrowError (..), RemoveOutcome (..), ReplaceError (..), ReplaceOutcome (..), Replacement (ReplaceAir), changesFromRuns, emptyChanges, narrowCell, removeCell, replaceCells)
 import Hetoimasia.Terrain.Coordinate (axisFromInteger, axisValue)
-import Hetoimasia.Terrain.Connectivity (defaultConnectivityLimits, prepareConnectivity)
+import Hetoimasia.Terrain.Connectivity (defaultConnectivityLimits, mkComponentKey, prepareConnectivity)
 import Hetoimasia.Terrain.Discovery
 import Hetoimasia.Terrain.Discovery.Stored (ClosureProgress (..), Open (..), Phase (Complete, Runs, Seed), Piece (..), WorkRecord (..))
 import Hetoimasia.Terrain.Generated (GroundFailure, HeldSource)
@@ -313,8 +313,19 @@ exactContents = describe "exact corner contents" $ do
         inOrder over cell = either Just (const Nothing) (observedValue (queryNodeClass over (provided cell) {providerRebuilt = True} (RunNode column 1)))
         malformed = Just (Inconsistent (MalformedRecord key))
     map (restored False) [exact, ordinary, Air] `shouldBe` [Nothing, Nothing, Just (MalformedRecord key)]
-    -- a history with a closure is a recipe's
+    -- a history with a closure is a recipe's, and so is one that names a compiled component's void: as a class of its own, as
+    -- another's parent, or as the void a run keeps
     restored True exact `shouldBe` Just (MalformedRecord key)
+    let source = maybe (error "no component key") SrcNode (mkComponentKey (mustTile 0 0 0) [])
+        plain cell = (key, recordOf cell)
+        naming cell =
+          [ [plain cell, (KeyLink source, RecRoot (Root 1 True))]
+          , [plain cell, (KeyLink (CellNode column 5), RecChild source), (KeyLink source, RecRoot (Root 2 True))]
+          , [(key, runRecord 2 (RunValue (BodyExact cell) (Just source)))]
+          ]
+        replayed records = either Just (const Nothing) (retainedFromRecords (header (recordOf ordinary)) {hBytes = sum [entryBytes k r | (k, r) ← records]} records)
+    map replayed (naming exact) `shouldBe` replicate 3 (Just (MalformedRecord key))
+    map replayed (naming ordinary) `shouldBe` replicate 3 Nothing
     (map (resolved env) [exact, ordinary]) `shouldBe` [Right exact, Right ordinary]
     (map (resolved recipeEnv) [exact, ordinary]) `shouldBe` [Left (Inconsistent (BadFloor column 1)), Right ordinary]
     inOrder recipeEnv exact `shouldBe` malformed
