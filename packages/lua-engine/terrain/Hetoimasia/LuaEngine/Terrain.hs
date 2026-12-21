@@ -152,7 +152,7 @@ import Hetoimasia.Scripting.Lua.Value (Schema (SNil), Value (..), capability)
 import Hetoimasia.Terrain.Cell (Cell (..), Column, IntervalError, MaterialId, Occupant (..), ZRange, materialIdString, maxMaterialIdBytes, mkColumn, mkMaterialId, mkZRange, zRangeHi, zRangeLo)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, axisValue, composeTile, decomposeTile, localX, localY, localZ, mkLocalCoord, regionLevels, tileCoord)
 import Hetoimasia.Terrain.Discovery (CellKnowledge (..), SolidKnowledge (..), VoidKnowledge (..), regionKnowledgeAt)
-import Hetoimasia.Terrain.Query (Occupied (..), QueryLimits (..), Run (..), cellAt, defaultQueryLimits)
+import Hetoimasia.Terrain.Query (QueryLimits (..), Run (..), cellAt, defaultQueryLimits, occupiedLevel, occupiedOccupant, occupiedShape)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..), limitExtent, limitHoldRegions, limitQueryRegions)
 import Hetoimasia.LuaEngine.Terrain.Internal.Arbitration
   ( ArbitrationHooks (..)
@@ -1468,15 +1468,16 @@ answerReply ceiling' = \case
         ]
   ASurface answer → case surfaceTop answer of
     Nothing → withRevision (surfaceRevision answer) $ \revision → VRecord [("revision", VInteger revision), ("occupied", VBoolean False)]
-    Just (Occupied _ (PerCornerMaterials _) _) → exactRefused
-    Just (Occupied level (UniformMaterial material) shape) → withRevision (surfaceRevision answer) $ \revision →
+    Just top → case occupiedOccupant top of
+     PerCornerMaterials _ → exactRefused
+     UniformMaterial material → withRevision (surfaceRevision answer) $ \revision →
       VRecord
         ( [ ("revision", VInteger revision)
           , ("occupied", VBoolean True)
-          , ("z", VInteger (axisValue level))
+          , ("z", VInteger (axisValue (occupiedLevel top)))
           , ("material", VText (materialText material))
           ]
-            <> keyField shape
+            <> keyField (occupiedShape top)
         )
   ARemoved answer → editReply answer
   ANarrowed answer → editReply answer

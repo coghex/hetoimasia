@@ -22,7 +22,7 @@ import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, axisValue, ti
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Generated (GeneratedShape (FullBlock), GeneratorSpec, maxPackedChunkBytes)
 import Hetoimasia.Terrain.Geometry (surfaceHeight)
-import Hetoimasia.Terrain.Query (Occupied (..), occupiedCell)
+import Hetoimasia.Terrain.Query (occupiedCell, occupiedLevel)
 import Hetoimasia.Terrain.Residency
   ( ArenaId (..), LimitsSpec (..), RegionDemand (..), RegionInfo (..), Revision (..), coverageBox, limitEditCells, mkLimits, modelLimits
   , modelRegions )

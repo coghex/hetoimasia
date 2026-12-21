@@ -24,7 +24,7 @@ import Hetoimasia.Terrain.Cell (Cell (..))
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), axisValue, decomposeTile)
 import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..), maxPackedChunkBytes)
 import Hetoimasia.Terrain.Cell (zRangeHi, zRangeLo)
-import Hetoimasia.Terrain.Query (Occupied (..), QueryLimits (..), Run (..), defaultQueryLimits)
+import Hetoimasia.Terrain.Query (QueryLimits (..), Run (..), defaultQueryLimits, occupiedLevel)
 import Hetoimasia.Terrain.Residency (JobInfo (..), LimitsSpec (..), RegionDemand (..), coverageBox, coverageCells, coverageUnion, mkLimits, modelJobs)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Backed.Gather (gatherPinLimit)

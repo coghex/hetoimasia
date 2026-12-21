@@ -20,13 +20,14 @@ import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
 import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Changes (CellReplacement (..), ChangeError (..), ChangeLimits (..), ChangeRun (..), Changes, NarrowError (..), RemoveOutcome (..), ReplaceError (..), Replacement (ReplaceAir), addChangeRuns, changesFromRuns, emptyChanges, narrowCell, removeCell, replaceCells)
-import Hetoimasia.Terrain.Coordinate (axisValue)
+import Hetoimasia.Terrain.Coordinate (axisFromInteger, axisValue)
 import Hetoimasia.Terrain.Discovery
 import Hetoimasia.Terrain.Generated (GroundFailure, HeldSource)
 import Hetoimasia.Terrain.Opening (airOpenings, connectCells, connectionArea, keyOpenings)
 import Hetoimasia.Terrain.Palette (PaletteError (..), emptyPalette, internCell, internMaterial, packCell)
 import Hetoimasia.Terrain.Query
 import Hetoimasia.Terrain.Residency (ArenaId (..))
+import Hetoimasia.Terrain.Source (SourceSpec (..), defaultSourceLimits, mkSource)
 import Hetoimasia.Terrain.Shape
 import Test.Hspec
 import Test.Terrain.ConnectivityOracle (Window (..))
@@ -228,10 +229,15 @@ exactContents = describe "exact corner contents" $ do
           exacts = [exactCell (partialOn mask code) | code ← [1, 15]] <> [exactCell (mixedOn mask) | length (raisedBy mask) > 1]
       cellShapeKey stored `shouldBe` Just key
       cellShapeKey uniform `shouldBe` Just key
+      -- an occupied answer is made from its cell alone, so its occupant and its shape are the cell's
+      let occupiedAs cell = (\o → (occupiedCell o, occupiedOccupant o, occupiedShape o)) <$> mkOccupied (either (error . show) id (axisFromInteger 0)) cell
+      occupiedAs uniform `shouldBe` Just (uniform, UniformMaterial granite, key)
+      occupiedAs Air `shouldBe` Nothing
       forM_ exacts $ \cell → do
         cellShapeKey cell `shouldBe` Just key
         contentsMask (exactOf cell) `shouldBe` mustMask mask
         cellOccupant cell `shouldBe` Just (PerCornerMaterials (exactOf cell), key)
+        occupiedAs cell `shouldBe` Just (cell, PerCornerMaterials (exactOf cell), key)
         cell `shouldNotBe` uniform
         cell `shouldNotBe` Air
   it "are refused whole, never reduced to one material, by packing, by an exchange and by a narrowing" $ do
@@ -248,7 +254,7 @@ exactContents = describe "exact corner contents" $ do
       either Just (const Nothing) (replace stored exact) `shouldBe` Just InvalidReplacement
       either Just (const Nothing) (replace exact stored) `shouldBe` Just InvalidReplacement
       held (narrowCell limitless source tile exact (mustMask 1) emptyChanges) `shouldBe` Left InvalidNarrowing
-  it "are refused whole when supplied as runs, by retained changes and by run-list reads, while ordinary exact runs are taken" $ do
+  it "are refused whole when supplied as runs, by retained changes and by run-list reads over held and recipe ground, while ordinary exact runs are taken" $ do
     let stone = mustMaterial "stone"
         column = mustColumn 0 0
         exact = exactCell [(NorthWest, stone, FullCorner), (NorthEast, stone, PartialCorner 3)]
@@ -267,6 +273,13 @@ exactContents = describe "exact corner contents" $ do
       refusal (held (columnRunsOf defaultQueryLimits source column (mustRange 0 8) ordinary)) `shouldBe` Nothing
       topOf withContents `shouldBe` Left ExactCornersInRuns
       topOf ordinary `shouldBe` Right (Just (2, UniformMaterial stone))
+    -- recipe ground reads supplied runs through its own walk: an all-air recipe
+    let recipe = either (error . show) id (mkSource defaultSourceLimits (SourceSpec ["stone"] [] []))
+        recipeTop runs = fmap (\o → (axisValue (occupiedLevel o), occupiedOccupant o)) <$> highestOccupiedOf recipe column Nothing (reverse runs)
+    refusal (columnRunsOf defaultQueryLimits recipe column (mustRange 0 8) withContents) `shouldBe` Just ExactCornersInRuns
+    refusal (columnRunsOf defaultQueryLimits recipe column (mustRange 0 8) ordinary) `shouldBe` Nothing
+    recipeTop withContents `shouldBe` Left ExactCornersInRuns
+    recipeTop ordinary `shouldBe` Right (Just (2, UniformMaterial stone))
   it "are refused as malformed when discovery's records hold them, restored, read as a floor or read in order, while an ordinary exact run is taken" $ do
     let stone = mustMaterial "stone"
         column = mustColumn 0 0

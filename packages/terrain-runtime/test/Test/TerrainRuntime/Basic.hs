@@ -5,7 +5,7 @@ module Test.TerrainRuntime.Basic (spec) where
 import Hetoimasia.Terrain.Cell (Cell (..), zRangeHi, zRangeLo)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), axisFromInteger)
 import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..))
-import Hetoimasia.Terrain.Query (Occupied (..), QueryError (..), Run (..))
+import Hetoimasia.Terrain.Query (QueryError (..), Run (..), occupiedLevel)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Runtime
 import Test.Hspec

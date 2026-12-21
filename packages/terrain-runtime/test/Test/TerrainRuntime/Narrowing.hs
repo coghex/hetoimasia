@@ -19,13 +19,13 @@ import Control.Monad (foldM, forM_, void, when)
 import qualified Data.ByteString.Short as SBS
 import Data.Maybe (fromMaybe)
 import Data.Word (Word64)
-import Hetoimasia.Terrain.Cell (Cell (..), Column, cellOccupant, mkMaterialId, mkZRange)
+import Hetoimasia.Terrain.Cell (Cell (..), Column, mkMaterialId, mkZRange)
 import Hetoimasia.Terrain.Changes (ChangeRun (..), Replacement (..), narrowedCell)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, decomposeTile)
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..))
 import Hetoimasia.Terrain.Palette (emptyPalette, internMaterial)
-import Hetoimasia.Terrain.Query (Occupied (..), Run (..))
+import Hetoimasia.Terrain.Query (Occupied, Run (..), mkOccupied, occupiedLevel)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..), modelJobs, modelRegions, regionCoord)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (packTerrain, regionEntryBytes, shortBytes, terrainRunBytes, unpackTerrain, worstRegionBytes)
@@ -170,8 +170,8 @@ settledEdits = do
             -- the surface follows the cell: the narrowed cell is still the column's top, and the air one is not
             (surfaceRev, top) ← topOf svc lease (column 0 0)
             surfaceRev `shouldBe` Revision (revision + 1)
-            case cellOccupant now of
-              Just (material, key) → top `shouldBe` Just (Occupied level material key)
+            case mkOccupied level now of
+              Just occupied → top `shouldBe` Just occupied
               Nothing → fmap occupiedLevel top `shouldNotBe` Just level
             pure (revision + 1, now)
       (revision, final) ← foldM step (0, full) [14, 12, 8, 0]

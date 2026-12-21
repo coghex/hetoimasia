@@ -20,7 +20,7 @@ import Hetoimasia.LuaEngine.Terrain
 import Hetoimasia.Terrain.Cell (Cell (..), Column, contentsCorners, materialIdString, mkColumn, mkZRange, zRangeHi, zRangeLo)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), axisValue, decomposeTile, mkLocalCoord, tileCoord)
 import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..))
-import Hetoimasia.Terrain.Query (Occupied (..), Run (..), occupiedCell)
+import Hetoimasia.Terrain.Query (Run (..), occupiedCell, occupiedLevel)
 import Hetoimasia.Terrain.Residency (ArenaId (..), RegionDemand (..), Revision (..), coverageTile)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Shape (cornerMaskValue)

@@ -220,7 +220,7 @@ import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord, axisValue)
 import Hetoimasia.Terrain.Generated (ChunkFailure, Chunks, GeneratedError, GeneratedSource, PackedChunk, noChunks)
 import Hetoimasia.Terrain.Palette (Palette, PaletteError)
-import Hetoimasia.Terrain.Query (Occupied (occupiedLevel), QueryError, QueryLimits (limitReturnedRuns), Run, returnedRunBytes)
+import Hetoimasia.Terrain.Query (Occupied, occupiedLevel, QueryError, QueryLimits (limitReturnedRuns), Run, returnedRunBytes)
 import Hetoimasia.Terrain.Shape (CornerMask)
 import Hetoimasia.Terrain.Residency
   ( ArenaId (..)
