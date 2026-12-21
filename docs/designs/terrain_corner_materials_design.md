@@ -16,7 +16,7 @@ Status legend: `[ ]` unprocessed · `[#N]` linked to issue N · `[no-issue]` rev
 - [x] MAT-3. Preserve sparse values in resident segments — [#991]
 - [x] MAT-4. Encode exact runs and private work on storage pages — [#992]
 - [x] MAT-5. Carry exact cells through native reads and copies — [#993]
-- [ ] MAT-6. Admit sparse replacements and retain exact receipts
+- [x] MAT-6. Admit sparse replacements and retain exact receipts — [#995]
 - [ ] MAT-7. Expose exact corner reads and edits to Lua
 - [ ] MAT-8. Bound a three-cell candidate and its resource demands
 - [ ] MAT-9A. Bound and encode private three-cell work
