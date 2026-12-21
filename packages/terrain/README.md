@@ -161,6 +161,63 @@ resolves to `Nothing`, which is air. `allShapeKeys` lists the 15 occupied keys
 once each, in mask order; the order carries no identity, so a consumer keys its
 tables by `ShapeKey`. Mask 15 is the full block.
 
+### Exact corner contents
+
+A `Cell` is `Air`, `CornerSolid material mask`, or `CornerExact contents`.
+`Corner` names the four corners in mask-bit order (`NorthWest`, `NorthEast`,
+`SouthEast`, `SouthWest`, weights 1, 2, 4 and 8). A raised corner holds one
+`MaterialId` and a `CornerFill`: `FullCorner` or `PartialCorner n` for a code
+`1..15`. The game decides what a code means; terrain stores and compares it
+exactly and converts nothing. An unraised corner holds nothing.
+
+**Contents and shape are separate.** The raised corners alone make the mask,
+so they alone decide the `ShapeKey`, the geometry, the openings and everything
+else derived from the shape. Two cells that raise the same corners have the same
+shape whatever their corners hold, and a material or fill change on the same
+corners leaves the shape unchanged while making a different, unequal cell.
+
+**One form for each value.** `mkCornerCell` takes distinct assignments of a
+corner, a material and a fill. No assignment gives `Air`. One material full at
+every raised corner gives that material's `CornerSolid`, a single raised
+corner included. Anything else, mixed materials or any partial fill, is
+`CornerExact`, whose `CornerContents` has a private constructor: no other path
+makes one, so a `CornerExact` is never air and never a value a `CornerSolid`
+could state. A corner assigned twice (`DuplicateCorner`) or a partial code
+outside `1..15` (`InvalidFill`) is refused, the first such entry in the order
+given. `mkCornerCellWithMask` also refuses a supplied mask that does not raise
+exactly the assigned corners (`InconsistentMask`).
+
+**Reads.** `cornerAt` reads any corner of any cell: `Nothing` when unraised, and
+the material with its fill otherwise (every raised corner of a `CornerSolid` is
+full). `cellCorners` lists the raised corners in mask-bit order, which
+`mkCornerCell` takes back to the same cell; `contentsCorners` and
+`contentsMask` read `CornerContents`. `cellOccupant` answers `Nothing` for air
+and otherwise the shape key with an `Occupant`: `UniformMaterial` for a
+`CornerSolid`, `PerCornerMaterials` for exact contents. Nothing chooses one
+material to stand for several: a consumer that needs one, a renderer for
+example, decides explicitly what to do with `PerCornerMaterials`.
+
+**The current input boundary.** Exact contents are values only: no input path
+accepts them yet. A source and a generator state one material and a mask, so
+they cannot express them. An exchange or a narrowing that names them as an
+observed or a final cell is refused before any cell is read (`InvalidReplacement`,
+`InvalidNarrowing`). The packed value holds one material, so `packCell` and
+`internCell` refuse them (`ExactCornersNotPacked`), and every store that packs a
+cell refuses with them. Runs supplied by a caller are refused too:
+`changesFromRuns` and `addChangeRuns` refuse the whole batch at an `Exact` run
+that holds them (`ExactCornersNotRetained`), so no retained change holds one,
+and `columnRunsOf` and `highestOccupiedOf` refuse the read when a run they reach
+holds them (`ExactCornersInRuns`). Those reads still stream: a run they never
+reach, below the answer or outside the range, is not read. Discovery takes
+none from its records either: a run record holding them is malformed wherever
+it is read, so restoring a retained value (`retainedFromRecords`), a floor read
+(`BadFloor`) and a read in key order (`MalformedRecord`) refuse it, and so does
+every store that decodes a run (`validRun`). The Lua provider refuses a reply that would hold them
+rather than name one material, and the 2D terrain plan refuses a level that
+holds them (`CellExactContents` in `hetoimasia-terrain-render-2d`). Air,
+corner solids, mask zero, ordinary cell layout and every packed format are
+unchanged.
+
 ## Geometry
 
 `Hetoimasia.Terrain.Geometry` is the shared geometric authority. A later
@@ -484,8 +541,10 @@ source with its held chunks (`HeldSource`, see [Function source](#function-sourc
 both instantiate; over a recipe each answer is the value described here. `HeldGround` is that second
 kind with its source's type parameter hidden, and answers as it does.
 
-- `cellAt` answers `Air` or `CornerSolid material mask`. `cellShapeKey` gives a
-  stored cell the `ShapeKey` the geometry table lists for it (`Nothing` for air).
+- `cellAt` answers the cell exactly as it is held: `Air`, `CornerSolid material
+  mask` or `CornerExact contents` (see [Exact corner contents](#exact-corner-contents)).
+  `cellShapeKey` gives a stored cell the `ShapeKey` the geometry table lists for
+  it (`Nothing` for air), from its raised corners alone.
 - `columnRuns` answers a complete finite half-open range of one column as
   coalesced runs: the runs cover the whole interval, air included, with no gap
   and no two adjacent equal runs. A range longer than `limitRangeLevels` (8,192
@@ -494,13 +553,20 @@ kind with its source's type parameter hidden, and answers as it does.
   the run count is decided by pulling at most one run past the limit. Every run of
   an answer is built before it returns, each at most `returnedRunBytes` (96), and
   it keeps nothing of the overlay.
-- `highestOccupied` answers the highest solid cell with its material and tagged
-  `ShapeKey` (`occupiedShape`), or `Nothing` for an empty column.
+- `highestOccupied` answers the highest solid cell as an `Occupied`, or
+  `Nothing` for an empty column. An `Occupied` is a level (`occupiedLevel`)
+  and the cell exactly as it is held (`occupiedCell`). Its constructor is
+  private: `mkOccupied` makes one from a level and a cell, `Nothing` for air.
+  The `Occupant` (`occupiedOccupant`: the uniform material, or the exact
+  contents of every corner) and the tagged `ShapeKey` (`occupiedShape`) are
+  what `cellOccupant` gives for that cell, so they can never disagree with it.
 - `columnRunsOf` and `highestOccupiedOf` are those two answers from a list of disjoint runs over checked ranges (`ZRange`) instead of an overlay, holding no run once passed:
   `columnRunsOf` takes them ascending and `highestOccupiedOf` highest first. `highestOccupiedOf` walks down from the top (the ceiling, or the highest level of the source), answers at
   the first solid cell it reaches, never forces the list past the run that settles it, and asks a source for no ground below the answer. For
   `highestOccupiedOf` with `Just` a level,
   levels at or above it that no run covers are air, and with `Nothing` the source is read at every level.
+  A run either reaches that holds exact corner contents refuses the read with
+  `ExactCornersInRuns`; `highestOccupiedOf` answers `Either QueryError`.
 
 Every query steps from one interval boundary to the next across the source's
 layers, the column's patches and its replacement runs, so a long stretch of air,
@@ -1827,7 +1893,9 @@ of zero (`PackedCornerZero`). `mkPackedCell` checks a 16-bit word and
 `internCorner` and `packIndexed` build a solid cell, and `unpackKey` decodes one
 to its material and `ShapeKey`. `unpackCell` (and `residentCell`) decodes a value
 to `CornerSolid`, and `packCell` refuses a `CornerSolid` of mask zero, which is
-air, with `PackedCornerZero`. `packedBits` is the whole 17-bit value. Assigned
+air, with `PackedCornerZero`. A value holds one material, so `packCell` and
+`internCell` refuse `CornerExact` contents with `ExactCornersNotPacked` and leave
+the palette unchanged. `packedBits` is the whole 17-bit value. Assigned
 indices are never reassigned. This packing is internal: it is not a Lua numeric
 identifier or a save-format promise, and the v1 page store never serializes a
 packed word.
