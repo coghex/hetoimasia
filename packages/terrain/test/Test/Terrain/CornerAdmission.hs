@@ -18,7 +18,7 @@ import Control.Monad (forM_)
 import Data.List (nub)
 import Data.Maybe (fromMaybe)
 import Hetoimasia.Terrain.Cell
-import Hetoimasia.Terrain.Changes (CellReplacement (..), ChangeLimits (..), Changes, NarrowError (..), RemoveOutcome (..), ReplaceError (..), emptyChanges, narrowCell, removeCell, replaceCells)
+import Hetoimasia.Terrain.Changes (CellReplacement (..), ChangeError (..), ChangeLimits (..), ChangeRun (..), Changes, NarrowError (..), RemoveOutcome (..), ReplaceError (..), Replacement (ReplaceAir), addChangeRuns, changesFromRuns, emptyChanges, narrowCell, removeCell, replaceCells)
 import Hetoimasia.Terrain.Coordinate (axisValue)
 import Hetoimasia.Terrain.Discovery
 import Hetoimasia.Terrain.Generated (GroundFailure, HeldSource)
@@ -246,3 +246,22 @@ exactContents = describe "exact corner contents" $ do
       either Just (const Nothing) (replace stored exact) `shouldBe` Just InvalidReplacement
       either Just (const Nothing) (replace exact stored) `shouldBe` Just InvalidReplacement
       held (narrowCell limitless source tile exact (mustMask 1) emptyChanges) `shouldBe` Left InvalidNarrowing
+  it "are refused whole when supplied as runs, by retained changes and by run-list reads, while ordinary exact runs are taken" $ do
+    let stone = mustMaterial "stone"
+        column = mustColumn 0 0
+        exact = exactCell [(NorthWest, stone, FullCorner), (NorthEast, stone, PartialCorner 3)]
+        -- ascending: an ordinary exact run, air, then the exact contents on top
+        ordinary = [(mustRange 1 3, Exact (CornerSolid stone (mustMask 5))), (mustRange 3 4, Tagged ReplaceAir)]
+        withContents = ordinary <> [(mustRange 4 6, Exact exact)]
+        retained runs = [(column, range, run) | (range, run) ← runs]
+        refusal = either Just (const Nothing)
+    refusal (changesFromRuns limitless (retained withContents)) `shouldBe` Just ExactCornersNotRetained
+    refusal (addChangeRuns emptyChanges (retained withContents)) `shouldBe` Just ExactCornersNotRetained
+    refusal (changesFromRuns limitless (retained ordinary)) `shouldBe` Nothing
+    refusal (addChangeRuns emptyChanges (retained ordinary)) `shouldBe` Nothing
+    withColumn [Just ("stone", 3)] $ \source → do
+      let topOf runs = fmap (\o → (axisValue (occupiedLevel o), occupiedOccupant o)) <$> held (highestOccupiedOf source column Nothing (reverse runs))
+      refusal (held (columnRunsOf defaultQueryLimits source column (mustRange 0 8) withContents)) `shouldBe` Just ExactCornersInRuns
+      refusal (held (columnRunsOf defaultQueryLimits source column (mustRange 0 8) ordinary)) `shouldBe` Nothing
+      topOf withContents `shouldBe` Left ExactCornersInRuns
+      topOf ordinary `shouldBe` Right (Just (2, UniformMaterial stone))

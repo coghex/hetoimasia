@@ -1085,6 +1085,8 @@ readAnswer aid rev source changes cmd = case cmd of
 -- resident. The answer is built before this returns and keeps nothing of the runs.
 columnAnswer ∷ Config → ArenaId → Revision → Source → Column → ZRange → [(ZRange, ChangeRun)] → Either Failure (Answer, [RegionDemand])
 columnAnswer config aid rev source column range retained = case Q.columnRunsOf (configQueryLimits config) source column range retained of
+  -- runs decoded from packed bytes never hold exact corner contents: one that did is the store's defect
+  Left Q.ExactCornersInRuns → Left (HostFailure "the runs a column read gathered hold exact corner contents")
   Left err → Left (TooLarge err)
   Right !runs → do
       demands <- either (Left . SourceFailure . Text.pack) Right (columnDemands column range)

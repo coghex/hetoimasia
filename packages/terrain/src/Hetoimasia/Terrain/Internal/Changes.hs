@@ -38,6 +38,7 @@ module Hetoimasia.Terrain.Internal.Changes
   , retainFinal
   , isPayloadRun
   , isExactRun
+  , exactContentsRun
   ) where
 
 import Data.Bits ((.&.))
@@ -168,6 +169,12 @@ isPayloadRun _ = True
 isExactRun ∷ ChangeRun → Bool
 isExactRun (Exact _) = True
 isExactRun _ = False
+
+-- | Whether a run holds exact corner contents, which no retained change, run list or packed run takes yet.
+exactContentsRun ∷ ChangeRun → Bool
+exactContentsRun = \case
+  Exact (CornerExact _) → True
+  _ → False
 
 -- | How a level whose final cell is @final@ is retained over a source cell
 -- @source@: no run when the two are equal, the air tag for air, the mask tag

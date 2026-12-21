@@ -97,6 +97,11 @@ data QueryError
     RangeTooLarge !Integer !Int
   | -- | The answer would hold more runs than the limit; the field is the limit.
     TooManyRuns !Int
+  | -- | A retained run the read reached holds exact corner contents, which no
+    -- run list takes yet: the read is refused rather than answer them. Only
+    -- 'columnRunsOf' and 'highestOccupiedOf', which take their runs from the
+    -- caller, can meet one.
+    ExactCornersInRuns
   deriving stock (Eq, Show)
 
 -- | A maximal stretch of one value inside a range answer.
@@ -136,7 +141,8 @@ class Ground g where
   -- | 'columnRuns' of a column whose retained runs are given as a list instead of an overlay, as 'highestOccupiedOf' takes
   -- them: checked ranges, ascending and disjoint, each consumed once. The answer and the refusals are 'columnRuns' of the
   -- overlay these runs make. A reader that keeps its runs packed builds no overlay and holds only the answer so far: at
-  -- most the returned-run limit, and nothing of the runs once it returns.
+  -- most the returned-run limit, and nothing of the runs once it returns. A run it reaches that holds exact corner
+  -- contents refuses the read ('ExactCornersInRuns').
   columnRunsOf ∷ QueryLimits → g → Column → ZRange → [(ZRange, ChangeRun)] → Answer g (Either QueryError [Run])
 
   -- | The highest solid cell of a column, or 'Nothing' for an empty column.
@@ -149,8 +155,9 @@ class Ground g where
   -- and asks a source for no ground below the answer: over a function source ("Hetoimasia.Terrain.Generated") that is no chunk
   -- below it, and no sky level where a run at or above the highest level settles it. Levels at or above @Just ceiling@ that no
   -- run covers are air (a caller that has already read them as holding nothing); 'Nothing' reads the source at every level,
-  -- which is 'highestOccupied' of the overlay these runs make.
-  highestOccupiedOf ∷ g → Column → Maybe Int64 → [(ZRange, ChangeRun)] → Answer g (Maybe Occupied)
+  -- which is 'highestOccupied' of the overlay these runs make. A run it reaches that holds exact corner contents refuses the
+  -- read ('ExactCornersInRuns'); a run below the one that settles the answer is not read, as before.
+  highestOccupiedOf ∷ g → Column → Maybe Int64 → [(ZRange, ChangeRun)] → Answer g (Either QueryError (Maybe Occupied))
 
   -- | The materials the ground declares, in the order it declares them: a recipe's, or the function source's.
   groundMaterials ∷ g → [MaterialId]
@@ -181,7 +188,7 @@ instance Ground Source where
 
   highestOccupied source changes column = occupiedOf (highestIn (columnView source changes column))
 
-  highestOccupiedOf source column ceilingMay = occupied . go ceiling'
+  highestOccupiedOf source column ceilingMay = occupiedFromRuns . go ceiling'
     where
       ceiling' = maybe topExclusive (min topExclusive) ceilingMay
       view = columnView source emptyChanges column
@@ -211,7 +218,6 @@ instance Ground Source where
           Air → Nothing
           CornerSolid _ mask | cornerMaskValue mask == 0 → Nothing
           _ → Just (hi - 1, exact)
-      occupied = occupiedOf
 
   groundMaterials = sourceMaterialList
 
@@ -238,7 +244,7 @@ instance Ground (HeldSource s) where
   highestOccupied held changes column = occupiedOf <$> groundHighest held column changes
 
   highestOccupiedOf held column ceilingMay retained =
-    occupiedOf <$> groundHighestOf held column ceilingMay [(a, b, run) | (ZRange a b, run) ← retained]
+    occupiedFromRuns <$> groundHighestOf held column ceilingMay [(a, b, run) | (ZRange a b, run) ← retained]
 
   groundMaterials (HeldSource generated _) = generatedMaterialList generated
 
@@ -256,6 +262,13 @@ instance Ground HeldGround where
   groundMaterials (HeldGround held) = groundMaterials held
   readingGround (HeldGround held) edit = readingGround held edit
 
+
+-- | The occupant of a solid cell found over supplied runs. Only a run can hold exact corner contents there, and none is
+-- taken yet.
+occupiedFromRuns ∷ Maybe (Int64, Cell) → Either QueryError (Maybe Occupied)
+occupiedFromRuns = \case
+  Just (_, CornerExact _) → Left ExactCornersInRuns
+  found → Right (occupiedOf found)
 
 -- | The occupant of a found solid cell.
 occupiedOf ∷ Maybe (Int64, Cell) → Maybe Occupied
@@ -275,6 +288,7 @@ answerStream limit = collect 0 []
     collect !_ _ (Halt failure) = Left failure
     collect !count found (Emit a b c rest)
       | count >= bound = Right (Left (TooManyRuns bound))
+      | exactContents c = Right (Left ExactCornersInRuns)
       | otherwise = let !run = Run (ZRange a b) c in collect (count + 1) (run : found) rest
 
 -- | The answer of the coalesced runs of a column, refused at the first run past the returned-run limit. Every run is
@@ -288,7 +302,15 @@ answerRuns limit = collect 0 []
     collect !_ found [] = Right $! reverse found
     collect !count found ((a, b, c) : rest)
       | count >= bound = Left (TooManyRuns bound)
+      | exactContents c = Left ExactCornersInRuns
       | otherwise = let !run = Run (ZRange a b) c in collect (count + 1) (run : found) rest
+
+-- | Whether a cell of an answer holds exact corner contents. Only a supplied run can put one there, and 'returnedRunBytes'
+-- does not cover one, so the answer is refused ('ExactCornersInRuns').
+exactContents ∷ Cell → Bool
+exactContents = \case
+  CornerExact _ → True
+  _ → False
 
 -- | The most bytes one run of a column answer holds: its list cell, the run, its range and its cell, three words each. A
 -- material's name is the source's or the palette's, shared.

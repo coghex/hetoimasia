@@ -421,8 +421,8 @@ demandSpec = describe "what a read asks the caller for" $ do
     let retained = [(rng 100 101, Exact (solid "moss" 7))]
         changes = must (changesFromRuns limitless [(col 3 4, rng 100 101, Exact (solid "moss" 7))])
     onHeld tall [] $ \h → do
-      fmap occupantOf (highestOccupiedOf h (col 3 4) Nothing retained) `shouldBe` Right (Just (100, "moss", 7))
-      fmap occupantOf (highestOccupiedOf h (col 3 4) (Just 64) retained) `shouldBe` Right (Just (100, "moss", 7))
+      fmap (fmap occupantOf) (highestOccupiedOf h (col 3 4) Nothing retained) `shouldBe` Right (Right (Just (100, "moss", 7)))
+      fmap (fmap occupantOf) (highestOccupiedOf h (col 3 4) (Just 64) retained) `shouldBe` Right (Right (Just (100, "moss", 7)))
       fmap occupantOf (highestOccupied h changes (col 3 4)) `shouldBe` Right (Just (100, "moss", 7))
       -- below it the ground is still asked for
       cellAt h changes (tile 3 4 40) `shouldBe` Left (ChunkNeeded (origin 1))
@@ -432,8 +432,8 @@ demandSpec = describe "what a read asks the caller for" $ do
     let removals = reverse [(rng (2 * i) (2 * i + 1), Tagged ReplaceAir) | i ← [50 .. 59]]
         solidAt = (rng 90 91, Exact (solid "moss" 7))
     onHeld tall [] $ \h → do
-      fmap occupantOf (highestOccupiedOf h (col 3 4) Nothing (removals <> [solidAt])) `shouldBe` Right (Just (90, "moss", 7))
-      fmap occupantOf (highestOccupiedOf h (col 3 4) Nothing [solidAt]) `shouldBe` Right (Just (90, "moss", 7))
+      fmap (fmap occupantOf) (highestOccupiedOf h (col 3 4) Nothing (removals <> [solidAt])) `shouldBe` Right (Right (Just (90, "moss", 7)))
+      fmap (fmap occupantOf) (highestOccupiedOf h (col 3 4) Nothing [solidAt]) `shouldBe` Right (Right (Just (90, "moss", 7)))
       highestOccupiedOf h (col 3 4) Nothing removals `shouldBe` Left (ChunkNeeded (origin 1))
 
   it "does not read the ground under a higher retained solid: the list form answers as the overlay form" $ do
@@ -445,12 +445,12 @@ demandSpec = describe "what a read asks the caller for" $ do
         above' = concat [[(rng (200 + 4 * i) (201 + 4 * i), Tagged ReplaceAir), (rng (202 + 4 * i) (203 + 4 * i), Exact (solid "moss" 7))] | i ← [0 .. 4999]]
         last' = (rng 100000 100001, Exact (solid "grass" 3))
     onHeld unread [] $ \h → do
-      fmap occupantOf (highestOccupiedOf h (col 3 4) Nothing (last' : reverse above' <> [stone, removal 4])) `shouldBe` Right (Just (100000, "grass", 3))
-      fmap occupantOf (highestOccupiedOf h (col 3 4) Nothing (reverse above' <> [stone, removal 4])) `shouldBe` Right (Just (200 + 4 * 4999 + 2, "moss", 7))
+      fmap (fmap occupantOf) (highestOccupiedOf h (col 3 4) Nothing (last' : reverse above' <> [stone, removal 4])) `shouldBe` Right (Right (Just (100000, "grass", 3)))
+      fmap (fmap occupantOf) (highestOccupiedOf h (col 3 4) Nothing (reverse above' <> [stone, removal 4])) `shouldBe` Right (Right (Just (200 + 4 * 4999 + 2, "moss", 7)))
     forM_ [[removal 4, stone], [removal 4, removal 10, removal 20, stone], [stone]] $ \retained → do
       let changes = must (changesFromRuns limitless [(col 3 4, r, c) | (r, c) ← retained])
       onHeld unread [] $ \h → do
-        fmap occupantOf (highestOccupiedOf h (col 3 4) Nothing (reverse retained)) `shouldBe` Right (Just (100, "stone", 15))
+        fmap (fmap occupantOf) (highestOccupiedOf h (col 3 4) Nothing (reverse retained)) `shouldBe` Right (Right (Just (100, "stone", 15)))
         fmap occupantOf (highestOccupied h changes (col 3 4)) `shouldBe` Right (Just (100, "stone", 15))
 
   it "answers at the run or the ground that settles it, and does not force the list or ask for ground below" $ do
@@ -459,21 +459,21 @@ demandSpec = describe "what a read asks the caller for" $ do
         solidRun = (rng 90 91, Exact (solid "moss" 7))
     -- a solid run settles it: nothing after it is looked at, and no ground is asked for
     onHeld (forbidding [] tall) [] $ \h → do
-      fmap occupantOf (highestOccupiedOf h (col 3 4) Nothing (solidRun : beyond)) `shouldBe` Right (Just (90, "moss", 7))
-      fmap occupantOf (highestOccupiedOf h (col 3 4) (Just 64) (removal 120 125 : solidRun : beyond)) `shouldBe` Right (Just (90, "moss", 7))
+      fmap (fmap occupantOf) (highestOccupiedOf h (col 3 4) Nothing (solidRun : beyond)) `shouldBe` Right (Right (Just (90, "moss", 7)))
+      fmap (fmap occupantOf) (highestOccupiedOf h (col 3 4) (Just 64) (removal 120 125 : solidRun : beyond)) `shouldBe` Right (Right (Just (90, "moss", 7)))
     -- ground settles it: no chunk below the answer is asked for, and the list is forced no further than the run under the gap
     onHeld (forbidding [key 0 0 1] tall) [key 0 0 1] $ \h →
-      fmap occupantOf (highestOccupiedOf h (col 3 4) Nothing (removal 100 110 : removal 10 12 : beyond)) `shouldBe` Right (Just (63, "stone", 15))
+      fmap (fmap occupantOf) (highestOccupiedOf h (col 3 4) Nothing (removal 100 110 : removal 10 12 : beyond)) `shouldBe` Right (Right (Just (63, "stone", 15)))
     -- a removal of every supported level leaves nothing, and nothing after it is looked at
     onHeld (forbidding [] tall) [] $ \h → do
       let everything = (rng axisMinValue (axisMaxValue + 1), Tagged ReplaceAir)
-      highestOccupiedOf h (col 3 4) Nothing [everything, beyond] `shouldBe` Right Nothing
-      highestOccupiedOf h (col 3 4) (Just 3) [everything, beyond] `shouldBe` Right Nothing
+      highestOccupiedOf h (col 3 4) Nothing [everything, beyond] `shouldBe` Right (Right Nothing)
+      highestOccupiedOf h (col 3 4) (Just 3) [everything, beyond] `shouldBe` Right (Right Nothing)
     -- a run at or above the highest level that is an exact solid answers without the sky level
     let noSky = flat {gSpec = specOf 0 64 (error "the sky-level function was called") (\_ _ _ → error "the chunk function was called")}
     onHeld noSky [] $ \h → do
-      fmap occupantOf (highestOccupiedOf h (col 3 4) Nothing [(rng 64 66, Exact (solid "moss" 7)), (rng 10 12, Tagged ReplaceAir)]) `shouldBe` Right (Just (65, "moss", 7))
-      fmap occupantOf (highestOccupiedOf h (col 3 4) Nothing (solidRun : beyond)) `shouldBe` Right (Just (90, "moss", 7))
+      fmap (fmap occupantOf) (highestOccupiedOf h (col 3 4) Nothing [(rng 64 66, Exact (solid "moss" 7)), (rng 10 12, Tagged ReplaceAir)]) `shouldBe` Right (Right (Just (65, "moss", 7)))
+      fmap (fmap occupantOf) (highestOccupiedOf h (col 3 4) Nothing (solidRun : beyond)) `shouldBe` Right (Right (Just (90, "moss", 7)))
 
   it "takes a retained run that fixes its cells for the whole of its span, whatever the ground under it" $ do
     let unread = flat {gSpec = specOf 0 64 (error "the sky-level function was called") (\_ _ _ → error "the chunk function was called")}
@@ -483,7 +483,7 @@ demandSpec = describe "what a read asks the caller for" $ do
       fmap (fmap runsOf) (columnRuns defaultQueryLimits h exact (col 3 4) (rng 3 4)) `shouldBe` Right (Right [(3, 4, solid "moss" 7)])
       fmap (fmap runsOf) (columnRunsOf defaultQueryLimits h (col 3 4) (rng 0 64) cleared) `shouldBe` Right (Right [(0, 64, Air)])
       -- a removal over 64 levels is not walked chunk by chunk: the highest cell under it is the named material
-      fmap occupantOf (highestOccupiedOf h (col 3 4) (Just 64) cleared) `shouldBe` Right (Just (-1, "stone", 15))
+      fmap (fmap occupantOf) (highestOccupiedOf h (col 3 4) (Just 64) cleared) `shouldBe` Right (Right (Just (-1, "stone", 15)))
 
   it "materializes sparsely: the column that needs an absent chunk names it, and nothing is returned" $ do
     -- the two columns are in different horizontal regions and have different ground
@@ -506,9 +506,9 @@ demandSpec = describe "what a read asks the caller for" $ do
     onHeld flat [key 0 0 (-1), key 0 0 0] $ \h → do
       columnRunsOf defaultQueryLimits h (col 3 4) (rng (-2) 30) retained `shouldBe` columnRuns defaultQueryLimits h changes (col 3 4) (rng (-2) 30)
       -- the list form of the highest-occupied read takes its runs highest first
-      fmap occupantOf (highestOccupiedOf h (col 3 4) Nothing (reverse retained)) `shouldBe` Right (Just (21, "moss", 3))
-      fmap occupantOf (highestOccupiedOf h (col 3 4) (Just 8) []) `shouldBe` Right (Just (7, "dirt", 15))
-      fmap occupantOf (highestOccupiedOf h (col 3 4) (Just 8) [(rng 6 8, Tagged ReplaceAir)]) `shouldBe` Right (Just (5, "dirt", 15))
+      fmap (fmap occupantOf) (highestOccupiedOf h (col 3 4) Nothing (reverse retained)) `shouldBe` Right (Right (Just (21, "moss", 3)))
+      fmap (fmap occupantOf) (highestOccupiedOf h (col 3 4) (Just 8) []) `shouldBe` Right (Right (Just (7, "dirt", 15)))
+      fmap (fmap occupantOf) (highestOccupiedOf h (col 3 4) (Just 8) [(rng 6 8, Tagged ReplaceAir)]) `shouldBe` Right (Right (Just (5, "dirt", 15)))
 
 heldGroundSpec ∷ Spec
 heldGroundSpec = describe "ground held with no type parameter" $

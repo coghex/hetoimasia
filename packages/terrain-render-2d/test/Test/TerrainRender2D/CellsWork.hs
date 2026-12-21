@@ -173,7 +173,7 @@ removalsDimension assets g = pure (assets, scene)
     removals =
       [(Column (axis x) (axis y), ready (far i) (far i + 2), Tagged ReplaceAir) | i ← [0 .. n - 1]]
         <> [(Column (axis (100 + toInteger i)) (axis (100 + toInteger i)), ready 0 1, Tagged ReplaceAir) | i ← [0 .. n - 1]]
-    scene = let s = markedScene assets in s {sceneFacts = (sceneFacts s) {factsChanges = addChangeRuns (factsChanges (sceneFacts s)) removals}}
+    scene = let s = markedScene assets in s {sceneFacts = (sceneFacts s) {factsChanges = either (error . show) id (addChangeRuns (factsChanges (sceneFacts s)) removals)}}
 
 viewportDimension assets g = pure (assets, scene)
   where

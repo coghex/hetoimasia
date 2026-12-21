@@ -140,7 +140,7 @@ module Hetoimasia.Terrain.Changes
   , packedOverlayBytes
   ) where
 
-import Control.Monad (guard)
+import Control.Monad (foldM, guard)
 import Control.Monad.ST (ST, runST)
 import Data.Bits (complement, (.&.))
 import Data.Int (Int64)
@@ -282,6 +282,9 @@ data ChangeError
   = -- | The result would hold more runs than the limit; the field is the
     -- limit.
     TooManyRemovedIntervals !Int
+  | -- | A supplied run holds exact corner contents, which no retained change
+    -- takes yet: the whole input is refused and nothing is built.
+    ExactCornersNotRetained
   deriving stock (Eq, Show)
 
 -- | A successful removal: whether anything changed and the complete result. When
@@ -546,21 +549,26 @@ changesFromReplacements limits runs
 
 -- | Canonical changes from retained runs of every kind, tagged or exact, as a reload of a store's runs hands them
 -- back: a later run replaces what an earlier one set at the same levels, touching runs of one value coalesce
--- whatever the order, and a mask of zero is air. A result with more runs than the limit is refused. No cell of a
+-- whatever the order, and a mask of zero is air. A run holding exact corner contents is refused
+-- ('ExactCornersNotRetained'), and a result with more runs than the limit is refused. No cell of a
 -- run is visited. 'changesFromReplacements' is this function over tagged runs alone.
 changesFromRuns ∷ ChangeLimits → [(Column, ZRange, ChangeRun)] → Either ChangeError Changes
-changesFromRuns limits runs
-  | changeRuns changes > limitRemovedIntervals limits =
-      Left (TooManyRemovedIntervals (limitRemovedIntervals limits))
-  | otherwise = Right changes
-  where
-    changes = addChangeRuns emptyChanges runs
+changesFromRuns limits runs = do
+  changes ← addChangeRuns emptyChanges runs
+  if changeRuns changes > limitRemovedIntervals limits
+    then Left (TooManyRemovedIntervals (limitRemovedIntervals limits))
+    else Right changes
 
 -- | The overlay with these runs added to it, in order, as 'changesFromRuns' adds them to an empty one: a caller that
 -- reads its runs a batch at a time adds each batch as it arrives and keeps no list of the runs. A later run replaces what
--- an earlier one set at the same levels, and a mask of zero is air. The result is in the map form.
-addChangeRuns ∷ Changes → [(Column, ZRange, ChangeRun)] → Changes
-addChangeRuns = foldl' (\acc (column, ZRange lo hi, run) → assignRange column lo hi (const (Set (canonicalRun run))) acc)
+-- an earlier one set at the same levels, and a mask of zero is air. The result is in the map form. A run holding exact
+-- corner contents refuses the whole batch ('ExactCornersNotRetained') at that run: exact contents are not retained yet.
+addChangeRuns ∷ Changes → [(Column, ZRange, ChangeRun)] → Either ChangeError Changes
+addChangeRuns = foldM add
+  where
+    add acc (column, ZRange lo hi, run)
+      | exactContentsRun run = Left ExactCornersNotRetained
+      | otherwise = Right $! assignRange column lo hi (const (Set (canonicalRun run))) acc
 
 -- | A packed overlay being written, run by run, in arrays allocated at its capacities.
 newtype ChangesBuilder s = ChangesBuilder (Builder s)
