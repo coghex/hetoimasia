@@ -14,7 +14,7 @@ import Data.Int (Int64)
 import Data.List (sort)
 import qualified Data.Map.Strict as Map
 import GHC.Conc (getAllocationCounter)
-import Hetoimasia.Terrain.Cell (Cell (..), Column, MaterialId, cellOccupant, mkColumn, mkMaterialId, mkZRange, zRangeHi, zRangeLo)
+import Hetoimasia.Terrain.Cell (Cell (..), Column, CornerFill (..), MaterialId, cellOccupant, mkColumn, mkCornerCell, mkMaterialId, mkZRange, zRangeHi, zRangeLo)
 import Hetoimasia.Terrain.Changes
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, axisValue, composeTile, mkLocalCoord, tileCoord)
 import qualified Hetoimasia.Terrain.Discovery as D
@@ -45,7 +45,7 @@ import Hetoimasia.Terrain.Runtime.Backed.Txn (Io (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (WorkClass (..))
 import Hetoimasia.Terrain.Runtime.Store.Admission (readerPinnedCacheBytes)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (StoreIdentity (..))
-import Hetoimasia.Terrain.Shape (CornerMask, mkCornerMask)
+import Hetoimasia.Terrain.Shape (Corner (..), CornerMask, mkCornerMask)
 import Test.Hspec
 import Test.TerrainRuntime.ExactRegional (commitRecords)
 import qualified Test.TerrainRuntime.Fixtures as F
@@ -323,6 +323,14 @@ spec = describe "what a reader's overlay holds" $ do
         (_, payload', _) = columnsSegmentStats resident1 touched
     -- the segments are what the region gained over all its columns, two, not the three its gaining columns gained
     overStone (\source → runGeneratedJob (holding source noChunks) changes palette0 resident0 region cover) `shouldBe` Right (palette1, resident1, Cost 3 2 (payload' - payload))
+    -- exact corner contents in the last column, which the detail itself could hold, refuse the whole load and give nothing of
+    -- the columns before it; a load of the same changes that does not reach them is as it was
+    let contents = either (error . show) id (mkCornerCell [(NorthWest, material, PartialCorner 3)])
+    withContents ← packed ([(column x 0, z, masked z) | x ← [0 .. 2], z ← [1, 2, 7]] <> [(column 2 0, 8, Exact contents)])
+    let load over = overStone (\source → runGeneratedJob (holding source noChunks) withContents palette0 resident0 region over)
+    overGround (overStone (\source → materializeReusing 32 (holding source noChunks) withContents palette0 resident0 pieces)) >>= (`shouldSatisfy` either (const False) (const True))
+    either (const Nothing) Just (load cover) `shouldBe` Nothing
+    load (box 0 2 4 `coverageUnion` box 2 5 8) `shouldSatisfy` either (const False) (const True)
 
   it "refuses for a load the coverages whose pieces cannot be made, as making them all refuses" $ do
     let cover = either (error . show) id (coverageBox 0 2 0 2 0 1)

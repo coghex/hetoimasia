@@ -132,7 +132,7 @@ encodingSpec = describe "value encodings" $ do
     (segmentEncoding s, segmentPayloadBytes s) `shouldBe` (Dense, 68)
   it "keeps a run word as its exclusive end above its 17-bit value, ascending and coalesced" $ do
     let s = build 0 (replicate 20 b <> replicate 12 c)
-    segmentRunWords s `shouldBe` [20 * 131072 + 0x1002F, 32 * 131072 + 0x10037]
+    segmentRunWords s `shouldBe` Right [20 * 131072 + 0x1002F, 32 * 131072 + 0x10037]
   it "switches at the threshold for other lengths: runs only while 4R < 2N + ceil (N / 8)" $ do
     -- N = 10: dense costs 22 bytes; five runs cost 20 < 22 (runs); six cost 24 (dense).
     let pattern' r = concat [if i == r - 1 then replicate (10 - (r - 1)) (cell i) else [cell i] | i ← [0 .. r - 1]]
@@ -149,16 +149,16 @@ encodingSpec = describe "value encodings" $ do
   it "decodes every encoding to the cells it was built from, by direct and by searched lookup" $
     forM_ patterns $ \cells → do
       let s = build 64 cells
-      segmentCells s `shouldBe` cells
-      [segmentLookup s (axis (64 + toInteger i)) | i ← [0 .. length cells - 1]] `shouldBe` map Just cells
-      segmentLookup s (axis 63) `shouldBe` Nothing
-      segmentLookup s (axis (64 + toInteger (length cells))) `shouldBe` Nothing
+      segmentCells s `shouldBe` Right cells
+      [segmentLookup s (axis (64 + toInteger i)) | i ← [0 .. length cells - 1]] `shouldBe` map PackedValue cells
+      segmentLookup s (axis 63) `shouldBe` PackedAbsent
+      segmentLookup s (axis (64 + toInteger (length cells))) `shouldBe` PackedAbsent
   it "decodes random contents identically whatever encoding was chosen" $
     property $ forAll (oneof [genCells, genCellsFrom (air : a : c : cornerCells)]) $ \cells →
       let s = build 96 cells
        in conjoin
-            [ segmentCells s === cells
-            , map (segmentLookup s . axis . (96 +) . toInteger) [0 .. length cells - 1] === map Just cells
+            [ segmentCells s === Right cells
+            , map (segmentLookup s . axis . (96 +) . toInteger) [0 .. length cells - 1] === map PackedValue cells
             , segmentPayloadBytes s === modelBytes cells
             ]
   where
@@ -237,10 +237,10 @@ updateSpec = describe "updating a segment" $ do
         copy = original
         _ = either (error . show) id (updateSegment original [(axis 0, b), (axis 31, c)])
     original `shouldBe` copy
-    segmentCells original `shouldBe` replicate 32 a
+    segmentCells original `shouldBe` Right (replicate 32 a)
   it "takes the last of two updates to one level" $ do
     let s = either (error . show) id (updateSegment (build 0 [a, a, a]) [(axis 1, b), (axis 1, c)])
-    segmentCells s `shouldBe` [a, c, a]
+    segmentCells s `shouldBe` Right [a, c, a]
   it "refuses a level outside the segment and builds nothing" $ do
     updateSegment (build 4 [a, a]) [(axis 6, b)] `shouldBe` Left (LevelNotInSegment 6)
     updateSegment (build 4 [a, a]) [(axis 4, b), (axis 3, b)] `shouldBe` Left (LevelNotInSegment 3)
@@ -249,9 +249,9 @@ updateSpec = describe "updating a segment" $ do
     (segmentStart s, segmentLength s, segmentPayloadBytes s) `shouldBe` (axis 100, 1, 3)
   it "slices a segment to a clipped interval" $ do
     let s = build 10 [a, b, c, a]
-    segmentSlice s 11 13 `shouldBe` Just (axis 11, [b, c])
-    segmentSlice s 0 11 `shouldBe` Just (axis 10, [a])
-    segmentSlice s 14 20 `shouldBe` Nothing
+    segmentSlice s 11 13 `shouldBe` Right (Just (axis 11, [b, c]))
+    segmentSlice s 0 11 `shouldBe` Right (Just (axis 10, [a]))
+    segmentSlice s 14 20 `shouldBe` Right Nothing
 
 -- | A fixture key: the corner mask's key.
 cornerK ∷ Int → ShapeKey
@@ -271,7 +271,7 @@ cornerCells = [stone (cornerK 15), stone (cornerK 1), either (error . show) id (
     palette2 = snd (mustIntern "other" stonePalette)
 
 keysOf ∷ Palette → Segment → [Maybe (MaterialId, ShapeKey)]
-keysOf palette = map (either (error . show) id . unpackKey palette) . segmentCells
+keysOf palette = map (either (error . show) id . unpackKey palette) . either (error . show) id . segmentCells
 
 -- | The tagged storage: bit 16 marks every occupied value, and a clear-tag word
 -- is the retired side family, which is refused.
@@ -339,14 +339,14 @@ cornerSpec = describe "the family tag" $ do
   it "stores a uniform solid as 3 bytes and uniform air as 2" $ do
     let solid = build 0 (replicate 32 (stone (cornerK 15)))
     (segmentEncoding solid, segmentPayloadBytes solid) `shouldBe` (Uniform, 3)
-    segmentCells solid `shouldBe` replicate 32 (stone (cornerK 15))
+    segmentCells solid `shouldBe` Right (replicate 32 (stone (cornerK 15)))
     segmentPayloadBytes (build 0 (replicate 32 packedAir)) `shouldBe` 2
   it "keeps adjacent cells of different masks in separate runs" $ do
     let m12 = stone (cornerK 12)
         m15 = stone (cornerK 15)
         s = build 0 (replicate 20 m12 <> replicate 12 m15)
     (segmentEncoding s, segmentRunCount s, segmentPayloadBytes s) `shouldBe` (Runs, Just 2, 8)
-    segmentRunWords s `shouldBe` [20 * 131072 + 0x1001C, 32 * 131072 + 0x1001F]
+    segmentRunWords s `shouldBe` Right [20 * 131072 + 0x1001C, 32 * 131072 + 0x1001F]
     keysOf stonePalette s `shouldBe` replicate 20 (Just (mustMaterial "stone", cornerK 12)) <> replicate 12 (Just (mustMaterial "stone", cornerK 15))
     map segmentLookupBits [0, 19, 20, 31] `shouldBe` [0x1001C, 0x1001C, 0x1001F, 0x1001F]
   it "tags a dense segment with one bit per cell, and prefers runs only below that cost" $ do
@@ -359,7 +359,7 @@ cornerSpec = describe "the family tag" $ do
     (segmentEncoding sixteen, segmentPayloadBytes sixteen, segmentRunCount sixteen) `shouldBe` (Runs, 64, Just 16)
     (segmentEncoding seventeen, segmentPayloadBytes seventeen) `shouldBe` (Dense, 68)
     (segmentEncoding alternating, segmentPayloadBytes alternating) `shouldBe` (Dense, 68)
-    segmentCells alternating `shouldBe` concat (replicate 16 [m12, m15])
+    segmentCells alternating `shouldBe` Right (concat (replicate 16 [m12, m15]))
     keysOf stonePalette alternating `shouldBe` take 32 (cycle [Just (mustMaterial "stone", cornerK 12), Just (mustMaterial "stone", cornerK 15)])
     -- Three cells, two runs: 8 run bytes against 6 value bytes and one tag byte.
     let small = build 0 [m12, m12, m15]
@@ -384,13 +384,13 @@ cornerSpec = describe "the family tag" $ do
         mixed = edit base [(axis (toInteger i), m15) | i ← [1, 3 .. 31 ∷ Int]]
         cleared = edit mixed [(axis (toInteger i), m12) | i ← [1, 3 .. 31 ∷ Int]]
     (segmentEncoding withOther, segmentRunCount withOther, segmentPayloadBytes withOther) `shouldBe` (Runs, Just 3, 12)
-    segmentLookup withOther (axis 10) `shouldBe` Just m15
-    segmentLookup withOther (axis 9) `shouldBe` Just m12
+    segmentLookup withOther (axis 10) `shouldBe` PackedValue m15
+    segmentLookup withOther (axis 9) `shouldBe` PackedValue m12
     (segmentEncoding mixed, segmentPayloadBytes mixed) `shouldBe` (Dense, 68)
-    segmentSlice mixed 2 6 `shouldBe` Just (axis 2, [m12, m15, m12, m15])
+    segmentSlice mixed 2 6 `shouldBe` Right (Just (axis 2, [m12, m15, m12, m15]))
     (segmentEncoding cleared, segmentPayloadBytes cleared) `shouldBe` (Uniform, 3)
     -- The predecessor stays valid and unchanged.
-    segmentCells base `shouldBe` replicate 32 m12
+    segmentCells base `shouldBe` Right (replicate 32 m12)
   it "rebuilds a slice from its returned start and cells to the same keys, run count and charge" $ do
     let m12 = stone (cornerK 12)
         m15 = stone (cornerK 15)
@@ -398,8 +398,8 @@ cornerSpec = describe "the family tag" $ do
         source = build 0 (replicate 20 m12 <> replicate 12 m15)
         alternating = build 0 (concat (replicate 16 [m12, m15]))
         rebuilt segment lo hi = case segmentSlice segment lo hi of
-          Just (start, cells) → either (error . show) id (buildSegment start cells)
-          Nothing → error "the slice is empty"
+          Right (Just (start, cells)) → either (error . show) id (buildSegment start cells)
+          _ → error "the slice is empty"
         crossing = rebuilt source 18 23
         mask15Only = rebuilt source 22 30
         mask12Only = rebuilt source 2 8
@@ -418,6 +418,8 @@ cornerSpec = describe "the family tag" $ do
   it "refuses an update at a level outside the segment without building a mixed one" $ do
     let s = build 4 [stone (cornerK 12), stone (cornerK 12)]
     updateSegment s [(axis 5, stone (cornerK 15)), (axis 9, stone (cornerK 15))] `shouldBe` Left (LevelNotInSegment 9)
-    segmentCells s `shouldBe` [stone (cornerK 12), stone (cornerK 12)]
+    segmentCells s `shouldBe` Right [stone (cornerK 12), stone (cornerK 12)]
   where
-    segmentLookupBits z = maybe 0 packedBits (segmentLookup (build 0 (replicate 20 (stone (cornerK 12)) <> replicate 12 (stone (cornerK 15)))) (axis z)) ∷ Word32
+    segmentLookupBits z = case segmentLookup (build 0 (replicate 20 (stone (cornerK 12)) <> replicate 12 (stone (cornerK 15)))) (axis z) of
+      PackedValue packed → packedBits packed
+      _ → 0
