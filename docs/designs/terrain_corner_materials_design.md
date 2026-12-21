@@ -437,6 +437,17 @@ fixtures. Fold overlapping cases into these guarantees.
 
 ### MAT-5. Carry exact cells through native reads and copies
 
+> **Readiness note from PR #988.** Specify how staged answers with four
+> partial corners fit the service charge. Measure direct and preparing
+> hosts against [WaitingFootprint](../../packages/terrain-runtime/test/Test/TerrainRuntime/WaitingFootprint.hs).
+> Today's cell bounds are 256 and 280 bytes and surface bounds are 312 and
+> 344 bytes respectively, within the 384-byte reservation. The manager's
+> estimate of 450–500 bytes for an exceptional answer is unmeasured.
+> Use compact storage or explicitly fund the additional retention before
+> admitting such reads. Preserve ordinary bounds. For any slice changing a
+> type held by a waiting record, run the terrain-runtime tests matching
+> `A staged read's record`.
+
 - **Outcome:** Pinned reads, reload, regional copies and surfaces agree.
 - **Scope / Out of scope:** Runtime readers, holds, scratch and copy accounting. No new writers.
 - **Phase & ordering:** 1, critical path
