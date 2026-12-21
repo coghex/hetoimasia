@@ -208,7 +208,11 @@ cell refuses with them. Runs supplied by a caller are refused too:
 that holds them (`ExactCornersNotRetained`), so no retained change holds one,
 and `columnRunsOf` and `highestOccupiedOf` refuse the read when a run they reach
 holds them (`ExactCornersInRuns`). Those reads still stream: a run they never
-reach, below the answer or outside the range, is not read. The Lua provider refuses a reply that would hold them
+reach, below the answer or outside the range, is not read. Discovery takes
+none from its records either: a run record holding them is malformed wherever
+it is read, so restoring a retained value (`retainedFromRecords`), a floor read
+(`BadFloor`) and a read in key order (`MalformedRecord`) refuse it, and so does
+every store that decodes a run (`validRun`). The Lua provider refuses a reply that would hold them
 rather than name one material, and the 2D terrain plan refuses a level that
 holds them (`CellExactContents` in `hetoimasia-terrain-render-2d`). Air,
 corner solids, mask zero, ordinary cell layout and every packed format are
