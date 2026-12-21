@@ -553,10 +553,13 @@ kind with its source's type parameter hidden, and answers as it does.
   the run count is decided by pulling at most one run past the limit. Every run of
   an answer is built before it returns, each at most `returnedRunBytes` (96), and
   it keeps nothing of the overlay.
-- `highestOccupied` answers the highest solid cell with its `Occupant`
-  (`occupiedOccupant`: the uniform material, or the exact contents of every
-  corner) and tagged `ShapeKey` (`occupiedShape`), or `Nothing` for an empty
-  column. `occupiedCell` gives the cell itself.
+- `highestOccupied` answers the highest solid cell as an `Occupied`, or
+  `Nothing` for an empty column. An `Occupied` is a level (`occupiedLevel`)
+  and the cell exactly as it is held (`occupiedCell`). Its constructor is
+  private: `mkOccupied` makes one from a level and a cell, `Nothing` for air.
+  The `Occupant` (`occupiedOccupant`: the uniform material, or the exact
+  contents of every corner) and the tagged `ShapeKey` (`occupiedShape`) are
+  what `cellOccupant` gives for that cell, so they can never disagree with it.
 - `columnRunsOf` and `highestOccupiedOf` are those two answers from a list of disjoint runs over checked ranges (`ZRange`) instead of an overlay, holding no run once passed:
   `columnRunsOf` takes them ascending and `highestOccupiedOf` highest first. `highestOccupiedOf` walks down from the top (the ceiling, or the highest level of the source), answers at
   the first solid cell it reaches, never forces the list past the run that settles it, and asks a source for no ground below the answer. For
