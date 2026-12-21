@@ -73,6 +73,7 @@ module Hetoimasia.Terrain.Internal.Discovery.Core
   , stageReplacementTraced
   , replacementSeals
   , validRun
+  , workRecordSupported
   , touchingRunsJoin
   , NarrowOutcome (..)
   , stageNarrowing
@@ -188,11 +189,11 @@ import Data.Int (Int8)
 import Data.Word (Word64, Word8)
 import Control.Monad (forM, forM_, join, unless, when)
 import Data.List (sort, sortOn)
-import Hetoimasia.Terrain.Cell (Cell (..), Column (..), MaterialId, ZRange, cellOccupant, cellShapeKey, cornerCell, mkZRange)
+import Hetoimasia.Terrain.Cell (Cell (..), Column (..), MaterialId, ZRange, cellOccupant, cellShapeKey, mkZRange)
 import Hetoimasia.Terrain.Changes (CellReplacement (..), Replacement (..), narrowedCell, observationStaleOver, resolveReplacementsOver)
 import qualified Hetoimasia.Terrain.Internal.Changes as Retention
 import Hetoimasia.Terrain.Internal.Changes (Rewrite (..), retainFinal)
-import Hetoimasia.Terrain.Internal.Cell (bottomLevel, topExclusive)
+import Hetoimasia.Terrain.Internal.Cell (bottomLevel, maskedCell, topExclusive)
 import Hetoimasia.Terrain.Changes (emptyChanges)
 import Hetoimasia.Terrain.Internal.Shape (CornerMask, ShapeKey, allShapeKeys, cornerMaskValue, resolveCorner)
 import Hetoimasia.Terrain.Coordinate (LocalCoord, RegionCoord (..), TileCoord (..), axisValue, decomposeTile, localX, localY, localZ, translateTile)
@@ -219,7 +220,7 @@ import Hetoimasia.Terrain.Internal.Discovery.Grid
 import Hetoimasia.Terrain.Internal.Discovery.Limits
 import Hetoimasia.Terrain.Internal.Discovery.Records
 import Hetoimasia.Terrain.Internal.Discovery.Volume (solidAdded, voidAdded, voidsOverlap)
-import Hetoimasia.Terrain.Internal.Discovery.Work (Piece (..), WorkFetch (..), WorkKey (..), WorkLookup (..), WorkProvider (..), WorkRecord, backingProvider, emptyBacking, workBytes, workKeyBytes)
+import Hetoimasia.Terrain.Internal.Discovery.Work (ClosureProgress (..), Open (..), Phase (..), Piece (..), WorkFetch (..), WorkKey (..), WorkLookup (..), WorkProvider (..), WorkRecord (..), backingProvider, emptyBacking, workBytes, workKeyBytes)
 import Hetoimasia.Terrain.Internal.Generated (Chunks, GeneratedSource, HeldSource (..), PackedChunk, chunkRegion, generatedHighest, generatedLowest, generatedMaterialList, generatedSky, groundCellAt, heldRegions, holdChunk, noChunks, regionSupported, withColumnSkies)
 import Hetoimasia.Terrain.Internal.Pockets (CellClass (..), ChunkPockets, PocketId (..), Pocket (..), cellClass, chunkPocketsOver, pocketList)
 import Hetoimasia.Terrain.Internal.Source (Source, sourceMaterialList)
@@ -751,7 +752,9 @@ getRec key = M $ \_ p s → case Map.lookup key (sOverlay s) of
     Nothing → case charge ChargeRead s of
       Left (cap, needed) → Left (failure (StopCapacity cap needed) s)
       Right s1 → case fetchRecord p key of
-        Found r → Right (Just r, s1 {sCache = Map.insert key (Just r) (sCache s1)})
+        Found r
+          | suppliedRunRecord r → Right (Just r, s1 {sCache = Map.insert key (Just r) (sCache s1)})
+          | otherwise → Left (failure (StopCorrupt (MalformedRecord key)) s1)
         Absent → Right (Nothing, s1 {sCache = Map.insert key Nothing (sCache s1)})
         Unavailable k → Left (failure (StopMissing k) s1)
 
@@ -824,6 +827,38 @@ holdRetained stop = M $ \_ _ s →
         then Left (failure (stop retained) s)
         else Right ((), s)
 
+-- | Whether a record the provider supplied holds a run discovery takes: a run holding exact corner contents
+-- is refused as malformed wherever it is read, by key ('getRec'), in order ('nextRecord'), as a floor
+-- ('validRun') or when a retained value is rebuilt ('retainedFromRecords'). Any other record is checked
+-- where it is used, as before.
+suppliedRunRecord ∷ Record → Bool
+suppliedRunRecord r = maybe True (runSupported . snd) (recordRun r)
+
+-- | Whether a run holds no exact corner contents, which no run discovery keeps takes yet.
+runSupported ∷ RunValue → Bool
+runSupported run = case rvBody run of
+  BodyExact (CornerExact _) → False
+  _ → True
+
+-- | Whether a private record the work provider supplied holds no exact corner contents: none in the
+-- entries or the run being built of a preparation's control record, and no run holding them among its
+-- outputs. 'Provider' and 'WorkProvider' are the only two windows through which discovery reads records it
+-- did not just make; a record of either that holds them is refused, the first by 'suppliedRunRecord' and
+-- 'validRun', the second by this ('privateGet', 'privateAbove' and a finished preparation's reads).
+workRecordSupported ∷ WorkRecord → Bool
+workRecordSupported = \case
+  WorkState progress →
+    all (\entry → ordinary (replaceObserved entry) && ordinary (replaceFinal entry)) (progressEntries progress)
+      && case progressPhase progress of
+        Runs _ (Just (Open _ _ _ (PieceRun run))) → runSupported run
+        _ → True
+  WorkWrites (Just record) → suppliedRunRecord record
+  _ → True
+  where
+    ordinary = \case
+      CornerExact _ → False
+      _ → True
+
 -- | The record of the least key above a key: one read, ignoring staged writes.
 nextRecord ∷ Maybe RecordKey → M (Maybe (RecordKey, Record))
 nextRecord after = M $ \_ p s → case Map.lookup after (sNext s) of
@@ -832,7 +867,7 @@ nextRecord after = M $ \_ p s → case Map.lookup after (sNext s) of
     Left (cap, needed) → Left (failure (StopCapacity cap needed) s)
     Right s1 → case fetchNext p after of
       Found (k, r)
-        | maybe True (< k) after → Right (Just (k, r), s1 {sNext = Map.insert after (Just (k, r)) (sNext s1)})
+        | maybe True (< k) after && suppliedRunRecord r → Right (Just (k, r), s1 {sNext = Map.insert after (Just (k, r)) (sNext s1)})
         | otherwise → Left (failure (StopCorrupt (MalformedRecord k)) s1)
       Absent → Right (Nothing, s1 {sNext = Map.insert after Nothing (sNext s1)})
       Unavailable k → Left (failure (StopMissing k) s1)
@@ -847,7 +882,9 @@ privateGet key = M $ \_ _ s → case Map.lookup key (sWork s) of
     Nothing → case charge ChargeRead s >>= (if key == WorkProgress then charge (ChargeOutput (controlRecordBytes - maxRecordBytes)) else Right) of
       Left (cap, needed) → Left (failure (StopCapacity cap needed) s)
       Right s1 → case workRecord (sBacking s1) key of
-        WorkFound r → Right (Just r, s1 {sWorkCache = Map.insert key (Just r) (sWorkCache s1)})
+        WorkFound r
+          | workRecordSupported r → Right (Just r, s1 {sWorkCache = Map.insert key (Just r) (sWorkCache s1)})
+          | otherwise → Left (failure (StopCorrupt BadAccounting) s1)
         WorkAbsent → Right (Nothing, s1 {sWorkCache = Map.insert key Nothing (sWorkCache s1)})
         WorkUnavailable k → Left (failure (StopWork k) s1)
 
@@ -871,7 +908,9 @@ privateAbove key = do
         Right s1 →
           let remember r = kept r e p s1 {sWorkAbove = Map.insert from r (sWorkAbove s1)}
            in case workAbove (sBacking s1) from of
-                WorkFound found → remember (Just found)
+                WorkFound found
+                  | workRecordSupported (snd found) → remember (Just found)
+                  | otherwise → Left (failure (StopCorrupt BadAccounting) s1)
                 WorkAbsent → remember Nothing
                 WorkUnavailable k → Left (failure (StopWork k) s1)
     -- one this operation deleted is passed over; one it replaced answers through its own write
@@ -887,13 +926,15 @@ askRebuilt ∷ M Bool
 askRebuilt = M (\_ p s → Right (providerRebuilt p, s))
 
 -- | Whether a run can be one over the levels @[lo, hi)@: a mask is never zero, since zero is air; an
--- exact cell is a solid; a run that names its node covers one level unless it is air; a run that
+-- exact cell is a corner solid, never air and never exact corner contents, which no retained run takes
+-- yet ('suppliedRunRecord'); a run that names its node covers one level unless it is air; a run that
 -- exists only to name its node does name one. A name a closure gave may cover any number of levels.
 validRun ∷ Int64 → Int64 → RunValue → Bool
 validRun lo hi (RunValue body origin) = case body of
   BodyAir → True
   BodyMask mask → cornerMaskValue mask /= 0 && single
-  BodyExact cell → isJust (cellShapeKey cell) && single
+  BodyExact (CornerSolid _ mask) → cornerMaskValue mask /= 0 && single
+  BodyExact _ → False
   BodySource → isJust origin && hi == lo + 1
   where
     single = maybe True rebuiltName origin || hi == lo + 1
@@ -1125,7 +1166,7 @@ runCell ∷ Cell → Maybe RunValue → Cell
 runCell source Nothing = source
 runCell source (Just (RunValue body _)) = case body of
   BodyAir → Air
-  BodyMask mask → maybe source (\(material, _) → cornerCell material mask) (cellOccupant source)
+  BodyMask mask → maskedCell mask source
   BodyExact cell → cell
   BodySource → source
 
@@ -1762,7 +1803,7 @@ stageEdit work decide env hdr prov0 allow tile@(TileCoord ax ay az) =
               olds = belowRun <> maybe [] pure cover <> aboveRun
               final = case payload of
                 ReplaceAir → Air
-                ReplaceMask mask → maybe Air (\(material, _) → cornerCell material mask) (cellOccupant effective)
+                ReplaceMask mask → maskedCell mask effective
               body = case exactSource of
                 Just source → retainedBody (retainFinal source final)
                 Nothing → Just (case payload of ReplaceAir → BodyAir; ReplaceMask mask → BodyMask mask)

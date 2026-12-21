@@ -24,7 +24,7 @@ import qualified Data.Text as Text
 import GHC.Generics (Generic)
 import Hetoimasia.LuaEngine.Profile (CountLimit (LuaIntegerMaximum), fixedM1Profile)
 import Hetoimasia.LuaEngine.Terrain
-import Hetoimasia.Terrain.Cell (Cell (..), MaterialId, materialIdString, mkMaterialId)
+import Hetoimasia.Terrain.Cell (Cell (..), MaterialId, contentsCorners, materialIdString, mkMaterialId)
 import Hetoimasia.Terrain.Coordinate (TileCoord, tileCoord)
 import Hetoimasia.Terrain.Generated (GeneratedShape (FullBlock), GeneratorSpec)
 import Hetoimasia.Terrain.Residency (ArenaId (..), RequestId, Revision (..))
@@ -44,6 +44,7 @@ cellKey ∷ Cell → Text
 cellKey = \case
   Air → "air"
   CornerSolid material corners → Text.pack (materialIdString material) <> ":c" <> Text.pack (show (cornerMaskValue corners))
+  CornerExact contents → Text.pack (show (contentsCorners contents))
 
 tileAt ∷ Integer → Integer → Integer → TileCoord
 tileAt x y z = either (error . show) id (tileCoord x y z)

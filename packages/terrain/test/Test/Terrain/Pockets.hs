@@ -9,7 +9,7 @@ import Control.Monad (forM_)
 import Data.List (sort)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
-import Hetoimasia.Terrain.Cell (Cell (..))
+import Hetoimasia.Terrain.Cell (Cell (..), contentsMask)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..))
 import Hetoimasia.Terrain.Generated (GeneratedShape (..), generatedShapeKey, packChunk)
 import Hetoimasia.Terrain.Geometry (FaceKind (..))
@@ -73,6 +73,7 @@ agrees gen sky region@(rx, ry, rz) = do
       isSky c = let (wx, wy, wz) = world c in wz >= sky wx wy
       holdsSpace c = let (wx, wy, wz) = world c in case gAt gen wx wy wz of
         CornerSolid _ mask → cornerMaskValue mask /= 15
+        CornerExact contents → cornerMaskValue (contentsMask contents) /= 15
         Air → True
       wanted c
         | isSky c = Just OpenSky

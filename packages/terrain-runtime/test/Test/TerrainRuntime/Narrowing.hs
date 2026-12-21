@@ -19,13 +19,13 @@ import Control.Monad (foldM, forM_, void, when)
 import qualified Data.ByteString.Short as SBS
 import Data.Maybe (fromMaybe)
 import Data.Word (Word64)
-import Hetoimasia.Terrain.Cell (Cell (..), Column, cellOccupant, mkMaterialId, mkZRange)
+import Hetoimasia.Terrain.Cell (Cell (..), Column, mkMaterialId, mkZRange)
 import Hetoimasia.Terrain.Changes (ChangeRun (..), Replacement (..), narrowedCell)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, decomposeTile)
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..))
 import Hetoimasia.Terrain.Palette (emptyPalette, internMaterial)
-import Hetoimasia.Terrain.Query (Occupied (..), Run (..))
+import Hetoimasia.Terrain.Query (Occupied, Run (..), mkOccupied, occupiedLevel)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..), modelJobs, modelRegions, regionCoord)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (packTerrain, regionEntryBytes, shortBytes, terrainRunBytes, unpackTerrain, worstRegionBytes)
@@ -170,8 +170,8 @@ settledEdits = do
             -- the surface follows the cell: the narrowed cell is still the column's top, and the air one is not
             (surfaceRev, top) ← topOf svc lease (column 0 0)
             surfaceRev `shouldBe` Revision (revision + 1)
-            case cellOccupant now of
-              Just (material, key) → top `shouldBe` Just (Occupied level material key)
+            case mkOccupied level now of
+              Just occupied → top `shouldBe` Just occupied
               Nothing → fmap occupiedLevel top `shouldNotBe` Just level
             pure (revision + 1, now)
       (revision, final) ← foldM step (0, full) [14, 12, 8, 0]
@@ -221,7 +221,9 @@ settledEdits = do
       narrow svc lease (0, 0, 4) full 14 (Just (Precondition (ArenaId 0) (Revision 1))) >>= (`shouldBe` Right (RemoveAnswer (ArenaId 0) (Revision 2) True))
       -- what is no narrowing is refused before anything is admitted: air, a corner solid of
       -- mask 0, a target that equals the observed corners and one that adds a corner
-      let material = maybe (error "not solid") fst (cellOccupant full)
+      let material = case full of
+            CornerSolid m _ → m
+            other → error ("not a corner solid: " <> show other)
           refused observed target = refusedWith <$> narrowAt svc lease (tileOf (0, 0, 2)) observed (mask target) Nothing
       forM_ [(Air, 14), (slope, 14), (CornerSolid material (mask 0), 14), (full, 15), (left full 12, 12), (left full 12, 14)] $ \(observed, target) →
         refused observed target >>= (`shouldSatisfy` \r → case r of Just (RefusedInvalid _) → True; _ → False)

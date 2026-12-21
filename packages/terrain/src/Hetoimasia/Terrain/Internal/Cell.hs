@@ -22,7 +22,23 @@ module Hetoimasia.Terrain.Internal.Cell
   , Cell (..)
   , cornerCell
   , cellShapeKey
+  , Occupant (..)
   , cellOccupant
+
+    -- * Exact corner contents
+  , CornerFill (..)
+  , minPartialFill
+  , maxPartialFill
+  , CornerContents (..)
+  , Lane (..)
+  , CornerError (..)
+  , mkCornerCell
+  , mkCornerCellWithMask
+  , cornerAt
+  , cellCorners
+  , contentsCorners
+  , contentsMask
+  , maskedCell
 
     -- * Z intervals
   , ZRange (..)
@@ -42,7 +58,7 @@ module Hetoimasia.Terrain.Internal.Cell
 import Data.Char (isControl)
 import Data.Int (Int64)
 import Hetoimasia.Terrain.Internal.Coordinate
-import Hetoimasia.Terrain.Internal.Shape (CornerMask, ShapeKey, resolveCorner)
+import Hetoimasia.Terrain.Internal.Shape (Corner (..), CornerMask (..), ShapeKey, allCorners, cornerRaised, cornerWeight, resolveCorner)
 
 -- | A validated authored material identifier: nonempty text of at most
 -- 'maxMaterialIdBytes' UTF-8 bytes with no control character and no surrogate
@@ -110,13 +126,22 @@ utf8LengthCapped cap = go 0
       | used >= cap = cap
       | otherwise = go (used + charBytes c) cs
 
--- | What one cell holds: empty space, or a material with a corner mask. Air is
--- a value, never a material that needs an allocation, and corner mask zero is
--- air: no source, query or snapshot produces a @'CornerSolid' _ 0@, which
--- 'cornerCell' resolves to 'Air'. Mask 15 is the full block.
+-- | What one cell holds: empty space, a material with a corner mask, or the
+-- exact contents of each raised corner. Air is a value, never a material that
+-- needs an allocation, and corner mask zero is air: no source, query or
+-- snapshot produces a @'CornerSolid' _ 0@, which 'cornerCell' resolves to
+-- 'Air'. Mask 15 is the full block.
+--
+-- 'CornerExact' holds contents that no 'CornerSolid' can state: two or more
+-- materials, or a partial fill at some raised corner. Only 'mkCornerCell' and
+-- 'mkCornerCellWithMask' make one, and they resolve every other set of
+-- assignments to 'Air' or 'CornerSolid', so each value has one form. Equal
+-- cells have equal contents at every corner: a changed material or fill is a
+-- different cell even when the mask, and so the shape, is the same.
 data Cell
   = Air
   | CornerSolid !MaterialId !CornerMask
+  | CornerExact !CornerContents
   deriving stock (Eq, Ord, Show)
 
 -- | The cell of a material and a corner mask. Mask zero has no solid, so it is
@@ -127,16 +152,152 @@ cornerCell material mask = case resolveCorner mask of
   Just _ → CornerSolid material mask
 
 -- | The shape key of a stored cell, the key 'allShapeKeys' lists for its
--- shape; air has none.
+-- shape; air has none. It depends only on which corners are raised, never on
+-- their materials or fills.
 cellShapeKey ∷ Cell → Maybe ShapeKey
 cellShapeKey Air = Nothing
 cellShapeKey (CornerSolid _ mask) = resolveCorner mask
+cellShapeKey (CornerExact contents) = resolveCorner (contentsMask contents)
 
--- | The material and shape key of a solid cell, and 'Nothing' for air.
-cellOccupant ∷ Cell → Maybe (MaterialId, ShapeKey)
+-- | What fills a solid cell: one material full at every raised corner, or
+-- exact contents that one material cannot state (mixed materials or a partial
+-- fill). Neither names a representative material for the other: a caller that
+-- needs one material decides what to do with 'PerCornerMaterials' itself.
+data Occupant
+  = UniformMaterial !MaterialId
+  | PerCornerMaterials !CornerContents
+  deriving stock (Eq, Ord, Show)
+
+-- | The occupant and shape key of a solid cell, and 'Nothing' for air.
+cellOccupant ∷ Cell → Maybe (Occupant, ShapeKey)
 cellOccupant cell = case cell of
   Air → Nothing
-  CornerSolid material _ → (,) material <$> cellShapeKey cell
+  CornerSolid material _ → (,) (UniformMaterial material) <$> cellShapeKey cell
+  CornerExact contents → (,) (PerCornerMaterials contents) <$> cellShapeKey cell
+
+-- | How much of a raised corner its material fills: all of it, or a partial
+-- code from 'minPartialFill' to 'maxPartialFill'. The game decides what a code
+-- means; terrain stores and compares it exactly and never converts it.
+-- 'mkCornerCell' refuses a code outside the range, so a read returns only
+-- accepted codes.
+data CornerFill = FullCorner | PartialCorner !Int
+  deriving stock (Eq, Ord, Show)
+
+-- | The smallest partial code, 1.
+minPartialFill ∷ Int
+minPartialFill = 1
+
+-- | The largest partial code, 15.
+maxPartialFill ∷ Int
+maxPartialFill = 15
+
+-- | One corner of exact contents: unraised, or raised with one material and
+-- its fill.
+data Lane = Unraised | Raised !MaterialId !CornerFill
+  deriving stock (Eq, Ord, Show)
+
+-- | The contents of the four corners, north-west, north-east, south-east and
+-- south-west. Private to the package: every value 'mkCornerCell' returns
+-- raises at least one corner and is not one material full at every raised
+-- corner.
+data CornerContents = CornerContents !Lane !Lane !Lane !Lane
+  deriving stock (Eq, Ord, Show)
+
+-- | Why a set of corner assignments was refused.
+data CornerError
+  = -- | The corner was assigned more than once.
+    DuplicateCorner !Corner
+  | -- | The corner's partial code is outside 'minPartialFill' to 'maxPartialFill'.
+    InvalidFill !Corner !Int
+  | -- | The supplied mask, then the mask of the assigned corners.
+    InconsistentMask !CornerMask !CornerMask
+  deriving stock (Eq, Show)
+
+-- | The cell of a set of corner assignments, each a corner, its material and
+-- its fill. An unassigned corner is unraised. No assignments give 'Air'; one
+-- material full at every assigned corner gives that material's 'CornerSolid',
+-- whatever the mask, a single raised corner included; anything else is
+-- 'CornerExact'. Refuses the first corner, in the order given, that is
+-- assigned twice or has an invalid partial code.
+mkCornerCell ∷ [(Corner, MaterialId, CornerFill)] → Either CornerError Cell
+mkCornerCell assignments = do
+  mapM_ check (zip [0 ∷ Int ..] assignments)
+  pure (canonical (lanesBy (\corner → maybe Unraised (uncurry Raised) (lookup corner [(c, (m, f)) | (c, m, f) ← assignments]))))
+  where
+    check (i, (corner, _, fill))
+      | corner `elem` [c | (c, _, _) ← take i assignments] = Left (DuplicateCorner corner)
+      | PartialCorner code ← fill, code < minPartialFill || code > maxPartialFill = Left (InvalidFill corner code)
+      | otherwise = Right ()
+
+-- | 'mkCornerCell', also refusing a supplied mask that does not raise exactly
+-- the assigned corners.
+mkCornerCellWithMask ∷ CornerMask → [(Corner, MaterialId, CornerFill)] → Either CornerError Cell
+mkCornerCellWithMask supplied assignments = do
+  cell ← mkCornerCell assignments
+  let assigned = maskOf [c | (c, _, _) ← assignments]
+  if assigned == supplied then Right cell else Left (InconsistentMask supplied assigned)
+
+-- | The four lanes of a lane for each corner.
+lanesBy ∷ (Corner → Lane) → CornerContents
+lanesBy lane = CornerContents (lane NorthWest) (lane NorthEast) (lane SouthEast) (lane SouthWest)
+
+-- | The one form of four lanes: air when none is raised, the corner solid when
+-- one material is full at every raised corner, and exact contents otherwise.
+canonical ∷ CornerContents → Cell
+canonical contents = case [(m, f) | (_, m, f) ← contentsCorners contents] of
+  [] → Air
+  raised@((material, _) : _)
+    | all (== (material, FullCorner)) raised → CornerSolid material (contentsMask contents)
+  _ → CornerExact contents
+
+-- | The mask that raises exactly these distinct corners.
+maskOf ∷ [Corner] → CornerMask
+maskOf corners = CornerMask (fromIntegral (sum (map cornerWeight corners)))
+
+-- | The material and fill of one corner of a cell, or 'Nothing' when the
+-- corner is not raised. Every raised corner of a 'CornerSolid' is full.
+cornerAt ∷ Cell → Corner → Maybe (MaterialId, CornerFill)
+cornerAt cell corner = case cell of
+  Air → Nothing
+  CornerSolid material mask
+    | cornerRaised mask corner → Just (material, FullCorner)
+    | otherwise → Nothing
+  CornerExact contents → case contentsLane contents corner of
+    Raised material fill → Just (material, fill)
+    Unraised → Nothing
+
+-- | The raised corners of a cell in mask-bit order, as the assignments
+-- 'mkCornerCell' takes back to the same cell.
+cellCorners ∷ Cell → [(Corner, MaterialId, CornerFill)]
+cellCorners cell = [(corner, m, f) | corner ← allCorners, Just (m, f) ← [cornerAt cell corner]]
+
+-- | The raised corners of exact contents in mask-bit order.
+contentsCorners ∷ CornerContents → [(Corner, MaterialId, CornerFill)]
+contentsCorners = cellCorners . CornerExact
+
+-- | The mask of the raised corners of exact contents. It is never zero for a
+-- value 'mkCornerCell' returns.
+contentsMask ∷ CornerContents → CornerMask
+contentsMask contents = maskOf [c | (c, _, _) ← contentsCorners contents]
+
+-- | What a cell reads as under a retained mask tag. Air stays air, since a tag
+-- never creates material; a corner solid takes the mask with its own material.
+-- No source holds exact contents today, so no tag lies over them; were one to,
+-- it would keep them only at the corners it raises, in their one form, and
+-- never name a material for a corner they do not hold.
+maskedCell ∷ CornerMask → Cell → Cell
+maskedCell mask = \case
+  Air → Air
+  CornerSolid material _ → cornerCell material mask
+  CornerExact contents →
+    canonical (lanesBy (\corner → if cornerRaised mask corner then contentsLane contents corner else Unraised))
+
+contentsLane ∷ CornerContents → Corner → Lane
+contentsLane (CornerContents nw ne se sw) corner = case corner of
+  NorthWest → nw
+  NorthEast → ne
+  SouthEast → se
+  SouthWest → sw
 
 -- | A half-open Z interval @[lo, hi)@ of cell levels inside the supported
 -- range. The lower endpoint is a supported level; the exclusive upper endpoint

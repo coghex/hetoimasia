@@ -256,7 +256,7 @@ data PackError
     PackOverCapacity
   | -- | A column's runs came apart, or a run began below the end of the one before it in its column.
     PackUnordered
-  | -- | An exact cell of a material the palette does not hold.
+  | -- | An exact cell of a material the palette does not hold, or exact corner contents, which have no packed form.
     PackUnpackable
   | -- | The builder has been finished.
     PackFinished

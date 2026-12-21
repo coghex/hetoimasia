@@ -5,7 +5,7 @@ module Test.TerrainRuntime.Closure (spec) where
 import Control.Concurrent.STM
 import Control.Monad (forM, forM_)
 import Data.Text (pack)
-import Hetoimasia.Terrain.Cell (Cell (..), cellOccupant)
+import Hetoimasia.Terrain.Cell (Cell (..))
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), mkLocalCoord)
 import qualified Hetoimasia.Terrain.Query as Q
 import Hetoimasia.Terrain.Shape (mkCornerMask)
@@ -361,7 +361,9 @@ spec = describe "Closure and authority" $ do
         -- a narrowing that wins advances the revision, and one whose observed cell is not the cell now settles stale, which needs none
         let (nx, ny, nz) = (1, 1, 1)
         full <- cellValue <$> readCell svc lease (tile nx ny nz)
-        let material = maybe (error "not solid") fst (cellOccupant full)
+        let material = case full of
+              CornerSolid m _ -> m
+              other -> error ("not a corner solid: " <> show other)
             mask = either (error . show) id . mkCornerMask
         winning <- newHost False
         wrong <- newHost False

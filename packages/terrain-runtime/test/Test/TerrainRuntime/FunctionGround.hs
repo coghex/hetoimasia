@@ -18,7 +18,7 @@ import Control.Monad (forM_, void)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Word (Word64)
-import Hetoimasia.Terrain.Cell (Column, materialIdString)
+import Hetoimasia.Terrain.Cell (Column, Occupant (..), contentsCorners, materialIdString)
 import Hetoimasia.Terrain.Changes (emptyChanges)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), axisMinValue, axisValue)
 import qualified Hetoimasia.Terrain.Generated as G
@@ -436,7 +436,13 @@ surfaceOf ∷ Service → ArenaLease → Column → IO (Maybe (Integer, String))
 surfaceOf svc lease c = summary . surfaceTop <$> (okOf (surfaceAt svc lease c) >>= await svc >>= expectSuccess)
 
 summary ∷ Maybe Q.Occupied → Maybe (Integer, String)
-summary = fmap (\o → (toInteger (axisValue (Q.occupiedLevel o)), materialIdString (Q.occupiedMaterial o)))
+summary = fmap (\o → (toInteger (axisValue (Q.occupiedLevel o)), occupantText (Q.occupiedOccupant o)))
+
+-- | A uniform occupant's material text; exact contents show every corner.
+occupantText ∷ Occupant → String
+occupantText = \case
+  UniformMaterial material → materialIdString material
+  PerCornerMaterials contents → show (contentsCorners contents)
 
 -- | The incarnation and content revision of an arena the lease holds.
 identityOf ∷ Service → ArenaLease → IO (ArenaId, Revision)

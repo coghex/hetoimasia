@@ -57,7 +57,7 @@ runsOf ground changes x y lo hi =
 highestOf ∷ HeldSource s → Changes → Integer → Integer → Maybe (Integer, (String, Int))
 highestOf ground changes x y = case held (highestOccupied ground changes (mustColumn x y)) of
   Nothing → Nothing
-  Just o → Just (toInteger (axisValue (occupiedLevel o)), (materialIdString (occupiedMaterial o), modelValue (occupiedShape o)))
+  Just o → Just (toInteger (axisValue (occupiedLevel o)), (occupantModel (occupiedOccupant o), modelValue (occupiedShape o)))
   where
     modelValue = cornerMaskValue . keyCorner
 

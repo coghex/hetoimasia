@@ -140,7 +140,7 @@ module Hetoimasia.Terrain.Changes
   , packedOverlayBytes
   ) where
 
-import Control.Monad (guard)
+import Control.Monad (foldM, guard)
 import Control.Monad.ST (ST, runST)
 import Data.Bits (complement, (.&.))
 import Data.Int (Int64)
@@ -282,6 +282,9 @@ data ChangeError
   = -- | The result would hold more runs than the limit; the field is the
     -- limit.
     TooManyRemovedIntervals !Int
+  | -- | A supplied run holds exact corner contents, which no retained change
+    -- takes yet: the whole input is refused and nothing is built.
+    ExactCornersNotRetained
   deriving stock (Eq, Show)
 
 -- | A successful removal: whether anything changed and the complete result. When
@@ -318,7 +321,7 @@ removeCell limits ground tile@(TileCoord x y z) changes = readingGround ground $
 -- the caller supplied and the cell they observed.
 data NarrowError
   = -- | The expected cell and target are not a narrowing: the expected cell is
-    -- air or a corner solid with mask 0, or the target equals the observed corners or sets one they do not. Decided
+    -- air, a corner solid with mask 0 or exact corner contents, or the target equals the observed corners or sets one they do not. Decided
     -- before the current cell is read.
     InvalidNarrowing
   | -- | The pair is well formed, but the current cell differs from the
@@ -335,15 +338,17 @@ data NarrowError
 -- corner solid.
 narrowedCell ∷ Cell → CornerMask → Maybe Cell
 narrowedCell expected target = do
-  bits ← observed
+  (material, bits) ← observed
   guard (wanted .&. complement bits == 0 && wanted /= bits)
-  (material, _) ← cellOccupant expected
   pure (cornerCell material target)
   where
     wanted = cornerMaskValue target
+    -- exact corner contents are not accepted as an observation yet
     observed = case expected of
-      CornerSolid _ mask | cornerMaskValue mask /= 0 → Just (cornerMaskValue mask)
-      _ → Nothing
+      CornerSolid material mask | cornerMaskValue mask /= 0 → Just (material, cornerMaskValue mask)
+      Air → Nothing
+      CornerSolid {} → Nothing
+      CornerExact {} → Nothing
 
 -- | Narrow the cell at a tile from an observed cell to a corner mask, while the
 -- observation still holds. An invalid pair is refused first, then a current
@@ -382,9 +387,11 @@ narrowCell limits ground tile@(TileCoord x y z) expected target changes = readin
 -- or the mask tag of its final cell, as it always has.
 retainEdit ∷ Cell → Cell → Maybe ChangeRun → Rewrite
 retainEdit source final (Just (Exact _)) = retainFinal source final
-retainEdit _ final _ = case final of
+retainEdit source final _ = case final of
+  Air → Set (Tagged ReplaceAir)
   CornerSolid _ mask → Set (Tagged (ReplaceMask mask))
-  _ → Set (Tagged ReplaceAir)
+  -- no removal or narrowing leaves exact contents; were one to, a tag could not hold them, so they would be retained whole
+  CornerExact {} → retainFinal source final
 
 -- | One observed position and the cell it is to hold: the tile, the cell the
 -- caller observed there and the exact final cell.
@@ -399,9 +406,9 @@ data CellReplacement = CellReplacement
 -- the source's declared materials; the second on the observations.
 data ReplaceError
   = -- | The request is malformed: no entry, more than two, two entries naming
-    -- one tile, a corner solid with mask 0 as an observed or a final cell, or a
-    -- final cell naming a material the source does not declare. Decided before
-    -- any current cell is read.
+    -- one tile, a corner solid with mask 0 or exact corner contents as an
+    -- observed or a final cell, or a final cell naming a material the source
+    -- does not declare. Decided before any current cell is read.
     InvalidReplacement
   | -- | The request is well formed, but some observed cell differs from the
     -- current cell in material or value; an observed cell naming an
@@ -467,7 +474,7 @@ replaceCells limits ground entries changes = readingGround ground $ \cellOf → 
 -- | The entries of a request, each cell naming the source's own identifier for its material (an observed
 -- cell of a material the source does not declare is left as it is, and is stale),
 -- or 'Nothing' when the request is malformed: no entry, more than two, two entries naming one tile, a
--- corner solid with mask 0 as an observed or a final cell, or a final cell naming a material the
+-- corner solid with mask 0 or exact corner contents as an observed or a final cell, or a final cell naming a material the
 -- source does not declare. Decided from the request and the source's declared materials alone,
 -- before any current cell is read. The one rule 'replaceCells' and the discovery model share.
 resolveReplacements ∷ Source → [CellReplacement] → Maybe [CellReplacement]
@@ -486,9 +493,12 @@ resolveReplacementsOver declared entries = case (shaped, traverse own entries) o
       [_] → True
       [a, b] → replaceTile a /= replaceTile b
       _ → False
-    malformed e = unsolid (replaceObserved e) || unsolid (replaceFinal e)
-    unsolid (CornerSolid _ mask) = cornerMaskValue mask == 0
-    unsolid _ = False
+    malformed e = unaccepted (replaceObserved e) || unaccepted (replaceFinal e)
+    -- exact corner contents are not accepted as edit input yet
+    unaccepted = \case
+      Air → False
+      CornerSolid _ mask → cornerMaskValue mask == 0
+      CornerExact {} → True
     -- Both cells with the source's own identifier for their material, so an exact run, and a command held
     -- until its settlement, retain references the source owns, never the caller's copies.
     own e = (\final → e {replaceObserved = fromMaybe (replaceObserved e) (ownCell declared (replaceObserved e)), replaceFinal = final}) <$> ownCell declared (replaceFinal e)
@@ -498,6 +508,8 @@ ownCell ∷ [MaterialId] → Cell → Maybe Cell
 ownCell declared cell = case cell of
   Air → Just Air
   CornerSolid material mask → (`CornerSolid` mask) <$> find (== material) declared
+  -- refused before any cell is read ('resolveReplacementsOver'): exact contents are not edit input yet
+  CornerExact {} → Nothing
 
 -- | Whether an entry's observation is stale against the cell now at its tile: the cell differs in
 -- material or value, or the observed cell names a material the source does not declare.
@@ -537,21 +549,26 @@ changesFromReplacements limits runs
 
 -- | Canonical changes from retained runs of every kind, tagged or exact, as a reload of a store's runs hands them
 -- back: a later run replaces what an earlier one set at the same levels, touching runs of one value coalesce
--- whatever the order, and a mask of zero is air. A result with more runs than the limit is refused. No cell of a
+-- whatever the order, and a mask of zero is air. A run holding exact corner contents is refused
+-- ('ExactCornersNotRetained'), and a result with more runs than the limit is refused. No cell of a
 -- run is visited. 'changesFromReplacements' is this function over tagged runs alone.
 changesFromRuns ∷ ChangeLimits → [(Column, ZRange, ChangeRun)] → Either ChangeError Changes
-changesFromRuns limits runs
-  | changeRuns changes > limitRemovedIntervals limits =
-      Left (TooManyRemovedIntervals (limitRemovedIntervals limits))
-  | otherwise = Right changes
-  where
-    changes = addChangeRuns emptyChanges runs
+changesFromRuns limits runs = do
+  changes ← addChangeRuns emptyChanges runs
+  if changeRuns changes > limitRemovedIntervals limits
+    then Left (TooManyRemovedIntervals (limitRemovedIntervals limits))
+    else Right changes
 
 -- | The overlay with these runs added to it, in order, as 'changesFromRuns' adds them to an empty one: a caller that
 -- reads its runs a batch at a time adds each batch as it arrives and keeps no list of the runs. A later run replaces what
--- an earlier one set at the same levels, and a mask of zero is air. The result is in the map form.
-addChangeRuns ∷ Changes → [(Column, ZRange, ChangeRun)] → Changes
-addChangeRuns = foldl' (\acc (column, ZRange lo hi, run) → assignRange column lo hi (const (Set (canonicalRun run))) acc)
+-- an earlier one set at the same levels, and a mask of zero is air. The result is in the map form. A run holding exact
+-- corner contents refuses the whole batch ('ExactCornersNotRetained') at that run: exact contents are not retained yet.
+addChangeRuns ∷ Changes → [(Column, ZRange, ChangeRun)] → Either ChangeError Changes
+addChangeRuns = foldM add
+  where
+    add acc (column, ZRange lo hi, run)
+      | exactContentsRun run = Left ExactCornersNotRetained
+      | otherwise = Right $! assignRange column lo hi (const (Set (canonicalRun run))) acc
 
 -- | A packed overlay being written, run by run, in arrays allocated at its capacities.
 newtype ChangesBuilder s = ChangesBuilder (Builder s)

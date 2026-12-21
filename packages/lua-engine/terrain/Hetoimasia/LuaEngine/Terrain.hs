@@ -149,10 +149,10 @@ import Hetoimasia.Scripting.Lua.Provider
   )
 import Hetoimasia.Scripting.Lua.Registration (ArgumentCheck, Binding, RequestContext, capabilityType)
 import Hetoimasia.Scripting.Lua.Value (Schema (SNil), Value (..), capability)
-import Hetoimasia.Terrain.Cell (Cell (..), Column, IntervalError, MaterialId, ZRange, materialIdString, maxMaterialIdBytes, mkColumn, mkMaterialId, mkZRange, zRangeHi, zRangeLo)
+import Hetoimasia.Terrain.Cell (Cell (..), Column, IntervalError, MaterialId, Occupant (..), ZRange, materialIdString, maxMaterialIdBytes, mkColumn, mkMaterialId, mkZRange, zRangeHi, zRangeLo)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, axisValue, composeTile, decomposeTile, localX, localY, localZ, mkLocalCoord, regionLevels, tileCoord)
 import Hetoimasia.Terrain.Discovery (CellKnowledge (..), SolidKnowledge (..), VoidKnowledge (..), regionKnowledgeAt)
-import Hetoimasia.Terrain.Query (Occupied (..), QueryLimits (..), Run (..), cellAt, defaultQueryLimits)
+import Hetoimasia.Terrain.Query (QueryLimits (..), Run (..), cellAt, defaultQueryLimits, occupiedLevel, occupiedOccupant, occupiedShape)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..), limitExtent, limitHoldRegions, limitQueryRegions)
 import Hetoimasia.LuaEngine.Terrain.Internal.Arbitration
   ( ArbitrationHooks (..)
@@ -1430,11 +1430,17 @@ revisionOf ceiling' (Revision w)
   | otherwise = Nothing
 
 -- | The fields of a cell. Air has no discriminator. A solid has @material@ and @corner_mask@ (its authored mask, @1..15@), so every solid keeps
--- three keys; no reply carries a @shape@ field.
-cellFields ∷ Cell → [(Text, Value)]
+-- three keys; no reply carries a @shape@ field. Exact corner contents have no Lua form yet: 'Nothing', which the reply refuses whole rather
+-- than name one material for them.
+cellFields ∷ Cell → Maybe [(Text, Value)]
 cellFields = \case
-  Air → [("air", VBoolean True)]
-  CornerSolid material corners → [("air", VBoolean False), ("material", VText (materialText material)), cornerField corners]
+  Air → Just [("air", VBoolean True)]
+  CornerSolid material corners → Just [("air", VBoolean False), ("material", VText (materialText material)), cornerField corners]
+  CornerExact _ → Nothing
+
+-- | The refusal of an answer holding exact corner contents, which Lua cannot be handed yet.
+exactRefused ∷ ProviderReply
+exactRefused = ProviderFailure "terrain: exact corner contents have no Lua form yet"
 
 -- | The discriminator field of a solid: @corner_mask@, its authored mask.
 cornerField ∷ CornerMask → (Text, Value)
@@ -1450,22 +1456,28 @@ materialText = Text.pack . materialIdString
 -- | The reply for an answer that is not a lease, or a defect for one that cannot be handed to Lua.
 answerReply ∷ Word64 → Answer → ProviderReply
 answerReply ceiling' = \case
-  ACell answer → withRevision (cellRevision answer) $ \revision → VRecord (("revision", VInteger revision) : cellFields (cellValue answer))
-  AColumn answer → withRevision (columnRevision answer) $ \revision →
-    VRecord
-      [ ("revision", VInteger revision)
-      , ("runs", VList [VRecord ([("z_min", VInteger (fromIntegral (zRangeLo range))), ("z_max", VInteger (fromIntegral (zRangeHi range)))] <> cellFields cell) | Run range cell ← columnAnswerRuns answer])
-      ]
-  ASurface answer → withRevision (surfaceRevision answer) $ \revision → case surfaceTop answer of
-    Nothing → VRecord [("revision", VInteger revision), ("occupied", VBoolean False)]
-    Just (Occupied level material shape) →
+  ACell answer → case cellFields (cellValue answer) of
+    Nothing → exactRefused
+    Just fields → withRevision (cellRevision answer) $ \revision → VRecord (("revision", VInteger revision) : fields)
+  AColumn answer → case traverse (\(Run range cell) → (,) range <$> cellFields cell) (columnAnswerRuns answer) of
+    Nothing → exactRefused
+    Just runs → withRevision (columnRevision answer) $ \revision →
+      VRecord
+        [ ("revision", VInteger revision)
+        , ("runs", VList [VRecord ([("z_min", VInteger (fromIntegral (zRangeLo range))), ("z_max", VInteger (fromIntegral (zRangeHi range)))] <> fields) | (range, fields) ← runs])
+        ]
+  ASurface answer → case surfaceTop answer of
+    Nothing → withRevision (surfaceRevision answer) $ \revision → VRecord [("revision", VInteger revision), ("occupied", VBoolean False)]
+    Just top → case occupiedOccupant top of
+     PerCornerMaterials _ → exactRefused
+     UniformMaterial material → withRevision (surfaceRevision answer) $ \revision →
       VRecord
         ( [ ("revision", VInteger revision)
           , ("occupied", VBoolean True)
-          , ("z", VInteger (axisValue level))
+          , ("z", VInteger (axisValue (occupiedLevel top)))
           , ("material", VText (materialText material))
           ]
-            <> keyField shape
+            <> keyField (occupiedShape top)
         )
   ARemoved answer → editReply answer
   ANarrowed answer → editReply answer
@@ -1498,9 +1510,10 @@ regionReply ceiling' snapshot = maybe (ProviderFailure "terrain: a regional snap
   tiles ← traverse (\(x, y, z) → either (const Nothing) Just (mkLocalCoord x y z >>= composeTile region)) locals
   terrain ← case regionChanges snapshot region of
     PartReady changes → case regionSnapshotGround snapshot of
-      RegionRecipe source → Just (readyPart [VRecord (cellFields (cellAt source changes tile)) | tile ← tiles])
+      -- exact corner contents have no Lua form yet, so a region holding any is refused whole
+      RegionRecipe source → readyPart <$> traverse (fmap VRecord . cellFields . cellAt source changes) tiles
       -- over a function's ground every cell is in the copy's own chunks; one that were not would be the host's defect, never part of a reply
-      RegionHeld held → readyPart <$> traverse (either (const Nothing) (Just . VRecord . cellFields) . cellAt held changes) tiles
+      RegionHeld held → readyPart <$> traverse (either (const Nothing) (fmap VRecord . cellFields) . cellAt held changes) tiles
     PartUnavailable → Just unavailablePart
     PartNotHeld → Nothing
   known ← case regionKnowledge snapshot region of

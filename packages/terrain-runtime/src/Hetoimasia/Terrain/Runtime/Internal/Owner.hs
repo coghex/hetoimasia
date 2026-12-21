@@ -1482,23 +1482,24 @@ stageFromRuns svc rid runs revision readAt = do
                 _ → s
           | otherwise →
               let ceiling' = if probing then Nothing else snd <$> window column
-                  found = surfaceHighest source column ceiling' runs
                -- the answer is evaluated before anything holds it: it keeps none of the runs
-               in found `seq` case window column of
-                    Just (lo, _)
-                      | not probing
-                      , Just top ← surfaceStepDown (axisValue . Q.occupiedLevel <$> found) lo runs →
-                          atomically $ modifySt svc $ \s → case (Map.lookup rid (stateRequests s), surfaceWindow s column) of
-                            (Just q, Just (lo', hi')) | (case reqPhase q of Done → False; _ → True) →
-                              let deeper = max 1 (min (fromIntegral (Q.limitRangeLevels (configQueryLimits config))) (2 * (hi' - lo')))
-                                  !top' = min lo' top
-                                  !floorAt = top' - deeper
-                               in s
-                                    { stateSurfaceWindow = Map.insert rid (revision, (floorAt, top')) (stateSurfaceWindow s)
-                                    , stateRequests = Map.adjust (\q' → q' {reqPhase = Waiting}) rid (stateRequests s)
-                                    }
-                            _ → s
-                    _ → answer req aid (surfaceAnswer aid revision column found)
+               in case surfaceHighest source column ceiling' runs of
+                Left why → atomically (terminate svc rid (Failed (HostFailure (Text.pack ("the runs a surface read gathered are not ones it answers: " <> show why)))))
+                Right found → found `seq` case window column of
+                     Just (lo, _)
+                       | not probing
+                       , Just top ← surfaceStepDown (axisValue . Q.occupiedLevel <$> found) lo runs →
+                           atomically $ modifySt svc $ \s → case (Map.lookup rid (stateRequests s), surfaceWindow s column) of
+                             (Just q, Just (lo', hi')) | (case reqPhase q of Done → False; _ → True) →
+                               let deeper = max 1 (min (fromIntegral (Q.limitRangeLevels (configQueryLimits config))) (2 * (hi' - lo')))
+                                   !top' = min lo' top
+                                   !floorAt = top' - deeper
+                                in s
+                                     { stateSurfaceWindow = Map.insert rid (revision, (floorAt, top')) (stateSurfaceWindow s)
+                                     , stateRequests = Map.adjust (\q' → q' {reqPhase = Waiting}) rid (stateRequests s)
+                                     }
+                             _ → s
+                     _ → answer req aid (surfaceAnswer aid revision column found)
         -- A COLUMN BUILDS NO OVERLAY EITHER: its answer is folded from the packed runs and the source
         CColumn column range _ → answer req aid (columnAnswer config aid revision source column range (columnRunsGathered runs))
         cmd → case changesOfRuns config (editing cmd) runs of
@@ -1594,13 +1595,15 @@ stageFromRuns svc rid runs revision readAt = do
                   -- the walk goes on over that one tile, with no look above its sky level again at this revision
                   modifySt svc $ \s →
                     s
-                      { stateRequests = Map.insert rid q {reqCmd = CGeneratedSurface column level (level + 1) sky} (stateRequests s)
-                      , stateSurfaceWindow = Map.insert rid (revision, (level, level + 1)) (stateSurfaceWindow s)
+                      { stateRequests = Map.insert rid q {reqCmd = CGeneratedSurface column level above sky} (stateRequests s)
+                      , stateSurfaceWindow = Map.insert rid (revision, (level, above)) (stateSurfaceWindow s)
                       }
                   readmitSTM svc rid
                 Nothing → pure ()
           where
-            level = axisValue (Q.occupiedLevel found)
+            -- both ends are evaluated here: the stored cursor holds two numbers, nothing of the answer they came from
+            !level = axisValue (Q.occupiedLevel found)
+            !above = level + 1
         Just (Right Nothing)
           | floorAt > lo → goOn floorAt
           | Just next ← below floorAt → goOn next

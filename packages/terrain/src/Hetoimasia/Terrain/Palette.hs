@@ -16,7 +16,9 @@
 --
 -- 'unpackCell' decodes a value to 'CornerSolid'; 'unpackKey' decodes it to its
 -- material and key. A @'CornerSolid' _ 0@ is air and has no packed form, so
--- 'packCell' refuses it with 'PackedCornerZero'. 'packedBits' is the full
+-- 'packCell' refuses it with 'PackedCornerZero'. A 'CornerExact' cell has no
+-- packed form either: 'packCell' and 'internCell' refuse it with
+-- 'ExactCornersNotPacked' and leave the palette as it was. 'packedBits' is the full
 -- 17-bit value.
 --
 -- This packing is internal to terrain storage. It is not a Lua numeric
@@ -109,6 +111,10 @@ data PaletteError
   | -- | A word of the retired side family: a nonzero palette index with the
     -- family tag clear. The field is the whole value.
     LegacySideWord !Word32
+  | -- | A 'CornerExact' cell. The packed value holds one material full at every
+    -- raised corner, so exact contents have no packed form; packing refuses them
+    -- rather than keep one material.
+    ExactCornersNotPacked !CornerContents
   deriving stock (Eq, Show)
 
 -- | The most materials a palette holds: the non-air indices of 12 bits.
@@ -187,11 +193,13 @@ internSourceMaterials source palette0 = go palette0 (sourceMaterials source)
 packCell ∷ Palette → Cell → Either PaletteError PackedCell
 packCell _ Air = Right packedAir
 packCell palette (CornerSolid material mask) = packCorner palette material mask
+packCell _ (CornerExact contents) = Left (ExactCornersNotPacked contents)
 
 -- | Pack a cell, interning its material first.
 internCell ∷ Cell → Palette → Either PaletteError (PackedCell, Palette)
 internCell Air palette = Right (packedAir, palette)
 internCell (CornerSolid material mask) palette = internCorner material mask palette
+internCell (CornerExact contents) _ = Left (ExactCornersNotPacked contents)
 
 -- | Pack a material and a shape key against a palette that
 -- already holds the material.

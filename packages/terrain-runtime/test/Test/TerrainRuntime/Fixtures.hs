@@ -85,7 +85,7 @@ import Hetoimasia.Foundation.Log (Logger, callbackSink, defaultLogFilter, mkLogg
 import Hetoimasia.Foundation.Worker (withWorkerGroup)
 import Data.Text (Text)
 import Data.Word (Word64)
-import Hetoimasia.Terrain.Cell (Cell (..), Column, ZRange, mkColumn, mkZRange, materialIdString)
+import Hetoimasia.Terrain.Cell (Cell (..), Column, ZRange, contentsCorners, contentsMask, mkColumn, mkZRange, materialIdString)
 import Hetoimasia.Terrain.Shape (cornerMaskValue)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, tileCoord)
 import Control.Monad (forM_, void, when)
@@ -406,11 +406,13 @@ microSpec levels slots resident staging =
     , specChunkBytes = chunkFigure
     }
 
--- | The material and corner mask of a cell, or nothing for air.
+-- | The material and corner mask of a cell, or nothing for air. Exact
+-- contents show every raised corner in place of one material.
 cellMaterial ∷ Cell → Maybe (String, Int)
 cellMaterial = \case
   Air → Nothing
   CornerSolid m mask → Just (materialIdString m, cornerMaskValue mask)
+  CornerExact contents → Just (show (contentsCorners contents), cornerMaskValue (contentsMask contents))
 
 -- ---------------------------------------------------------------------------
 -- Doing things

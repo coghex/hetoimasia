@@ -124,7 +124,7 @@ readsAgree ground changes edits = do
     expected = [fromMaybe (base z) (lookup z edits) | z ← levels]
     runs = must (held (columnRuns defaultQueryLimits ground changes (mustColumn 0 0) (mustRange lowLevel highLevel)))
     runCells = concat [replicate (fromInteger (toInteger (zRangeHi (runRange r)) - toInteger (zRangeLo (runRange r)))) (runCell r) | r ← runs]
-    highestRead = fmap (\o → (toInteger (axisValue (occupiedLevel o)), occupiedMaterial o, occupiedShape o)) (held (highestOccupied ground changes (mustColumn 0 0)))
+    highestRead = fmap (\o → (toInteger (axisValue (occupiedLevel o)), occupiedOccupant o, occupiedShape o)) (held (highestOccupied ground changes (mustColumn 0 0)))
     lastOccupied = case [(z, m, k) | (z, c) ← zip levels expected, Just (m, k) ← [cellOccupant c]] of
       [] → Nothing
       found → Just (last found)
@@ -242,8 +242,8 @@ runSpec = describe "runs" $ do
       map (\z → held (cellAt openedAbove crossRun (tile z))) [2, 3, 4, 5] `shouldBe` [corner "a" 12, Air, Air, Air]
       case held (highestOccupied openedAbove crossRun (mustColumn 0 0)) of
         Just o →
-          (toInteger (axisValue (occupiedLevel o)), occupiedMaterial o, Just (occupiedShape o))
-            `shouldBe` (2, mustMaterial "a", cellShapeKey (corner "a" 12))
+          (toInteger (axisValue (occupiedLevel o)), occupiedOccupant o, Just (occupiedShape o))
+            `shouldBe` (2, UniformMaterial (mustMaterial "a"), cellShapeKey (corner "a" 12))
         Nothing → expectationFailure "the column holds a solid below the opened levels"
 
 accountingSpec ∷ Spec

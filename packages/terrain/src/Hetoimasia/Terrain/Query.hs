@@ -8,8 +8,9 @@
 -- resident, and the answer does not depend on the order or the history of
 -- earlier requests.
 --
--- * 'cellAt' answers one cell: 'Air' or a material with a corner mask;
---   'cellShapeKey' gives the cell's key.
+-- * 'cellAt' answers one cell, exactly as it is held: 'Air', a material with
+--   a corner mask, or exact corner contents; 'cellShapeKey' gives the cell's
+--   key, which depends only on the raised corners.
 --
 -- * 'columnRuns' answers a complete finite half-open range of one column as
 --   coalesced runs. The runs cover the whole requested interval, air included,
@@ -18,7 +19,9 @@
 --   runs, is refused with the limit; it is never truncated.
 --
 -- * 'highestOccupied' answers the highest level holding a solid cell with its
---   tagged shape key, or 'Nothing' for a column with none.
+--   'Occupant' and tagged shape key, or 'Nothing' for a column with none. The
+--   occupant is the uniform material or the exact contents of every corner,
+--   never one material chosen to stand for several.
 --
 -- == Cost
 --
@@ -58,7 +61,12 @@ module Hetoimasia.Terrain.Query
   , defaultQueryLimits
   , QueryError (..)
   , Run (..)
-  , Occupied (..)
+  , Occupied
+  , mkOccupied
+  , occupiedLevel
+  , occupiedCell
+  , occupiedOccupant
+  , occupiedShape
   , Ground (..)
   , returnedRunBytes
   ) where
@@ -67,13 +75,13 @@ import Data.Functor.Identity (Identity (..))
 import Data.Int (Int64)
 import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Coordinate
-import Hetoimasia.Terrain.Internal.Cell (ZRange (..), bottomLevel, topExclusive)
+import Hetoimasia.Terrain.Internal.Cell (ZRange (..), bottomLevel, maskedCell, topExclusive)
 import Hetoimasia.Terrain.Internal.Changes (ChangeRun (..), Changes, Replacement (..), canonicalRun, emptyChanges)
 import Hetoimasia.Terrain.Internal.Column
 import Hetoimasia.Terrain.Internal.Coordinate (AxisCoord (..))
 import Hetoimasia.Terrain.Internal.Generated
 import Hetoimasia.Terrain.Internal.Source (Source, sourceMaterialList)
-import Hetoimasia.Terrain.Shape (ShapeKey, cornerMaskValue)
+import Hetoimasia.Terrain.Shape (ShapeKey, cornerMaskValue, keyCorner)
 
 -- | The caller's bounds on a range answer.
 data QueryLimits = QueryLimits
@@ -93,6 +101,11 @@ data QueryError
     RangeTooLarge !Integer !Int
   | -- | The answer would hold more runs than the limit; the field is the limit.
     TooManyRuns !Int
+  | -- | A retained run the read reached holds exact corner contents, which no
+    -- run list takes yet: the read is refused rather than answer them. Only
+    -- 'columnRunsOf' and 'highestOccupiedOf', which take their runs from the
+    -- caller, can meet one.
+    ExactCornersInRuns
   deriving stock (Eq, Show)
 
 -- | A maximal stretch of one value inside a range answer.
@@ -102,14 +115,49 @@ data Run = Run
   }
   deriving stock (Eq, Show)
 
--- | The highest solid cell of a column: its level, its material and its tagged
--- shape key, the key 'cellShapeKey' gives for that cell.
-data Occupied = Occupied
-  { occupiedLevel ∷ !AxisCoord
-  , occupiedMaterial ∷ !MaterialId
-  , occupiedShape ∷ !ShapeKey
-  }
+-- | The highest solid cell of a column: its level and the cell, exactly as it is
+-- held. The constructor is private and 'mkOccupied' is the only way to make one,
+-- so the occupant and the shape key are always the ones 'cellOccupant' gives for
+-- that cell: no value pairs contents with a shape they do not raise. A corner
+-- solid is kept as its level, its material and its key, the layout an answer has
+-- always had, so an ordinary answer holds no more than it did; exact contents are
+-- kept with their key. The occupant and the cell are made when asked for.
+data Occupied
+  = OccupiedUniform !AxisCoord !MaterialId !ShapeKey
+  | OccupiedExact !AxisCoord !CornerContents !ShapeKey
   deriving stock (Eq, Show)
+
+-- | The occupied level holding a cell, or 'Nothing' for air, which occupies no level. The answer is built before it is
+-- returned, so a holder of it keeps no reference to the cell or the read it came from.
+mkOccupied ∷ AxisCoord → Cell → Maybe Occupied
+mkOccupied level cell = case (cell, cellShapeKey cell) of
+  (CornerSolid material _, Just key) → Just $! OccupiedUniform level material key
+  (CornerExact contents, Just key) → Just $! OccupiedExact level contents key
+  _ → Nothing
+
+-- | The level of the occupied cell.
+occupiedLevel ∷ Occupied → AxisCoord
+occupiedLevel = \case
+  OccupiedUniform level _ _ → level
+  OccupiedExact level _ _ → level
+
+-- | The cell at the occupied level, exactly as it is held.
+occupiedCell ∷ Occupied → Cell
+occupiedCell = \case
+  OccupiedUniform _ material key → CornerSolid material (keyCorner key)
+  OccupiedExact _ contents _ → CornerExact contents
+
+-- | The occupant of the cell, as 'cellOccupant' gives it: the uniform material, or the exact contents of every corner.
+occupiedOccupant ∷ Occupied → Occupant
+occupiedOccupant = \case
+  OccupiedUniform _ material _ → UniformMaterial material
+  OccupiedExact _ contents _ → PerCornerMaterials contents
+
+-- | The tagged shape key of the cell, as 'cellShapeKey' gives it: the raised corners alone decide it.
+occupiedShape ∷ Occupied → ShapeKey
+occupiedShape = \case
+  OccupiedUniform _ _ key → key
+  OccupiedExact _ _ key → key
 
 -- | A source the answers above read: a recipe 'Source', or a function source held with its packed chunks. 'Answer' is what a read
 -- of this kind returns in place of a bare value: the value itself over a recipe, and the value or the 'GroundFailure' that
@@ -126,7 +174,8 @@ class Ground g where
   -- | 'columnRuns' of a column whose retained runs are given as a list instead of an overlay, as 'highestOccupiedOf' takes
   -- them: checked ranges, ascending and disjoint, each consumed once. The answer and the refusals are 'columnRuns' of the
   -- overlay these runs make. A reader that keeps its runs packed builds no overlay and holds only the answer so far: at
-  -- most the returned-run limit, and nothing of the runs once it returns.
+  -- most the returned-run limit, and nothing of the runs once it returns. A run it reaches that holds exact corner
+  -- contents refuses the read ('ExactCornersInRuns').
   columnRunsOf ∷ QueryLimits → g → Column → ZRange → [(ZRange, ChangeRun)] → Answer g (Either QueryError [Run])
 
   -- | The highest solid cell of a column, or 'Nothing' for an empty column.
@@ -139,8 +188,9 @@ class Ground g where
   -- and asks a source for no ground below the answer: over a function source ("Hetoimasia.Terrain.Generated") that is no chunk
   -- below it, and no sky level where a run at or above the highest level settles it. Levels at or above @Just ceiling@ that no
   -- run covers are air (a caller that has already read them as holding nothing); 'Nothing' reads the source at every level,
-  -- which is 'highestOccupied' of the overlay these runs make.
-  highestOccupiedOf ∷ g → Column → Maybe Int64 → [(ZRange, ChangeRun)] → Answer g (Maybe Occupied)
+  -- which is 'highestOccupied' of the overlay these runs make. A run it reaches that holds exact corner contents refuses the
+  -- read ('ExactCornersInRuns'); a run below the one that settles the answer is not read, as before.
+  highestOccupiedOf ∷ g → Column → Maybe Int64 → [(ZRange, ChangeRun)] → Answer g (Either QueryError (Maybe Occupied))
 
   -- | The materials the ground declares, in the order it declares them: a recipe's, or the function source's.
   groundMaterials ∷ g → [MaterialId]
@@ -169,13 +219,9 @@ instance Ground Source where
     | otherwise =
         answerRuns (limitReturnedRuns limits) (runsUnder (columnView source emptyChanges column) lo hi [(a, b, canonicalRun run) | (ZRange a b, run) ← retained])
 
-  highestOccupied source changes column = case highestIn (columnView source changes column) of
-    Just (level, cell) → do
-      (material, key) ← cellOccupant cell
-      Just (Occupied (AxisCoord level) material key)
-    Nothing → Nothing
+  highestOccupied source changes column = occupiedOf (highestIn (columnView source changes column))
 
-  highestOccupiedOf source column ceilingMay = occupied . go ceiling'
+  highestOccupiedOf source column ceilingMay = occupiedFromRuns . go ceiling'
     where
       ceiling' = maybe topExclusive (min topExclusive) ceilingMay
       view = columnView source emptyChanges column
@@ -197,13 +243,14 @@ instance Ground Source where
           | cornerMaskValue mask == 0 → Nothing
           | otherwise → do
               (level, under) ← highestBetween view lo hi
-              (material, _) ← cellOccupant under
-              Just (level, cornerCell material mask)
+              -- a source holds air and corner solids only, so a nonzero tag keeps the level solid
+              case maskedCell mask under of
+                Air → Nothing
+                cell → Just (level, cell)
         Exact exact → case exact of
           Air → Nothing
           CornerSolid _ mask | cornerMaskValue mask == 0 → Nothing
           _ → Just (hi - 1, exact)
-      occupied = occupiedOf
 
   groundMaterials = sourceMaterialList
 
@@ -230,7 +277,7 @@ instance Ground (HeldSource s) where
   highestOccupied held changes column = occupiedOf <$> groundHighest held column changes
 
   highestOccupiedOf held column ceilingMay retained =
-    occupiedOf <$> groundHighestOf held column ceilingMay [(a, b, run) | (ZRange a b, run) ← retained]
+    occupiedFromRuns <$> groundHighestOf held column ceilingMay [(a, b, run) | (ZRange a b, run) ← retained]
 
   groundMaterials (HeldSource generated _) = generatedMaterialList generated
 
@@ -249,12 +296,18 @@ instance Ground HeldGround where
   readingGround (HeldGround held) edit = readingGround held edit
 
 
+-- | The occupant of a solid cell found over supplied runs. Only a run can hold exact corner contents there, and none is
+-- taken yet.
+occupiedFromRuns ∷ Maybe (Int64, Cell) → Either QueryError (Maybe Occupied)
+occupiedFromRuns = \case
+  Just (_, CornerExact _) → Left ExactCornersInRuns
+  found → Right (occupiedOf found)
+
 -- | The occupant of a found solid cell.
 occupiedOf ∷ Maybe (Int64, Cell) → Maybe Occupied
 occupiedOf found = do
   (level, cell) ← found
-  (material, key) ← cellOccupant cell
-  Just (Occupied (AxisCoord level) material key)
+  mkOccupied (AxisCoord level) cell
 
 -- | 'answerRuns' of a stream that may end in a failure: the first of a run past the limit and a level that cannot be answered,
 -- in ascending order, decides.
@@ -267,6 +320,7 @@ answerStream limit = collect 0 []
     collect !_ _ (Halt failure) = Left failure
     collect !count found (Emit a b c rest)
       | count >= bound = Right (Left (TooManyRuns bound))
+      | exactContents c = Right (Left ExactCornersInRuns)
       | otherwise = let !run = Run (ZRange a b) c in collect (count + 1) (run : found) rest
 
 -- | The answer of the coalesced runs of a column, refused at the first run past the returned-run limit. Every run is
@@ -280,7 +334,15 @@ answerRuns limit = collect 0 []
     collect !_ found [] = Right $! reverse found
     collect !count found ((a, b, c) : rest)
       | count >= bound = Left (TooManyRuns bound)
+      | exactContents c = Left ExactCornersInRuns
       | otherwise = let !run = Run (ZRange a b) c in collect (count + 1) (run : found) rest
+
+-- | Whether a cell of an answer holds exact corner contents. Only a supplied run can put one there, and 'returnedRunBytes'
+-- does not cover one, so the answer is refused ('ExactCornersInRuns').
+exactContents ∷ Cell → Bool
+exactContents = \case
+  CornerExact _ → True
+  _ → False
 
 -- | The most bytes one run of a column answer holds: its list cell, the run, its range and its cell, three words each. A
 -- material's name is the source's or the palette's, shared.

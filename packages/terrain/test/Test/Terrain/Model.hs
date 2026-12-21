@@ -21,6 +21,7 @@ module Test.Terrain.Model
   , mustMaterial
   , cellOf
   , fromCell
+  , occupantModel
 
     -- * Ground stated for a function source, and the model's reading of it
   , Removal
@@ -60,6 +61,12 @@ cellOf material mask = CornerSolid (mustMaterial material) (either (error . show
 fromCell ∷ Cell → Maybe (String, Int)
 fromCell Air = Nothing
 fromCell (CornerSolid material mask) = Just (materialIdString material, cornerMaskValue mask)
+fromCell (CornerExact contents) = error ("the model holds no exact corner contents: " <> show contents)
+
+-- | The model's reading of an occupant: the uniform material's text.
+occupantModel ∷ Occupant → String
+occupantModel (UniformMaterial material) = materialIdString material
+occupantModel (PerCornerMaterials contents) = error ("the model holds no exact corner contents: " <> show contents)
 
 -- | The model's value of a corner mask: air for zero.
 cornerModel ∷ String → Int → Maybe (String, Int)

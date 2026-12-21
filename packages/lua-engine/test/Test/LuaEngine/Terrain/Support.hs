@@ -99,7 +99,7 @@ import Hetoimasia.Scripting.Lua.Registration (Binding, asynchronousNativeRequest
 import qualified Data.Map.Strict as Map
 import Hetoimasia.Scripting.Lua.Value (Schema (SCapability, SInteger, SText), Value (VInteger, VText))
 import Hetoimasia.LuaEngine.Terrain
-import Hetoimasia.Terrain.Cell (Cell (..), columnX, columnY, materialIdString)
+import Hetoimasia.Terrain.Cell (Cell (..), columnX, columnY, contentsCorners, materialIdString)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), axisValue, tileCoord)
 import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..), maxPackedChunkBytes)
 import Hetoimasia.Terrain.Residency (Bank (StagingBank), LimitsSpec (..), Revision (..), limitBytes, mkLimits, modelJobs, RequestId)
@@ -632,4 +632,4 @@ observeCell rig key (x, y, z) = do
   Right answer ← await service reading
   endClient service client
   let Revision revision = cellRevision answer
-  pure (toInteger revision, case cellValue answer of Air → Nothing; CornerSolid material _ → Just (materialIdString material))
+  pure (toInteger revision, case cellValue answer of Air → Nothing; CornerSolid material _ → Just (materialIdString material); CornerExact contents → Just (show (contentsCorners contents)))

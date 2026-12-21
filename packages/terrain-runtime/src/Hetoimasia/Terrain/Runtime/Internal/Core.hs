@@ -1085,6 +1085,8 @@ readAnswer aid rev source changes cmd = case cmd of
 -- resident. The answer is built before this returns and keeps nothing of the runs.
 columnAnswer ∷ Config → ArenaId → Revision → Source → Column → ZRange → [(ZRange, ChangeRun)] → Either Failure (Answer, [RegionDemand])
 columnAnswer config aid rev source column range retained = case Q.columnRunsOf (configQueryLimits config) source column range retained of
+  -- runs decoded from packed bytes never hold exact corner contents: one that did is the store's defect
+  Left Q.ExactCornersInRuns → Left (HostFailure "the runs a column read gathered hold exact corner contents")
   Left err → Left (TooLarge err)
   Right !runs → do
       demands <- either (Left . SourceFailure . Text.pack) Right (columnDemands column range)
@@ -1136,8 +1138,8 @@ surfaceStep source held changes column sky lo top = case mkZRange (toInteger lo)
   Right range → case Q.columnRuns limits (withSkyLevel (skyLevelOf source sky) (holding source held)) changes column range of
     Left failure → Left (HostFailure (Text.pack ("a surface's step lacked what its demand named: " <> show failure)))
     Right (Left err) → Left (HostFailure (Text.pack ("a surface's step was refused: " <> show err)))
-    Right (Right runs) → case [(level, occupant) | Q.Run range' cell ← reverse runs, Just occupant ← [cellOccupant cell], Right level ← [axisFromInteger (zRangeHi range' - 1)]] of
-      (level, (material, key)) : _ → Right (Just (Q.Occupied level material key))
+    Right (Right runs) → case [occupied | Q.Run range' cell ← reverse runs, Right level ← [axisFromInteger (zRangeHi range' - 1)], Just occupied ← [Q.mkOccupied level cell]] of
+      occupied : _ → Right (Just occupied)
       [] → Right Nothing
   where
     -- a step is one region's levels at most: its runs are bounded by them, whatever the returned-run limit is

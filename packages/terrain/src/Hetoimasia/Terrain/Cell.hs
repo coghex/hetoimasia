@@ -1,10 +1,26 @@
 -- | Authored materials, cell values and Z intervals.
 --
--- A cell holds 'Air' or a 'CornerSolid' material with a corner mask
--- ('cornerCell' resolves mask zero to air). 'cellShapeKey' gives the key a
--- stored cell reads as. Empty space
+-- A cell holds 'Air', a 'CornerSolid' material with a corner mask
+-- ('cornerCell' resolves mask zero to air), or 'CornerExact' contents.
+-- 'cellShapeKey' gives the key a stored cell reads as. Empty space
 -- is a value; it is never a material that needs an allocation, and it is not
 -- the same as an unmaterialized cell (see "Hetoimasia.Terrain.Resident").
+--
+-- Contents and shape are separate. Each raised corner holds one material and
+-- a 'CornerFill': full, or a partial code from 1 to 15 that the game
+-- interprets. The raised corners alone decide the mask, and so the shape key,
+-- the geometry, the openings and everything else derived from the shape: two
+-- cells that raise the same corners have the same shape whatever they hold.
+-- 'cornerAt' reads any corner of any cell. 'mkCornerCell' checks a set of
+-- assignments and gives the one form of their cell: air for none, a
+-- 'CornerSolid' for one material full at every raised corner, and otherwise
+-- 'CornerExact', whose 'CornerContents' cannot be built any other way.
+-- 'cellOccupant' says which of the two solid forms a cell holds and never picks
+-- one material to stand for several.
+--
+-- Exact contents are not yet accepted as input: sources, generation, edits,
+-- packed storage and Lua accept only air and 'CornerSolid', and a path that
+-- holds only those refuses 'CornerExact' explicitly rather than reducing it.
 --
 -- A 'MaterialId' is an authored identifier: nonempty validated text of at most
 -- 'maxMaterialIdBytes' UTF-8 bytes with no control character and no surrogate
@@ -32,7 +48,21 @@ module Hetoimasia.Terrain.Cell
   , Cell (..)
   , cornerCell
   , cellShapeKey
+  , Occupant (..)
   , cellOccupant
+
+    -- * Exact corner contents
+  , CornerFill (..)
+  , minPartialFill
+  , maxPartialFill
+  , CornerContents
+  , CornerError (..)
+  , mkCornerCell
+  , mkCornerCellWithMask
+  , cornerAt
+  , cellCorners
+  , contentsCorners
+  , contentsMask
 
     -- * Z intervals
   , ZRange

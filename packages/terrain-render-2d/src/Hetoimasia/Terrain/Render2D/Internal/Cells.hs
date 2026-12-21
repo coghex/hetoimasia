@@ -330,6 +330,9 @@ data CellError
     CellMissingMaterialColour !MaterialId
   | -- | Knowledge says a solid is known where the terrain holds air.
     CellInconsistentKnowledge !Column !Integer
+  | -- | A level holds exact corner contents, which name no one material to
+    -- draw: the column and the level. Nothing draws them yet.
+    CellExactContents !Column !Integer
   | -- | A value could not be represented in the target.
     CellUnrepresentable !String
   deriving stock (Eq, Show)
@@ -830,6 +833,7 @@ statesOf inputs camera offset lo hi
     classify _ _ (FRun a b FUnknown) = Right (SRun a b SPend)
     classify _ CellDiscovered (FRun a b FAir) = Right (SRun a b SAir)
     classify column _ (FRun a _ FAir) = Left (CellInconsistentKnowledge column a)
+    classify column _ (FRun a _ (FExact _ _)) = Left (CellExactContents column a)
     classify _ state (FRun a b (FSolid m key))
       | state == CellDiscovered = Right (SRun a b (SOrd m s))
       | otherwise = Right (SRun a b (if maybe False (isJust . lookupMixed) (lookupFor facing s) then SMix m s else SOrd m s))

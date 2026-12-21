@@ -29,7 +29,7 @@ import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (Cell (..), mkMaterialId)
 import Hetoimasia.Terrain.Coordinate (TileCoord, axisValue, decomposeTile)
 import qualified Hetoimasia.Terrain.Discovery as D
-import Hetoimasia.Terrain.Query (Occupied (..), Run (..))
+import Hetoimasia.Terrain.Query (Run (..), occupiedLevel)
 import Hetoimasia.Terrain.Residency (ArenaId (..), LimitsSpec (..), Revision (..), modelJobs, modelRegions, regionBytes, regionCoord)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Receipt

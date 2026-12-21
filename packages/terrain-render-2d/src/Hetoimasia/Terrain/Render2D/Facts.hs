@@ -206,6 +206,9 @@ data FKind
     FAir
   | -- | Known solid of a material and a /world/ shape key.
     FSolid !MaterialId !ShapeKey
+  | -- | Known solid of exact corner contents, which name no one material, and
+    -- its /world/ shape key.
+    FExact !CornerContents !ShapeKey
   deriving stock (Eq, Show)
 
 -- | A maximal stretch of one kind, @[lo, hi)@.
@@ -249,7 +252,10 @@ foundRun ∷ Run → FRun
 foundRun (Run range cell) = FRun (zRangeLo range) (zRangeHi range) (kindOf cell)
 
 kindOf ∷ Cell → FKind
-kindOf = maybe FAir (uncurry FSolid) . cellOccupant
+kindOf cell = case cellOccupant cell of
+  Nothing → FAir
+  Just (UniformMaterial material, key) → FSolid material key
+  Just (PerCornerMaterials contents, key) → FExact contents key
 
 -- The ground one column is read over, and the level at and above which that
 -- ground is air: the sky level stated for the column when one inside the stated

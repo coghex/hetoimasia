@@ -12,6 +12,10 @@ module Hetoimasia.Terrain.Internal.Shape
   , CornerMask (..)
   , mkCornerMask
   , cornerMaskValue
+  , Corner (..)
+  , allCorners
+  , cornerWeight
+  , cornerRaised
   , ShapeKey (..)
   , keyCorner
   , resolveCorner
@@ -27,7 +31,7 @@ module Hetoimasia.Terrain.Internal.Shape
   , rotateSide
   ) where
 
-import Data.Bits (shiftL, shiftR, (.&.), (.|.))
+import Data.Bits (bit, shiftL, shiftR, testBit, (.&.), (.|.))
 import Data.Word (Word8)
 
 -- | Why a corner mask was refused.
@@ -51,6 +55,24 @@ mkCornerMask value
 -- | The numeric mask, @0..15@.
 cornerMaskValue ∷ CornerMask → Int
 cornerMaskValue (CornerMask value) = fromIntegral value
+
+-- | One of the four corners of a cell, in the order of its mask bit.
+data Corner = NorthWest | NorthEast | SouthEast | SouthWest
+  deriving stock (Eq, Ord, Show, Enum, Bounded)
+
+-- | The four corners in mask-bit order: north-west, north-east, south-east,
+-- south-west.
+allCorners ∷ [Corner]
+allCorners = [minBound .. maxBound]
+
+-- | The weight of a corner's bit in a mask: north-west 1, north-east 2,
+-- south-east 4 and south-west 8.
+cornerWeight ∷ Corner → Int
+cornerWeight = bit . fromEnum
+
+-- | Whether a mask raises a corner.
+cornerRaised ∷ CornerMask → Corner → Bool
+cornerRaised (CornerMask value) corner = testBit value (fromEnum corner)
 
 -- | The identity of one occupied shape: a nonzero corner mask. The constructor
 -- is private, so every key is a mask in @1..15@; mask 15 is the full block.

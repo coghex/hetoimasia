@@ -219,6 +219,8 @@ constructors =
   , ("PortalConnection", ["import Hetoimasia.Terrain.Opening (PortalConnection (PortalConnection))"], [])
   , ("MaterialId", ["import Hetoimasia.Terrain.Cell (MaterialId (MaterialId))"], [])
   , ("ZRange", ["import Hetoimasia.Terrain.Cell (ZRange (ZRange))"], [])
+  , ("CornerContents", ["import Hetoimasia.Terrain.Cell (CornerContents (CornerContents))"], [])
+  , ("Occupied", ["import Hetoimasia.Terrain.Query (Occupied (OccupiedUniform))"], [])
   , ("PackedCell", ["import Hetoimasia.Terrain.Palette (PackedCell (PackedCell))"], [])
   , ("Palette", ["import Hetoimasia.Terrain.Palette (Palette (Palette))"], [])
   , ("Source", ["import Hetoimasia.Terrain.Source (Source (Source))"], [])

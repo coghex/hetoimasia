@@ -38,13 +38,14 @@ module Hetoimasia.Terrain.Internal.Changes
   , retainFinal
   , isPayloadRun
   , isExactRun
+  , exactContentsRun
   ) where
 
 import Data.Bits ((.&.))
 import Data.Int (Int64)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Hetoimasia.Terrain.Internal.Cell (Cell (..), Column, cellOccupant)
+import Hetoimasia.Terrain.Internal.Cell (Cell (..), Column, Occupant (..), cellOccupant)
 import Hetoimasia.Terrain.Internal.Interval (IntervalMap, Span, spanAt)
 import Hetoimasia.Terrain.Internal.Overlay
 import Hetoimasia.Terrain.Internal.Shape (cornerMaskValue, mkCornerMask)
@@ -169,6 +170,12 @@ isExactRun ∷ ChangeRun → Bool
 isExactRun (Exact _) = True
 isExactRun _ = False
 
+-- | Whether a run holds exact corner contents, which no retained change, run list or packed run takes yet.
+exactContentsRun ∷ ChangeRun → Bool
+exactContentsRun = \case
+  Exact (CornerExact _) → True
+  _ → False
+
 -- | How a level whose final cell is @final@ is retained over a source cell
 -- @source@: no run when the two are equal, the air tag for air, the mask tag
 -- for a corner solid of the source's own material at that level, and the exact
@@ -179,7 +186,7 @@ retainFinal source final
   | otherwise = case final of
       Air → Set (Tagged ReplaceAir)
       CornerSolid material mask
-        | Just (own, _) ← cellOccupant source, own == material → Set (Tagged (ReplaceMask mask))
+        | Just (UniformMaterial own, _) ← cellOccupant source, own == material → Set (Tagged (ReplaceMask mask))
       _ → Set (Exact final)
 
 -- | The replacement both tags keep: the corners that both leave set. Air is

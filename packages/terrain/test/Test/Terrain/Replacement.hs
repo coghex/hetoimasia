@@ -40,6 +40,10 @@ corner material value = CornerSolid (mustMaterial material) (mask value)
 held ∷ Either GroundFailure a → a
 held = either (\e → error ("held ground failed: " <> show e)) id
 
+-- | The answer of a run-list read over held ground, which neither fails nor refuses.
+answered ∷ Either GroundFailure (Either QueryError a) → a
+answered = either (\e → error ("a run-list read refused: " <> show e)) id . held
+
 -- ---------------------------------------------------------------------------
 -- The grounds, each stated once. In each, material a is named from the lowest
 -- supported level, so nothing is below it, and every level below 0 is air.
@@ -128,7 +132,7 @@ readsAgree ground changes edits = do
     expected = [fromMaybe (base z) (lookup z edits) | z ← levels]
     runs = must (held (columnRuns defaultQueryLimits ground changes (mustColumn 0 0) (mustRange lowLevel highLevel)))
     runCells = concat [replicate (fromInteger (toInteger (zRangeHi (runRange r)) - toInteger (zRangeLo (runRange r)))) (runCell r) | r ← runs]
-    highestRead = fmap (\o → (toInteger (axisValue (occupiedLevel o)), occupiedMaterial o, occupiedShape o)) (held (highestOccupied ground changes (mustColumn 0 0)))
+    highestRead = fmap (\o → (toInteger (axisValue (occupiedLevel o)), occupiedOccupant o, occupiedShape o)) (held (highestOccupied ground changes (mustColumn 0 0)))
     lastOccupied = case [(z, m, k) | (z, c) ← zip levels expected, Just (m, k) ← [cellOccupant c]] of
       [] → Nothing
       found → Just (last found)
@@ -377,22 +381,22 @@ accountingSpec = describe "accounting" $ do
             listed = reverse [(r, run) | (_, r, run) ← runs]
             -- under a ceiling, the levels at or above it that no run covers are air: the overlay says so with air runs added first
             airAbove = [(column, mustRange top 60, Tagged ReplaceAir)]
-         in (held (highestOccupiedOf ground column Nothing listed), held (highestOccupiedOf ground column (Just (fromInteger top)) listed))
+         in (answered (highestOccupiedOf ground column Nothing listed), answered (highestOccupiedOf ground column (Just (fromInteger top)) listed))
               === (held (highestOccupied ground (overlayOf runs) column), held (highestOccupied ground (overlayOf (airAbove <> runs)) column))
   it "answers the same material and shape from a run list as from its overlay for a mask across two source materials, and over alternating runs at every level" $
     onHeld twoMaterialsStacked $ \stacked → onHeld longGap $ \ground → do
       let column = mustColumn 0 0
           overlayOf rs = either (error . show) id (changesFromRuns limitless rs)
           agree ∷ HeldSource s → [(Column, ZRange, ChangeRun)] → (Maybe Occupied, Maybe Occupied)
-          agree source runs = (held (highestOccupiedOf source column Nothing (reverse [(r, run) | (_, r, run) ← runs])), held (highestOccupied source (overlayOf runs) column))
+          agree source runs = (answered (highestOccupiedOf source column Nothing (reverse [(r, run) | (_, r, run) ← runs])), held (highestOccupied source (overlayOf runs) column))
           across top = [(column, mustRange 1 top, Tagged (ReplaceMask (mask 5)))]
           alternating = [(column, mustRange z (z + 1), if even z then Exact (corner "c" 13) else Tagged (ReplaceMask (mask 9))) | z ← [-2 .. 7]]
           both ∷ HeldSource s → [(Column, ZRange, ChangeRun)] → (Maybe Occupied, Bool)
           both source runs = let (fromList, fromOverlay) = agree source runs in (fromList, fromList == fromOverlay)
       -- the mask's highest level is in "b" when it reaches level 3 and in "b" or "a" below it: the whole answer, not only the height
       forM_ [2 .. 6] $ \top → snd (both stacked (across top)) `shouldBe` True
-      fmap occupiedMaterial (fst (both stacked [(column, mustRange 1 4, Tagged (ReplaceMask (mask 5))), (column, mustRange 4 6, Tagged ReplaceAir)])) `shouldBe` Just (mustMaterial "b")
-      fmap occupiedMaterial (fst (both stacked [(column, mustRange 0 2, Tagged (ReplaceMask (mask 5))), (column, mustRange 2 6, Tagged ReplaceAir)])) `shouldBe` Just (mustMaterial "a")
+      fmap occupiedOccupant (fst (both stacked [(column, mustRange 1 4, Tagged (ReplaceMask (mask 5))), (column, mustRange 4 6, Tagged ReplaceAir)])) `shouldBe` Just (UniformMaterial (mustMaterial "b"))
+      fmap occupiedOccupant (fst (both stacked [(column, mustRange 0 2, Tagged (ReplaceMask (mask 5))), (column, mustRange 2 6, Tagged ReplaceAir)])) `shouldBe` Just (UniformMaterial (mustMaterial "a"))
       -- every level of a window holds its own run, ending on each kind in turn
       forM_ [1 .. length alternating] $ \n → do
         snd (both stacked (take n alternating)) `shouldBe` True

@@ -860,8 +860,10 @@ groundHighestOf held column ceilingMay = go ceiling'
             found ← between lo hi
             pure $ do
               (level, under) ← found
-              (material, _) ← cellOccupant under
-              Just (level, cornerCell material mask)
+              -- generated ground decodes to air and corner solids only, so a nonzero tag keeps the level solid
+              case maskedCell mask under of
+                Air → Nothing
+                cell → Just (level, cell)
       Exact exact → Right $ case exact of
         Air → Nothing
         CornerSolid _ mask | cornerMaskValue mask == 0 → Nothing
