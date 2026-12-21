@@ -18,7 +18,7 @@ Status legend: `[ ]` unprocessed · `[#N]` linked to issue N · `[no-issue]` rev
 - [x] MAT-5. Carry exact cells through native reads and copies — [#993]
 - [x] MAT-6. Admit sparse replacements and retain exact receipts — [#995]
 - [x] MAT-7. Expose exact corner reads and edits to Lua — [#996]
-- [ ] MAT-8. Bound a three-cell candidate and its resource demands
+- [x] MAT-8. Bound a three-cell candidate and its resource demands — [#997]
 - [ ] MAT-9A. Bound and encode private three-cell work
 - [ ] MAT-9B. Prepare a three-cell store candidate privately
 - [ ] MAT-10. Commit one native replacement across three regions
