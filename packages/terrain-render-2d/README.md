@@ -462,7 +462,9 @@ lists no cell: a long buried or aerial span is one run. The combination P-14 doe
 not define, a discovered empty component whose solid boundary is not known, has no
 state and is unrepresentable (a discovery publication records the void and its
 exposed solid together); a `CellSolidKnown` cell that the terrain holds as air is
-refused (`CellInconsistentKnowledge`), never drawn by guess. **Knowledge is not
+refused (`CellInconsistentKnowledge`), never drawn by guess. A level holding exact
+corner contents (`FExact` in the facts) names no one material to draw and is
+refused (`CellExactContents`); nothing paints it with a material chosen for it. **Knowledge is not
 residency:** `CellPending` (retained knowledge not arrived) and unavailable terrain
 are pending, never fog and never air; a confirmed undiscovered cell is fog and its
 terrain is **not read** for display.
