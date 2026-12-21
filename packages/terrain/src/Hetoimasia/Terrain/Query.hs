@@ -81,7 +81,7 @@ import Hetoimasia.Terrain.Internal.Column
 import Hetoimasia.Terrain.Internal.Coordinate (AxisCoord (..))
 import Hetoimasia.Terrain.Internal.Generated
 import Hetoimasia.Terrain.Internal.Source (Source, sourceMaterialList)
-import Hetoimasia.Terrain.Shape (ShapeKey, cornerMaskValue)
+import Hetoimasia.Terrain.Shape (ShapeKey, cornerMaskValue, keyCorner)
 
 -- | The caller's bounds on a range answer.
 data QueryLimits = QueryLimits
@@ -118,31 +118,45 @@ data Run = Run
 -- | The highest solid cell of a column: its level and the cell, exactly as it is
 -- held. The constructor is private and 'mkOccupied' is the only way to make one,
 -- so the occupant and the shape key are always the ones 'cellOccupant' gives for
--- that cell: no value pairs contents with a shape they do not raise.
-data Occupied = Occupied !AxisCoord !Cell !Occupant !ShapeKey
+-- that cell: no value pairs contents with a shape they do not raise. A corner
+-- solid is kept as its level, its material and its key, the layout an answer has
+-- always had, so an ordinary answer holds no more than it did; exact contents are
+-- kept with their key. The occupant and the cell are made when asked for.
+data Occupied
+  = OccupiedUniform !AxisCoord !MaterialId !ShapeKey
+  | OccupiedExact !AxisCoord !CornerContents !ShapeKey
   deriving stock (Eq, Show)
 
 -- | The occupied level holding a cell, or 'Nothing' for air, which occupies no level.
 mkOccupied ∷ AxisCoord → Cell → Maybe Occupied
-mkOccupied level cell = do
-  (occupant, key) ← cellOccupant cell
-  Just (Occupied level cell occupant key)
+mkOccupied level cell = case cell of
+  Air → Nothing
+  CornerSolid material _ → OccupiedUniform level material <$> cellShapeKey cell
+  CornerExact contents → OccupiedExact level contents <$> cellShapeKey cell
 
 -- | The level of the occupied cell.
 occupiedLevel ∷ Occupied → AxisCoord
-occupiedLevel (Occupied level _ _ _) = level
+occupiedLevel = \case
+  OccupiedUniform level _ _ → level
+  OccupiedExact level _ _ → level
 
 -- | The cell at the occupied level, exactly as it is held.
 occupiedCell ∷ Occupied → Cell
-occupiedCell (Occupied _ cell _ _) = cell
+occupiedCell = \case
+  OccupiedUniform _ material key → CornerSolid material (keyCorner key)
+  OccupiedExact _ contents _ → CornerExact contents
 
 -- | The occupant of the cell, as 'cellOccupant' gives it: the uniform material, or the exact contents of every corner.
 occupiedOccupant ∷ Occupied → Occupant
-occupiedOccupant (Occupied _ _ occupant _) = occupant
+occupiedOccupant = \case
+  OccupiedUniform _ material _ → UniformMaterial material
+  OccupiedExact _ contents _ → PerCornerMaterials contents
 
 -- | The tagged shape key of the cell, as 'cellShapeKey' gives it: the raised corners alone decide it.
 occupiedShape ∷ Occupied → ShapeKey
-occupiedShape (Occupied _ _ _ key) = key
+occupiedShape = \case
+  OccupiedUniform _ _ key → key
+  OccupiedExact _ _ key → key
 
 -- | A source the answers above read: a recipe 'Source', or a function source held with its packed chunks. 'Answer' is what a read
 -- of this kind returns in place of a bare value: the value itself over a recipe, and the value or the 'GroundFailure' that
