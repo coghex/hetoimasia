@@ -19,10 +19,10 @@ Status legend: `[ ]` unprocessed · `[#N]` linked to issue N · `[no-issue]` rev
 - [x] MAT-6. Admit sparse replacements and retain exact receipts — [#995]
 - [x] MAT-7. Expose exact corner reads and edits to Lua — [#996]
 - [x] MAT-8. Bound a three-cell candidate and its resource demands — [#997]
-- [ ] MAT-9A. Bound and encode private three-cell work
-- [ ] MAT-9B. Prepare a three-cell store candidate privately
-- [ ] MAT-10. Commit one native replacement across three regions
-- [ ] MAT-11. Qualify the strike and recovery from Lua
+- [x] MAT-9A. Bound and encode private three-cell work — [#998]
+- [x] MAT-9B. Prepare a three-cell store candidate privately — [#999]
+- [x] MAT-10. Commit one native replacement across three regions — [#1000]
+- [x] MAT-11. Qualify the strike and recovery from Lua — [#1001]
 
 ## Epic contract
 
