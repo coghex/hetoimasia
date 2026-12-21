@@ -326,6 +326,13 @@ exactContents = describe "exact corner contents" $ do
         replayed records = either Just (const Nothing) (retainedFromRecords (header (recordOf ordinary)) {hBytes = sum [entryBytes k r | (k, r) ← records]} records)
     map replayed (naming exact) `shouldBe` replicate 3 (Just (MalformedRecord key))
     map replayed (naming ordinary) `shouldBe` replicate 3 Nothing
+    -- exact contents alone show a function source, whose hidden classes are rings: one that names no next is malformed beside
+    -- them, and may be a recipe's beside an ordinary run
+    let hidden = RunNode column 5
+        ringless = (KeyLink hidden, RecRoot (Root 1 False))
+        ringed = (KeyLink hidden, RecLink (LinkRoot (Root 1 False)) (Ring (Just hidden) 0))
+    map replayed [[plain exact, ringless], [plain exact, ringed], [plain ordinary, ringless]]
+      `shouldBe` [Just (MalformedRecord (KeyLink hidden)), Nothing, Nothing]
     (map (resolved env) [exact, ordinary]) `shouldBe` [Right exact, Right ordinary]
     (map (resolved recipeEnv) [exact, ordinary]) `shouldBe` [Left (Inconsistent (BadFloor column 1)), Right ordinary]
     inOrder recipeEnv exact `shouldBe` malformed

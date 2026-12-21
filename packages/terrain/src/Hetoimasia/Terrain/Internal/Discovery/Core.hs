@@ -3088,7 +3088,8 @@ retainedFromRecords h entries = do
               Just (LinkChild parent, _) → functionNode parent
               Just (LinkRoot _, _) → True
               Nothing → False
-    -- what only a function source's history holds: a chunk's record, a pocket's name, a next, an ask or an owed member
+    -- what only a function source's history holds: a chunk's record, a pocket's name, a next, an ask, an owed member or a run
+    -- of exact corner contents, which no recipe takes
     functionHistory m = any functionRecord (Map.toList m)
     functionRecord = \case
       (KeyProcessed _, _) → True
@@ -3096,7 +3097,7 @@ retainedFromRecords h entries = do
       (KeyTodo _, RecChunkTodo _) → True
       (KeyTodo _, RecOwed _ _) → True
       (KeyLink node, r) → isPocket node || maybe False (\(link, ring) → ring /= noRing || linkNamesPocket link) (linkOf r)
-      (KeyRun _ _, r) → maybe False (maybe False isPocket . rvOrigin . snd) (recordRun r)
+      (KeyRun _ _, r) → maybe False (\(_, run) → not (ordinaryRun run) || maybe False isPocket (rvOrigin run)) (recordRun r)
       _ → False
     linkNamesPocket = \case LinkChild parent → isPocket parent; LinkRoot _ → False
     -- no chunk is both wanted and processed, and a chunk's obligation names a processed chunk and only the faces it opens on,
