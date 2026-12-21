@@ -10,7 +10,7 @@ Status legend: `[ ]` unprocessed · `[#N]` linked to issue N · `[no-issue]` rev
 
 ## Processing status
 
-- [ ] EPIC. Preserve exact corner contents through one atomic terrain edit
+- [x] EPIC. Preserve exact corner contents through one atomic terrain edit — [#986]
 - [ ] MAT-1. Define exact corner values and mask projections
 - [ ] MAT-2. Retain exact edits and compare whole cells
 - [ ] MAT-3. Preserve sparse values in resident segments
