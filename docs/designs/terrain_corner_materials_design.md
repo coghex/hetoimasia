@@ -17,7 +17,7 @@ Status legend: `[ ]` unprocessed · `[#N]` linked to issue N · `[no-issue]` rev
 - [x] MAT-4. Encode exact runs and private work on storage pages — [#992]
 - [x] MAT-5. Carry exact cells through native reads and copies — [#993]
 - [x] MAT-6. Admit sparse replacements and retain exact receipts — [#995]
-- [ ] MAT-7. Expose exact corner reads and edits to Lua
+- [x] MAT-7. Expose exact corner reads and edits to Lua — [#996]
 - [ ] MAT-8. Bound a three-cell candidate and its resource demands
 - [ ] MAT-9A. Bound and encode private three-cell work
 - [ ] MAT-9B. Prepare a three-cell store candidate privately
