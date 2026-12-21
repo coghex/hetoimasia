@@ -127,7 +127,10 @@ data ClosureUnfinished
 completed ∷ Header → WorkProvider → Either ClosureUnfinished ClosureProgress
 completed hdr work = do
   progress ← case workRecord work WorkProgress of
-    WorkFound (WorkState p) | progressPhase p == Complete → Right p
+    -- a control record holding exact corner contents is none this preparation wrote ('workRecordSupported')
+    WorkFound record@(WorkState p)
+      | not (workRecordSupported record) → Left ClosureIncomplete
+      | progressPhase p == Complete → Right p
     WorkUnavailable k → Left (ClosureUnsupplied k)
     _ → Left ClosureNotFinished
   when (progressBase progress /= hAuthority hdr) (Left ClosureStale)
@@ -187,8 +190,10 @@ takenWrites (ClosureTaken _ _ number _) = number
 closureOutput ∷ Header → WorkProvider → ClosureTaken → Either ClosureUnfinished (Maybe ((RecordKey, Maybe Record), ClosureTaken))
 closureOutput hdr work (ClosureTaken stamp after number digest) =
   case workAbove work (maybe belowOutputs WorkOutput after) of
-    WorkFound (WorkOutput key, WorkWrites value) →
-      Right (Just ((key, value), ClosureTaken stamp (Just key) (number + 1) (digest + writeDigest key value)))
+    WorkFound (WorkOutput key, record@(WorkWrites value))
+      -- an output holding exact corner contents is none this preparation wrote ('workRecordSupported')
+      | not (workRecordSupported record) → Left ClosureIncomplete
+      | otherwise → Right (Just ((key, value), ClosureTaken stamp (Just key) (number + 1) (digest + writeDigest key value)))
     WorkUnavailable k → Left (ClosureUnsupplied k)
     _ → do
       progress ← completed hdr work

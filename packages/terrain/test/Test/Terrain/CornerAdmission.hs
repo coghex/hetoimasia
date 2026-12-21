@@ -21,7 +21,9 @@ import Data.Maybe (fromMaybe)
 import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Changes (CellReplacement (..), ChangeError (..), ChangeLimits (..), ChangeRun (..), Changes, NarrowError (..), RemoveOutcome (..), ReplaceError (..), Replacement (ReplaceAir), addChangeRuns, changesFromRuns, emptyChanges, narrowCell, removeCell, replaceCells)
 import Hetoimasia.Terrain.Coordinate (axisFromInteger, axisValue)
+import Hetoimasia.Terrain.Connectivity (defaultConnectivityLimits, prepareConnectivity)
 import Hetoimasia.Terrain.Discovery
+import Hetoimasia.Terrain.Discovery.Stored (ClosureProgress (..), Open (..), Phase (Complete, Runs, Seed), Piece (..), WorkRecord (..))
 import Hetoimasia.Terrain.Generated (GroundFailure, HeldSource)
 import Hetoimasia.Terrain.Opening (airOpenings, connectCells, connectionArea, keyOpenings)
 import Hetoimasia.Terrain.Palette (PaletteError (..), emptyPalette, internCell, internMaterial, packCell)
@@ -300,3 +302,44 @@ exactContents = describe "exact corner contents" $ do
     resolved exact `shouldBe` Left (Inconsistent (BadFloor column 1))
     resolved ordinary `shouldBe` Right ordinary
     inOrder exact `shouldBe` Just (Inconsistent (MalformedRecord key))
+  it "are refused when a resumed preparation's private records hold them, in its control record or its outputs, while ordinary ones are read" $ do
+    let stone = mustMaterial "stone"
+        column = mustColumn 0 0
+        tile = mustTile 0 0 1
+        exact = exactCell [(NorthWest, stone, FullCorner), (NorthEast, stone, PartialCorner 3)]
+        ordinary = CornerSolid stone (mustMask 5)
+        -- a preparation runs over a recipe: an all-air one, compiled
+        recipe = either (error . show) id (mkSource defaultSourceLimits (SourceSpec ["stone"] [] []))
+        env = mkEnv defaultDiscoveryLimits recipe (either (error . show) fst (prepareConnectivity defaultConnectivityLimits recipe))
+        hdr = retainedHeader (newRetained (ArenaId 1))
+        progress entries phase =
+          ClosureProgress
+            { progressBase = hAuthority hdr
+            , progressEntries = entries
+            , progressPhase = phase
+            , progressBytes = 0
+            , progressGrown = 0
+            , progressDelta = 0
+            , progressWrites = 0
+            , progressChanged = 0
+            , progressGained = 0
+            , progressDigest = 0
+            , progressGainDigest = 0
+            , progressConsumed = 0
+            }
+        work state outputs = backingProvider (applyWork ((WorkProgress, Just (WorkState state)) : outputs) emptyBacking)
+        step state = either Just (const Nothing) (stepClosure env hdr (recordProvider hdr mempty) (work state []) (allowanceOf defaultDiscoveryLimits))
+        candidate state = either Just (const Nothing) (closureCandidate hdr (work state []))
+        output cell =
+          let written = Just (runRecord 2 (RunValue (BodyExact cell) Nothing))
+              supplied = work (progress [] Complete) [(WorkOutput (KeyRun column 1), Just (WorkWrites written))]
+           in fmap (fmap fst) (closureOpen hdr supplied >>= closureOutput hdr supplied . snd)
+        openRun cell = Runs Nothing (Just (Open column 1 2 (PieceRun (RunValue (BodyExact cell) Nothing))))
+    -- a unit reads its control record first, and refuses one holding them in an entry or in the run it is building
+    step (progress [CellReplacement tile Air exact] (Seed 0 0 0)) `shouldBe` Just (Corrupt BadAccounting)
+    step (progress [] (openRun exact)) `shouldBe` Just (Corrupt BadAccounting)
+    -- a finished preparation's candidate and outputs refuse them, and read ordinary ones
+    candidate (progress [CellReplacement tile Air exact] Complete) `shouldBe` Just ClosureIncomplete
+    candidate (progress [CellReplacement tile Air ordinary] Complete) `shouldBe` Nothing
+    output exact `shouldBe` Left ClosureIncomplete
+    output ordinary `shouldBe` Right (Just (KeyRun column 1, Just (runRecord 2 (RunValue (BodyExact ordinary) Nothing))))

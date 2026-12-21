@@ -73,6 +73,7 @@ module Hetoimasia.Terrain.Internal.Discovery.Core
   , stageReplacementTraced
   , replacementSeals
   , validRun
+  , workRecordSupported
   , touchingRunsJoin
   , NarrowOutcome (..)
   , stageNarrowing
@@ -219,7 +220,7 @@ import Hetoimasia.Terrain.Internal.Discovery.Grid
 import Hetoimasia.Terrain.Internal.Discovery.Limits
 import Hetoimasia.Terrain.Internal.Discovery.Records
 import Hetoimasia.Terrain.Internal.Discovery.Volume (solidAdded, voidAdded, voidsOverlap)
-import Hetoimasia.Terrain.Internal.Discovery.Work (Piece (..), WorkFetch (..), WorkKey (..), WorkLookup (..), WorkProvider (..), WorkRecord, backingProvider, emptyBacking, workBytes, workKeyBytes)
+import Hetoimasia.Terrain.Internal.Discovery.Work (ClosureProgress (..), Open (..), Phase (..), Piece (..), WorkFetch (..), WorkKey (..), WorkLookup (..), WorkProvider (..), WorkRecord (..), backingProvider, emptyBacking, workBytes, workKeyBytes)
 import Hetoimasia.Terrain.Internal.Generated (Chunks, GeneratedSource, HeldSource (..), PackedChunk, chunkRegion, generatedHighest, generatedLowest, generatedMaterialList, generatedSky, groundCellAt, heldRegions, holdChunk, noChunks, regionSupported, withColumnSkies)
 import Hetoimasia.Terrain.Internal.Pockets (CellClass (..), ChunkPockets, PocketId (..), Pocket (..), cellClass, chunkPocketsOver, pocketList)
 import Hetoimasia.Terrain.Internal.Source (Source, sourceMaterialList)
@@ -831,9 +832,32 @@ holdRetained stop = M $ \_ _ s →
 -- ('validRun') or when a retained value is rebuilt ('retainedFromRecords'). Any other record is checked
 -- where it is used, as before.
 suppliedRunRecord ∷ Record → Bool
-suppliedRunRecord r = case recordRun r of
-  Just (_, RunValue (BodyExact (CornerExact _)) _) → False
+suppliedRunRecord r = maybe True (runSupported . snd) (recordRun r)
+
+-- | Whether a run holds no exact corner contents, which no run discovery keeps takes yet.
+runSupported ∷ RunValue → Bool
+runSupported run = case rvBody run of
+  BodyExact (CornerExact _) → False
   _ → True
+
+-- | Whether a private record the work provider supplied holds no exact corner contents: none in the
+-- entries or the run being built of a preparation's control record, and no run holding them among its
+-- outputs. 'Provider' and 'WorkProvider' are the only two windows through which discovery reads records it
+-- did not just make; a record of either that holds them is refused, the first by 'suppliedRunRecord' and
+-- 'validRun', the second by this ('privateGet', 'privateAbove' and a finished preparation's reads).
+workRecordSupported ∷ WorkRecord → Bool
+workRecordSupported = \case
+  WorkState progress →
+    all (\entry → ordinary (replaceObserved entry) && ordinary (replaceFinal entry)) (progressEntries progress)
+      && case progressPhase progress of
+        Runs _ (Just (Open _ _ _ (PieceRun run))) → runSupported run
+        _ → True
+  WorkWrites (Just record) → suppliedRunRecord record
+  _ → True
+  where
+    ordinary = \case
+      CornerExact _ → False
+      _ → True
 
 -- | The record of the least key above a key: one read, ignoring staged writes.
 nextRecord ∷ Maybe RecordKey → M (Maybe (RecordKey, Record))
@@ -858,7 +882,9 @@ privateGet key = M $ \_ _ s → case Map.lookup key (sWork s) of
     Nothing → case charge ChargeRead s >>= (if key == WorkProgress then charge (ChargeOutput (controlRecordBytes - maxRecordBytes)) else Right) of
       Left (cap, needed) → Left (failure (StopCapacity cap needed) s)
       Right s1 → case workRecord (sBacking s1) key of
-        WorkFound r → Right (Just r, s1 {sWorkCache = Map.insert key (Just r) (sWorkCache s1)})
+        WorkFound r
+          | workRecordSupported r → Right (Just r, s1 {sWorkCache = Map.insert key (Just r) (sWorkCache s1)})
+          | otherwise → Left (failure (StopCorrupt BadAccounting) s1)
         WorkAbsent → Right (Nothing, s1 {sWorkCache = Map.insert key Nothing (sWorkCache s1)})
         WorkUnavailable k → Left (failure (StopWork k) s1)
 
@@ -882,7 +908,9 @@ privateAbove key = do
         Right s1 →
           let remember r = kept r e p s1 {sWorkAbove = Map.insert from r (sWorkAbove s1)}
            in case workAbove (sBacking s1) from of
-                WorkFound found → remember (Just found)
+                WorkFound found
+                  | workRecordSupported (snd found) → remember (Just found)
+                  | otherwise → Left (failure (StopCorrupt BadAccounting) s1)
                 WorkAbsent → remember Nothing
                 WorkUnavailable k → Left (failure (StopWork k) s1)
     -- one this operation deleted is passed over; one it replaced answers through its own write
