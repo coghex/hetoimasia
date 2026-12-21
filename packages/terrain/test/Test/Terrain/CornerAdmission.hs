@@ -16,6 +16,7 @@ module Test.Terrain.CornerAdmission (spec) where
 
 import Control.Monad (forM_)
 import Data.List (nub)
+import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
 import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Changes (CellReplacement (..), ChangeError (..), ChangeLimits (..), ChangeRun (..), Changes, NarrowError (..), RemoveOutcome (..), ReplaceError (..), Replacement (ReplaceAir), addChangeRuns, changesFromRuns, emptyChanges, narrowCell, removeCell, replaceCells)
@@ -25,6 +26,7 @@ import Hetoimasia.Terrain.Generated (GroundFailure, HeldSource)
 import Hetoimasia.Terrain.Opening (airOpenings, connectCells, connectionArea, keyOpenings)
 import Hetoimasia.Terrain.Palette (PaletteError (..), emptyPalette, internCell, internMaterial, packCell)
 import Hetoimasia.Terrain.Query
+import Hetoimasia.Terrain.Residency (ArenaId (..))
 import Hetoimasia.Terrain.Shape
 import Test.Hspec
 import Test.Terrain.ConnectivityOracle (Window (..))
@@ -265,3 +267,22 @@ exactContents = describe "exact corner contents" $ do
       refusal (held (columnRunsOf defaultQueryLimits source column (mustRange 0 8) ordinary)) `shouldBe` Nothing
       topOf withContents `shouldBe` Left ExactCornersInRuns
       topOf ordinary `shouldBe` Right (Just (2, UniformMaterial stone))
+  it "are refused as malformed when discovery's records hold them, restored, read as a floor or read in order, while an ordinary exact run is taken" $ do
+    let stone = mustMaterial "stone"
+        column = mustColumn 0 0
+        key = KeyRun column 1
+        env = fnRigEnv (newFnRig defaultDiscoveryLimits (bankWorld 15 Nothing))
+        header record = (retainedHeader (newRetained (ArenaId 1))) {hBytes = entryBytes key record}
+        recordOf cell = runRecord 2 (RunValue (BodyExact cell) Nothing)
+        provided cell = recordProvider (header (recordOf cell)) (Map.singleton key (recordOf cell))
+        exact = exactCell [(NorthWest, stone, FullCorner), (NorthEast, stone, PartialCorner 3)]
+        ordinary = CornerSolid stone (mustMask 5)
+        restored cell = either Just (const Nothing) (retainedFromRecords (header (recordOf cell)) [(key, recordOf cell)])
+        resolved cell = observedValue (queryResolvedCell env (provided cell) (mustTile 0 0 1))
+        -- a rebuilt history's class query reads every record in order before anything else
+        inOrder cell = either Just (const Nothing) (observedValue (queryNodeClass env (provided cell) {providerRebuilt = True} (RunNode column 1)))
+    restored exact `shouldBe` Just (MalformedRecord key)
+    restored ordinary `shouldBe` Nothing
+    resolved exact `shouldBe` Left (Inconsistent (BadFloor column 1))
+    resolved ordinary `shouldBe` Right ordinary
+    inOrder exact `shouldBe` Just (Inconsistent (MalformedRecord key))

@@ -751,7 +751,9 @@ getRec key = M $ \_ p s → case Map.lookup key (sOverlay s) of
     Nothing → case charge ChargeRead s of
       Left (cap, needed) → Left (failure (StopCapacity cap needed) s)
       Right s1 → case fetchRecord p key of
-        Found r → Right (Just r, s1 {sCache = Map.insert key (Just r) (sCache s1)})
+        Found r
+          | suppliedRunRecord r → Right (Just r, s1 {sCache = Map.insert key (Just r) (sCache s1)})
+          | otherwise → Left (failure (StopCorrupt (MalformedRecord key)) s1)
         Absent → Right (Nothing, s1 {sCache = Map.insert key Nothing (sCache s1)})
         Unavailable k → Left (failure (StopMissing k) s1)
 
@@ -824,6 +826,15 @@ holdRetained stop = M $ \_ _ s →
         then Left (failure (stop retained) s)
         else Right ((), s)
 
+-- | Whether a record the provider supplied holds a run discovery takes: a run holding exact corner contents
+-- is refused as malformed wherever it is read, by key ('getRec'), in order ('nextRecord'), as a floor
+-- ('validRun') or when a retained value is rebuilt ('retainedFromRecords'). Any other record is checked
+-- where it is used, as before.
+suppliedRunRecord ∷ Record → Bool
+suppliedRunRecord r = case recordRun r of
+  Just (_, RunValue (BodyExact (CornerExact _)) _) → False
+  _ → True
+
 -- | The record of the least key above a key: one read, ignoring staged writes.
 nextRecord ∷ Maybe RecordKey → M (Maybe (RecordKey, Record))
 nextRecord after = M $ \_ p s → case Map.lookup after (sNext s) of
@@ -832,7 +843,7 @@ nextRecord after = M $ \_ p s → case Map.lookup after (sNext s) of
     Left (cap, needed) → Left (failure (StopCapacity cap needed) s)
     Right s1 → case fetchNext p after of
       Found (k, r)
-        | maybe True (< k) after → Right (Just (k, r), s1 {sNext = Map.insert after (Just (k, r)) (sNext s1)})
+        | maybe True (< k) after && suppliedRunRecord r → Right (Just (k, r), s1 {sNext = Map.insert after (Just (k, r)) (sNext s1)})
         | otherwise → Left (failure (StopCorrupt (MalformedRecord k)) s1)
       Absent → Right (Nothing, s1 {sNext = Map.insert after Nothing (sNext s1)})
       Unavailable k → Left (failure (StopMissing k) s1)
@@ -887,13 +898,15 @@ askRebuilt ∷ M Bool
 askRebuilt = M (\_ p s → Right (providerRebuilt p, s))
 
 -- | Whether a run can be one over the levels @[lo, hi)@: a mask is never zero, since zero is air; an
--- exact cell is a solid; a run that names its node covers one level unless it is air; a run that
+-- exact cell is a corner solid, never air and never exact corner contents, which no retained run takes
+-- yet ('suppliedRunRecord'); a run that names its node covers one level unless it is air; a run that
 -- exists only to name its node does name one. A name a closure gave may cover any number of levels.
 validRun ∷ Int64 → Int64 → RunValue → Bool
 validRun lo hi (RunValue body origin) = case body of
   BodyAir → True
   BodyMask mask → cornerMaskValue mask /= 0 && single
-  BodyExact cell → isJust (cellShapeKey cell) && single
+  BodyExact (CornerSolid _ mask) → cornerMaskValue mask /= 0 && single
+  BodyExact _ → False
   BodySource → isJust origin && hi == lo + 1
   where
     single = maybe True rebuiltName origin || hi == lo + 1
