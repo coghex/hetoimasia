@@ -197,22 +197,37 @@ and otherwise the shape key with an `Occupant`: `UniformMaterial` for a
 material to stand for several: a consumer that needs one, a renderer for
 example, decides explicitly what to do with `PerCornerMaterials`.
 
-**The current input boundary.** Exact contents are values only: no input path
-accepts them yet. A source and a generator state one material and a mask, so
-they cannot express them. An exchange or a narrowing that names them as an
-observed or a final cell is refused before any cell is read (`InvalidReplacement`,
-`InvalidNarrowing`). The packed value holds one material, so `packCell` and
-`internCell` refuse them (`ExactCornersNotPacked`), and every store that packs a
-cell refuses with them. Runs supplied by a caller are refused too:
-`changesFromRuns` and `addChangeRuns` refuse the whole batch at an `Exact` run
-that holds them (`ExactCornersNotRetained`), so no retained change holds one,
-and `columnRunsOf` and `highestOccupiedOf` refuse the read when a run they reach
-holds them (`ExactCornersInRuns`). Those reads still stream: a run they never
-reach, below the answer or outside the range, is not read. Discovery takes
-none from its records either: a run record holding them is malformed wherever
-it is read, so restoring a retained value (`retainedFromRecords`), a floor read
-(`BadFloor`) and a read in key order (`MalformedRecord`) refuse it, and so does
-every store that decodes a run (`validRun`). The Lua provider refuses a reply that would hold them
+**Where they are taken.** Function ground takes exact contents in every pure
+operation; a recipe takes them in none (`groundTakesExactCorners`); storage has no
+ground and keeps them whole.
+
+- *Over a function source*, `replaceCells` and `narrowCell` take them as observed
+  and final cells, every read answers them whole, from an overlay or from a list of
+  runs, and discovery stages, reads, stores and restores them. An observation
+  matches only the same material and fill at every corner.
+- *Over a recipe*, a request with exact contents in any observed or final cell is
+  refused whole (`InvalidReplacement`, `InvalidNarrowing`, `PlaceInvalid`), a pair
+  included. `columnRuns`, `columnRunsOf` and `highestOccupiedOf` refuse with
+  `ExactCornersInRuns` at a run holding them that they reach. `cellAt` and
+  `highestOccupied` have no refusal to answer: they return the value as it is held,
+  with no promise that a recipe supports it. `removeCell` clears such a cell to air
+  as it clears any other. Discovery refuses a supplied record holding them as
+  malformed, read by key, in order (`MalformedRecord`) or as a floor (`BadFloor`),
+  and refuses a preparation's private records holding them.
+- *Storage*: `changesFromRuns`, `addChangeRuns`, `packChanges` and a
+  `ChangesBuilder` keep them exactly, whatever ground will read them.
+  `retainedFromRecords` does too, unless the history is one only a recipe has (it
+  holds a closure, or names a compiled component's or a closure's void), where such
+  a run is `MalformedRecord`. `validRun` says a run is well formed, not that a
+  ground takes it.
+
+A source and a generator state one material and a mask, so they cannot express
+exact contents. **Live paths stay closed.** The 17-bit packed cell holds one
+material, so `packCell` and `internCell` refuse them (`ExactCornersNotPacked`), and
+so do resident detail and every store that packs a cell. The live service admits no
+edit naming them: a replacement is refused where it is packed, a narrowing by a guard
+of its own, though `narrowedCell` takes them. Its column and surface answers hold only
+ordinary cells, and its charges cover no other. The Lua provider refuses a reply that would hold them
 rather than name one material, and the 2D terrain plan refuses a level that
 holds them (`CellExactContents` in `hetoimasia-terrain-render-2d`). Air,
 corner solids, mask zero, ordinary cell layout and every packed format are
@@ -551,8 +566,12 @@ kind with its source's type parameter hidden, and answers as it does.
   initially) or an answer with more than `limitReturnedRuns` (1,024 initially)
   is refused with `RangeTooLarge` or `TooManyRuns`; it is never truncated, and
   the run count is decided by pulling at most one run past the limit. Every run of
-  an answer is built before it returns, each at most `returnedRunBytes` (96), and
-  it keeps nothing of the overlay.
+  an answer is built before it returns and keeps nothing of the overlay or of the
+  list of runs. A run whose cell is air or a corner solid, one an exact run gives
+  included, takes at most `returnedRunBytes` (96). A run whose cell is `CornerExact`
+  takes at most `returnedExactRunBytes` (288): its list cell, run, range, cell and
+  all its corner data, measured with four distinct partial corners. Both leave out
+  only the material names, which are shared. No live charge covers the second.
 - `highestOccupied` answers the highest solid cell as an `Occupied`, or
   `Nothing` for an empty column. An `Occupied` is a level (`occupiedLevel`)
   and the cell exactly as it is held (`occupiedCell`). Its constructor is
@@ -565,8 +584,9 @@ kind with its source's type parameter hidden, and answers as it does.
   the first solid cell it reaches, never forces the list past the run that settles it, and asks a source for no ground below the answer. For
   `highestOccupiedOf` with `Just` a level,
   levels at or above it that no run covers are air, and with `Nothing` the source is read at every level.
-  A run either reaches that holds exact corner contents refuses the read with
-  `ExactCornersInRuns`; `highestOccupiedOf` answers `Either QueryError`.
+  `highestOccupiedOf` answers what `highestOccupied` of the overlay of those runs does, with one difference: over a recipe, a run holding exact
+  corner contents that settles the answer is refused with `ExactCornersInRuns`, where `highestOccupied` returns the value. `columnRuns` and
+  `columnRunsOf` over a recipe refuse alike. No read over a function source does.
 
 Every query steps from one interval boundary to the next across the source's
 layers, the column's patches and its replacement runs, so a long stretch of air,
@@ -853,7 +873,9 @@ limits each of its levels to that mask of the level's own source material, so a
 run across a material boundary reads each level with its own material, and a
 level whose source cell is air stays air under a tag. An exact run reads its own
 cell at every level it covers: a solid inside a source-air span or above the
-source's top, a material the source has at that level, a mask it lacks. Every read of a cell, column range, surface or materialization resolves
+source's top, a material the source has at that level, a mask it lacks, or exact
+corner contents, which no tag states and which are therefore always an exact run,
+over source air too. Runs whose contents differ in one material or fill never join. Every read of a cell, column range, surface or materialization resolves
 the same effective cell.
 
 One rule retains the final cell of `replaceCells`, and of a removal or narrowing
@@ -862,18 +884,18 @@ they are equal, the air tag for air, the mask tag for a corner solid of the
 source's own material at that level, and an exact run otherwise. Equal contents
 therefore have one form, and a level restored to its source cell has no run. A
 removal or narrowing of any other level writes its air or mask tag as it always
-has. An exact run keeps the source's own identifier for its material.
+has. An exact run an edit makes keeps the source's own identifier for each material it names.
 
 `replaceCells limits ground entries changes` is the conditional exchange. An entry
-is a tile, the cell the caller observed there and the exact final cell: air, or a
+is a tile, the cell the caller observed there and the exact final cell: air, a
 solid of a material the source declares (`sourceMaterials` of a recipe) with a corner mask
-`1..15`. The entries are a set of one or two distinct tiles; their
+`1..15`, or, over a function source, exact corner contents of materials it declares. The entries are a set of one or two distinct tiles; their
 order changes neither the outcome nor the result. The outcomes are:
 
 | Condition | Result |
 | --- | --- |
-| No entry, more than two, two naming one tile, a corner solid with mask 0 as an observed or final cell, a final cell naming an undeclared material | `InvalidReplacement`, decided from the request alone |
-| Some observed cell differs from the current cell in material or mask, an observed undeclared material included | `StaleReplacement`; neither cell changes |
+| No entry, more than two, two naming one tile, a corner solid with mask 0 as an observed or final cell, a final cell naming an undeclared material at any corner, or, over a recipe, exact corner contents in any observed or final cell | `InvalidReplacement`, decided from the request alone |
+| Some observed cell differs from the current cell in mask, or in any corner's material or fill, an observed undeclared material included | `StaleReplacement`; neither cell changes |
 | The result, the value passed in included, would hold more runs than the limit | `ReplaceTooManyRuns` |
 | Every comparison passes | `ReplaceOutcome`: both cells apply together; `replaceChanged` is false, and the result is the value passed in, when no final cell differs from its observed cell |
 
@@ -887,12 +909,15 @@ air or a cell already removed returns `removeChanged = False` and the very value
 that was passed in.
 
 `narrowCell limits ground tile expected target changes` is the conditional edit.
-The expected cell is a corner solid with a nonzero mask. The target must be a strict subset of the observed corners, and
-the result keeps the observed material: air for target 0, otherwise a corner
-solid (`narrowedCell` names it), including an exact cell in a source-air span or
-of a material other than the source's. A pair that is no narrowing is
+The expected cell is a corner solid with a nonzero mask or, over a function source,
+exact corner contents. The target must be a strict subset of the observed corners, and
+the result (`narrowedCell` names it) keeps the material and fill of every corner left: air for
+target 0, a corner solid when one material is full at each, exact contents otherwise, including an exact cell in a source-air span or
+of a material other than the source's. A level takes a mask tag only where the mask
+of its source cell is the whole result. `narrowedCell` is a rule over values, whatever the ground.
+A pair that is no narrowing, or an exact expected cell over a recipe, is
 `InvalidNarrowing`, decided before the current cell is read. A well-formed pair
-whose expected cell differs from the current one in material or mask, a
+whose expected cell differs from the current one in mask or in any corner's material or fill, a
 removed cell and a repeated request included, is `StaleObservation`. A result over
 the limit is `NarrowTooManyRuns`. Every refusal leaves the previous value
 untouched, and a success always changes the cell.
@@ -900,7 +925,8 @@ untouched, and a success always changes the cell.
 `ChangeLimits` bounds, and `changeIntervalCount` and `changesBytes` count, the
 retained runs of every kind. `changesBytes` accounts 48 bytes per column entry,
 16 per air run and 24 per mask or exact run: two endpoints and one payload word
-holding the kind, a palette material index and a shape value. `changeIntervalBytes`,
+holding the kind, a palette material index and a shape value, or for exact corner
+contents four 16-bit lanes, each a corner's 12-bit palette index and 4-bit fill code. `changeIntervalBytes`,
 `changeColumnBytes` and `runsMeetingLevels` (`levels / 2 + 1`) describe an overlay
 of air runs only, as every removal-only client builds one; `replacementRunBytes`
 and `replacementRunsMeetingLevels` (one per level) bound any overlay.
@@ -911,7 +937,7 @@ exactly, and so does `finishChanges` of a `ChangesBuilder` (`newChangesBuilder`)
 copying arrays left partly unused and holding both until it returns, while
 `finishChangesAtCapacity` copies nothing and its value holds up to the capacities.
 `packChanges` and a builder refuse (`PackError`) runs not grouped by column,
-ascending and disjoint, more than the capacity and a cell the palette lacks. A
+ascending and disjoint, more than the capacity and a cell naming, at any corner, a material the palette lacks. A
 capacity above 2^30, or run capacities of 2^32 words or more between them (two an
 air run, three another), is refused before anything is allocated, and finishing a
 builder ends it (`PackFinished` for a later write or finish). A packed value
@@ -927,8 +953,8 @@ reads solid is ever listed, and a client that rebuilds changes from them with
 builds tagged runs only, so a client that rebuilds changes from `replacementRuns`
 checks `hasExactCells` first.
 
-- `ChangeRun` is one run of either kind: `Tagged` (air or a corner mask) or `Exact` (one cell).
-- `changesFromRuns` rebuilds an overlay from `ChangeRun`s with their columns and ranges, and refuses more runs than the limit.
+- `ChangeRun` is one run of either kind: `Tagged` (air or a corner mask) or `Exact` (one cell, exact corner contents included).
+- `changesFromRuns` rebuilds an overlay from `ChangeRun`s with their columns and ranges, and refuses more runs than the limit; `addChangeRuns` adds a batch to an overlay and refuses nothing.
 - `runRetained` (`Hetoimasia.Terrain.Discovery`) is the `ChangeRun` a discovery run value retains, or `Nothing` for one that only names a void.
 - `bodyRetained` (`Hetoimasia.Terrain.Discovery`) is the same for a run's body alone.
 
@@ -1775,7 +1801,7 @@ read as absent, as air, as newly forgotten fog or as proof that no connection ex
 and pristine source state is never regenerated in place of a record the model was not
 given. `retainedFromRecords` rebuilds a `Retained` value from a header and its records
 after checking that they are a legitimate state (kinds match their keys, a run lies
-inside the supported range `[-2^62, 2^62]`, a mask is nonzero, an exact run holds a solid, a name
+inside the supported range `[-2^62, 2^62]`, a mask is nonzero, an exact run holds a solid, with exact corner contents only in a history a function source can have, a name
 is one the header's history can have made, after the first content revision and no later than
 the header's, a closure's name held by a run or an area has its record, a chain ends
 at a stored root within the history's bound (and in a history with a closure no root counts more members than its class has records), a class a closure made known ends at a known one, areas lie inside the supported range and never overlap, the finished
