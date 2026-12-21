@@ -12,7 +12,7 @@ Status legend: `[ ]` unprocessed · `[#N]` linked to issue N · `[no-issue]` rev
 
 - [x] EPIC. Preserve exact corner contents through one atomic terrain edit — [#986]
 - [x] MAT-1. Define exact corner values and mask projections — [#987]
-- [ ] MAT-2. Retain exact edits and compare whole cells
+- [x] MAT-2. Retain exact edits and compare whole cells — [#989]
 - [ ] MAT-3. Preserve sparse values in resident segments
 - [ ] MAT-4. Encode exact runs and private work on storage pages
 - [ ] MAT-5. Carry exact cells through native reads and copies
@@ -26,8 +26,8 @@ Status legend: `[ ]` unprocessed · `[#N]` linked to issue N · `[no-issue]` rev
 
 ## Epic contract
 
-- **Goal:** A game can inspect and conditionally exchange the exact contents of raised corners without changing terrain geometry.
-- **Done when:** Native and Lua callers recover the same three final cells and one receipt after eviction and a lost reply, or keep the whole original view on refusal. Ordinary terrain retains its packed costs.
+- **Goal:** On function ground, a game can inspect and conditionally exchange the exact contents of raised corners without changing terrain geometry.
+- **Done when:** On function ground, native and Lua callers recover the same three final cells and one receipt after eviction and a lost reply, or keep the whole original view on refusal. Ordinary terrain retains its packed costs.
 - **Users and operators:** Game authors, terrain service hosts and maintainers of the terrain, terrain-runtime and lua-engine packages.
 - **Arc label:** None proposed.
 
@@ -58,6 +58,21 @@ before mutation if the plan exceeds it. This resolves Q-2 (LW).
 A strike may span regions. Publish all changes at one content revision
 under one receipt, or leave every cell unchanged with no debit or partial
 receipt. This resolves Q-3 (LZ).
+
+### D-4. Use function ground for corner materials and three-cell strikes
+
+The owner chose MG on 2026-12-21. Het-manager relayed the decision in
+`#het-ws-materials` (message `5685jk2tx7bgari7puqk7t9z6a`).
+[World generation D-8](world_generation_split_design.md#d-8-function-plus-changes-is-the-system-the-recipe-is-frozen-legacy)
+stands. For gameplay, predefined playtest layouts and a future testing arena,
+a function supplies the starting ground and the game replays ordinary edits.
+
+Existing recipe arenas keep ordinary behavior, including uniform solids in
+exact replacement runs. If any observed or final cell holds `CornerExact`,
+refuse the entire recipe edit. Never substitute a representative material.
+Recipe discovery, closures and their private records keep MAT-1's refusal,
+including control entries, open runs and outputs on resume and retrieval.
+Recipe limits, the Lua recipe opener and closure processing stay unchanged.
 
 ## Open questions
 
@@ -173,7 +188,7 @@ repository check. Falling rules and larger groups remain undecided.
 
 ## Desired experience
 
-On known, supported ground, let the source be a full block and both landing
+On known function ground, let the source be a full block and both landing
 cells air. These starting values illustrate the supplied strike. The game
 chooses the destinations around vertex (16,16) in simulation-tick knowledge.
 
@@ -191,6 +206,10 @@ in the final values supplied by the game. A subsequent top-up of NE to 4/16
 alone changes contents and removes the exception while keeping mask 2.
 
 ## Scope
+
+The new reads, edits and recovery guarantees below apply to function arenas.
+Shared value and storage code must preserve complete cells. Enforce D-4 at
+the boundaries that know the ground, including after restoring records.
 
 Hetoimasia owns generic values, coherent observations, bounded conditional
 edits and recovery within the arena. Generation and authored layers remain
@@ -257,7 +276,7 @@ the arena palette. Reject noncanonical sparse encodings on disk.
 
 These are layout calculations. Charge array headers, alignment, segment
 transitions, decoded values, read facts, load and copy scratch, pinned old
-versions and handoffs separately. Use a sparse-capable arena option to
+versions and handoffs separately. Only function arenas can opt in to
 reserve the larger worst cases before admission. Existing profiles retain
 their limits and refuse exceptional input. Even on opted-in ground, charge
 actual retained detail only where present. More conservative reservations
@@ -265,9 +284,10 @@ can reduce simultaneous holds. Recalculate validated limits and measure
 ordinary retained heap and allocation against the pinned baseline before
 enabling the feature. Stop for redesign on an ordinary data regression.
 
-Eviction drops the segment and its detail together. Reload reads the same
-pinned runs over recipe or regenerated chunks, including edits above source
-air. A missing page stays pending. Malformed bytes, unknown indices, bad
+Eviction drops the segment and its detail together. Function arenas reload
+the pinned runs over regenerated chunks, including edits above source air.
+Recipe reload preserves ordinary values and refuses exceptional runs.
+A missing page stays pending. Malformed bytes, unknown indices, bad
 nodes or inconsistent masks fail integrity or make the affected copy part
 unavailable under the existing read contract. Never substitute base terrain.
 Preserve checksum, version, history and range checks on both sides of the
@@ -278,10 +298,11 @@ There is no page migration or cross-session receipt guarantee.
 ### Three cells, one decision
 
 Treat the entries as a set. Reject empty, duplicate or over-cap requests
-without truncation. Derive `limitEditCells` and, when chunks are needed,
+without truncation. For function ground, derive `limitEditCells` and
 `limitEditChunkCells` up to three from funded reserves. Target three on
-the default-sized banks for both grounds. A valid smaller profile may admit
-fewer. Demand the union of regions and required chunks all or nothing.
+the default-sized banks. Smaller profiles may admit fewer. Recipe arenas
+retain the existing maximum of two and unchanged closure limits.
+Demand the union of regions and required chunks all or nothing.
 Prepare one combined patch per affected region, including multiple edits in
 one segment. Compare against one base, never against a sibling's result.
 
@@ -290,7 +311,7 @@ one segment. Compare against one base, never against a sibling's result.
 | Service preparation | At 66 resident growth, 576 staging and 72 edit bytes per cell, 132 → 198, 1,152 → 1,728 and 144 → 216 respectively, plus command, scratch and interests. Three different chunks can add 54,024 in each of resident and staging. |
 | [Discovery](../../packages/terrain/src/Hetoimasia/Terrain/Internal/Discovery/Limits.hs) | Union of at most 81 neighbourhood cells. Extending the current bound gives 3 × (27 + 65 + 2 + 4) = 294 reads, 12 writes, up to three shape obligations and 5,696 bytes of certificate scratch. With marks, at most 297 reads and 15 writes. Reprice decoded records, delta and scratch as well. |
 | [Receipts](../../packages/terrain-runtime/src/Hetoimasia/Terrain/Runtime/Receipt.hs) | Use two unpacked 64-bit values per entry with the overlay's exact encoding and zero for air. Still six charged words including coordinates and header. Preserve 256 per slot, 2,048 per arena and 192 per ordinary command. A three-entry constructor adds one pointer and one entry, 56 bytes per held triple, at most 448 for eight. |
-| Private request | Count byte plus three entries of 24 coordinate bytes and two 8-byte values = 121 bytes versus 61 today. Use the count's high bit for the wide form and keep today's compact form for ordinary singles and pairs. Charge the root copy and [work records](../../packages/terrain-runtime/store/Hetoimasia/Terrain/Runtime/Store/Internal/WorkRecords.hs) separately. |
+| Private function request | Count byte plus three entries of 24 coordinate bytes and two 8-byte values = 121 bytes. Keep the existing compact recipe request (at most 61 bytes) unchanged. Charge the root copy and [work records](../../packages/terrain-runtime/store/Hetoimasia/Terrain/Runtime/Store/Internal/WorkRecords.hs) separately. |
 
 The extra 56 includes the pointer beyond FALL's 48-byte entry. Fund it
 from the retained bank at reservation, with busy headroom for replay and
@@ -307,21 +328,19 @@ The window proof also grows by 150 pages for five
 extra writes even before probes. Merely raising the list limit loses the
 guarantee that an admitted edit fits.
 
-For triples, extend the [private build](../../packages/terrain-runtime/README.md#preparing-a-closure)
-to hold one validated delta against pinned roots. Use bounded copy-on-write
-work for runs, marks, links, obligations and boundary counts. Keep old
-roots readable. A recipe that may seal computes its closure over the whole
-candidate. Certified edits and function arenas use private staging without
-a closure or new discovery policy. Cover function-specific keys and chunk
-lifetimes explicitly, since today's work codec assumes recipe ground.
+For a function triple, prepare one validated delta against pinned roots.
+Use bounded copy-on-write work for runs, marks, links, obligations and
+boundary counts. Keep old roots readable. Track function keys and chunk
+lifetimes explicitly. Function ground needs no closure or new discovery
+policy. Leave the [recipe closure](../../packages/terrain-runtime/README.md#preparing-a-closure)
+and its private control, progress and output formats alone.
 
-Extend the request, cursor and changed-cell ranges, root comparison and
-work output validators together. The old control bound of 305 bytes plus
-60 for the request and up to 5 for an open exact run exceeds five 64-byte
-chunks. Budget six for that layout and prove any added progress fields
-fit or split them. Keep the compact ordinary case. Recheck checkpoint
-facts, pending boundaries, probes, reclamation, storage reserve and
-`chargeFor` for each private transaction. Keep the established page and
+Size and validate the function request, root copy, changed-cell ranges,
+cursor and work outputs together. Derive the control size and chunk count
+from the actual function encoding. The existing recipe control budget
+does not establish that bound. Include root comparison, checkpoint facts,
+pending boundaries, probes, reclamation, storage reserve and `chargeFor`
+in the proof for each private transaction. Keep the established page and
 RAM ceilings. If the smallest safe unit cannot fit, stop and revisit the
 design before enabling triples.
 
@@ -353,9 +372,10 @@ credit history. Terrain cannot roll back a game ledger.
 
 Keep `api.terrain.replace(arena, request [, pick])`, existing pick authority,
 receipt fields and busy, capacity, conflict and stale outcomes. The native
-host opts in at open. Scripts use `attach` or `attach_host` without changing
-the frozen Lua recipe opener. Extend the
-dense `cells` list to three. Each entry still supplies coordinates,
+host opts in when opening a function arena. Scripts use `attach` or
+`attach_host` without changing the frozen Lua recipe opener. Allow the
+dense `cells` list to reach three only on funded function arenas.
+Each entry still supplies coordinates,
 `observed` and `final`. Accept air and ordinary solids unchanged. A sparse
 value has a mask and exactly its raised corner keys, with no top-level
 material. For example, topping up the second destination uses
@@ -393,8 +413,9 @@ fixtures. Fold overlapping cases into these guarantees.
 | Guarantee | Observable outcome |
 | --- | --- |
 | Exact contents, unchanged geometry | Mixed and partial cells round-trip, top-up collapses and narrowing preserves survivors. Equal masks across the 15 shapes give equal solids, openings, surface geometry and discovery. |
-| Coherent terrain | Recipe and function ground, pinned copies and eviction/reload agree at equal revisions. A corrupt exceptional run cannot become ordinary terrain. |
-| Atomic recovery | The supplied strike, including native/Lua retry after a lost reply, has the stated cells and one receipt. Changed fill conflicts. An unfittable destination, stale view or failed private build leaves no partial effect. Include a sealing recipe in existing closure coverage. |
+| Coherent terrain | Function reads, pinned copies and eviction/reload agree at equal revisions. A corrupt exceptional run cannot become ordinary terrain. |
+| Atomic recovery | The supplied strike on function ground, including native/Lua retry after a lost reply, has the stated cells and one receipt. Changed fill conflicts. An unfittable destination, stale view or failed private build leaves no partial effect. |
+| Recipe compatibility | Ordinary edits and runs still work. A request containing `CornerExact` leaves every cell unchanged. Recipe reads of supplied exceptional runs and closure reads of exceptional private records retain MAT-1’s refusal. |
 | Bounded ownership | Ordinary baselines hold. Exceptional resident data, maximal copies, retained triples and private work fit their measured charges. Oversize requests are refused intact. |
 
 ## Delivery plan
@@ -411,11 +432,11 @@ fixtures. Fold overlapping cases into these guarantees.
 ### MAT-2. Retain exact edits and compare whole cells
 
 - **Outcome:** Pure changes, overlay and discovery agree on complete cells.
-- **Scope / Out of scope:** Replace, narrow, remove, exact runs and mask-only obligations. No service admission.
+- **Scope / Out of scope:** Function edits and discovery, shared run storage and mask-only obligations. Preserve recipe refusal. No service admission.
 - **Phase & ordering:** 1, critical path
 - **Depends on:** MAT-1
-- **Relevant decisions & open questions:** D-1
-- **Acceptance signals:** Surviving corners and void identities are exact, including source restoration.
+- **Relevant decisions & open questions:** D-1, D-4
+- **Acceptance signals:** Surviving corners and void identities are exact, including source restoration. Ordinary returned runs stay within 96 bytes. Measure and bound exceptional answers separately.
 
 ### MAT-3. Preserve sparse values in resident segments
 
@@ -423,17 +444,17 @@ fixtures. Fold overlapping cases into these guarantees.
 - **Scope / Out of scope:** Cache, snapshots of resident data and charges. No page change.
 - **Phase & ordering:** 1, critical path
 - **Depends on:** MAT-2
-- **Relevant decisions & open questions:** D-1
+- **Relevant decisions & open questions:** D-1, D-4
 - **Acceptance signals:** Ordinary layout holds and the last exception leaves no detail.
 
 ### MAT-4. Encode exact runs and private work on storage pages
 
-- **Outcome:** Arena pages and closure work preserve exceptional values.
-- **Scope / Out of scope:** Private codecs, validators and charges for existing edit sizes. No save format.
+- **Outcome:** Function terrain pages preserve exceptional runs. Ordinary recipe work still decodes.
+- **Scope / Out of scope:** Function run codecs, validation and charges for existing edit sizes. Keep exact corner contents out of recipe closure records. No new closure encoding or save format.
 - **Phase & ordering:** 1, independent of MAT-3
 - **Depends on:** MAT-2
-- **Relevant decisions & open questions:** D-1
-- **Acceptance signals:** Valid records fit and corrupt records fail closed.
+- **Relevant decisions & open questions:** D-1, D-4
+- **Acceptance signals:** Valid records fit. Corrupt records and exceptional recipe work fail closed.
 
 ### MAT-5. Carry exact cells through native reads and copies
 
@@ -449,71 +470,71 @@ fixtures. Fold overlapping cases into these guarantees.
 > `A staged read's record`.
 
 - **Outcome:** Pinned reads, reload, regional copies and surfaces agree.
-- **Scope / Out of scope:** Runtime readers, holds, scratch and copy accounting. No new writers.
+- **Scope / Out of scope:** Function reads, holds, scratch, regional copies and funding for exceptional column and staged answers. No new writers.
 - **Phase & ordering:** 1, critical path
 - **Depends on:** MAT-3, MAT-4
-- **Relevant decisions & open questions:** D-1
+- **Relevant decisions & open questions:** D-1, D-4
 - **Acceptance signals:** Equal-version answers agree across cache loss within funded bounds.
 
 ### MAT-6. Admit sparse replacements and retain exact receipts
 
-- **Outcome:** Native clients can opt in and edit one or two cells safely.
+- **Outcome:** Native clients of function arenas can opt in and edit one or two cells safely.
 - **Scope / Out of scope:** Profiles, service staging, receipts and recovery. No larger group.
 - **Phase & ordering:** 1, critical path
 - **Depends on:** MAT-5
-- **Relevant decisions & open questions:** D-1
+- **Relevant decisions & open questions:** D-1, D-4
 - **Acceptance signals:** A fill-only change survives reload and distinguishes replay from conflict.
 
 ### MAT-7. Expose exact corner reads and edits to Lua
 
-- **Outcome:** Scripts can inspect and replace sparse cells under the native receipt contract.
+- **Outcome:** Scripts attached to function arenas can inspect and replace sparse cells under the native receipt contract.
 - **Scope / Out of scope:** Schemas, regional decoder, copied-value bounds and adapter. No game rules.
 - **Phase & ordering:** 1, independent of MAT-8
 - **Depends on:** MAT-6
-- **Relevant decisions & open questions:** D-1
+- **Relevant decisions & open questions:** D-1, D-4
 - **Acceptance signals:** Native and Lua values agree within the existing VM profile.
 
 ### MAT-8. Bound a three-cell candidate and its resource demands
 
 - **Outcome:** One pure candidate covers the strike under validated host limits.
-- **Scope / Out of scope:** Terrain changes, discovery, closure input and residency reserves. Service stays capped at two.
+- **Scope / Out of scope:** Function changes, discovery, region and chunk demands and residency reserves. Keep recipe edits and closure limits unchanged. Service stays capped at two.
 - **Phase & ordering:** 2, critical path
 - **Depends on:** MAT-6
-- **Relevant decisions & open questions:** D-2, D-3
+- **Relevant decisions & open questions:** D-2, D-3, D-4
 - **Acceptance signals:** The complete candidate fits funded profiles and oversize requests have no effect.
 
 ### MAT-9A. Bound and encode private three-cell work
 
-- **Outcome:** The store can represent a complete group and its progress under existing page limits.
-- **Scope / Out of scope:** Work and root codecs, function keys, validation and transaction feasibility. No planner activation.
+- **Outcome:** The store can represent a function triple and its progress under existing page limits.
+- **Scope / Out of scope:** Size and validate the function request, root copy, keys, cursor and work records. Prove transaction feasibility. No recipe closure changes or planner activation.
 - **Phase & ordering:** 2, critical path
 - **Depends on:** MAT-8
-- **Relevant decisions & open questions:** D-1, D-2, D-3
+- **Relevant decisions & open questions:** D-1, D-2, D-3, D-4
 - **Acceptance signals:** The widest request and its minimal work unit fit all charged bounds.
 
 ### MAT-9B. Prepare a three-cell store candidate privately
 
-- **Outcome:** A bounded private build can publish or abandon the whole delta.
-- **Scope / Out of scope:** Store planner, private publication and reclamation for both grounds. No public admission.
+- **Outcome:** A bounded private build can publish or abandon the entire function delta.
+- **Scope / Out of scope:** Function planner, chunk lifetimes, private publication and reclamation. No recipe sealing build for triples or public admission.
 - **Phase & ordering:** 2, critical path
 - **Depends on:** MAT-9A
-- **Relevant decisions & open questions:** D-1, D-2, D-3
+- **Relevant decisions & open questions:** D-1, D-2, D-3, D-4
 - **Acceptance signals:** Old pins remain coherent and the candidate fits validated transaction ceilings.
 
 ### MAT-10. Commit one native replacement across three regions
 
-- **Outcome:** One native operation settles all three cells and owns one receipt.
+- **Outcome:** One native operation on function ground settles all three cells and owns one receipt.
 - **Scope / Out of scope:** Admission, retained extension, region demands, publication and recovery. No Lua changes.
 - **Phase & ordering:** 2, critical path
 - **Depends on:** MAT-9B
-- **Relevant decisions & open questions:** D-2, D-3
+- **Relevant decisions & open questions:** D-2, D-3, D-4
 - **Acceptance signals:** The strike commits whole or leaves no debit and no receipt.
 
 ### MAT-11. Qualify the strike and recovery from Lua
 
-- **Outcome:** Lua can submit the same strike and recover a native receipt.
+- **Outcome:** Lua can submit the same function-ground strike and recover a native receipt.
 - **Scope / Out of scope:** Adapter limits and shared recovery fixture. Consumer adoption stays separate.
 - **Phase & ordering:** 2, critical path
 - **Depends on:** MAT-7, MAT-10
-- **Relevant decisions & open questions:** D-2, D-3
+- **Relevant decisions & open questions:** D-2, D-3, D-4
 - **Acceptance signals:** Both endpoints agree on the exact result, refusal and retained identity.
