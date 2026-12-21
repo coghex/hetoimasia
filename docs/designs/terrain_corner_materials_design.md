@@ -14,7 +14,7 @@ Status legend: `[ ]` unprocessed · `[#N]` linked to issue N · `[no-issue]` rev
 - [x] MAT-1. Define exact corner values and mask projections — [#987]
 - [x] MAT-2. Retain exact edits and compare whole cells — [#989]
 - [x] MAT-3. Preserve sparse values in resident segments — [#991]
-- [ ] MAT-4. Encode exact runs and private work on storage pages
+- [x] MAT-4. Encode exact runs and private work on storage pages — [#992]
 - [ ] MAT-5. Carry exact cells through native reads and copies
 - [ ] MAT-6. Admit sparse replacements and retain exact receipts
 - [ ] MAT-7. Expose exact corner reads and edits to Lua
