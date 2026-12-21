@@ -4,7 +4,7 @@ A miner takes one granite corner. The game must be able to leave a full
 gravel corner and a smaller remainder across a region boundary, then recover
 exactly what each holds. Losing the reply must never pay for the strike twice.
 
-Design state: `exploring`
+Design state: `ready for issue processing`
 
 Status legend: `[ ]` unprocessed · `[#N]` linked to issue N · `[no-issue]` reviewed and deliberately not tracked separately · `[deferred]` blocked on a concrete precondition
 
@@ -37,8 +37,11 @@ The owner answered Q-1 through Q-3 directly in the het-manager tab at
 `2026-12-21T19:14:49Z`. Het-manager relayed the answers in
 `#het-ws-materials` (message `yzpc5m9gxd7gbd7g4hqg48znns`).
 
-The implementation details below remain proposals. The epic and all slices
-stay unfiled pending owner authorization and Widdershins’ visual signoff.
+The implementation details below remain proposals. The owner authorized
+filing on 2026-12-21 (MB, relayed by het-manager in `eakdxvjfbyrks8pvw82wy78kxi`).
+Process the epic first, then one eligible slice per run. Het-manager signs
+off each draft before filing. The consumer prerequisites in Scope apply
+before implementation.
 
 ### D-1. Preserve exact contents at each raised corner
 
