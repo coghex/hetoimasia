@@ -203,7 +203,12 @@ they cannot express them. An exchange or a narrowing that names them as an
 observed or a final cell is refused before any cell is read (`InvalidReplacement`,
 `InvalidNarrowing`). The packed value holds one material, so `packCell` and
 `internCell` refuse them (`ExactCornersNotPacked`), and every store that packs a
-cell refuses with them. The Lua provider refuses a reply that would hold them
+cell refuses with them. Runs supplied by a caller are refused too:
+`changesFromRuns` and `addChangeRuns` refuse the whole batch at an `Exact` run
+that holds them (`ExactCornersNotRetained`), so no retained change holds one,
+and `columnRunsOf` and `highestOccupiedOf` refuse the read when a run they reach
+holds them (`ExactCornersInRuns`). Those reads still stream: a run they never
+reach, below the answer or outside the range, is not read. The Lua provider refuses a reply that would hold them
 rather than name one material, and the 2D terrain plan refuses a level that
 holds them (`CellExactContents` in `hetoimasia-terrain-render-2d`). Air,
 corner solids, mask zero, ordinary cell layout and every packed format are
@@ -553,6 +558,8 @@ kind with its source's type parameter hidden, and answers as it does.
   the first solid cell it reaches, never forces the list past the run that settles it, and asks a source for no ground below the answer. For
   `highestOccupiedOf` with `Just` a level,
   levels at or above it that no run covers are air, and with `Nothing` the source is read at every level.
+  A run either reaches that holds exact corner contents refuses the read with
+  `ExactCornersInRuns`; `highestOccupiedOf` answers `Either QueryError`.
 
 Every query steps from one interval boundary to the next across the source's
 layers, the column's patches and its replacement runs, so a long stretch of air,
