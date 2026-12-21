@@ -221,7 +221,9 @@ settledEdits = do
       narrow svc lease (0, 0, 4) full 14 (Just (Precondition (ArenaId 0) (Revision 1))) >>= (`shouldBe` Right (RemoveAnswer (ArenaId 0) (Revision 2) True))
       -- what is no narrowing is refused before anything is admitted: air, a corner solid of
       -- mask 0, a target that equals the observed corners and one that adds a corner
-      let material = maybe (error "not solid") fst (cellOccupant full)
+      let material = case full of
+            CornerSolid m _ → m
+            other → error ("not a corner solid: " <> show other)
           refused observed target = refusedWith <$> narrowAt svc lease (tileOf (0, 0, 2)) observed (mask target) Nothing
       forM_ [(Air, 14), (slope, 14), (CornerSolid material (mask 0), 14), (full, 15), (left full 12, 12), (left full 12, 14)] $ \(observed, target) →
         refused observed target >>= (`shouldSatisfy` \r → case r of Just (RefusedInvalid _) → True; _ → False)

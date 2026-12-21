@@ -1,22 +1,29 @@
 -- | Corner cells admitted through the source, the queries and discovery, all
--- over function ground stated as data.
+-- over function ground stated as data, and the exact contents a raised corner
+-- can hold.
 --
 -- A stored cell reads as the key the geometry table lists, in a cell and in
 -- the highest occupied cell; a removed corner cell is retained and reads as
 -- air; and the two authorities that decide where empty space passes (the
 -- opening geometry and discovery) agree on every corner shape beside air, with
 -- the worked lower-block case and both opposite-high pairs checked against literals.
+-- Exact contents read back corner by corner, resolve to air or a corner solid
+-- whenever those can state them, are refused when malformed and at every
+-- boundary that does not take them yet, and keep the key of their raised
+-- corners on all 15 occupied masks.
 -- A read over held ground that answers 'Left' fails the example.
 module Test.Terrain.CornerAdmission (spec) where
 
 import Control.Monad (forM_)
+import Data.List (nub)
 import Data.Maybe (fromMaybe)
 import Hetoimasia.Terrain.Cell
-import Hetoimasia.Terrain.Changes (ChangeLimits (..), Changes, RemoveOutcome (..), emptyChanges, removeCell)
+import Hetoimasia.Terrain.Changes (CellReplacement (..), ChangeLimits (..), Changes, NarrowError (..), RemoveOutcome (..), ReplaceError (..), emptyChanges, narrowCell, removeCell, replaceCells)
 import Hetoimasia.Terrain.Coordinate (axisValue)
 import Hetoimasia.Terrain.Discovery
 import Hetoimasia.Terrain.Generated (GroundFailure, HeldSource)
 import Hetoimasia.Terrain.Opening (airOpenings, connectCells, connectionArea, keyOpenings)
+import Hetoimasia.Terrain.Palette (PaletteError (..), emptyPalette, internCell, internMaterial, packCell)
 import Hetoimasia.Terrain.Query
 import Hetoimasia.Terrain.Shape
 import Test.Hspec
@@ -64,6 +71,7 @@ spec = describe "Corner cells through source and reads" $ do
   taggedReads
   removals
   agreement
+  exactContents
 
 taggedReads ∷ Spec
 taggedReads = describe "a stored cell's key" $ do
@@ -72,14 +80,14 @@ taggedReads = describe "a stored cell's key" $ do
     forM_ allShapeKeys $ \key → do
       let cell = withColumn [keyCell "stone" key] (`readAt` 0)
       cellShapeKey cell `shouldBe` Just key
-      fmap snd (cellOccupant cell) `shouldBe` Just key
+      cellOccupant cell `shouldBe` Just (UniformMaterial (mustMaterial "stone"), key)
     cellShapeKey Air `shouldBe` Nothing
     cellShapeKey (withColumn [Nothing] (`readAt` 0)) `shouldBe` Nothing
     cellShapeKey (withColumn [] (`readAt` 5)) `shouldBe` Nothing
   it "is what the highest occupied cell reports with its material" $
     forM_ allShapeKeys $ \key →
       withColumn [Nothing, keyCell "stone" key, Nothing] $ \source →
-        fmap (\o → (toInteger (axisValue (occupiedLevel o)), materialIdString (occupiedMaterial o), occupiedShape o)) (held (highestOccupied source emptyChanges (mustColumn 0 0)))
+        fmap (\o → (toInteger (axisValue (occupiedLevel o)), occupantModel (occupiedOccupant o), occupiedShape o)) (held (highestOccupied source emptyChanges (mustColumn 0 0)))
           `shouldBe` Just (1, "stone", key)
 
 removals ∷ Spec
@@ -143,3 +151,98 @@ agreement = describe "the opening geometry and discovery" $ do
           joined = not (null (connectCells (mustTile 0 0 0) airOpenings (mustTile 0 0 1) (keyOpenings key)))
           lowerKnown = snd (knownOf (discoveryOf world) (0, 0, 0)) == VoidKnown
       lowerKnown `shouldBe` joined
+
+-- * Exact corner contents
+
+granite, gravel ∷ MaterialId
+granite = mustMaterial "granite"
+gravel = mustMaterial "gravel"
+
+-- | The cell of a set of assignments that must be accepted.
+exactCell ∷ [(Corner, MaterialId, CornerFill)] → Cell
+exactCell = either (error . show) id . mkCornerCell
+
+-- | The contents of a cell that must be exact.
+exactOf ∷ Cell → CornerContents
+exactOf = \case
+  CornerExact contents → contents
+  other → error ("not exact contents: " <> show other)
+
+-- | The corners a mask raises, in mask-bit order.
+raisedBy ∷ Int → [Corner]
+raisedBy mask = filter (cornerRaised (mustMask mask)) allCorners
+
+-- | Every corner of a cell as 'cornerAt' reads it.
+everyCorner ∷ Cell → [Maybe (MaterialId, CornerFill)]
+everyCorner cell = map (cornerAt cell) allCorners
+
+-- | Granite at the first raised corner and gravel at the others: mixed
+-- materials whenever the mask raises two corners or more.
+mixedOn ∷ Int → [(Corner, MaterialId, CornerFill)]
+mixedOn mask = [(corner, if i == 0 then granite else gravel, FullCorner) | (i, corner) ← zip [0 ∷ Int ..] (raisedBy mask)]
+
+-- | Granite at every raised corner, the last of them partial with a code.
+partialOn ∷ Int → Int → [(Corner, MaterialId, CornerFill)]
+partialOn mask code = [(corner, granite, if corner == last (raisedBy mask) then PartialCorner code else FullCorner) | corner ← raisedBy mask]
+
+exactContents ∷ Spec
+exactContents = describe "exact corner contents" $ do
+  it "read every corner exactly: absent, full, mixed and partial" $ do
+    everyCorner Air `shouldBe` replicate 4 Nothing
+    everyCorner (CornerSolid granite (mustMask 5)) `shouldBe` [Just (granite, FullCorner), Nothing, Just (granite, FullCorner), Nothing]
+    let mixed = exactCell [(SouthEast, gravel, FullCorner), (NorthWest, granite, FullCorner)]
+        partial = exactCell [(NorthEast, gravel, PartialCorner 1)]
+    everyCorner mixed `shouldBe` [Just (granite, FullCorner), Nothing, Just (gravel, FullCorner), Nothing]
+    everyCorner partial `shouldBe` [Nothing, Just (gravel, PartialCorner 1), Nothing, Nothing]
+    forM_ [Air, CornerSolid granite (mustMask 5), mixed, partial] $ \cell →
+      mkCornerCell (cellCorners cell) `shouldBe` Right cell
+  it "resolve no corners to air and one material full at every raised corner to its corner solid, a single corner included" $ do
+    mkCornerCell [] `shouldBe` Right Air
+    forM_ [1 .. 15] $ \mask →
+      mkCornerCell [(corner, granite, FullCorner) | corner ← reverse (raisedBy mask)] `shouldBe` Right (CornerSolid granite (mustMask mask))
+  it "keep mixed materials and every partial code, and tell a changed material or fill apart on the same shape" $ do
+    forM_ [1 .. 15] $ \code →
+      cornerAt (exactCell (partialOn 15 code)) SouthWest `shouldBe` Just (granite, PartialCorner code)
+    let variants =
+          CornerSolid granite (mustMask 3)
+            : exactCell (mixedOn 3)
+            : exactCell [(NorthWest, gravel, FullCorner), (NorthEast, granite, FullCorner)]
+            : [exactCell (partialOn 3 code) | code ← [1 .. 15]]
+    length (nub variants) `shouldBe` length variants
+    map cellShapeKey variants `shouldBe` map (const (Just (cornerKey 3))) variants
+  it "refuse a repeated corner, a partial code outside 1 to 15 and a mask that differs from the corners assigned" $ do
+    mkCornerCell [(NorthWest, granite, FullCorner), (NorthWest, gravel, PartialCorner 2)] `shouldBe` Left (DuplicateCorner NorthWest)
+    forM_ [0, 16, -1, minBound, maxBound] $ \code →
+      mkCornerCell [(SouthEast, granite, PartialCorner code)] `shouldBe` Left (InvalidFill SouthEast code)
+    mkCornerCellWithMask (mustMask 3) [(NorthWest, granite, FullCorner)] `shouldBe` Left (InconsistentMask (mustMask 3) (mustMask 1))
+    mkCornerCellWithMask (mustMask 0) [(SouthWest, gravel, PartialCorner 4)] `shouldBe` Left (InconsistentMask (mustMask 0) (mustMask 8))
+    mkCornerCellWithMask (mustMask 9) (mixedOn 9) `shouldBe` mkCornerCell (mixedOn 9)
+    mkCornerCellWithMask (mustMask 0) [] `shouldBe` Right Air
+  it "keep the shape key of their raised corners on each of the 15 occupied masks, apart from air and the uniform solid" $
+    forM_ [1 .. 15] $ \mask → do
+      let key = cornerKey mask
+          stored = withColumn [Just ("stone", mask)] (`readAt` 0)
+          uniform = CornerSolid granite (mustMask mask)
+          exacts = [exactCell (partialOn mask code) | code ← [1, 15]] <> [exactCell (mixedOn mask) | length (raisedBy mask) > 1]
+      cellShapeKey stored `shouldBe` Just key
+      cellShapeKey uniform `shouldBe` Just key
+      forM_ exacts $ \cell → do
+        cellShapeKey cell `shouldBe` Just key
+        contentsMask (exactOf cell) `shouldBe` mustMask mask
+        cellOccupant cell `shouldBe` Just (PerCornerMaterials (exactOf cell), key)
+        cell `shouldNotBe` uniform
+        cell `shouldNotBe` Air
+  it "are refused whole, never reduced to one material, by packing, by an exchange and by a narrowing" $ do
+    -- one declared material, so nothing but the exact contents is refused
+    let stone = mustMaterial "stone"
+        exact = exactCell [(NorthWest, stone, FullCorner), (NorthEast, stone, PartialCorner 3)]
+        palette = either (error . show) snd (internMaterial stone emptyPalette)
+    packCell palette exact `shouldBe` Left (ExactCornersNotPacked (exactOf exact))
+    internCell exact emptyPalette `shouldBe` Left (ExactCornersNotPacked (exactOf exact))
+    withColumn [Just ("stone", 3)] $ \source → do
+      let tile = mustTile 0 0 0
+          stored = readAt source 0
+          replace observed final = held (replaceCells limitless source [CellReplacement tile observed final] emptyChanges)
+      either Just (const Nothing) (replace stored exact) `shouldBe` Just InvalidReplacement
+      either Just (const Nothing) (replace exact stored) `shouldBe` Just InvalidReplacement
+      held (narrowCell limitless source tile exact (mustMask 1) emptyChanges) `shouldBe` Left InvalidNarrowing

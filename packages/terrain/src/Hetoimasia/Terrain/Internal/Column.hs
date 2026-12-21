@@ -70,9 +70,7 @@ step view z = (lo, hi, cell)
 replacedCell ∷ Cell → ChangeRun → Cell
 replacedCell source = \case
   Tagged ReplaceAir → Air
-  Tagged (ReplaceMask mask) → case cellOccupant source of
-    Just (material, _) → cornerCell material mask
-    Nothing → Air
+  Tagged (ReplaceMask mask) → maskedCell mask source
   Exact exact → exact
 
 -- | The source's own cell at one level, before any retained run.
@@ -142,3 +140,4 @@ highestBetween view bottom = go
            in case cell of
                 Air → go lo
                 CornerSolid {} → Just (z, cell)
+                CornerExact {} → Just (z, cell)

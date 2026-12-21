@@ -104,7 +104,10 @@ stone = block "stone"
 loam = block "loam"
 
 block ∷ String → FKind
-block name = maybe FAir (uncurry FSolid) (cellOccupant (blockCell name))
+block name = case cellOccupant (blockCell name) of
+  Nothing → FAir
+  Just (UniformMaterial material, key) → FSolid material key
+  Just (PerCornerMaterials contents, key) → FExact contents key
 
 blockCell ∷ String → Cell
 blockCell name = CornerSolid (checked (mkMaterialId name)) (maskNo 15)

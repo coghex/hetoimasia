@@ -1137,7 +1137,7 @@ surfaceStep source held changes column sky lo top = case mkZRange (toInteger lo)
     Left failure → Left (HostFailure (Text.pack ("a surface's step lacked what its demand named: " <> show failure)))
     Right (Left err) → Left (HostFailure (Text.pack ("a surface's step was refused: " <> show err)))
     Right (Right runs) → case [(level, occupant) | Q.Run range' cell ← reverse runs, Just occupant ← [cellOccupant cell], Right level ← [axisFromInteger (zRangeHi range' - 1)]] of
-      (level, (material, key)) : _ → Right (Just (Q.Occupied level material key))
+      (level, (occupant, key)) : _ → Right (Just (Q.Occupied level occupant key))
       [] → Right Nothing
   where
     -- a step is one region's levels at most: its runs are bounded by them, whatever the returned-run limit is

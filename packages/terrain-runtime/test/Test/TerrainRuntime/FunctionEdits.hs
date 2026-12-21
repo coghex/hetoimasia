@@ -34,7 +34,7 @@ import Control.Monad (void, when)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as Text
-import Hetoimasia.Terrain.Cell (Cell (..), Column, ZRange, materialIdString, mkMaterialId, zRangeHi, zRangeLo)
+import Hetoimasia.Terrain.Cell (Cell (..), Column, Occupant (..), ZRange, contentsCorners, materialIdString, mkMaterialId, zRangeHi, zRangeLo)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, axisValue)
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Generated (GeneratedShape (..), Stretch (..))
@@ -515,7 +515,13 @@ surfaceOf ∷ Service → ArenaLease → Column → IO (Maybe (Integer, String))
 surfaceOf svc lease c = summary . surfaceTop <$> (okOf (surfaceAt svc lease c) >>= await svc >>= expectSuccess)
 
 summary ∷ Maybe Q.Occupied → Maybe (Integer, String)
-summary = fmap (\o → (toInteger (axisValue (Q.occupiedLevel o)), materialIdString (Q.occupiedMaterial o)))
+summary = fmap (\o → (toInteger (axisValue (Q.occupiedLevel o)), occupantText (Q.occupiedOccupant o)))
+
+-- | A uniform occupant's material text; exact contents show every corner.
+occupantText ∷ Occupant → String
+occupantText = \case
+  UniformMaterial material → materialIdString material
+  PerCornerMaterials contents → show (contentsCorners contents)
 
 runsOf ∷ ColumnAnswer → [(Integer, Integer, Maybe String)]
 runsOf answer = [(zRangeLo (Q.runRange r), zRangeHi (Q.runRange r), materialOf (Q.runCell r)) | r ← columnAnswerRuns answer]

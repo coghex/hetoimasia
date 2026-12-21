@@ -188,11 +188,11 @@ import Data.Int (Int8)
 import Data.Word (Word64, Word8)
 import Control.Monad (forM, forM_, join, unless, when)
 import Data.List (sort, sortOn)
-import Hetoimasia.Terrain.Cell (Cell (..), Column (..), MaterialId, ZRange, cellOccupant, cellShapeKey, cornerCell, mkZRange)
+import Hetoimasia.Terrain.Cell (Cell (..), Column (..), MaterialId, ZRange, cellOccupant, cellShapeKey, mkZRange)
 import Hetoimasia.Terrain.Changes (CellReplacement (..), Replacement (..), narrowedCell, observationStaleOver, resolveReplacementsOver)
 import qualified Hetoimasia.Terrain.Internal.Changes as Retention
 import Hetoimasia.Terrain.Internal.Changes (Rewrite (..), retainFinal)
-import Hetoimasia.Terrain.Internal.Cell (bottomLevel, topExclusive)
+import Hetoimasia.Terrain.Internal.Cell (bottomLevel, maskedCell, topExclusive)
 import Hetoimasia.Terrain.Changes (emptyChanges)
 import Hetoimasia.Terrain.Internal.Shape (CornerMask, ShapeKey, allShapeKeys, cornerMaskValue, resolveCorner)
 import Hetoimasia.Terrain.Coordinate (LocalCoord, RegionCoord (..), TileCoord (..), axisValue, decomposeTile, localX, localY, localZ, translateTile)
@@ -1125,7 +1125,7 @@ runCell ∷ Cell → Maybe RunValue → Cell
 runCell source Nothing = source
 runCell source (Just (RunValue body _)) = case body of
   BodyAir → Air
-  BodyMask mask → maybe source (\(material, _) → cornerCell material mask) (cellOccupant source)
+  BodyMask mask → maskedCell mask source
   BodyExact cell → cell
   BodySource → source
 
@@ -1762,7 +1762,7 @@ stageEdit work decide env hdr prov0 allow tile@(TileCoord ax ay az) =
               olds = belowRun <> maybe [] pure cover <> aboveRun
               final = case payload of
                 ReplaceAir → Air
-                ReplaceMask mask → maybe Air (\(material, _) → cornerCell material mask) (cellOccupant effective)
+                ReplaceMask mask → maskedCell mask effective
               body = case exactSource of
                 Just source → retainedBody (retainFinal source final)
                 Nothing → Just (case payload of ReplaceAir → BodyAir; ReplaceMask mask → BodyMask mask)

@@ -82,7 +82,7 @@ import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.ByteString.Char8 as BC
 import Hetoimasia.Foundation.Worker (Startup (..), Worker, WorkerGroup, awaitCompletion, awaitStartup, pollCompletion, requestStop, startWorkerWith, withWorkerGroup, workerLabel)
-import Hetoimasia.Terrain.Cell (Cell (..), Column (..), materialIdString)
+import Hetoimasia.Terrain.Cell (Cell (..), Column (..), contentsCorners, materialIdString)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), axisValue)
 import Data.Word (Word8)
 import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..), maxPackedChunkBytes)
@@ -253,6 +253,7 @@ materialOf ∷ Cell → Maybe String
 materialOf = \case
   Air → Nothing
   CornerSolid m mask → if cornerMaskValue mask == 15 then Just (materialIdString m) else Just (materialIdString m <> "?")
+  CornerExact contents → Just (show (contentsCorners contents))
 
 chunkCalls ∷ Rig → IO [RegionCoord]
 chunkCalls rig = (\calls → [r | ChunkCall r _ ← calls]) <$> readTVarIO (rigCalls rig)

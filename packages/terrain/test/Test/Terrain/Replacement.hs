@@ -128,7 +128,7 @@ readsAgree ground changes edits = do
     expected = [fromMaybe (base z) (lookup z edits) | z ← levels]
     runs = must (held (columnRuns defaultQueryLimits ground changes (mustColumn 0 0) (mustRange lowLevel highLevel)))
     runCells = concat [replicate (fromInteger (toInteger (zRangeHi (runRange r)) - toInteger (zRangeLo (runRange r)))) (runCell r) | r ← runs]
-    highestRead = fmap (\o → (toInteger (axisValue (occupiedLevel o)), occupiedMaterial o, occupiedShape o)) (held (highestOccupied ground changes (mustColumn 0 0)))
+    highestRead = fmap (\o → (toInteger (axisValue (occupiedLevel o)), occupiedOccupant o, occupiedShape o)) (held (highestOccupied ground changes (mustColumn 0 0)))
     lastOccupied = case [(z, m, k) | (z, c) ← zip levels expected, Just (m, k) ← [cellOccupant c]] of
       [] → Nothing
       found → Just (last found)
@@ -391,8 +391,8 @@ accountingSpec = describe "accounting" $ do
           both source runs = let (fromList, fromOverlay) = agree source runs in (fromList, fromList == fromOverlay)
       -- the mask's highest level is in "b" when it reaches level 3 and in "b" or "a" below it: the whole answer, not only the height
       forM_ [2 .. 6] $ \top → snd (both stacked (across top)) `shouldBe` True
-      fmap occupiedMaterial (fst (both stacked [(column, mustRange 1 4, Tagged (ReplaceMask (mask 5))), (column, mustRange 4 6, Tagged ReplaceAir)])) `shouldBe` Just (mustMaterial "b")
-      fmap occupiedMaterial (fst (both stacked [(column, mustRange 0 2, Tagged (ReplaceMask (mask 5))), (column, mustRange 2 6, Tagged ReplaceAir)])) `shouldBe` Just (mustMaterial "a")
+      fmap occupiedOccupant (fst (both stacked [(column, mustRange 1 4, Tagged (ReplaceMask (mask 5))), (column, mustRange 4 6, Tagged ReplaceAir)])) `shouldBe` Just (UniformMaterial (mustMaterial "b"))
+      fmap occupiedOccupant (fst (both stacked [(column, mustRange 0 2, Tagged (ReplaceMask (mask 5))), (column, mustRange 2 6, Tagged ReplaceAir)])) `shouldBe` Just (UniformMaterial (mustMaterial "a"))
       -- every level of a window holds its own run, ending on each kind in turn
       forM_ [1 .. length alternating] $ \n → do
         snd (both stacked (take n alternating)) `shouldBe` True

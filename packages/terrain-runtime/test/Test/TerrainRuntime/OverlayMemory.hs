@@ -201,7 +201,7 @@ spec = describe "what a reader's overlay holds" $ do
     packedRunCount kept `shouldBe` 8193
     -- the highest of those levels holds an exact cell, so it answers
     top ← overGround (Q.highestOccupiedOf ground (column 0 4) (Just 8192) (columnRunsGatheredDescending kept))
-    fmap (\found → (axisValue (Q.occupiedLevel found), Just (Q.occupiedMaterial found, Q.occupiedShape found))) top `shouldBe` Just (8191, cellOccupant (CornerSolid material (mask 2)))
+    fmap (\found → (axisValue (Q.occupiedLevel found), Just (Q.occupiedOccupant found, Q.occupiedShape found))) top `shouldBe` Just (8191, cellOccupant (CornerSolid material (mask 2)))
 
   it "settles a native column read holding nothing of what it gathered, in its answer or its record, before it is taken" $
     F.withService defaultConfig $ \svc → do

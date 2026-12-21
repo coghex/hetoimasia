@@ -44,7 +44,7 @@ import Data.Bits ((.&.))
 import Data.Int (Int64)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Hetoimasia.Terrain.Internal.Cell (Cell (..), Column, cellOccupant)
+import Hetoimasia.Terrain.Internal.Cell (Cell (..), Column, Occupant (..), cellOccupant)
 import Hetoimasia.Terrain.Internal.Interval (IntervalMap, Span, spanAt)
 import Hetoimasia.Terrain.Internal.Overlay
 import Hetoimasia.Terrain.Internal.Shape (cornerMaskValue, mkCornerMask)
@@ -179,7 +179,7 @@ retainFinal source final
   | otherwise = case final of
       Air → Set (Tagged ReplaceAir)
       CornerSolid material mask
-        | Just (own, _) ← cellOccupant source, own == material → Set (Tagged (ReplaceMask mask))
+        | Just (UniformMaterial own, _) ← cellOccupant source, own == material → Set (Tagged (ReplaceMask mask))
       _ → Set (Exact final)
 
 -- | The replacement both tags keep: the corners that both leave set. Air is

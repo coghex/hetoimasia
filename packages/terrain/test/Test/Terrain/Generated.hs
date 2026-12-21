@@ -76,14 +76,20 @@ touchedAt z cell
   | z == -2 = Air
   | otherwise = cell
 
--- | An occupied answer as its level, its material's text and its corner mask.
+-- | An occupied answer as its level, its occupant's text and its corner mask.
 occupantOf ∷ Maybe Occupied → Maybe (Integer, String, Int)
-occupantOf = fmap (\o → (toInteger (axisValue (occupiedLevel o)), materialIdString (occupiedMaterial o), cornerMaskValue (keyCorner (occupiedShape o))))
+occupantOf = fmap (\o → (toInteger (axisValue (occupiedLevel o)), occupantText (occupiedOccupant o), cornerMaskValue (keyCorner (occupiedShape o))))
+
+-- | A uniform occupant's material text; exact contents show every corner.
+occupantText ∷ Occupant → String
+occupantText = \case
+  UniformMaterial material → materialIdString material
+  PerCornerMaterials contents → show (contentsCorners contents)
 
 -- | The highest solid cell of the stated cells of @[lo, hi)@, as 'occupantOf' gives it.
 highestStated ∷ (Integer → Cell) → Integer → Integer → Maybe (Integer, String, Int)
 highestStated at lo hi =
-  case [(z, materialIdString m, cornerMaskValue (keyCorner k)) | z ← reverse [lo .. hi - 1], Just (m, k) ← [cellOccupant (at z)]] of
+  case [(z, occupantText o, cornerMaskValue (keyCorner k)) | z ← reverse [lo .. hi - 1], Just (o, k) ← [cellOccupant (at z)]] of
     found : _ → Just found
     [] → Nothing
 
@@ -760,5 +766,9 @@ definedClient =
     , "cellKey :: HeldSource s -> Integer -> Either GroundFailure (Maybe (String, Int))"
     , "cellKey held z = case tileCoord 1 2 z of"
     , "  Left _ -> Right Nothing"
-    , "  Right t -> fmap (fmap (\\(m, k) -> (materialIdString m, cornerMaskValue (keyCorner k))) . cellOccupant) (cellAt held emptyChanges t)"
+    , "  Right t -> fmap (fmap (\\(o, k) -> (occupantName o, cornerMaskValue (keyCorner k))) . cellOccupant) (cellAt held emptyChanges t)"
+    , ""
+    , "occupantName :: Occupant -> String"
+    , "occupantName (UniformMaterial m) = materialIdString m"
+    , "occupantName (PerCornerMaterials c) = show (contentsCorners c)"
     ]

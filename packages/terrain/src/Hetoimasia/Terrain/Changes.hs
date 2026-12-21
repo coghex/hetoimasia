@@ -318,7 +318,7 @@ removeCell limits ground tile@(TileCoord x y z) changes = readingGround ground $
 -- the caller supplied and the cell they observed.
 data NarrowError
   = -- | The expected cell and target are not a narrowing: the expected cell is
-    -- air or a corner solid with mask 0, or the target equals the observed corners or sets one they do not. Decided
+    -- air, a corner solid with mask 0 or exact corner contents, or the target equals the observed corners or sets one they do not. Decided
     -- before the current cell is read.
     InvalidNarrowing
   | -- | The pair is well formed, but the current cell differs from the
@@ -335,15 +335,17 @@ data NarrowError
 -- corner solid.
 narrowedCell ∷ Cell → CornerMask → Maybe Cell
 narrowedCell expected target = do
-  bits ← observed
+  (material, bits) ← observed
   guard (wanted .&. complement bits == 0 && wanted /= bits)
-  (material, _) ← cellOccupant expected
   pure (cornerCell material target)
   where
     wanted = cornerMaskValue target
+    -- exact corner contents are not accepted as an observation yet
     observed = case expected of
-      CornerSolid _ mask | cornerMaskValue mask /= 0 → Just (cornerMaskValue mask)
-      _ → Nothing
+      CornerSolid material mask | cornerMaskValue mask /= 0 → Just (material, cornerMaskValue mask)
+      Air → Nothing
+      CornerSolid {} → Nothing
+      CornerExact {} → Nothing
 
 -- | Narrow the cell at a tile from an observed cell to a corner mask, while the
 -- observation still holds. An invalid pair is refused first, then a current
@@ -382,9 +384,11 @@ narrowCell limits ground tile@(TileCoord x y z) expected target changes = readin
 -- or the mask tag of its final cell, as it always has.
 retainEdit ∷ Cell → Cell → Maybe ChangeRun → Rewrite
 retainEdit source final (Just (Exact _)) = retainFinal source final
-retainEdit _ final _ = case final of
+retainEdit source final _ = case final of
+  Air → Set (Tagged ReplaceAir)
   CornerSolid _ mask → Set (Tagged (ReplaceMask mask))
-  _ → Set (Tagged ReplaceAir)
+  -- no removal or narrowing leaves exact contents; were one to, a tag could not hold them, so they would be retained whole
+  CornerExact {} → retainFinal source final
 
 -- | One observed position and the cell it is to hold: the tile, the cell the
 -- caller observed there and the exact final cell.
@@ -399,9 +403,9 @@ data CellReplacement = CellReplacement
 -- the source's declared materials; the second on the observations.
 data ReplaceError
   = -- | The request is malformed: no entry, more than two, two entries naming
-    -- one tile, a corner solid with mask 0 as an observed or a final cell, or a
-    -- final cell naming a material the source does not declare. Decided before
-    -- any current cell is read.
+    -- one tile, a corner solid with mask 0 or exact corner contents as an
+    -- observed or a final cell, or a final cell naming a material the source
+    -- does not declare. Decided before any current cell is read.
     InvalidReplacement
   | -- | The request is well formed, but some observed cell differs from the
     -- current cell in material or value; an observed cell naming an
@@ -467,7 +471,7 @@ replaceCells limits ground entries changes = readingGround ground $ \cellOf → 
 -- | The entries of a request, each cell naming the source's own identifier for its material (an observed
 -- cell of a material the source does not declare is left as it is, and is stale),
 -- or 'Nothing' when the request is malformed: no entry, more than two, two entries naming one tile, a
--- corner solid with mask 0 as an observed or a final cell, or a final cell naming a material the
+-- corner solid with mask 0 or exact corner contents as an observed or a final cell, or a final cell naming a material the
 -- source does not declare. Decided from the request and the source's declared materials alone,
 -- before any current cell is read. The one rule 'replaceCells' and the discovery model share.
 resolveReplacements ∷ Source → [CellReplacement] → Maybe [CellReplacement]
@@ -486,9 +490,12 @@ resolveReplacementsOver declared entries = case (shaped, traverse own entries) o
       [_] → True
       [a, b] → replaceTile a /= replaceTile b
       _ → False
-    malformed e = unsolid (replaceObserved e) || unsolid (replaceFinal e)
-    unsolid (CornerSolid _ mask) = cornerMaskValue mask == 0
-    unsolid _ = False
+    malformed e = unaccepted (replaceObserved e) || unaccepted (replaceFinal e)
+    -- exact corner contents are not accepted as edit input yet
+    unaccepted = \case
+      Air → False
+      CornerSolid _ mask → cornerMaskValue mask == 0
+      CornerExact {} → True
     -- Both cells with the source's own identifier for their material, so an exact run, and a command held
     -- until its settlement, retain references the source owns, never the caller's copies.
     own e = (\final → e {replaceObserved = fromMaybe (replaceObserved e) (ownCell declared (replaceObserved e)), replaceFinal = final}) <$> ownCell declared (replaceFinal e)
@@ -498,6 +505,8 @@ ownCell ∷ [MaterialId] → Cell → Maybe Cell
 ownCell declared cell = case cell of
   Air → Just Air
   CornerSolid material mask → (`CornerSolid` mask) <$> find (== material) declared
+  -- refused before any cell is read ('resolveReplacementsOver'): exact contents are not edit input yet
+  CornerExact {} → Nothing
 
 -- | Whether an entry's observation is stale against the cell now at its tile: the cell differs in
 -- material or value, or the observed cell names a material the source does not declare.

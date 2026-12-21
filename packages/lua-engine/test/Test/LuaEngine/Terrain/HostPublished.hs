@@ -17,13 +17,13 @@ import qualified Data.Text as Text
 import Hetoimasia.Content.Identity (rootKey)
 import Hetoimasia.LuaEngine.Profile (fixedM1Profile)
 import Hetoimasia.LuaEngine.Terrain
-import Hetoimasia.Terrain.Cell (Cell (..), Column, materialIdString, mkColumn, mkZRange, zRangeHi, zRangeLo)
+import Hetoimasia.Terrain.Cell (Cell (..), Column, contentsCorners, materialIdString, mkColumn, mkZRange, zRangeHi, zRangeLo)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), axisValue, decomposeTile, mkLocalCoord, tileCoord)
 import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..))
-import Hetoimasia.Terrain.Query (Occupied (..), Run (..))
+import Hetoimasia.Terrain.Query (Occupied (..), Run (..), occupiedCell)
 import Hetoimasia.Terrain.Residency (ArenaId (..), RegionDemand (..), Revision (..), coverageTile)
 import Hetoimasia.Terrain.Runtime
-import Hetoimasia.Terrain.Shape (cornerMaskValue, keyCorner)
+import Hetoimasia.Terrain.Shape (cornerMaskValue)
 import Control.Concurrent.STM (atomically, retry)
 import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Hetoimasia.Scripting.Lua.Provider (RequestEndpoint (endpointName))
@@ -60,7 +60,7 @@ nativeDigests service lease = do
   pure
     [ revisionText (cellRevision cell) <> " " <> materialOf (cellValue cell)
     , revisionText (columnRevision col) <> " " <> Text.intercalate "," [runText r | r ← columnAnswerRuns col]
-    , revisionText (surfaceRevision surf) <> " " <> maybe "empty" (\(Occupied level material _) → Text.pack (show (axisValue level)) <> " " <> Text.pack (materialIdString material)) (surfaceTop surf)
+    , revisionText (surfaceRevision surf) <> " " <> maybe "empty" (\o → Text.pack (show (axisValue (occupiedLevel o))) <> " " <> materialOf (occupiedCell o)) (surfaceTop surf)
     , revisionText (statusContentRevision status) <> " " <> revisionText (statusKnowledgeRevision status)
     ]
   where
@@ -71,6 +71,7 @@ nativeDigests service lease = do
     materialOf = \case
       Air → "air"
       CornerSolid material _ → Text.pack (materialIdString material)
+      CornerExact contents → Text.pack (show (contentsCorners contents))
     runText (Run zs cell) = Text.pack (show (toInteger (zRangeLo zs))) <> ":" <> Text.pack (show (toInteger (zRangeHi zs))) <> ":" <> materialOf cell
 
 -- | The cell, column and surface digests of the yard nobody has edited.
@@ -142,6 +143,7 @@ solidText ∷ Cell → Text
 solidText = \case
   Air → "air"
   CornerSolid material mask → Text.pack (materialIdString material) <> ":" <> Text.pack (show (cornerMaskValue mask))
+  CornerExact contents → Text.pack (show (contentsCorners contents))
 
 -- | The native client's read of one cell through the host's lease, as 'cellStep' prints a script's.
 nativeCellText ∷ Service → Host → (Integer, Integer, Integer) → IO Text
@@ -162,7 +164,7 @@ nativeSurfaceText ∷ Service → Host → IO Text
 nativeSurfaceText service host = do
   Right reading ← surfaceAt service (hostLease host) (columnOf 0 0)
   Right answer ← await service reading
-  pure (atRevision (surfaceRevision answer) (maybe "empty" (\(Occupied level material key) → Text.pack (show (axisValue level)) <> "=" <> solidText (CornerSolid material (keyCorner key))) (surfaceTop answer)))
+  pure (atRevision (surfaceRevision answer) (maybe "empty" (\o → Text.pack (show (axisValue (occupiedLevel o))) <> "=" <> solidText (occupiedCell o)) (surfaceTop answer)))
 
 atRevision ∷ Revision → Text → Text
 atRevision (Revision revision) found = Text.pack (show revision) <> " " <> found

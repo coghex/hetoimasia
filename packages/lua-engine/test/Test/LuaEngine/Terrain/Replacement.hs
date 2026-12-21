@@ -17,18 +17,18 @@ import Data.Text (Text)
 import qualified Data.Text as Text
 import Hetoimasia.LuaEngine.Profile (CountLimit (LuaIntegerMaximum, RequestsPerInstance, RequestsPerVm), fixedM1Profile)
 import Hetoimasia.LuaEngine.Terrain
-import Hetoimasia.Terrain.Cell (Cell (..), cellShapeKey, materialIdString, mkColumn, mkMaterialId)
+import Hetoimasia.Terrain.Cell (Cell (..), cellShapeKey, contentsCorners, materialIdString, mkColumn, mkMaterialId)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, axisValue, tileCoord)
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Generated (GeneratedShape (FullBlock), GeneratorSpec, maxPackedChunkBytes)
 import Hetoimasia.Terrain.Geometry (surfaceHeight)
-import Hetoimasia.Terrain.Query (Occupied (..))
+import Hetoimasia.Terrain.Query (Occupied (..), occupiedCell)
 import Hetoimasia.Terrain.Residency
   ( ArenaId (..), LimitsSpec (..), RegionDemand (..), RegionInfo (..), Revision (..), coverageBox, limitEditCells, mkLimits, modelLimits
   , modelRegions )
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Receipt
-import Hetoimasia.Terrain.Shape (cornerMaskValue, keyCorner, mkCornerMask)
+import Hetoimasia.Terrain.Shape (cornerMaskValue, mkCornerMask)
 import Test.Hspec
 import Test.LuaEngine.Facade.Support
 import Test.LuaEngine.Request.Profiles (counts)
@@ -158,6 +158,7 @@ cellText ∷ Cell → Text
 cellText = \case
   Air → "air"
   CornerSolid material corners → Text.pack (materialIdString material) <> ":" <> number (toInteger (cornerMaskValue corners))
+  CornerExact contents → Text.pack (show (contentsCorners contents))
 
 -- | What is known of a cell, in the words the script's @region@ prints after the cell.
 knownText ∷ D.CellKnowledge → Text
@@ -531,7 +532,7 @@ observeStack service lease = do
   surfaceRevision answer `shouldBe` Revision content
   top ← case surfaceTop answer of
     Nothing → fail "the column is empty"
-    Just (Occupied level material shape) → pure (number (toInteger (axisValue level)) <> ":" <> cellText (CornerSolid material (keyCorner shape)))
+    Just o → pure (number (toInteger (axisValue (occupiedLevel o))) <> ":" <> cellText (occupiedCell o))
   pure (Stack (toInteger content) (toInteger knowledge) cells top)
   where
     read' snapshot = do

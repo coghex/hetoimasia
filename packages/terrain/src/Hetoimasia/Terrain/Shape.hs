@@ -9,7 +9,8 @@
 -- are slopes. Every nonzero mask has its own 'ShapeKey', and 'allShapeKeys'
 -- lists the 15 occupied keys. A mask outside @0..15@ is refused by
 -- 'mkCornerMask'; it is never normalized to air. 'keyCorner' takes a key back
--- to its mask.
+-- to its mask. 'Corner' names one corner; 'cornerWeight' gives its bit and
+-- 'cornerRaised' says whether a mask raises it.
 --
 -- Rotation permutes the four bits. A positive quarter turn takes North to East
 -- to South to West, and moves each set corner north-west to north-east to
@@ -25,6 +26,10 @@ module Hetoimasia.Terrain.Shape
   , CornerMask
   , mkCornerMask
   , cornerMaskValue
+  , Corner (..)
+  , allCorners
+  , cornerWeight
+  , cornerRaised
   , ShapeKey
   , keyCorner
   , resolveCorner
