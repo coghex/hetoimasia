@@ -21,7 +21,7 @@ import Hetoimasia.Terrain.Generated
 import Hetoimasia.Terrain.Palette (emptyPalette)
 import Hetoimasia.Terrain.Query
 import Hetoimasia.Terrain.Resident
-import Hetoimasia.Terrain.Shape (cornerMaskValue, keyCorner, mkCornerMask)
+import Hetoimasia.Terrain.Shape (Corner (..), allCorners, cornerMaskValue, keyCorner, mkCornerMask)
 import System.Exit (ExitCode (ExitSuccess))
 import System.FilePath ((</>))
 import System.Process (CreateProcess (cwd), proc)
@@ -606,6 +606,12 @@ editsSpec = describe "edits of held ground" $ describe (gName shaped) $ do
       cellAt h pair (tile 16 0 4) `shouldBe` Right Air
       exactRuns pair (col 0 0) `shouldBe` [(rng 4 5, moss)]
       removedIntervals pair (col 16 0) `shouldBe` [rng 4 5]
+      -- exact corner contents of the ground's own shape in both, then the ground's own cells again: no run is left
+      let bank = must (mkCornerCell [(corner, must (mkMaterialId name), fill) | (corner, name, fill) ← zip3 allCorners ["dirt", "moss", "dirt", "grass"] [FullCorner, FullCorner, PartialCorner 15, PartialCorner 1]])
+          banked = replaceResult (applied (replaceCells limitless h [CellReplacement (tile 0 0 4) dirt bank, CellReplacement (tile 16 0 4) dirt bank] emptyChanges))
+      [cellAt h banked (tile x 0 4) | x ← [0, 16]] `shouldBe` [Right bank, Right bank]
+      [exactRuns banked (col x 0) | x ← [0, 16]] `shouldBe` replicate 2 [(rng 4 5, bank)]
+      replaceResult (applied (replaceCells limitless h [CellReplacement (tile 16 0 4) bank dirt, CellReplacement (tile 0 0 4) bank dirt] banked)) `shouldBe` emptyChanges
 
   it "edits outside the stated levels and refuses a malformed request with no chunk held" $
     onHeld (forbidding [] shaped) [] $ \h → do
@@ -619,7 +625,8 @@ editsSpec = describe "edits of held ground" $ describe (gName shaped) $ do
       removedIntervals dug (col 3 4) `shouldBe` [rng (-1) 0]
       -- inside the stated levels, where a read would need the chunk
       narrowCell limitless h (tile 3 4 5) Air (mask 0) emptyChanges `shouldBe` Right (Left InvalidNarrowing)
-      replaceCells limitless h [CellReplacement (tile 3 4 5) dirt (solid "lava" 15)] emptyChanges `shouldBe` Right (Left InvalidReplacement)
+      forM_ [solid "lava" 15, must (mkCornerCell [(NorthWest, must (mkMaterialId "dirt"), FullCorner), (SouthWest, must (mkMaterialId "lava"), FullCorner)])] $ \final →
+        replaceCells limitless h [CellReplacement (tile 3 4 5) dirt final] emptyChanges `shouldBe` Right (Left InvalidReplacement)
 
   it "names the chunk of a tile it edits that is not held, and answers once it is held" $ do
     let removal h = fmap (\o → removedIntervals (removeResult o) (col 0 0)) <$> removeCell limitless h (tile 0 0 5) emptyChanges

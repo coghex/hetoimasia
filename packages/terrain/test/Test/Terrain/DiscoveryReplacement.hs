@@ -27,7 +27,7 @@ import Data.Maybe (fromMaybe, isJust)
 import Data.Word (Word64)
 import Data.Set (Set)
 import qualified Data.Set as Set
-import Hetoimasia.Terrain.Cell (Cell (..), Column (..), MaterialId, cellShapeKey)
+import Hetoimasia.Terrain.Cell (Cell (..), Column (..), CornerFill (..), MaterialId, cellShapeKey, mkCornerCell)
 import Hetoimasia.Terrain.Changes
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord (..))
 import Hetoimasia.Terrain.Discovery
@@ -36,7 +36,7 @@ import Hetoimasia.Terrain.Geometry (FaceKind (..), surfaceHeight)
 import Hetoimasia.Terrain.Opening (CellOpenings, airOpenings, cellComponents, connectCells, keyOpenings, openingArea, portalOpening, portalsOn)
 import Hetoimasia.Terrain.Query (cellAt)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
-import Hetoimasia.Terrain.Shape (CornerMask, ShapeKey, Side (..), allShapeKeys, mkCornerMask)
+import Hetoimasia.Terrain.Shape (Corner (..), CornerMask, ShapeKey, Side (..), allShapeKeys, mkCornerMask)
 import Test.Hspec hiding (after, before)
 import Test.Terrain.ConnectivityOracle (Cell3, Window (..))
 import Test.Terrain.DiscoveryHarness (FnScene (..), fnGroundScene)
@@ -75,6 +75,10 @@ mask = either (error . show) id . mkCornerMask
 
 corner ∷ String → Int → Cell
 corner material m = CornerSolid (cellMaterial material) (mask m)
+
+-- | Exact corner contents of one mask: stone high in the north-west, and slab in the south-east as high as the fill.
+bank ∷ CornerFill → Cell
+bank fill = either (error . show) id (mkCornerCell [(NorthWest, cellMaterial "stone", FullCorner), (SouthEast, cellMaterial "slab", fill)])
 
 -- | The identifier the source gives a material.
 cellMaterial ∷ String → MaterialId
@@ -325,6 +329,11 @@ outcomeSpecs = describe "the outcome of a request" $ do
     classify (stage w fresh [door, entry w (1, 1, 2) Air, entry w (2, 2, 2) Air]) `shouldBe` "invalid"
     -- a stale partner makes a request stale whatever its other entry is
     classify (stage w fresh [door, (entry w (1, 1, 2) stoneFull) {replaceObserved = stoneFull}]) `shouldBe` "stale"
+    -- exact corner contents are compared whole and checked at every corner
+    let banked = place w fresh [entry w (5, 3, 2) (bank (PartialCorner 2))]
+    classify (stage w banked [CellReplacement (mustTile 5 3 2) (bank (PartialCorner 3)) Air]) `shouldBe` "stale"
+    classify (stage w banked [entryFrom w banked (5, 3, 2) (bank (PartialCorner 2))]) `shouldBe` "unchanged"
+    classify (stage w fresh [door {replaceFinal = either (error . show) id (mkCornerCell [(NorthWest, cellMaterial "stone", FullCorner), (NorthEast, cellMaterial "lava", FullCorner)])}]) `shouldBe` "invalid"
     -- a request whose final cells equal the resolved ones changes nothing, with no obligation or revision
     classify (stage w fresh [unchanged, entry w (1, 1, 2) Air]) `shouldBe` "unchanged"
     -- a request of one changed entry and one matched unchanged entry is staged, in either order
@@ -697,6 +706,22 @@ historySpecs = describe "a history of ordinary edits and replacements" $ do
     let ret = stateRetained st
     hReplaced (retainedHeader ret) `shouldBe` False
     [k | (k, record) ← retainedRecords ret, not (storable k record)] `shouldBe` []
+  it "keeps exact corner contents through placements, a narrowing, a removal and a restoration, joined only where they are equal" $ do
+    let w = field
+        half = bank (PartialCorner 8)
+    st ← history w [Place [((3, 3, 4), half), ((3, 3, 5), half)], Step 1, Place [((3, 3, 5), bank FullCorner)], Narrow (3, 3, 4) 4, Place [((3, 3, 3), half)], Step 2, Remove (3, 3, 5), Place [((3, 3, 3), stoneFull), ((3, 3, 4), Air)]]
+    retainedExactRuns (stateRetained st) `shouldBe` []
+  it "advances content alone for a change of fill or material on the same corners: the void, its knowledge and the pending work stay" $ do
+    let w = field
+        facts ret = (authKnowledge (hAuthority (retainedHeader ret)), pendingObligations (retainedHeader ret), knowledgeOf w ret (3, 3, 4), observedValue (queryCellClass (worldEnv w) (retainedProvider ret) (mustTile 3 3 4)))
+        contentOf ret = authContent (hAuthority (retainedHeader ret))
+    forM_ [[], [Step 4]] $ \steps → do
+      let start = [Place [((3, 3, 4), bank (PartialCorner 1))]] <> steps
+      before ← stateRetained <$> history w start
+      forM_ [bank FullCorner, corner "stone" 5] $ \final → do
+        after ← stateRetained <$> history w (start <> [Place [((3, 3, 4), final)]])
+        facts after `shouldBe` facts before
+        contentOf after `shouldBe` (let Revision n = contentOf before in Revision (n + 1))
   it "keeps pending discovery through an ordinary edit and replays it" $ do
     let w = field
     st ← history w [Place [((3, 3, 4), stoneFull)], Remove (1, 1, 3), Place [((5, 5, 4), corner "stone" 5)], Step 1, Remove (4, 4, 3)]

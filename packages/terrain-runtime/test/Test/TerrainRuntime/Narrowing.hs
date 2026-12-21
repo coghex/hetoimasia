@@ -19,7 +19,7 @@ import Control.Monad (foldM, forM_, void, when)
 import qualified Data.ByteString.Short as SBS
 import Data.Maybe (fromMaybe)
 import Data.Word (Word64)
-import Hetoimasia.Terrain.Cell (Cell (..), Column, mkMaterialId, mkZRange)
+import Hetoimasia.Terrain.Cell (Cell (..), Column, CornerFill (..), mkCornerCell, mkMaterialId, mkZRange)
 import Hetoimasia.Terrain.Changes (ChangeRun (..), Replacement (..), narrowedCell)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, decomposeTile)
 import qualified Hetoimasia.Terrain.Discovery as D
@@ -31,7 +31,7 @@ import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (packTerrain, regionEntryBytes, shortBytes, terrainRunBytes, unpackTerrain, worstRegionBytes)
 import Hetoimasia.Terrain.Runtime.Settlement
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (NativeOp (..))
-import Hetoimasia.Terrain.Shape (CornerMask, mkCornerMask)
+import Hetoimasia.Terrain.Shape (Corner (..), CornerMask, mkCornerMask)
 import Test.Hspec
 import Test.TerrainRuntime.Fixtures
 import Test.TerrainRuntime.RevealChain (restIdle)
@@ -220,12 +220,14 @@ settledEdits = do
       agree unchanged 1 full
       narrow svc lease (0, 0, 4) full 14 (Just (Precondition (ArenaId 0) (Revision 1))) >>= (`shouldBe` Right (RemoveAnswer (ArenaId 0) (Revision 2) True))
       -- what is no narrowing is refused before anything is admitted: air, a corner solid of
-      -- mask 0, a target that equals the observed corners and one that adds a corner
+      -- mask 0, a target that equals the observed corners and one that adds a corner; and exact corner contents, which no
+      -- live arena holds, though the target is a strict subset of theirs
       let material = case full of
             CornerSolid m _ → m
             other → error ("not a corner solid: " <> show other)
+          exact = either (error . show) id (mkCornerCell [(NorthWest, material, FullCorner), (NorthEast, material, PartialCorner 3)])
           refused observed target = refusedWith <$> narrowAt svc lease (tileOf (0, 0, 2)) observed (mask target) Nothing
-      forM_ [(Air, 14), (slope, 14), (CornerSolid material (mask 0), 14), (full, 15), (left full 12, 12), (left full 12, 14)] $ \(observed, target) →
+      forM_ [(Air, 14), (slope, 14), (CornerSolid material (mask 0), 14), (full, 15), (left full 12, 12), (left full 12, 14), (exact, 1)] $ \(observed, target) →
         refused observed target >>= (`shouldSatisfy` \r → case r of Just (RefusedInvalid _) → True; _ → False)
       -- any live lease of the arena may narrow, an attached one included
       other ← okOf (registerClient svc)

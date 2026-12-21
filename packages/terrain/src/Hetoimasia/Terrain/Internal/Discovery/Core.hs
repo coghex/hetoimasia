@@ -190,10 +190,10 @@ import Data.Word (Word64, Word8)
 import Control.Monad (forM, forM_, join, unless, when)
 import Data.List (sort, sortOn)
 import Hetoimasia.Terrain.Cell (Cell (..), Column (..), MaterialId, ZRange, cellOccupant, cellShapeKey, mkZRange)
-import Hetoimasia.Terrain.Changes (CellReplacement (..), Replacement (..), narrowedCell, observationStaleOver, resolveReplacementsOver)
+import Hetoimasia.Terrain.Changes (CellReplacement (..), Replacement (..), narrowedCell, observationStaleOver, resolveReplacements, resolveReplacementsOver)
 import qualified Hetoimasia.Terrain.Internal.Changes as Retention
 import Hetoimasia.Terrain.Internal.Changes (Rewrite (..), retainFinal)
-import Hetoimasia.Terrain.Internal.Cell (bottomLevel, maskedCell, topExclusive)
+import Hetoimasia.Terrain.Internal.Cell (bottomLevel, exactCorners, maskedCell, topExclusive)
 import Hetoimasia.Terrain.Changes (emptyChanges)
 import Hetoimasia.Terrain.Internal.Shape (CornerMask, ShapeKey, allShapeKeys, cornerMaskValue, resolveCorner)
 import Hetoimasia.Terrain.Coordinate (LocalCoord, RegionCoord (..), TileCoord (..), axisValue, decomposeTile, localX, localY, localZ, translateTile)
@@ -446,6 +446,13 @@ declaredMaterials ∷ Env → [MaterialId]
 declaredMaterials env = case envGround env of
   RecipeGround recipe → sourceMaterialList (recipeSource recipe)
   FunctionGround source _ _ → generatedMaterialList source
+
+-- | A replacement's entries as the environment's ground takes them, or 'Nothing' for a malformed request: a function source
+-- takes exact corner contents and a recipe takes none.
+resolvedOver ∷ Env → [CellReplacement] → Maybe [CellReplacement]
+resolvedOver env = case envGround env of
+  RecipeGround recipe → resolveReplacements (recipeSource recipe)
+  FunctionGround source _ _ → resolveReplacementsOver (generatedMaterialList source)
 
 -- | Whether the environment reads a function source.
 isFunctionEnv ∷ Env → Bool
@@ -745,7 +752,7 @@ spend what = M $ \_ _ s → case charge what s of
 -- read, then the provider. A distinct read is charged before the provider is
 -- asked.
 getRec ∷ RecordKey → M (Maybe Record)
-getRec key = M $ \_ p s → case Map.lookup key (sOverlay s) of
+getRec key = M $ \env p s → case Map.lookup key (sOverlay s) of
   Just r → Right (r, s)
   Nothing → case Map.lookup key (sCache s) of
     Just r → Right (r, s)
@@ -753,7 +760,7 @@ getRec key = M $ \_ p s → case Map.lookup key (sOverlay s) of
       Left (cap, needed) → Left (failure (StopCapacity cap needed) s)
       Right s1 → case fetchRecord p key of
         Found r
-          | suppliedRunRecord r → Right (Just r, s1 {sCache = Map.insert key (Just r) (sCache s1)})
+          | suppliedRunRecord env r → Right (Just r, s1 {sCache = Map.insert key (Just r) (sCache s1)})
           | otherwise → Left (failure (StopCorrupt (MalformedRecord key)) s1)
         Absent → Right (Nothing, s1 {sCache = Map.insert key Nothing (sCache s1)})
         Unavailable k → Left (failure (StopMissing k) s1)
@@ -827,47 +834,48 @@ holdRetained stop = M $ \_ _ s →
         then Left (failure (stop retained) s)
         else Right ((), s)
 
--- | Whether a record the provider supplied holds a run discovery takes: a run holding exact corner contents
--- is refused as malformed wherever it is read, by key ('getRec'), in order ('nextRecord'), as a floor
--- ('validRun') or when a retained value is rebuilt ('retainedFromRecords'). Any other record is checked
--- where it is used, as before.
-suppliedRunRecord ∷ Record → Bool
-suppliedRunRecord r = maybe True (runSupported . snd) (recordRun r)
+-- | Whether a record the provider supplied holds a run the environment's ground takes. A recipe takes no run holding exact
+-- corner contents, and one is refused as malformed wherever it is read: by key ('getRec'), in order ('nextRecord') or as a
+-- floor ('floorRun'). A function source takes them. Any other record is checked where it is used, as before.
+suppliedRunRecord ∷ Env → Record → Bool
+suppliedRunRecord env r = maybe True (runTaken env . snd) (recordRun r)
 
--- | Whether a run holds no exact corner contents, which no run discovery keeps takes yet.
-runSupported ∷ RunValue → Bool
-runSupported run = case rvBody run of
-  BodyExact (CornerExact _) → False
+-- | Whether the environment's ground takes a run: a function source takes every run, and a recipe an ordinary one. It is the
+-- one rule of the 'Provider' window.
+runTaken ∷ Env → RunValue → Bool
+runTaken env run = isFunctionEnv env || ordinaryRun run
+
+-- | Whether a run holds no exact corner contents.
+ordinaryRun ∷ RunValue → Bool
+ordinaryRun run = case rvBody run of
+  BodyExact cell → not (exactCorners cell)
   _ → True
 
 -- | Whether a private record the work provider supplied holds no exact corner contents: none in the
 -- entries or the run being built of a preparation's control record, and no run holding them among its
--- outputs. 'Provider' and 'WorkProvider' are the only two windows through which discovery reads records it
--- did not just make; a record of either that holds them is refused, the first by 'suppliedRunRecord' and
--- 'validRun', the second by this ('privateGet', 'privateAbove' and a finished preparation's reads).
+-- outputs. Private records are a closure's, which is a recipe's alone, so they are refused with no ground to
+-- ask. 'Provider' and 'WorkProvider' are the only two windows through which discovery reads records it
+-- did not just make: the first applies 'runTaken', the second this ('privateGet', 'privateAbove' and a
+-- finished preparation's reads).
 workRecordSupported ∷ WorkRecord → Bool
 workRecordSupported = \case
   WorkState progress →
-    all (\entry → ordinary (replaceObserved entry) && ordinary (replaceFinal entry)) (progressEntries progress)
+    not (any (\entry → exactCorners (replaceObserved entry) || exactCorners (replaceFinal entry)) (progressEntries progress))
       && case progressPhase progress of
-        Runs _ (Just (Open _ _ _ (PieceRun run))) → runSupported run
+        Runs _ (Just (Open _ _ _ (PieceRun run))) → ordinaryRun run
         _ → True
-  WorkWrites (Just record) → suppliedRunRecord record
+  WorkWrites (Just record) → maybe True (ordinaryRun . snd) (recordRun record)
   _ → True
-  where
-    ordinary = \case
-      CornerExact _ → False
-      _ → True
 
 -- | The record of the least key above a key: one read, ignoring staged writes.
 nextRecord ∷ Maybe RecordKey → M (Maybe (RecordKey, Record))
-nextRecord after = M $ \_ p s → case Map.lookup after (sNext s) of
+nextRecord after = M $ \env p s → case Map.lookup after (sNext s) of
   Just r → Right (r, s)
   Nothing → case charge ChargeRead s of
     Left (cap, needed) → Left (failure (StopCapacity cap needed) s)
     Right s1 → case fetchNext p after of
       Found (k, r)
-        | maybe True (< k) after && suppliedRunRecord r → Right (Just (k, r), s1 {sNext = Map.insert after (Just (k, r)) (sNext s1)})
+        | maybe True (< k) after && suppliedRunRecord env r → Right (Just (k, r), s1 {sNext = Map.insert after (Just (k, r)) (sNext s1)})
         | otherwise → Left (failure (StopCorrupt (MalformedRecord k)) s1)
       Absent → Right (Nothing, s1 {sNext = Map.insert after Nothing (sNext s1)})
       Unavailable k → Left (failure (StopMissing k) s1)
@@ -925,16 +933,16 @@ privatePut key value = spend (ChargePrivate key value)
 askRebuilt ∷ M Bool
 askRebuilt = M (\_ p s → Right (providerRebuilt p, s))
 
--- | Whether a run can be one over the levels @[lo, hi)@: a mask is never zero, since zero is air; an
--- exact cell is a corner solid, never air and never exact corner contents, which no retained run takes
--- yet ('suppliedRunRecord'); a run that names its node covers one level unless it is air; a run that
--- exists only to name its node does name one. A name a closure gave may cover any number of levels.
+-- | Whether a run can be one over the levels @[lo, hi)@, whatever the ground: a mask is never zero, since zero is air; an
+-- exact cell is a solid, never air; a run that names its node covers one level unless it is air; a run that
+-- exists only to name its node does name one. A name a closure gave may cover any number of levels. It does not
+-- say that a ground takes the run: a recipe takes none holding exact corner contents, and every read of a record
+-- over one refuses it.
 validRun ∷ Int64 → Int64 → RunValue → Bool
 validRun lo hi (RunValue body origin) = case body of
   BodyAir → True
   BodyMask mask → cornerMaskValue mask /= 0 && single
-  BodyExact (CornerSolid _ mask) → cornerMaskValue mask /= 0 && single
-  BodyExact _ → False
+  BodyExact cell → isJust (cellShapeKey cell) && single
   BodySource → isJust origin && hi == lo + 1
   where
     single = maybe True rebuiltName origin || hi == lo + 1
@@ -952,13 +960,13 @@ touchingRunsJoin replaced col l1 r1 l2 r2 = case (runPiece col l1 r1, runPiece c
 -- two ends and what it does to its levels. Floor answers ignore staged writes:
 -- no operation stages a run before it has read every run it depends on.
 floorRun ∷ Column → Int64 → M (Maybe (Int64, Int64, RunValue))
-floorRun col z = M $ \_ p s → case Map.lookup (col, z) (sFloor s) of
+floorRun col z = M $ \env p s → case Map.lookup (col, z) (sFloor s) of
   Just r → Right (r, s)
   Nothing → case charge ChargeRead s of
     Left (cap, needed) → Left (failure (StopCapacity cap needed) s)
     Right s1 → case fetchFloorRun p col z of
       Found run@(lo, hi, payload)
-        | lo <= z && lo < hi && lo >= bottomLevel && hi <= topExclusive && validRun lo hi payload →
+        | lo <= z && lo < hi && lo >= bottomLevel && hi <= topExclusive && validRun lo hi payload && runTaken env payload →
             Right
               ( Just run
               , s1
@@ -1944,7 +1952,7 @@ stageReplacement env hdr prov allow entries = fst (stageReplacementTraced env hd
 
 -- | 'stageReplacement' and the records the provider answered it, whatever the outcome.
 stageReplacementTraced ∷ Env → Header → Provider → Allowance → [CellReplacement] → (Either Refusal PlaceOutcome, ReadSet)
-stageReplacementTraced env hdr prov0 allow entries = case resolveReplacementsOver (declaredMaterials env) entries of
+stageReplacementTraced env hdr prov0 allow entries = case resolvedOver env entries of
   Nothing → (Right PlaceInvalid, noReads)
   Just resolved → case runM (placeM env hdr (sortOn replaceTile resolved)) env prov (emptyS caps {capRetained = maxBound}) of
     Left (Failure (StopCapacity cap _) _ _ rs) → (Left (uncurry (CapacityBlocked cap) (figures cap)), placeFacts rs)
@@ -2907,7 +2915,9 @@ applyCandidate c (Retained h records)
 -- touch could be one (air with air, or equal runs that name no node, each of whose levels has its own
 -- void), forest chains are short and end at a stored root, obligations are
 -- exactly the sequences the header names and the byte total matches. A header that records no
--- replacement holds no record that only a replacement makes.
+-- replacement holds no record that only a replacement makes. The records name no ground, so exact corner
+-- contents are kept whole, but a history only a recipe has, one with a closure or a record naming a compiled
+-- component's or a closure's void, holds none: such a run is malformed there.
 retainedFromRecords ∷ Header → [(RecordKey, Record)] → Either Integrity Retained
 retainedFromRecords h entries = do
   let m = Map.fromList entries
@@ -2926,7 +2936,7 @@ retainedFromRecords h entries = do
   pure (Retained h m)
   where
     kindOk (k, r) = case (k, r) of
-      (KeyRun _ lo, _) | Just (hi, run) ← recordRun r, runKind r → if lo >= bottomLevel && lo < hi && hi <= topExclusive && validRun lo hi run && runAllowed run then Right () else Left (MalformedRecord k)
+      (KeyRun _ lo, _) | Just (hi, run) ← recordRun r, runKind r → if lo >= bottomLevel && lo < hi && hi <= topExclusive && validRun lo hi run && runAllowed run && (ordinaryRun run || not recipeHistory) then Right () else Left (MalformedRecord k)
       (KeyLink node, RecRoot (Root size _)) | size >= 1 && forestAllowed node → Right ()
       (KeyLink node, RecChild parent) | parent /= node && forestAllowed node && forestAllowed parent → Right ()
       -- a next, an ask and an owed member are a function source's alone, never a closure's history's or a recipe node's
@@ -2957,6 +2967,12 @@ retainedFromRecords h entries = do
       (KeyProcessed region, RecProcessed opens) | not (hRebuilt h) && regionSupported region && opens < 64 → Right ()
       (KeyWanted region, RecWanted) | not (hRebuilt h) && regionSupported region → Right ()
       _ → Left (MalformedRecord k)
+    -- whether the records say the ground is a recipe: a closure, or a name no function source gives
+    recipeHistory = hRebuilt h || any (any (not . functionNode) . namedBy) entries
+    namedBy (k, r) =
+      [node | KeyLink node ← [k]]
+        <> [parent | Just (LinkChild parent, _) ← [linkOf r]]
+        <> [node | Just (_, RunValue _ (Just node)) ← [recordRun r]]
     -- only a header that records a replacement holds what a replacement makes: an exact or origin-only run,
     -- a run that names a node, a void born by one
     runAllowed run = (hReplaced h || isJust (plainFloor run)) && maybe True nodeAllowed (rvOrigin run)
@@ -3072,7 +3088,8 @@ retainedFromRecords h entries = do
               Just (LinkChild parent, _) → functionNode parent
               Just (LinkRoot _, _) → True
               Nothing → False
-    -- what only a function source's history holds: a chunk's record, a pocket's name, a next, an ask or an owed member
+    -- what only a function source's history holds: a chunk's record, a pocket's name, a next, an ask, an owed member or a run
+    -- of exact corner contents, which no recipe takes
     functionHistory m = any functionRecord (Map.toList m)
     functionRecord = \case
       (KeyProcessed _, _) → True
@@ -3080,7 +3097,7 @@ retainedFromRecords h entries = do
       (KeyTodo _, RecChunkTodo _) → True
       (KeyTodo _, RecOwed _ _) → True
       (KeyLink node, r) → isPocket node || maybe False (\(link, ring) → ring /= noRing || linkNamesPocket link) (linkOf r)
-      (KeyRun _ _, r) → maybe False (maybe False isPocket . rvOrigin . snd) (recordRun r)
+      (KeyRun _ _, r) → maybe False (\(_, run) → not (ordinaryRun run) || maybe False isPocket (rvOrigin run)) (recordRun r)
       _ → False
     linkNamesPocket = \case LinkChild parent → isPocket parent; LinkRoot _ → False
     -- no chunk is both wanted and processed, and a chunk's obligation names a processed chunk and only the faces it opens on,

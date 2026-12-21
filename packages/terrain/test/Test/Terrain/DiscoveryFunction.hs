@@ -13,7 +13,7 @@ import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (sort)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
-import Hetoimasia.Terrain.Cell (Cell (..), Column (..))
+import Hetoimasia.Terrain.Cell (Cell (..), Column (..), CornerFill (..), mkCornerCell, mkMaterialId)
 import Hetoimasia.Terrain.Changes (CellReplacement (..))
 import Hetoimasia.Terrain.Connectivity (mkComponentKey)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, axisValue)
@@ -21,7 +21,7 @@ import Hetoimasia.Terrain.Discovery
 import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..))
 import Hetoimasia.Terrain.Pockets (PocketId (..))
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
-import Hetoimasia.Terrain.Shape (mkCornerMask)
+import Hetoimasia.Terrain.Shape (Corner (..), mkCornerMask)
 import System.IO.Unsafe (unsafePerformIO)
 import Test.Hspec
 import Test.Terrain.GeneratedFixtures
@@ -163,6 +163,10 @@ place ∷ Env → TileCoord → Cell → Cell → Retained → Retained
 place env t old new r = case stageReplacement env (hdr r) (prov r) full [CellReplacement t old new] of
   Right (PlaceStaged c) → applied c r
   other → error ("replacement at " <> show t <> ": " <> show other)
+
+-- | Exact corner contents of mask 5: stone in the north-west and a named material, partial, in the south-east.
+bank ∷ String → Cell
+bank name = must (mkCornerCell [(NorthWest, must (mkMaterialId "stone"), FullCorner), (SouthEast, must (mkMaterialId name), PartialCorner 9)])
 
 -- | Every batch until no obligation remains.
 drain ∷ Env → Retained → Retained
@@ -407,7 +411,17 @@ spec = describe "discovery over a function source" $ do
         other → expectationFailure ("the replacement below the lowest level: " <> show other)
     it "answers PlaceInvalid for a final material the source does not declare, before any chunk is asked for" $ do
       let none = envsOf (forbidding [] caves) []
-      stageReplacement none (hdr fresh) (prov fresh) full [CellReplacement (tile 20 3 10) stone15 (solid "granite" 15)] `shouldBe` Right PlaceInvalid
+      forM_ [solid "granite" 15, bank "granite"] $ \final →
+        stageReplacement none (hdr fresh) (prov fresh) full [CellReplacement (tile 20 3 10) stone15 final] `shouldBe` Right PlaceInvalid
+    it "opens a covered pocket through exact corner contents as through a corner solid of their corners, and knows a narrowed one" $ do
+      -- the cell over the buried pocket, and a cell over that open to the sky: both keep one corner high
+      let edited final = drain env (place env (tile 10 10 13) stone15 final fresh)
+          shaped' = solid "stone" 5
+          answers r = map (knowledge env r) [tile 10 10 13, tile 10 10 12]
+      answers (edited (bank "dirt")) `shouldBe` answers (edited shaped')
+      voidAt env (edited (bank "dirt")) (tile 10 10 13) `shouldBe` Right VoidKnown
+      let narrowed = narrow env (tile 10 10 13) 4 (edited (bank "dirt"))
+      observedValue (queryResolvedCell env (prov narrowed) (tile 10 10 13)) `shouldBe` Right (must (mkCornerCell [(SouthEast, must (mkMaterialId "dirt"), PartialCorner 9)]))
 
   describe "ground the caller has not supplied" $ do
     let without = envsOf caves [c0]
@@ -568,6 +582,7 @@ spec = describe "discovery over a function source" $ do
       let r =
             narrow env (tile 25 5 12) 6
               . place env (tile 6 5 12) Air (solid "stone" 6)
+              . place env (tile 12 3 20) Air (bank "dirt")
               . remove env (tile 11 10 12)
               . drain env
               . remove env (tile 5 5 13)
@@ -582,6 +597,7 @@ spec = describe "discovery over a function source" $ do
         Right back → do
           back `shouldBe` r
           observedValue (queryResolvedCell env (prov back) (tile 25 5 12)) `shouldBe` Right (solid "stone" 6)
+          observedValue (queryResolvedCell env (prov back) (tile 12 3 20)) `shouldBe` Right (bank "dirt")
           stepDiscovery env (hdr back) (prov back) full `shouldBe` stepDiscovery env (hdr r) (prov r) full
           map (knowledge env (drain env back)) cells `shouldBe` map (knowledge env (drain env r)) cells
     it "refuses a pocket whose first cell is outside its chunk or whose region is unsupported, in a link key, a parent and a run's origin" $ do

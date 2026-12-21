@@ -12,8 +12,8 @@ import Control.Monad (forM, forM_, join, unless, void, when)
 import Data.Functor ((<&>))
 import Data.Maybe (fromMaybe)
 import qualified Data.Text as Text
-import Hetoimasia.Terrain.Cell (Cell (..), MaterialId, maxMaterialIdBytes, mkMaterialId)
-import Hetoimasia.Terrain.Shape (mkCornerMask)
+import Hetoimasia.Terrain.Cell (Cell (..), CornerFill (..), MaterialId, maxMaterialIdBytes, mkCornerCell, mkMaterialId)
+import Hetoimasia.Terrain.Shape (Corner (..), mkCornerMask)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, decomposeTile)
 import Hetoimasia.Terrain.Discovery (Capacity (..), DiscoveryLimits, DiscoverySpec (..), minimumRetainedBytes, mkDiscoveryLimits)
 import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..))
@@ -50,6 +50,10 @@ materialOf = either (error . show) id . mkMaterialId
 -- | A solid of a material no arena of these tests holds, well formed all the same.
 unknownSolid ∷ Cell
 unknownSolid = CornerSolid (either (error . show) id (mkMaterialId "granite")) (either (error . show) id (mkCornerMask 15))
+
+-- | Exact corner contents of two materials the arena declares, which no live arena takes.
+exactSolid ∷ Cell
+exactSolid = either (error . show) id (mkCornerCell [(NorthWest, materialOf "stone", FullCorner), (SouthEast, materialOf "soil", PartialCorner 3)])
 
 -- | The entry that removes the cell the caller observed.
 removing ∷ At → Cell → ReceiptEntry
@@ -134,11 +138,17 @@ spec = describe "An arena's edit receipts" $ do
             , requestOf 0 [removing solidAt solid]
             , requestOf 0 [removing solidAt solid, holding (0, 0, 51) Air]
             , requestOf 0 [removing solidAt Air, holding airAt Air]
+            , requestOf 0 [removing solidAt exactSolid, holding airAt Air]
+            , requestOf 0 [ReceiptEntry (tileOf solidAt) solid exactSolid, holding airAt Air]
             ]
       forM_ differently $ \other →
         replaced svc lease 1 other >>= (`shouldBe` Left (Failed IdentityConflict))
       -- and so is one that asks for nothing to change
       replaced svc lease 1 (requestOf 0 [ReceiptEntry (tileOf solidAt) solid solid, holding airAt Air]) >>= (`shouldBe` Left (Failed IdentityConflict))
+      -- exact corner contents, observed or final, conflict above; under a fresh identity they are invalid, one entry of a pair included
+      forM_ [[removing solidAt exactSolid], [ReceiptEntry (tileOf airAt) Air exactSolid], [holding airAt Air, ReceiptEntry (tileOf (0, 0, 6)) solid exactSolid]] $ \entries →
+        replaceAt svc lease (op 2) (requestOf 1 entries) <&> refusedWith >>= (`shouldSatisfy` \case Just (RefusedInvalid _) → True; _ → False)
+      revisionOf svc lease >>= (`shouldBe` Revision 1)
       -- a conflict is a refusal of the later request: the original receipt stands and no slot changed
       replaced svc lease 1 asked >>= (`shouldBe` Right firstRemoval)
       slots svc lease >>= (`shouldBe` Just (1, 0))

@@ -10,7 +10,8 @@
 -- three (its ends and a payload word). So an air run takes 16 bytes, a mask or
 -- exact run 24 and a column 32, and no run or column is a heap object of its
 -- own. An exact cell is its packed value in the palette the overlay was built
--- with, which it shares.
+-- with, which it shares, and exact corner contents are the four lanes of their
+-- payload word: each corner's palette index and fill.
 --
 -- A 'Builder' writes the two arrays in place. They are allocated once, at the
 -- capacities it is given (32 bytes a column, 16 an air run and 24 another), air
@@ -57,6 +58,7 @@ import Control.Monad (when)
 import Data.Array.Byte (ByteArray (..), MutableByteArray (..))
 import Data.Bits (shiftL, shiftR, (.&.), (.|.))
 import Data.Int (Int64)
+import Data.Word (Word64)
 import GHC.Exts
   ( Int (..)
   , indexIntArray#
@@ -73,7 +75,7 @@ import Hetoimasia.Terrain.Internal.Coordinate (AxisCoord (..))
 import Hetoimasia.Terrain.Internal.Interval (Span (..))
 import Hetoimasia.Terrain.Internal.Packed (PackedCell (..))
 import Hetoimasia.Terrain.Internal.Shape (CornerMask, cornerMaskValue, mkCornerMask)
-import Hetoimasia.Terrain.Palette (Palette, packCell, packedBits, unpackCell)
+import Hetoimasia.Terrain.Palette (Palette, packCell, packedBits, paletteIndex, paletteMaterial, unpackCell)
 
 -- | What a source-relative run does to the levels it covers: makes them air, or
 -- limits each solid level to a corner mask. A mask is never zero, since zero is
@@ -86,7 +88,8 @@ data Replacement
 
 -- | What one retained run holds: a source-relative tag, or the exact final cell
 -- of every level it covers whatever the source holds there. An exact cell is a
--- solid with a nonzero corner mask when it is a corner solid, never air.
+-- solid, never air: a corner solid with a nonzero corner mask, or exact corner
+-- contents.
 data ChangeRun
   = Tagged !Replacement
   | Exact !Cell
@@ -221,28 +224,64 @@ word (ByteArray bytes) (I# i) = I# (indexIntArray# bytes i)
 -- ---------------------------------------------------------------------------
 -- The payload word
 
-maskKind, exactKind ∷ Int
-maskKind = 1
-exactKind = 2
+-- A payload word is four lanes of 16 bits, north-west in the lowest, then north-east, south-east and south-west. Exact corner
+-- contents fill them: an unraised corner is zero, and a raised one has its palette index in the low 12 bits and its fill above
+-- them, zero for a full corner. An index is never zero, so no corner makes a lane with a zero index and a nonzero fill: such a
+-- north-west lane tags the two other kinds, whose value lies above it. No content is the zero word, which is air's.
+
+maskKind, exactKind ∷ Word64
+maskKind = 0x1000
+exactKind = 0x2000
+
+-- | The lane of a word a corner fills, by its place.
+laneOf ∷ Word64 → Int → Word64
+laneOf w at = (w `shiftR` (16 * at)) .&. 0xFFFF
+
+-- | Whether a payload word holds an exact cell, a corner solid or exact contents.
+exactWord ∷ Int → Bool
+exactWord w = w /= 0 && laneOf (fromIntegral w) 0 /= maskKind
 
 -- | The value of a payload word this module wrote.
 decode ∷ Palette → Int → ChangeRun
-decode palette w
-  | kind == maskKind, Right mask ← mkCornerMask (fromIntegral low) = Tagged (ReplaceMask mask)
-  | kind == exactKind, Right cell ← unpackCell palette (PackedCell (fromIntegral low)) = Exact cell
-  | otherwise = error "a packed overlay run does not decode: it was written by this module"
+decode palette payload
+  | kind == maskKind, Right mask ← mkCornerMask (fromIntegral value) = Tagged (ReplaceMask mask)
+  | kind == maskKind = unread
+  | kind == exactKind = either (const unread) Exact (unpackCell palette (PackedCell (fromIntegral value)))
+  | otherwise = Exact (CornerExact (CornerContents (lane 0) (lane 1) (lane 2) (lane 3)))
   where
-    kind = w `shiftR` 56
-    low = w .&. 0x00ffffffffffffff
+    w = fromIntegral payload ∷ Word64
+    kind = laneOf w 0
+    value = w `shiftR` 16
+    lane at = case laneOf w at of
+      0 → Unraised
+      bits → case paletteMaterial palette (fromIntegral (bits .&. 0xFFF)) of
+        Just material → Raised material (if bits `shiftR` 12 == 0 then FullCorner else PartialCorner (fromIntegral (bits `shiftR` 12)))
+        Nothing → unread
+    unread ∷ a
+    unread = error "a packed overlay run does not decode: it was written by this module"
 
--- | A run's payload word, 0 for air, or 'Nothing' for a cell the palette cannot pack.
+-- | A run's payload word, 0 for air, or 'Nothing' for a cell that names a material the palette does not hold.
 encode ∷ Palette → ChangeRun → Maybe Int
 encode palette run = case canonicalRun run of
   Tagged ReplaceAir → Just 0
-  Tagged (ReplaceMask mask) → Just ((maskKind `shiftL` 56) .|. fromIntegral (cornerMaskValue mask))
+  Tagged (ReplaceMask mask) → Just (tagged maskKind (fromIntegral (cornerMaskValue mask)))
+  Exact (CornerExact (CornerContents nw ne se sw)) → do
+    lanes ← traverse lane [nw, ne, se, sw]
+    pure (fromIntegral (foldr (\bits w → (w `shiftL` 16) .|. bits) 0 lanes))
   Exact cell → case packCell palette cell of
-    Right packed → Just ((exactKind `shiftL` 56) .|. fromIntegral (packedBits packed))
+    Right packed → Just (tagged exactKind (fromIntegral (packedBits packed)))
     Left _ → Nothing
+  where
+    tagged ∷ Word64 → Word64 → Int
+    tagged kind value = fromIntegral ((value `shiftL` 16) .|. kind)
+    lane ∷ Lane → Maybe Word64
+    lane = \case
+      Unraised → Just 0
+      Raised material fill → (\index → fromIntegral index .|. (code fill `shiftL` 12)) <$> paletteIndex palette material
+    code ∷ CornerFill → Word64
+    code = \case
+      FullCorner → 0
+      PartialCorner n → fromIntegral n
 
 -- ---------------------------------------------------------------------------
 -- Building
@@ -256,7 +295,7 @@ data PackError
     PackOverCapacity
   | -- | A column's runs came apart, or a run began below the end of the one before it in its column.
     PackUnordered
-  | -- | An exact cell of a material the palette does not hold, or exact corner contents, which have no packed form.
+  | -- | An exact cell naming, at any corner, a material the palette does not hold.
     PackUnpackable
   | -- | The builder has been finished.
     PackFinished
@@ -348,7 +387,7 @@ appendRun (Builder palette columnCap wordCap directory body counters) (Column (A
                     else do
                       writeWord body (at + 2) payload
                       writeWord counters payloadCountAt (others + 1)
-                      when (payload `shiftR` 56 == exactKind) $ readWord counters exactCountAt >>= writeWord counters exactCountAt . (+ 1)
+                      when (exactWord payload) $ readWord counters exactCountAt >>= writeWord counters exactCountAt . (+ 1)
                   writeWord counters lastHiAt (fromIntegral hi)
                   writeWord counters lastWordAt payload
                   pure (Right ())

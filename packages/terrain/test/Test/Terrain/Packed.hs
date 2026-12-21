@@ -12,9 +12,9 @@ import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Changes
 import Hetoimasia.Terrain.Coordinate (TileCoord, tileCoord)
 import Hetoimasia.Terrain.Generated (GroundFailure, HeldSource)
-import Hetoimasia.Terrain.Palette (Palette, emptyPalette, internMaterial)
+import Hetoimasia.Terrain.Palette (Palette, emptyPalette, internMaterial, maxPaletteEntries)
 import Hetoimasia.Terrain.Query
-import Hetoimasia.Terrain.Shape (CornerMask, mkCornerMask)
+import Hetoimasia.Terrain.Shape (Corner (..), CornerMask, allCorners, mkCornerMask)
 import Test.Hspec
 import Test.Hspec.QuickCheck (modifyMaxSuccess, prop)
 import Test.QuickCheck
@@ -71,7 +71,15 @@ values =
   , Exact (CornerSolid soil (mask 9))
   , Exact (CornerSolid stone (mask 15))
   , Exact (CornerSolid soil (mask 12))
+  , Exact (contents [(NorthWest, stone, FullCorner), (SouthWest, soil, PartialCorner 15)])
+  , Exact (contents [(NorthWest, stone, FullCorner), (SouthWest, soil, PartialCorner 14)])
+  , Exact (contents [(NorthEast, soil, PartialCorner 1)])
+  , Exact (contents [(corner, m, FullCorner) | (corner, m) ← zip allCorners [soil, soil, stone, soil]])
   ]
+
+-- | The cell of a set of corner assignments that must be accepted.
+contents ∷ [(Corner, MaterialId, CornerFill)] → Cell
+contents = either (error . show) id . mkCornerCell
 
 range ∷ Integer → Integer → ZRange
 range lo hi = either (error . show) id (mkZRange lo hi)
@@ -158,6 +166,23 @@ spec = describe "the packed form of an overlay" $ do
     -- runs of 2^32 words or more between them, each capacity within its own bound: a section could start past its field
     forM_ [(1, 2 ^ (30 ∷ Int), 2 ^ (30 ∷ Int)), (1, 2 ^ (30 ∷ Int), 715827883)] $ \(columnCap, airCap, otherCap) →
       runST (either Left (const (Right ())) <$> newChangesBuilder palette columnCap airCap otherCap) `shouldBe` Left PackOverCapacity
+  it "gives back every palette index and fill at every corner, never as air, a mask or a uniform cell, and refuses contents naming a material the palette lacks" $ do
+    let c = column 0 0
+        names = [material ("m" <> show n) | n ← [1 .. maxPaletteEntries]]
+        full = foldl (\p name → either (error . show) snd (internMaterial name p)) emptyPalette names
+        -- every index once, with the fills and corners in turn; then every fill at every corner for the extreme indices
+        turns = [(corner, name, n `mod` 16) | (n, name) ← zip [0 ∷ Int ..] names, corner ← [allCorners !! ((n `div` 16) `mod` 4)]]
+        extremes = [(corner, name, code) | name ← [names !! 0, names !! 15, names !! 255, last names], corner ← allCorners, code ← [0 .. 15]]
+        cell (corner, name, code) =
+          contents ((corner, name, if code == 0 then FullCorner else PartialCorner code) : [(NorthEast, names !! 1, PartialCorner 7) | corner /= NorthEast])
+        cells = map cell (turns <> extremes)
+        -- a mask run between each two, so no two exact runs touch
+        runs = concat [[(c, range z (z + 1), Exact exact), (c, range (z + 1) (z + 2), Tagged (ReplaceMask (mask 1)))] | (z, exact) ← zip [0, 2 ..] cells]
+        packed = either (error . show) id (packChanges full runs)
+    map snd (exactRuns packed c) `shouldBe` cells
+    map snd (replacementRuns packed c) `shouldBe` map (const (ReplaceMask (mask 1))) cells
+    changesBytes packed `shouldBe` changeColumnBytes + length runs * replacementRunBytes
+    packChanges palette [(c, range 0 1, Exact (contents [(NorthWest, stone, FullCorner), (SouthWest, strange, FullCorner)]))] `shouldBe` Left PackUnpackable
   it "ends a builder when it is finished: a later append or finish is refused and the first changes stay as they were" $ do
     let c = column 0 0
         air = Tagged ReplaceAir
