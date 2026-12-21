@@ -1595,13 +1595,15 @@ stageFromRuns svc rid runs revision readAt = do
                   -- the walk goes on over that one tile, with no look above its sky level again at this revision
                   modifySt svc $ \s →
                     s
-                      { stateRequests = Map.insert rid q {reqCmd = CGeneratedSurface column level (level + 1) sky} (stateRequests s)
-                      , stateSurfaceWindow = Map.insert rid (revision, (level, level + 1)) (stateSurfaceWindow s)
+                      { stateRequests = Map.insert rid q {reqCmd = CGeneratedSurface column level above sky} (stateRequests s)
+                      , stateSurfaceWindow = Map.insert rid (revision, (level, above)) (stateSurfaceWindow s)
                       }
                   readmitSTM svc rid
                 Nothing → pure ()
           where
-            level = axisValue (Q.occupiedLevel found)
+            -- both ends are evaluated here: the stored cursor holds two numbers, nothing of the answer they came from
+            !level = axisValue (Q.occupiedLevel found)
+            !above = level + 1
         Just (Right Nothing)
           | floorAt > lo → goOn floorAt
           | Just next ← below floorAt → goOn next

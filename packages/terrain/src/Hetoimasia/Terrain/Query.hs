@@ -127,12 +127,13 @@ data Occupied
   | OccupiedExact !AxisCoord !CornerContents !ShapeKey
   deriving stock (Eq, Show)
 
--- | The occupied level holding a cell, or 'Nothing' for air, which occupies no level.
+-- | The occupied level holding a cell, or 'Nothing' for air, which occupies no level. The answer is built before it is
+-- returned, so a holder of it keeps no reference to the cell or the read it came from.
 mkOccupied ∷ AxisCoord → Cell → Maybe Occupied
-mkOccupied level cell = case cell of
-  Air → Nothing
-  CornerSolid material _ → OccupiedUniform level material <$> cellShapeKey cell
-  CornerExact contents → OccupiedExact level contents <$> cellShapeKey cell
+mkOccupied level cell = case (cell, cellShapeKey cell) of
+  (CornerSolid material _, Just key) → Just $! OccupiedUniform level material key
+  (CornerExact contents, Just key) → Just $! OccupiedExact level contents key
+  _ → Nothing
 
 -- | The level of the occupied cell.
 occupiedLevel ∷ Occupied → AxisCoord
