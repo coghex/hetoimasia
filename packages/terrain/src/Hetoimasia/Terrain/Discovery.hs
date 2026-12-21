@@ -112,6 +112,12 @@
 -- candidate, obligation or revision), and only a matched request that changes a cell and adds solid
 -- is put to the detour test. A record the provider has not supplied suspends the request.
 --
+-- /Exact corner contents./ Over a function source an observed or a final cell may hold them ('CornerExact'), and so may the
+-- runs the records keep: an observation matches only the same material and fill at every corner. A change of material or fill
+-- alone advances content once, keeps the void with its node and its knowledge, and makes no obligation, since the shape is the
+-- same. Over a recipe such a request is malformed, a run holding them is refused as malformed wherever it is read, and a
+-- closure's private records are refused with them.
+--
 -- /The detour test./ In the union of the clipped 3 x 3 x 3 neighbourhoods of the changed cells, the
 -- voids before and after are flooded, joining two across a face only over positive area. Every old
 -- component that keeps positive volume in the final terrain must keep all of it in one final

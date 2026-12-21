@@ -8,9 +8,9 @@
 -- opening geometry and discovery) agree on every corner shape beside air, with
 -- the worked lower-block case and both opposite-high pairs checked against literals.
 -- Exact contents read back corner by corner, resolve to air or a corner solid
--- whenever those can state them, are refused when malformed and at every
--- boundary that does not take them yet, and keep the key of their raised
--- corners on all 15 occupied masks.
+-- whenever those can state them, are refused when malformed, by the packed cell
+-- and by every path over a recipe, and keep the key of their raised corners on
+-- all 15 occupied masks.
 -- A read over held ground that answers 'Left' fails the example.
 module Test.Terrain.CornerAdmission (spec) where
 
@@ -19,7 +19,7 @@ import Data.List (nub)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
 import Hetoimasia.Terrain.Cell
-import Hetoimasia.Terrain.Changes (CellReplacement (..), ChangeError (..), ChangeLimits (..), ChangeRun (..), Changes, NarrowError (..), RemoveOutcome (..), ReplaceError (..), Replacement (ReplaceAir), addChangeRuns, changesFromRuns, emptyChanges, narrowCell, removeCell, replaceCells)
+import Hetoimasia.Terrain.Changes (CellReplacement (..), ChangeLimits (..), ChangeRun (..), Changes, NarrowError (..), RemoveOutcome (..), ReplaceError (..), ReplaceOutcome (..), Replacement (ReplaceAir), changesFromRuns, emptyChanges, narrowCell, removeCell, replaceCells)
 import Hetoimasia.Terrain.Coordinate (axisFromInteger, axisValue)
 import Hetoimasia.Terrain.Connectivity (defaultConnectivityLimits, prepareConnectivity)
 import Hetoimasia.Terrain.Discovery
@@ -29,7 +29,7 @@ import Hetoimasia.Terrain.Opening (airOpenings, connectCells, connectionArea, ke
 import Hetoimasia.Terrain.Palette (PaletteError (..), emptyPalette, internCell, internMaterial, packCell)
 import Hetoimasia.Terrain.Query
 import Hetoimasia.Terrain.Residency (ArenaId (..))
-import Hetoimasia.Terrain.Source (SourceSpec (..), defaultSourceLimits, mkSource)
+import Hetoimasia.Terrain.Source (Source, SourceSpec (..), defaultSourceLimits, mkSource)
 import Hetoimasia.Terrain.Shape
 import Test.Hspec
 import Test.Terrain.ConnectivityOracle (Window (..))
@@ -190,6 +190,15 @@ mixedOn mask = [(corner, if i == 0 then granite else gravel, FullCorner) | (i, c
 partialOn ∷ Int → Int → [(Corner, MaterialId, CornerFill)]
 partialOn mask code = [(corner, granite, if corner == last (raisedBy mask) then PartialCorner code else FullCorner) | corner ← raisedBy mask]
 
+-- | An all-air recipe that declares the material @stone@.
+airRecipe ∷ Source
+airRecipe = either (error . show) id (mkSource defaultSourceLimits (SourceSpec ["stone"] [] []))
+
+-- | Exact contents of one declared material, so nothing but the contents themselves is refused, and an ordinary cell of it.
+stoneContents, stoneCell ∷ Cell
+stoneContents = exactCell [(NorthWest, mustMaterial "stone", FullCorner), (NorthEast, mustMaterial "stone", PartialCorner 3)]
+stoneCell = CornerSolid (mustMaterial "stone") (mustMask 5)
+
 exactContents ∷ Spec
 exactContents = describe "exact corner contents" $ do
   it "read every corner exactly: absent, full, mixed and partial" $ do
@@ -242,75 +251,87 @@ exactContents = describe "exact corner contents" $ do
         occupiedAs cell `shouldBe` Just (cell, PerCornerMaterials (exactOf cell), key)
         cell `shouldNotBe` uniform
         cell `shouldNotBe` Air
-  it "are refused whole, never reduced to one material, by packing, by an exchange and by a narrowing" $ do
-    -- one declared material, so nothing but the exact contents is refused
-    let stone = mustMaterial "stone"
-        exact = exactCell [(NorthWest, stone, FullCorner), (NorthEast, stone, PartialCorner 3)]
-        palette = either (error . show) snd (internMaterial stone emptyPalette)
+  it "are refused whole, never reduced to one material, by packing, and over a recipe by an exchange, one cell of a pair included, and by a narrowing" $ do
+    let exact = stoneContents
+        palette = either (error . show) snd (internMaterial (mustMaterial "stone") emptyPalette)
     packCell palette exact `shouldBe` Left (ExactCornersNotPacked (exactOf exact))
     internCell exact emptyPalette `shouldBe` Left (ExactCornersNotPacked (exactOf exact))
-    withColumn [Just ("stone", 3)] $ \source → do
-      let tile = mustTile 0 0 0
-          stored = readAt source 0
-          replace observed final = held (replaceCells limitless source [CellReplacement tile observed final] emptyChanges)
-      either Just (const Nothing) (replace stored exact) `shouldBe` Just InvalidReplacement
-      either Just (const Nothing) (replace exact stored) `shouldBe` Just InvalidReplacement
-      held (narrowCell limitless source tile exact (mustMask 1) emptyChanges) `shouldBe` Left InvalidNarrowing
-  it "are refused whole when supplied as runs, by retained changes and by run-list reads over held and recipe ground, while ordinary exact runs are taken" $ do
+    -- the recipe's value holds the contents at level 1, imported, so an observation of them there is true
+    let changes = either (error . show) id (changesFromRuns limitless [(mustColumn 0 0, mustRange 1 2, Exact exact)])
+        at z = CellReplacement (mustTile 0 0 z)
+        replace entries = replaceCells limitless airRecipe entries changes
+        beside = at 5 Air stoneCell
+    forM_ [[at 0 Air exact], [at 1 exact stoneCell], [at 1 exact Air, beside], [beside, at 0 Air exact]] $ \entries →
+      replace entries `shouldBe` Left InvalidReplacement
+    replace [beside] `shouldSatisfy` either (const False) replaceChanged
+    narrowCell limitless airRecipe (mustTile 0 0 1) exact (mustMask 1) changes `shouldBe` Left InvalidNarrowing
+    -- a removal states no content, so it clears the cell as it clears any other
+    (removeResult <$> removeCell limitless airRecipe (mustTile 0 0 1) changes) `shouldBe` Right emptyChanges
+  it "are answered whole over held ground from retained changes and from a list of runs, and refused by a recipe's run reads, while ordinary exact runs are taken by both" $ do
     let stone = mustMaterial "stone"
         column = mustColumn 0 0
-        exact = exactCell [(NorthWest, stone, FullCorner), (NorthEast, stone, PartialCorner 3)]
+        exact = stoneContents
         -- ascending: an ordinary exact run, air, then the exact contents on top
-        ordinary = [(mustRange 1 3, Exact (CornerSolid stone (mustMask 5))), (mustRange 3 4, Tagged ReplaceAir)]
+        ordinary = [(mustRange 1 3, Exact stoneCell), (mustRange 3 4, Tagged ReplaceAir)]
         withContents = ordinary <> [(mustRange 4 6, Exact exact)]
-        retained runs = [(column, range, run) | (range, run) ← runs]
+        overlay runs = either (error . show) id (changesFromRuns limitless [(column, range, run) | (range, run) ← runs])
         refusal = either Just (const Nothing)
-    refusal (changesFromRuns limitless (retained withContents)) `shouldBe` Just ExactCornersNotRetained
-    refusal (addChangeRuns emptyChanges (retained withContents)) `shouldBe` Just ExactCornersNotRetained
-    refusal (changesFromRuns limitless (retained ordinary)) `shouldBe` Nothing
-    refusal (addChangeRuns emptyChanges (retained ordinary)) `shouldBe` Nothing
+        whole = map (\r → (runRange r, runCell r))
+        answer = [(mustRange 0 1, CornerSolid stone (mustMask 3)), (mustRange 1 3, stoneCell), (mustRange 3 4, Air), (mustRange 4 6, exact), (mustRange 6 8, Air)]
+        range08 = mustRange 0 8
     withColumn [Just ("stone", 3)] $ \source → do
-      let topOf runs = fmap (\o → (axisValue (occupiedLevel o), occupiedOccupant o)) <$> held (highestOccupiedOf source column Nothing (reverse runs))
-      refusal (held (columnRunsOf defaultQueryLimits source column (mustRange 0 8) withContents)) `shouldBe` Just ExactCornersInRuns
-      refusal (held (columnRunsOf defaultQueryLimits source column (mustRange 0 8) ordinary)) `shouldBe` Nothing
-      topOf withContents `shouldBe` Left ExactCornersInRuns
-      topOf ordinary `shouldBe` Right (Just (2, UniformMaterial stone))
-    -- recipe ground reads supplied runs through its own walk: an all-air recipe
-    let recipe = either (error . show) id (mkSource defaultSourceLimits (SourceSpec ["stone"] [] []))
+      whole <$> held (columnRuns defaultQueryLimits source (overlay withContents) column range08) `shouldBe` Right answer
+      whole <$> held (columnRunsOf defaultQueryLimits source column range08 withContents) `shouldBe` Right answer
+      let topOf runs = fmap (\o → (axisValue (occupiedLevel o), occupiedCell o)) <$> held (highestOccupiedOf source column Nothing (reverse runs))
+      topOf withContents `shouldBe` Right (Just (5, exact))
+      topOf ordinary `shouldBe` Right (Just (2, stoneCell))
+    -- recipe ground reads runs through its own walk
+    let recipe = airRecipe
         recipeTop runs = fmap (\o → (axisValue (occupiedLevel o), occupiedOccupant o)) <$> highestOccupiedOf recipe column Nothing (reverse runs)
-    refusal (columnRunsOf defaultQueryLimits recipe column (mustRange 0 8) withContents) `shouldBe` Just ExactCornersInRuns
-    refusal (columnRunsOf defaultQueryLimits recipe column (mustRange 0 8) ordinary) `shouldBe` Nothing
+    refusal (columnRunsOf defaultQueryLimits recipe column range08 withContents) `shouldBe` Just ExactCornersInRuns
+    refusal (columnRuns defaultQueryLimits recipe (overlay withContents) column range08) `shouldBe` Just ExactCornersInRuns
+    refusal (columnRunsOf defaultQueryLimits recipe column range08 ordinary) `shouldBe` Nothing
     recipeTop withContents `shouldBe` Left ExactCornersInRuns
     recipeTop ordinary `shouldBe` Right (Just (2, UniformMaterial stone))
-  it "are refused as malformed when discovery's records hold them, restored, read as a floor or read in order, while an ordinary exact run is taken" $ do
-    let stone = mustMaterial "stone"
-        column = mustColumn 0 0
+    -- the two reads with no refusal to answer return the value as it is held
+    cellAt recipe (overlay withContents) (mustTile 0 0 5) `shouldBe` exact
+    (occupiedCell <$> highestOccupied recipe (overlay withContents) column) `shouldBe` Just exact
+  it "are taken from discovery's records over a function source, and refused as malformed over a recipe or in a recipe's history, while an ordinary exact run is taken by both" $ do
+    let column = mustColumn 0 0
         key = KeyRun column 1
         env = fnRigEnv (newFnRig defaultDiscoveryLimits (bankWorld 15 Nothing))
+        recipeEnv = mkEnv defaultDiscoveryLimits airRecipe (either (error . show) fst (prepareConnectivity defaultConnectivityLimits airRecipe))
         -- only a replacement makes an exact run, so the history records one
         header record = (retainedHeader (newRetained (ArenaId 1))) {hReplaced = True, hBytes = entryBytes key record}
         recordOf cell = runRecord 2 (RunValue (BodyExact cell) Nothing)
         provided cell = recordProvider (header (recordOf cell)) (Map.singleton key (recordOf cell))
-        exact = exactCell [(NorthWest, stone, FullCorner), (NorthEast, stone, PartialCorner 3)]
-        ordinary = CornerSolid stone (mustMask 5)
-        restored cell = either Just (const Nothing) (retainedFromRecords (header (recordOf cell)) [(key, recordOf cell)])
-        resolved cell = observedValue (queryResolvedCell env (provided cell) (mustTile 0 0 1))
+        exact = stoneContents
+        ordinary = stoneCell
+        restored rebuilt cell = either Just (const Nothing) (retainedFromRecords (header (recordOf cell)) {hRebuilt = rebuilt} [(key, recordOf cell)])
+        resolved over cell = observedValue (queryResolvedCell over (provided cell) (mustTile 0 0 1))
         -- a rebuilt history's class query reads every record in order before anything else
-        inOrder cell = either Just (const Nothing) (observedValue (queryNodeClass env (provided cell) {providerRebuilt = True} (RunNode column 1)))
-    restored exact `shouldBe` Just (MalformedRecord key)
-    restored ordinary `shouldBe` Nothing
-    resolved exact `shouldBe` Left (Inconsistent (BadFloor column 1))
-    resolved ordinary `shouldBe` Right ordinary
-    inOrder exact `shouldBe` Just (Inconsistent (MalformedRecord key))
+        inOrder over cell = either Just (const Nothing) (observedValue (queryNodeClass over (provided cell) {providerRebuilt = True} (RunNode column 1)))
+        malformed = Just (Inconsistent (MalformedRecord key))
+    map (restored False) [exact, ordinary, Air] `shouldBe` [Nothing, Nothing, Just (MalformedRecord key)]
+    -- a history with a closure is a recipe's
+    restored True exact `shouldBe` Just (MalformedRecord key)
+    (map (resolved env) [exact, ordinary]) `shouldBe` [Right exact, Right ordinary]
+    (map (resolved recipeEnv) [exact, ordinary]) `shouldBe` [Left (Inconsistent (BadFloor column 1)), Right ordinary]
+    inOrder recipeEnv exact `shouldBe` malformed
+    inOrder recipeEnv ordinary `shouldNotBe` malformed
+    inOrder env exact `shouldNotBe` malformed
+    -- and a recipe's own request with them is malformed, whether or not a preparation could begin
+    let hdr = retainedHeader (newRetained (ArenaId 1))
+        request = [CellReplacement (mustTile 0 0 5) Air ordinary, CellReplacement (mustTile 0 0 1) Air exact]
+    stageReplacement recipeEnv hdr (recordProvider hdr mempty) (allowanceOf defaultDiscoveryLimits) request `shouldBe` Right PlaceInvalid
+    beginClosure recipeEnv hdr (recordProvider hdr mempty) (allowanceOf defaultDiscoveryLimits) request `shouldBe` Right (ClosureDecided PlaceInvalid)
   it "are refused when a resumed preparation's private records hold them, in its control record or its outputs, while ordinary ones are read" $ do
-    let stone = mustMaterial "stone"
-        column = mustColumn 0 0
+    let column = mustColumn 0 0
         tile = mustTile 0 0 1
-        exact = exactCell [(NorthWest, stone, FullCorner), (NorthEast, stone, PartialCorner 3)]
-        ordinary = CornerSolid stone (mustMask 5)
+        exact = stoneContents
+        ordinary = stoneCell
         -- a preparation runs over a recipe: an all-air one, compiled
-        recipe = either (error . show) id (mkSource defaultSourceLimits (SourceSpec ["stone"] [] []))
-        env = mkEnv defaultDiscoveryLimits recipe (either (error . show) fst (prepareConnectivity defaultConnectivityLimits recipe))
+        env = mkEnv defaultDiscoveryLimits airRecipe (either (error . show) fst (prepareConnectivity defaultConnectivityLimits airRecipe))
         hdr = retainedHeader (newRetained (ArenaId 1))
         progress entries phase =
           ClosureProgress

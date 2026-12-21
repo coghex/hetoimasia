@@ -9,16 +9,17 @@
 -- ("Test.Terrain.Model").
 module Test.Terrain.Query (spec) where
 
-import Control.Monad (foldM, forM_)
+import Control.Monad (foldM, forM, forM_)
 import Data.List (permutations)
 import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Changes
 import Hetoimasia.Terrain.Coordinate (axisValue)
 import Hetoimasia.Terrain.Generated (GroundFailure, HeldSource)
 import Hetoimasia.Terrain.Query
-import Hetoimasia.Terrain.Shape (cornerMaskValue, keyCorner)
+import Hetoimasia.Terrain.Shape (allCorners, cornerMaskValue, keyCorner, mkCornerMask)
 import Test.Hspec
 import Test.QuickCheck
+import Test.Terrain.Heap (Reach (..), reachBeside)
 import Test.Terrain.Model
 import Test.Terrain.StatedSource (Region, withStatedHeld)
 
@@ -135,6 +136,29 @@ rangeSpec = describe "column ranges" $ do
       runsOf ground emptyChanges 0 0 (highest - 5) topEnd
         `shouldBe` [(highest - 5, highest - 3, Nothing), (highest - 3, topEnd, Just ("a", 3))]
       runsOf ground emptyChanges 0 0 highest topEnd `shouldBe` [(highest, topEnd, Just ("a", 3))]
+  it "holds a returned run within its bound beside the shared names, one of four distinct partial corners and an ordinary one alike, and nothing of the overlay or the list" $
+    withSoilOverStone [] $ \ground → do
+      let names = map mustMaterial ["m1", "m2", "m3", "m4"]
+          four = either (error . show) id (mkCornerCell (zip3 allCorners names (map PartialCorner [1 .. 4])))
+          solid = CornerSolid (mustMaterial "m1") (either (error . show) id (mkCornerMask 5))
+          column = mustColumn 0 0
+          runsHolding cell = (mustRange 5 6, Exact cell) : [(mustRange z (z + 1), Exact (if even z then cell else solid)) | z ← [8, 10 .. 200]]
+          answersOf cell =
+            [ held (columnRuns defaultQueryLimits ground (either (error . show) id (changesFromRuns limitless [(column, range, run) | (range, run) ← runsHolding cell])) column (mustRange 5 6))
+            , held (columnRunsOf defaultQueryLimits ground column (mustRange 5 6) (runsHolding cell))
+            ]
+          measured cell = forM (answersOf cell) $ \case
+            Left e → fail (show e)
+            Right runs → do
+              reach ← reachBeside names runs
+              map runCell runs `shouldBe` [cell]
+              pure reach
+      exact ← measured four
+      ordinary ← measured solid
+      -- the measured layout is the documented bound itself: nothing is shared between the four corners, and nothing else is held
+      map reachBytes exact `shouldBe` replicate 2 returnedExactRunBytes
+      map reachUnevaluated (exact <> ordinary) `shouldBe` replicate 4 0
+      map reachBytes ordinary `shouldSatisfy` all (<= returnedRunBytes)
   it "crosses a deep stone interval without visiting its levels" $
     withSoilOverStone [] $ \ground →
       runsOf ground emptyChanges 0 0 lowest (lowest + 8192) `shouldBe` [(lowest, lowest + 8192, Just ("stone", 15))]

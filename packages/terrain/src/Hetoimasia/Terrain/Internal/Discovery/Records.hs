@@ -166,7 +166,8 @@ data Area = Area
 
 -- | What a run does to the levels it covers. 'BodyAir' makes them air and 'BodyMask' limits each
 -- to a corner mask of its own source material (see "Hetoimasia.Terrain.Changes"). 'BodyExact'
--- gives every level one solid cell whatever the source holds there. 'BodySource' leaves the
+-- gives every level one solid cell whatever the source holds there, exact corner contents among them over
+-- a function source. 'BodySource' leaves the
 -- level its source cell: such a run exists only to name the void of that cell.
 data RunBody
   = BodyAir
@@ -537,7 +538,9 @@ keyBytes (KeyArea _) = 32
 keyBytes (KeyProcessed _) = 32
 keyBytes (KeyWanted _) = 32
 
--- | The accounted bytes of a record's value.
+-- | The accounted bytes of a record's value. Cell contents are charged by their canonical payload, not their heap: an
+-- exact cell is its tag and one eight-byte word, which holds a packed corner solid or the four 16-bit lanes of exact corner
+-- contents alike, so both take 16 bytes and no entry passes the record bound.
 recordBytes ∷ Record → Int
 recordBytes (RecRun _) = 8
 recordBytes (RecMaskRun _ _) = 16

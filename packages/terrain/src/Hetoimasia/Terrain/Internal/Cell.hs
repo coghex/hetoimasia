@@ -39,6 +39,8 @@ module Hetoimasia.Terrain.Internal.Cell
   , contentsCorners
   , contentsMask
   , maskedCell
+  , exactCorners
+  , contentsNaming
 
     -- * Z intervals
   , ZRange (..)
@@ -282,15 +284,31 @@ contentsMask contents = maskOf [c | (c, _, _) ← contentsCorners contents]
 
 -- | What a cell reads as under a retained mask tag. Air stays air, since a tag
 -- never creates material; a corner solid takes the mask with its own material.
--- No source holds exact contents today, so no tag lies over them; were one to,
--- it would keep them only at the corners it raises, in their one form, and
--- never name a material for a corner they do not hold.
+-- Exact contents keep every material and fill at the corners the mask raises, in
+-- their one form, and nothing is named for a corner they do not hold: it is what
+-- a narrowing leaves of them. No source holds exact contents, so no retained tag
+-- lies over them.
 maskedCell ∷ CornerMask → Cell → Cell
 maskedCell mask = \case
   Air → Air
   CornerSolid material _ → cornerCell material mask
   CornerExact contents →
     canonical (lanesBy (\corner → if cornerRaised mask corner then contentsLane contents corner else Unraised))
+
+-- | Whether a cell holds exact corner contents.
+exactCorners ∷ Cell → Bool
+exactCorners = \case
+  CornerExact _ → True
+  _ → False
+
+-- | The contents with each raised corner's material as the function gives it, or 'Nothing' where it gives none. The function
+-- answers an equal identifier or none, so the contents keep their one form.
+contentsNaming ∷ (MaterialId → Maybe MaterialId) → CornerContents → Maybe CornerContents
+contentsNaming name (CornerContents nw ne se sw) = CornerContents <$> lane nw <*> lane ne <*> lane se <*> lane sw
+  where
+    lane = \case
+      Unraised → Just Unraised
+      Raised material fill → (`Raised` fill) <$> name material
 
 contentsLane ∷ CornerContents → Corner → Lane
 contentsLane (CornerContents nw ne se sw) corner = case corner of

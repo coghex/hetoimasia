@@ -18,9 +18,12 @@
 -- 'cellOccupant' says which of the two solid forms a cell holds and never picks
 -- one material to stand for several.
 --
--- Exact contents are not yet accepted as input: sources, generation, edits,
--- packed storage and Lua accept only air and 'CornerSolid', and a path that
--- holds only those refuses 'CornerExact' explicitly rather than reducing it.
+-- The pure edits, the retained changes and the reads of "Hetoimasia.Terrain.Changes"
+-- and "Hetoimasia.Terrain.Query", and discovery, take exact contents over a function
+-- source. A recipe takes none: its edits, supplied runs and discovery records refuse
+-- them. Sources, generation, the 17-bit packed cell, resident detail, the live
+-- service and Lua accept only air and 'CornerSolid', and refuse 'CornerExact'
+-- explicitly rather than reducing it.
 --
 -- A 'MaterialId' is an authored identifier: nonempty validated text of at most
 -- 'maxMaterialIdBytes' UTF-8 bytes with no control character and no surrogate

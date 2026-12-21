@@ -1813,10 +1813,13 @@ decide editStep svc st rid = \case
                 _ → pure invalid
   -- A NARROWING is refused before admission when the pair is no narrowing (air, a corner solid of
   -- mask 0, a target that equals or adds to the observed corners): no request, credit or reservation. A well-formed pair is
-  -- admitted like a removal, and whether the cell is still the observed one is decided where the content is read.
+  -- admitted like a removal, and whether the cell is still the observed one is decided where the content is read. EXACT CORNER
+  -- CONTENTS ARE REFUSED HERE BY THEIR OWN GUARD, over every ground: 'narrowedCell' takes them, and no live arena holds them, so
+  -- nothing of the service is sized for such an edit.
   SubNarrow lease tile expected target precondition → case liveArena lease of
     Left short → pure (Left short)
     Right _
+      | CornerExact _ ← expected → pure (Left (ShortRefused (RefusedInvalid "a live narrowing takes no exact corner contents")))
       | Nothing ← narrowedCell expected target → pure (Left (ShortRefused (RefusedInvalid "a narrowing must clear corners of an observed solid")))
       | otherwise → editCommand lease tile precondition (CNarrow tile expected target precondition)
   where

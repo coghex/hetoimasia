@@ -20,7 +20,7 @@ import Hetoimasia.Terrain.Generated (GroundFailure, HeldSource)
 import Hetoimasia.Terrain.Palette
 import Hetoimasia.Terrain.Query
 import Hetoimasia.Terrain.Resident
-import Hetoimasia.Terrain.Shape (CornerMask, cornerMaskValue, mkCornerMask)
+import Hetoimasia.Terrain.Shape (Corner (..), CornerMask, allCorners, cornerMaskValue, mkCornerMask)
 import Test.Hspec
 import Test.QuickCheck hiding ((.&.))
 import Test.Terrain.Model
@@ -176,6 +176,30 @@ narrowingSpec = describe "conditional narrowing" $ do
   it "names the cell a valid narrowing leaves" $ do
     narrowedCell (corner "a" 15) (mask 14) `shouldBe` Just (corner "a" 14)
     narrowedCell (corner "b" 15) (mask 0) `shouldBe` Just Air
+  it "keeps the material and fill of every corner it leaves of exact contents, and retains a mask only where one states the cell" $
+    onHeld twoMaterialsAndRamp $ \ground → do
+      let lanes = [(NorthWest, "a", FullCorner), (NorthEast, "a", FullCorner), (SouthEast, "b", PartialCorner 3), (SouthWest, "b", FullCorner)]
+          contents kept = must (mkCornerCell [(at, mustMaterial material, fill) | (at, material, fill) ← lanes, at `elem` kept])
+          whole = contents allCorners
+          -- over the source's full block of a at level 1, and over the air at level 7
+          placed = foldl (\changes (z, now) → replaceResult (must (held (replaceCells limitless ground [CellReplacement (tile z) now whole] changes)))) emptyChanges [(1, corner "a" 15), (7, Air)]
+          at' z target = must (narrowAt ground placed z whole target)
+          exactAt changes = [(toInteger (zRangeLo r), c) | (r, c) ← exactRuns changes (mustColumn 0 0)]
+      forM_ [([NorthWest, SouthEast], 5), ([SouthEast], 4), ([NorthEast, SouthEast, SouthWest], 14)] $ \(kept, target) →
+        forM_ [1, 7] $ \z → do
+          held (cellAt ground (at' z target) (tile z)) `shouldBe` contents kept
+          lookup z (exactAt (at' z target)) `shouldBe` Just (contents kept)
+      -- the two corners left are full and of the source's own material: a mask over the source, an exact cell over air
+      runsOfTag (at' 1 3) `shouldBe` [(1, 2, ReplaceMask (mask 3))]
+      lookup 7 (exactAt (at' 7 3)) `shouldBe` Just (corner "a" 3)
+      map (\z → held (cellAt ground (at' z 3) (tile z))) [1, 7] `shouldBe` replicate 2 (corner "a" 3)
+      -- the last corner cleared leaves air: nothing over the source's air, a removal over its solid
+      map fst (exactAt (at' 7 0)) `shouldBe` [1]
+      removedIntervals (at' 7 0) (mustColumn 0 0) `shouldBe` []
+      removedIntervals (at' 1 0) (mustColumn 0 0) `shouldBe` [mustRange 1 2]
+      narrowAt ground placed 1 whole 15 `shouldBe` Left InvalidNarrowing
+      narrowAt ground (at' 1 5) 1 (contents [NorthWest, SouthEast]) 10 `shouldBe` Left InvalidNarrowing
+      narrowAt ground (at' 1 5) 1 whole 1 `shouldBe` Left StaleObservation
 
 -- | Levels 2, 3 and 4 (material @a@, @a@, @b@) of two materials and a ramp
 -- narrowed to corners 12: one run.

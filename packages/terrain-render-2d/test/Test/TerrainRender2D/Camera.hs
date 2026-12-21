@@ -23,7 +23,7 @@ variedSource = flatGround
 
 variedChanges ∷ Changes
 variedChanges =
-  either (error . show) id $ addChangeRuns
+  addChangeRuns
     (storedCells [Cell 1 0 1 5 15 "soil", Cell 2 0 1 3 15 "soil"])
     [ (column 3 0, zr (-5) 1, Tagged ReplaceAir)
     , (column 4 0, zr axisMinValue 1, Tagged ReplaceAir)

@@ -1,8 +1,9 @@
 -- | Examples for exact replacement cells: the conditional exchange of one or two
 -- observed cells for exact final cells, including a solid in a long source-air
 -- span, a material the source lacks, restoration to the source cell, the runs,
--- charges and limits of exact cells, the refusal to merge one, and the cell,
--- column, surface and resident reads agreeing on every level.
+-- charges and limits of exact cells, the refusal to merge one, the cell,
+-- column, surface and resident reads agreeing on every level, and exact corner
+-- contents exchanged, restored and removed whole.
 --
 -- Every example that reads or edits terrain stands on a function source built
 -- from ground stated as data ("Test.Terrain.StatedSource"), held with every
@@ -21,7 +22,7 @@ import Hetoimasia.Terrain.Generated (GroundFailure, HeldSource)
 import Hetoimasia.Terrain.Palette
 import Hetoimasia.Terrain.Query
 import Hetoimasia.Terrain.Resident
-import Hetoimasia.Terrain.Shape (CornerMask, mkCornerMask)
+import Hetoimasia.Terrain.Shape (Corner (..), CornerMask, mkCornerMask)
 import Test.Hspec
 import Test.QuickCheck
 import Test.Terrain.Model
@@ -151,6 +152,7 @@ spec = describe "Exact replacement cells" $ do
   restorationSpec
   runSpec
   pairSpec
+  contentsSpec
   refusalSpec
   contractsSpec
   accountingSpec
@@ -250,6 +252,60 @@ pairSpec = describe "a pair of cells" $ do
       let apart = exchange ground [one, far] emptyChanges
       apart `shouldBe` exchange ground [far, one] emptyChanges
       held (cellAt ground (replaceResult (must apart)) (mustTile 5 5 7)) `shouldBe` corner "b" 2
+
+-- | The cell of a set of corner assignments that must be accepted.
+contents ∷ [(Corner, String, CornerFill)] → Cell
+contents = must . mkCornerCell . map (\(at, material, fill) → (at, mustMaterial material, fill))
+
+contentsSpec ∷ Spec
+contentsSpec = describe "exact corner contents" $ do
+  let mixed = contents [(NorthWest, "a", FullCorner), (SouthEast, "c", PartialCorner 15)]
+      toppedUp = contents [(NorthWest, "a", FullCorner), (SouthEast, "c", FullCorner)]
+      column = mustColumn 0 0
+      -- the same runs packed, over a palette of the source's materials
+      packed changes =
+        must (packChanges (foldl (\palette name → snd (must (internMaterial (mustMaterial name) palette))) emptyPalette ["a", "b", "c"]) [(column, range, Exact cell) | (range, cell) ← exactRuns changes column])
+      -- every read of a value whose runs are all exact, from the map form and from the packed form of the same runs
+      readsWhole ∷ HeldSource s → Changes → [(Integer, Cell)] → Expectation
+      readsWhole ground changes edits = forM_ [changes, packed changes] $ \form → do
+        let expected = [fromMaybe (base z) (lookup z edits) | z ← levels]
+            runs = must (held (columnRuns defaultQueryLimits ground form column (mustRange lowLevel highLevel)))
+        form `shouldBe` changes
+        cellsAt ground form `shouldBe` expected
+        concat [replicate (fromInteger (zRangeHi (runRange r) - zRangeLo (runRange r))) (runCell r) | r ← runs] `shouldBe` expected
+        and (zipWith (\r s → runCell r /= runCell s) runs (drop 1 runs)) `shouldBe` True
+        fmap (\o → (toInteger (axisValue (occupiedLevel o)), occupiedCell o)) (held (highestOccupied ground form column))
+          `shouldBe` lastOf [(z, c) | (z, c) ← zip levels expected, c /= Air]
+      lastOf found = if null found then Nothing else Just (last found)
+  it "place a mixed cell and top up one of its corners on the same mask, joined only with an equal neighbour" $
+    onHeld longGap $ \ground → do
+      let placed = placeAll ground emptyChanges [(41, mixed), (42, mixed)]
+          topped = replaceAt ground placed 41 mixed toppedUp
+      exactOf placed `shouldBe` [(41, 43, mixed)]
+      readsWhole ground placed [(41, mixed), (42, mixed)]
+      cellShapeKey toppedUp `shouldBe` cellShapeKey mixed
+      exactOf topped `shouldBe` [(41, 42, toppedUp), (42, 43, mixed)]
+      readsWhole ground topped [(41, toppedUp), (42, mixed)]
+      -- an identical replacement is unchanged, and the run is charged as any exact run
+      (replaceChanged (must (exchange ground [entry 41 mixed mixed] placed)), replaceAt ground placed 41 mixed mixed) `shouldBe` (False, placed)
+      changesBytes topped `shouldBe` changeColumnBytes + 2 * replacementRunBytes
+  it "make a whole pair stale when one corner's fill or material is not the one observed, leaving both cells as they were" $
+    onHeld longGap $ \ground → do
+      let placed = replaceAt ground emptyChanges 20 Air mixed
+          other = entry 0 (corner "a" 15) mixed
+      forM_ [contents [(NorthWest, "a", FullCorner), (SouthEast, "c", PartialCorner 14)], contents [(NorthWest, "b", FullCorner), (SouthEast, "c", PartialCorner 15)], corner "a" 5] $ \observed →
+        forM_ [[entry 20 observed Air, other], [other, entry 20 observed Air]] $ \request →
+          exchange ground request placed `shouldBe` Left StaleReplacement
+      exchange ground [other, entry 20 mixed toppedUp] placed `shouldSatisfy` either (const False) replaceChanged
+      -- a final cell with one undeclared material is malformed whatever the observations say
+      exchange ground [entry 20 Air (contents [(NorthWest, "a", FullCorner), (NorthEast, "z", FullCorner)]), other] placed `shouldBe` Left InvalidReplacement
+  it "leave no run once the source's own cell is back, and are cleared whole by a removal" $
+    onHeld longGap $ \ground → do
+      let placed = placeAll ground emptyChanges [(0, mixed), (20, mixed)]
+      placeAll ground placed [(0, corner "a" 15), (20, Air)] `shouldBe` emptyChanges
+      let removed = removeResult (must (removeAt ground (removeResult (must (removeAt ground placed 0))) 20))
+      readsAgree ground removed [(0, Air)]
+      (exactOf removed, removedIntervals removed column) `shouldBe` ([], [mustRange 0 1])
 
 refusalSpec ∷ Spec
 refusalSpec = describe "refusals" $ do
