@@ -46,16 +46,65 @@ revisions and leave old clients guessing a material.
 Four states alone fit this game but constrain other recipes. Wider amounts
 would support finer games at a cost to copies, pages and receipts. A separate
 game ledger would need its own atomic recovery across terrain edits.
+
+Widdershins may restrict intact rock to full corners. Bulking 1/16 of
+granite by 5/4 yields 5/64 of gravel, outside its loose-spoil grid.
+That restriction belongs to the game. Terrain stores the supplied value
+without inferring which materials can be partial.
+
 Affects MAT-1 through MAT-7 and the request sizes in MAT-8 through MAT-11.
 
 ### Q-2. How many tiles may one strike change together?
 
-Recommend **three distinct cells**, including the source. That covers this
-strike and a top-up with spill. Keeping two rules out the example. Four
-allows a third destination or a larger falling piece but increases the worst
-store work again. A reserve-only ceiling makes the largest supported move
-depend on the host. Keep smaller host limits visible and reject oversize
-moves whole. Affects MAT-8 through MAT-11.
+Recommend **three distinct cells including the source, with whole-strike
+refusal above the cap**. This covers ordinary piling at the lowest cost.
+It can leave a miner blocked at a fragmented pile even with room for all
+the gravel. Four admits a third destination but still leaves that problem.
+Six covers every distribution of this strike on the game's current grid.
+
+**Reachable in the ordinary pile.** Count in sixteenths. Starting empty,
+each full granite corner yields five units. With no matching partial, four
+go to one fresh corner and one to another. A single matching partial holding
+one, two or three takes three, two or one respectively. The remaining two,
+three or four fit one fresh corner. Each case leaves at most one matching
+partial. Hence the demonstrated maximum is two destination cells plus the
+source. This assumes the whole spill path offers at most one matching
+partial and the next eligible empty corner can take four, even when the
+pile expands beyond the vertex.
+
+**If several partials are reachable.** Sparse storage permits four matching
+3/16 corners around a vertex. If authored edits or re-exposure make them
+eligible together, each takes 1/16 and a fifth corner nearby takes the last
+1/16. With five different destination cells and a separate source, **six**
+is tight. Each destination takes at least one of five units. Shared cells
+reduce the count. The ordinary sequence alone does not establish that this
+state occurs in play. Six follows from this game's yield and minimum deposit,
+with no such bound implied by the generic fill codes.
+
+**Cost at each cap.** The [store calculation](#three-cells-one-decision)
+allows five record writes per distinct cell including its region mark.
+The receipt comparison uses the proposed fixed-arity layout, adding 48
+bytes and one 8-byte pointer for each entry beyond two. Every accepted
+strike still uses one slot. The last column includes the 2,048-byte base
+when all eight slots hold requests at the cap.
+
+| Cell cap | Destinations beside source | Worst writes | Page bound vs 256 | Extra bytes per receipt | Full table bytes |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 3 | 2 | 15 | 325 (+69) | 56 | 2,496 |
+| 4 | 3 | 20 | 410 (+154) | 112 | 2,944 |
+| 6 | 5 | 30 | 580 (+324) | 224 | 3,840 |
+
+These bounds cover arbitrary edits at each cap. Filling an already raised
+corner changes no mask and may be cheaper. All three caps need a way to
+prepare the worst case privately within the transaction limit.
+
+**When the plan is too large.** Widdershins combines changes by cell and
+checks the complete plan against the funded cap before mutation. Reject an
+oversize strike with the source intact, no deposit, credit or receipt.
+A larger job can be divided into independently valid whole strikes, each
+with its own source, complete yield and receipt. Never split a single
+strike into a debit and later deposits or bank an unpaid remainder.
+The service independently enforces its cap. Affects MAT-8 through MAT-11.
 
 ### Q-3. Should a miner be able to strike across a region seam?
 
@@ -77,7 +126,9 @@ Checked at `45322544b939` against [owner direction](../../BACKLOG.md#2-widdershi
 The equal-quarter handoff through `668ae9713` covers 15 occupied masks and
 up to five convex pieces. The consumer evidence is Widdershins'
 `docs/terrain/corner-materials-and-piling.md` §§2, 4, 6 (local copy,
-SHA-256 prefix `9b2f9db74723`) and request `het-ws-materials-20261221`.
+SHA-256 prefix `9b2f9db74723`) and request `het-ws-materials-20261221`,
+including the reachability qualification relayed by het-manager on
+`#het-ws-materials` (message `xax8w895ny7uevcbrkaavyrutw`).
 
 | Boundary | What works today |
 | --- | --- |
@@ -221,10 +272,10 @@ on failure when safe. Never substitute a digest for request equality.
 
 **Store feasibility.** [State](../../packages/terrain-runtime/store/Hetoimasia/Terrain/Runtime/Store/Internal/State.hs)
 and [Format](../../packages/terrain-runtime/store/Hetoimasia/Terrain/Runtime/Store/Internal/Format.hs)
-give `editPagesWritten w = 17w + 2 + 68` at height eight. Ten writes
-need a bound of 240 pages. Fifteen give **325**, twenty give **410**,
-against `maxTxnPages = 256`. These bounds cover worst-case paths. Actual
-strike costs need measurement. The window proof also grows by 150 pages for five
+give `editPagesWritten w = 17w + 2 + 68` at height eight. Today's ten
+writes give 240 pages. Q-2 compares the larger candidates at `w = 5 × cells`
+against `maxTxnPages = 256`. Actual strike costs need measurement.
+The window proof also grows by 150 pages for five
 extra writes even before probes. Merely raising the list limit loses the
 guarantee that an admitted edit fits.
 
