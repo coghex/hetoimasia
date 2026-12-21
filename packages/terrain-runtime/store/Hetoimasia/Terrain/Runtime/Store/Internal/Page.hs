@@ -40,8 +40,8 @@
 -- keys, every child and list reference inside the page space and never the page
 -- itself, and the structure of each leaf entry (a well-formed key and value of the
 -- tree's own category), the runs of a column (disjoint; two that touch carry different values, the cell they make and the void they
--- name together, since runs that agree in both are coalesced) and the free extents (disjoint and coalesced). A format version other than 3, versions 1 and 2 included,
--- is refused: there is no reader of an older one.
+-- name together, since runs that agree in both are coalesced) and the free extents (disjoint and coalesced). A format version other than 'formatVersion', every earlier one
+-- included, is refused: there is no reader of an older one.
 -- A page with a recomputed valid checksum but a malformed structure is refused by
 -- the same checks. Nothing partial is returned.
 --
@@ -78,7 +78,6 @@ import Data.Either (isRight)
 import Data.Maybe (isJust)
 import Data.Word (Word32, Word64, Word8)
 import Hetoimasia.Terrain.Discovery (RecordKey (..), recordRun, touchingRunsJoin)
-import Hetoimasia.Terrain.Palette (Palette)
 import Hetoimasia.Terrain.Residency (ArenaId (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Crc32c (crc32c)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
@@ -273,7 +272,7 @@ foldPage ident total expected bs step start
           | otherwise = Left (BadLength (BS.length rest))
         loop n rest seen acc = do
           (entry, rest') ← nextEntry total no shape rest
-          let !seen' = checkEntry (siPalette ident) tree total seen entry
+          let !seen' = checkEntry (storeCells ident) tree total seen entry
               !acc' = step acc entry
           loop (n - 1 ∷ Int) rest' seen' acc'
 
@@ -392,8 +391,8 @@ validateSeparator total tree k = case tree of
 
 -- | One entry against the page it is in and the entry before it. Of several faults the page's is the first of the lowest rank: the order of the
 -- keys (1), an entry in itself (2), then an entry beside its neighbour (3).
-checkEntry ∷ Palette → TreeId → Word64 → Seen → Entry → Seen
-checkEntry palette tree total (Seen before room fault) entry = Seen (Just entry) room' (note 3 beside (note 2 itself (note 1 increasing fault)))
+checkEntry ∷ RunCells → TreeId → Word64 → Seen → Entry → Seen
+checkEntry cells tree total (Seen before room fault) entry = Seen (Just entry) room' (note 3 beside (note 2 itself (note 1 increasing fault)))
   where
     note rank found held = case found of
       Left why | maybe True ((> rank) . fst) held → Just (rank ∷ Int, why)
@@ -406,8 +405,8 @@ checkEntry palette tree total (Seen before room fault) entry = Seen (Just entry)
       _ → Right ()
     itself = case entry of
       LeafEntry k v
-        | tree /= TreeWork → validateEntry palette tree total k v
-        | validWorkEntry palette total k v → Right ()
+        | tree /= TreeWork → validateEntry cells tree total k v
+        | validWorkEntry (cellsPalette cells) total k v → Right ()
         | otherwise → Left MalformedValue
       -- a separator is a key of the tree it indexes (the least key its child may hold)
       InnerEntry k _ → validateSeparator total tree k
@@ -425,8 +424,8 @@ checkEntry palette tree total (Seen before room fault) entry = Seen (Just entry)
     runOk (ka, va) (kb, vb) = do
       ka' ← maybe (Left MalformedKey) Right (decodeKey TreeRuns ka)
       kb' ← maybe (Left MalformedKey) Right (decodeKey TreeRuns kb)
-      va' ← maybe (Left MalformedValue) Right (decodeValue palette ka' va)
-      vb' ← maybe (Left MalformedValue) Right (decodeValue palette kb' vb)
+      va' ← maybe (Left MalformedValue) Right (decodeValue cells ka' va)
+      vb' ← maybe (Left MalformedValue) Right (decodeValue cells kb' vb)
       case (ka', kb') of
         (KeyRun ca lo1, KeyRun cb lo2)
           | ca == cb

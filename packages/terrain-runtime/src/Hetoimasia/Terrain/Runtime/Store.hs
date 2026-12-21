@@ -66,6 +66,7 @@ module Hetoimasia.Terrain.Runtime.Store
   , PageNo (..)
   , TreeId (..)
   , StoreIdentity (..)
+  , ExactCorners (..)
   , PageError (..)
   , crc32c
   , PageKind (..)

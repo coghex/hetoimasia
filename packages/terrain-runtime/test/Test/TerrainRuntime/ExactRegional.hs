@@ -33,7 +33,7 @@ import qualified Data.ByteString as BS
 import Hetoimasia.Terrain.Connectivity (Axis (..), mkComponentKey)
 import Hetoimasia.Terrain.Coordinate (axisFromInteger)
 import Hetoimasia.Terrain.Discovery (Node (..))
-import Hetoimasia.Terrain.Runtime.Store.Internal.Format (StoreIdentity (..), TreeId (..))
+import Hetoimasia.Terrain.Runtime.Store.Internal.Format (StoreIdentity (..), TreeId (..), storeCells)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records (decodeKey, decodeValue, encodeKey, encodeValue)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model (ReaderToken, Store, acquireReader, readerVersion, readerWindow, storeHeader)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Delta (..))
@@ -341,15 +341,15 @@ chunkSpec = describe "the chunks a gather keeps its runs in" $
 recordSpec ∷ Spec
 recordSpec = describe "the record a gather's step holds decoded" $
   it "is within its 1,024 bytes when it is the widest: an exact cell naming a three-parameter source component" $ do
-    let pal = siPalette (Scenes.groundIdent Scenes.yardGround)
+    let cells = storeCells (Scenes.groundIdent Scenes.yardGround)
         column = either (error . show) id (mkColumn 7 7)
         axis n = either (error . show) id (axisFromInteger n)
         origin = SrcNode (maybe (error "key") id (mkComponentKey (either (error . show) id (tileCoord 1000000 2000000 3000)) [(AxisX, axis 500000), (AxisY, axis 600000), (AxisZ, axis 7000)]))
         key = encodeKey (D.KeyRun column 100000)
-        value = encodeValue pal (D.RecRunWith 100001 (D.RunValue (D.BodyExact slab) (Just origin)))
+        value = encodeValue cells (D.RecRunWith 100001 (D.RunValue (D.BodyExact slab) (Just origin)))
     BS.length value `shouldBe` 64
     decoded ← case decodeKey TreeRuns key of
-      Just k | Just r ← decodeValue pal k value → (,) <$> evaluate k <*> evaluate r
+      Just k | Just r ← decodeValue cells k value → (,) <$> evaluate k <*> evaluate r
       _ → fail "the widest record did not decode"
     _ ← evaluate (length (show decoded))
     held ← retainedBy ["Palette"] [] decoded

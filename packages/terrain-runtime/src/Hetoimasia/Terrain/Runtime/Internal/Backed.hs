@@ -151,7 +151,7 @@ import qualified Hetoimasia.Terrain.Runtime.Storage.Internal.Service as Storage
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (IoFailure (..), IoOp (..), WorkClass (..))
 import qualified Hetoimasia.Terrain.Runtime.Store.Internal.Admission as A
 import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (Admission)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo, StoreIdentity (..))
+import Hetoimasia.Terrain.Runtime.Store.Internal.Format (ExactCorners (..), PageNo, StoreIdentity (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model (ActiveView (..), BuildStep (BuildExhausted), Condition (..), buildLive, buildReady, discoveryOwed, GrowthProposal, Store, activeView, storeConfig, TxnId, conditions, maintenanceOwed, oldestPin, pauseFor, storeFromRoots, storeRoots, storeVersion)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Plan, Planned (NoWork), RamCharge (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Protocol (abandonPlanner, buildPlanner, closurePlanner, discoveryPlanner, maintenancePlanner, narrowingPlanner, removalPlanner, replacementPlanner)
@@ -511,7 +511,7 @@ stepOpen svc ops rid = do
           atomically $ do
             s ← readSt svc
             let aid = ArenaId (stateNextArena s)
-                ident = StoreIdentity aid (stateNextSource s) (either (const emptyPalette) id prepared)
+                ident = liveIdentity aid (stateNextSource s) prepared
             writeTVar (serviceState svc) s {stateNextArena = stateNextArena s + 1, stateNextSource = stateNextSource s + 1}
             setPhase task (OpenSubmitting aid ident prepared env 0 0 WakeNow)
       | stateCompiling st /= Nothing → pure ()
@@ -550,7 +550,7 @@ stepOpen svc ops rid = do
                   atomically $ do
                     s ← readSt svc
                     let aid = ArenaId (stateNextArena s)
-                        ident = StoreIdentity aid (stateNextSource s) (either (const emptyPalette) id prepared)
+                        ident = liveIdentity aid (stateNextSource s) prepared
                     writeTVar (serviceState svc) s {stateNextArena = stateNextArena s + 1, stateNextSource = stateNextSource s + 1}
                     setPhase task (OpenSubmitting aid ident prepared env shared held WakeNow)
             Right (C.Complete _ _) → failOpen held "a compiled open has no recipe"
@@ -641,6 +641,11 @@ dropOpen svc rid held = do
       , stateCompileUse = stateCompileUse s - min held (stateCompileUse s)
       }
   markFreed svc
+
+-- | The identity of a live arena's store. Its runs hold no exact corner contents, over a function as over a recipe: its loads, copies and
+-- edits have no form for them.
+liveIdentity ∷ ArenaId → Word64 → Either PaletteError Palette → StoreIdentity
+liveIdentity aid source prepared = StoreIdentity aid source (either (const emptyPalette) id prepared) RefuseExactCorners
 
 -- | A new arena's store: empty roots, its content, knowledge and store revisions starting at the
 -- configured first revision. The roots are the store's own empty roots with only the header's

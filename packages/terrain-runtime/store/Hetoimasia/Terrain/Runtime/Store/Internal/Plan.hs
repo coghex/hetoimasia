@@ -137,7 +137,7 @@ import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Word (Word16, Word32, Word64)
-import Hetoimasia.Terrain.Cell (Column)
+import Hetoimasia.Terrain.Cell (Cell (..), Column)
 import Hetoimasia.Terrain.Connectivity (Axis)
 import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord (..), axisValue)
 import qualified Hetoimasia.Terrain.Discovery as Discovery (entryBytes)
@@ -174,6 +174,7 @@ import Hetoimasia.Terrain.Discovery
   , certificateScratchBytes
   , recordBounds
   , Ring (..)
+  , RunBody (..)
   , RunValue (..)
   , Todo (..)
   , maxBatchUpdates
@@ -181,7 +182,6 @@ import Hetoimasia.Terrain.Discovery
   , recordRun
   , touchingRunsJoin
   )
-import Hetoimasia.Terrain.Palette (Palette)
 import Hetoimasia.Terrain.Residency (Revision (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Page
@@ -341,7 +341,7 @@ data InvalidWhy
   | MalformedWrite !RecordKey
   | VersionArithmetic
   | -- | The candidate holds a record this arena's pages cannot encode: an exact cell of a material the arena's palette does not
-    -- assign, or air. Nothing was planned.
+    -- assign, air, or exact corner contents in a store that refuses them ('ExactCorners') or in a build's private records. Nothing was planned.
     UnsupportedRecordKind
   | -- | A chunk was asked to be planned over a recipe's environment, which has no chunks. Nothing was planned.
     ChunkOverRecipe
@@ -876,12 +876,12 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
   let base = dlBase cand
       hdr = rHeader roots
       next = dlNext cand
-  let palette = siPalette ident
+  let cells = storeCells ident
   if authArena base /= siArena ident then refuse (Invalid ForeignArena) else pure ()
   if base /= hAuthority hdr then refuse (Stale (StaleAuthority base (hAuthority hdr))) else pure ()
   -- only a completed closure makes what a closure makes: an edit neither begins nor ends a history that holds one, and passes finished obligations but makes none;
   -- every write is held to the rule its reads hold records to before any value of the delta reaches the encoder ('storableDelta' encodes one)
-  if hRebuilt next /= hRebuilt hdr || hConsumed next > hConsumed hdr || any (not . heldBy next) (dlWrites cand) || any (not . storableDelta palette) (dlWrites cand) || any (not . madeHere next) (dlWrites cand) then refuse (Invalid UnsupportedRecordKind) else pure ()
+  if hRebuilt next /= hRebuilt hdr || hConsumed next > hConsumed hdr || any (not . heldBy next) (dlWrites cand) || any (not . storableDelta cells) (dlWrites cand) || any (not . madeHere next) (dlWrites cand) then refuse (Invalid UnsupportedRecordKind) else pure ()
   if dlUpdates cand > maxBatchUpdates then refuse (Invalid (TooManyUpdates (dlUpdates cand))) else pure ()
   expected ← maybe (refuse (Invalid RevisionArithmetic)) pure (nextAuthority base (dlTerrain cand) (dlKnowledge cand))
   if hAuthority next /= expected then refuse (Invalid InconsistentRevisions) else pure ()
@@ -893,12 +893,12 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
   if cls == Ordinary && isNothing candidate && freePool cfg roots < worstClaim + reservePages
     then refuse (Capacity (DiskFull worstClaim (freePool cfg roots) reservePages))
     else pure ()
-  writes ← canonicalWrites palette (dlWrites cand)
+  writes ← canonicalWrites cells (dlWrites cand)
   -- The record trees.
   let edit0 = planEdit bounds overlayBudgetRecord win
       roots0 = Map.fromList [(t, Disk <$> maybe (rootOf roots t) (pinRootOf t) candidate) | t ← recordTrees]
   (rootsApplied, editA, (finished, grown)) ← case staging of
-    ApplyWrites _ → case applyWrites palette (hRebuilt hdr) edit0 roots0 writes of
+    ApplyWrites _ → case applyWrites cells (hRebuilt hdr) edit0 roots0 writes of
       -- an admitted edit has room, unless the leaf holds what no edit left there
       Left (OutRefuse (Capacity (UpkeepExceeded _ _))) | rHeld roots <= pendingSoftCap → refuse (Integrity (RecordsContradict TreePending))
       applied → applied
@@ -906,7 +906,8 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
     Prepare p → case prepCandidate p of
       CandidateBegins _ _ → Right (roots0, edit0, (0, 0))
       CandidateKept → Right (roots0, edit0, (0, 0))
-      CandidateTakes ws → canonicalWrites palette ws >>= applyWrites palette True edit0 roots0
+      -- what a closure made, over a recipe: exact corner contents have no place in it, whatever the store takes
+      CandidateTakes ws → let made = ordinaryCells (siPalette ident) in canonicalWrites made ws >>= applyWrites made True edit0 roots0
       CandidateFolds n → unfinished <$> foldPending n edit0 roots0
   -- the marks of the regions an explicit edit changes a cell of, in the transaction that changes it: the edit's own, or a sealing
   -- replacement's, written into its candidate when the build begins
@@ -1289,10 +1290,10 @@ nextAuthority (Authority arena (Revision c) (Revision k) (Revision s)) terrain k
   s' ← bumpWord s
   Just (Authority arena (Revision c') (Revision k') (Revision s'))
 
--- | Whether this format can hold one write of a delta: the record it writes has a form with this palette ('storableRecord'). Every
+-- | Whether this format can hold one write of a delta: the record it writes has a form in this store ('storableRecord'). Every
 -- kind of key has one, and so every deletion.
-storableDelta ∷ Palette → (RecordKey, Maybe Record) → Bool
-storableDelta palette (_, mr) = maybe True (storableRecord palette) mr
+storableDelta ∷ RunCells → (RecordKey, Maybe Record) → Bool
+storableDelta cells (_, mr) = maybe True (storableRecord cells) mr
 
 -- | Whether the version a delta leads to can hold the record one of its writes leaves, whatever its kind, by the rule its reads hold every
 -- record to ('recordAllowed'): no plan publishes a record its own reader would refuse, as one naming a void born after the version that
@@ -1315,28 +1316,29 @@ madeHere next (key, mr) = hRebuilt next || not (keyNamed key || maybe False reco
 
 -- | The writes of a candidate in key order, the last write of a key winning, each
 -- checked to be a record its key can hold.
-canonicalWrites ∷ Palette → [(RecordKey, Maybe Record)] → P [(RecordKey, Maybe Record)]
-canonicalWrites palette ws = do
+canonicalWrites ∷ RunCells → [(RecordKey, Maybe Record)] → P [(RecordKey, Maybe Record)]
+canonicalWrites cells ws = do
   let m = Map.fromList ws
   mapM_ check (Map.toList m)
   Right (Map.toAscList m)
   where
-    -- A write the pages cannot represent (an exact cell the palette does not assign) never round-trips through the codec, and
-    -- is refused here, never written as something else.
+    -- A write the pages cannot represent (an exact cell the palette does not assign, exact corner contents the store refuses) has no
+    -- form, and one its key cannot hold never round-trips through the codec: each is refused here, never written as something else.
     check (k, mr) = do
       case decodeKey (treeOfKey k) (encodeKey k) of
         Just k' | k' == k → Right ()
         _ → refuse (Invalid (MalformedWrite k))
       case mr of
-        Just r → case decodeValue palette k (encodeValue palette r) of
+        Just r | not (storableRecord cells r) → refuse (Invalid UnsupportedRecordKind)
+        Just r → case decodeValue cells k (encodeValue cells r) of
           Just r' | r' == r → Right ()
           _ → refuse (Invalid (MalformedWrite k))
         Nothing → Right ()
 
 -- | Apply the writes of a delta in key order, and the changes they make to how many records name each boundary. The last part is the change
 -- in how many finished obligations there are and, in a history with a closure, in the accounted bytes of the records.
-applyWrites ∷ Palette → Bool → Edit → RecordRoots → [(RecordKey, Maybe Record)] → P (RecordRoots, Edit, (Int, Int))
-applyWrites palette rebuilt edit0 roots0 writes = do
+applyWrites ∷ RunCells → Bool → Edit → RecordRoots → [(RecordKey, Maybe Record)] → P (RecordRoots, Edit, (Int, Int))
+applyWrites cells rebuilt edit0 roots0 writes = do
   (roots1, edit1, changes, finished) ← foldM one (roots0, edit0, Map.empty, (0, 0)) writes
   (\(roots2, edit2) → (roots2, edit2, finished)) <$> holdChanges (length writes > maxEditWrites) (Map.toAscList (Map.filter (/= 0) changes)) roots1 edit1
   where
@@ -1349,8 +1351,8 @@ applyWrites palette rebuilt edit0 roots0 writes = do
       (before, edit1) ← if tree == TreeTodo && not rebuilt then Right (Nothing, edit) else phase edit (lookupKeyWith True tree root kb)
       old ← case before of
         Nothing → Right Nothing
-        Just v → maybe (refuse (Integrity (RecordsContradict tree))) (Right . Just) (decodeValue palette key v)
-      (root', edit2) ← phase edit1 (if tree == TreeTodo && not rebuilt then maybe (deleteKey tree root kb) (insertKey tree root kb . encodeValue palette) mrec else writeKnown tree root kb before (encodeValue palette <$> mrec)) >>= \(r, e) → case key of
+        Just v → maybe (refuse (Integrity (RecordsContradict tree))) (Right . Just) (decodeValue cells key v)
+      (root', edit2) ← phase edit1 (if tree == TreeTodo && not rebuilt then maybe (deleteKey tree root kb) (insertKey tree root kb . encodeValue cells) mrec else writeKnown tree root kb before (encodeValue cells <$> mrec)) >>= \(r, e) → case key of
         KeyArea lower → indexArea lower old mrec (r, e)
         _ → Right (r, e)
       let named = maybe [] (recordBounds key)
@@ -1824,7 +1826,7 @@ lookupRecord win hdr rootFor key = do
   (mv, _) ← runM (lookupKey tree (fmap Disk (rootFor tree)) (encodeKey key)) (newEdit 0 win)
   case mv of
     Nothing → Right Nothing
-    Just v → case decodeValue (windowPalette win) key v of
+    Just v → case decodeValue (windowCells win) key v of
       Just r | recordAllowed hdr key r → do
         -- a run is read beside what surrounds it, as a floor read of it is
         case (key, recordRun r) of
@@ -1837,7 +1839,8 @@ lookupRecord win hdr rootFor key = do
 
 -- | Whether a record read from the pages is one the header's history can hold, as 'Hetoimasia.Terrain.Discovery.retainedFromRecords' states
 -- it: a run that is an exact cell, only names a void or names a node, and a void born by a replacement, exist only once the header records
--- a replacement, and a void is born no later than the content revision of the version that holds it.
+-- a replacement, and a void is born no later than the content revision of the version that holds it. Exact corner contents are in no
+-- history only a recipe has: one with a closure, or a run that names a compiled component's or a closure's void.
 recordAllowed ∷ Header → RecordKey → Record → Bool
 recordAllowed hdr key record = keyOk && recordOk
   where
@@ -1851,7 +1854,7 @@ recordAllowed hdr key record = keyOk && recordOk
       _ → True
     recordOk = case record of
       RecChild node → nodeOk node
-      RecRunWith _ run → (hReplaced hdr || isJust (plainFloor run)) && maybe True nodeOk (rvOrigin run)
+      RecRunWith _ run → (hReplaced hdr || isJust (plainFloor run)) && maybe True nodeOk (rvOrigin run) && cornersOk run
       RecArea _ node → nodeOk node && (case node of RebuiltNode {} → True; _ → False)
       -- a closure finishes an obligation and leaves it until the head passes it
       RecTodo (Todo _ 0) → hRebuilt hdr
@@ -1863,6 +1866,10 @@ recordAllowed hdr key record = keyOk && recordOk
       RecWanted → functionOnly
       _ → True
     functionOnly = not (hRebuilt hdr)
+    -- exact corner contents are a function source's: never a closure's history's, nor under a name only a recipe gives
+    cornersOk run = case run of
+      RunValue (BodyExact (CornerExact _)) origin → functionOnly && (case origin of Just (SrcNode _) → False; Just (RebuiltNode {}) → False; _ → True)
+      _ → True
     generation made = made > Revision 0 && made <= authContent (hAuthority hdr)
 
 -- | Whether a region's mark is present, through a window of the committed or pinned roots: a mark, a confirmed absence (no explicit edit
@@ -1885,7 +1892,7 @@ floorRun win hdr rootFor col z = do
   case r of
     Nothing → Right Nothing
     Just (k, v) → case decodeKey TreeRuns k of
-      Just key@(KeyRun c lo) | c == col → case decodeValue (windowPalette win) key v of
+      Just key@(KeyRun c lo) | c == col → case decodeValue (windowCells win) key v of
         Just record | recordAllowed hdr key record, Just (hi, run) ← recordRun record → do
           surroundsFit win hdr c (lo, hi, run) around
           followsFit win hdr rootFor c (lo, hi, run)
@@ -1958,7 +1965,7 @@ surroundsHold win hdr rootFor col run@(lo, _, _) = do
 -- | The run an entry of the runs tree holds, with its column.
 decodeRun ∷ Window → Header → (ByteString, ByteString) → Either Stop (Column, (Int64, Int64, RunValue))
 decodeRun win hdr (k, v) = case decodeKey TreeRuns k of
-  Just key@(KeyRun c lo) → case decodeValue (windowPalette win) key v of
+  Just key@(KeyRun c lo) → case decodeValue (windowCells win) key v of
     Just record | recordAllowed hdr key record, Just (hi, run) ← recordRun record → Right (c, (lo, hi, run))
     _ → Left (Contradiction TreeRuns)
   _ → Left (Contradiction TreeRuns)
@@ -2020,7 +2027,7 @@ rangeFold win hdr rootFor tree start limit step initial = do
           Right (Scan (n + 1) current (step acc key record))
     decodeEntry (k, v) = case decodeKey tree k of
       Nothing → Left (Bad MalformedKey (PageNo 0))
-      Just key → case decodeValue (windowPalette win) key v of
+      Just key → case decodeValue (windowCells win) key v of
         Just r | recordAllowed hdr key r → Right (key, r)
         _ → Left (Contradiction tree)
 

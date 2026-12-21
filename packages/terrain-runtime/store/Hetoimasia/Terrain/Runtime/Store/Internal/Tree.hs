@@ -111,6 +111,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Tree
   , windowVersion
   , windowIdentity
   , windowPalette
+  , windowCells
   , windowBytes
   , windowPageOverhead
   , windowPageNumbers
@@ -377,11 +378,11 @@ noReadFacts = PackedReads Map.empty Map.empty Map.empty
 
 -- | Pack what a plan read: the ONLY place the typed records of a read set are turned into facts. The chunks of a function source a read set
 -- names are the caller's ground, which no page holds, so they are no fact.
-packReads ∷ Palette → ReadSet → PackedReads
-packReads palette (ReadSet rs fl areas nexts bounds _) =
+packReads ∷ RunCells → ReadSet → PackedReads
+packReads cells (ReadSet rs fl areas nexts bounds _) =
   PackedReads
-    (Map.fromList [(packKey k, maybe SBS.empty (toShort . encodeValue palette) v) | (k, v) ← rs])
-    (Map.fromList [(packKey (KeyRun c z), floorFact palette v) | ((c, z), v) ← fl])
+    (Map.fromList [(packKey k, maybe SBS.empty (toShort . encodeValue cells) v) | (k, v) ← rs])
+    (Map.fromList [(packKey (KeyRun c z), floorFact cells v) | ((c, z), v) ← fl])
     ( Map.fromList $
         [(packLookup (LookupArea t), answer (\(Area lower upper node) → keyed (KeyArea lower) (RecArea upper node)) a) | (t, a) ← areas]
           <> [(packLookup (LookupNext after), answer (uncurry keyed) a) | (after, a) ← nexts]
@@ -390,7 +391,7 @@ packReads palette (ReadSet rs fl areas nexts bounds _) =
   where
     answer ∷ (a → ByteString) → Maybe a → ShortByteString
     answer f = maybe SBS.empty (toShort . f)
-    keyed key record = let k = encodeKey key in BS.concat [BS.pack [treeCode (treeOfKey key), fromIntegral (BS.length k)], k, encodeValue palette record]
+    keyed key record = let k = encodeKey key in BS.concat [BS.pack [treeCode (treeOfKey key), fromIntegral (BS.length k)], k, encodeValue cells record]
 
 -- | The same reads, and how far a lookup of an area got.
 withAreaProgress ∷ TileCoord → ByteString → PackedReads → PackedReads
@@ -398,7 +399,7 @@ withAreaProgress tile at (PackedReads rs fl os) = PackedReads rs fl (Map.insert 
 
 -- | Facts made from what a plan established and read: the reads are packed here, at creation.
 factsOf ∷ Fingerprint → [Fact] → ReadSet → Facts
-factsOf fp@(Fingerprint ident _ _ _) fs rs = Facts fp fs (packReads (siPalette ident) rs)
+factsOf fp@(Fingerprint ident _ _ _) fs rs = Facts fp fs (packReads (storeCells ident) rs)
 
 -- | The accounted bytes of one packed read fact: its key and value bytes and the entry around them ('readFactOverheadBytes').
 packedFactBytes ∷ ShortByteString → ShortByteString → Int
@@ -509,7 +510,7 @@ windowReadRecord k w = case Map.lookup (packKey k) (wReadRecords w) of
   Nothing → Nothing
   Just v
     | SBS.null v → Just Nothing
-    | otherwise → case decodeValue (windowPalette w) k (fromShort v) of
+    | otherwise → case decodeValue (windowCells w) k (fromShort v) of
         Nothing → Nothing
         Just r → Just (Just r)
 
@@ -519,11 +520,11 @@ windowReadFloor (c, z) w = case Map.lookup (packKey (KeyRun c z)) (wReadFloors w
   Nothing → Nothing
   Just v
     | SBS.null v → Just Nothing
-    | otherwise → Just <$> unpackRun (windowPalette w) c v
+    | otherwise → Just <$> unpackRun (windowCells w) c v
 
 -- | The same for the area that holds a tile.
 windowReadArea ∷ TileCoord → Window → Maybe (Maybe Area)
-windowReadArea tile w = if isJust (windowAreaProgress tile w) then Nothing else windowReadLookup (LookupArea tile) w $ \v → case unpackKeyed (windowPalette w) v of
+windowReadArea tile w = if isJust (windowAreaProgress tile w) then Nothing else windowReadLookup (LookupArea tile) w $ \v → case unpackKeyed (windowCells w) v of
   Just (KeyArea lower, RecArea upper node) → Just (Area lower upper node)
   _ → Nothing
 
@@ -535,7 +536,7 @@ windowAreaProgress tile w = case SBS.uncons =<< Map.lookup (packLookup (LookupAr
 
 -- | The same for the record of the least key above one.
 windowReadNext ∷ Maybe RecordKey → Window → Maybe (Maybe (RecordKey, Record))
-windowReadNext after w = windowReadLookup (LookupNext after) w (unpackKeyed (windowPalette w))
+windowReadNext after w = windowReadLookup (LookupNext after) w (unpackKeyed (windowCells w))
 
 -- | The same for a boundary.
 windowReadBound ∷ Boundary → Axis → Bool → Int64 → Window → Maybe (Maybe Int64)
@@ -586,26 +587,26 @@ progressTag ∷ Word8
 progressTag = 0xFF
 
 -- | A key and its record from a packed answer: the code of the key's tree, its length, and the two.
-unpackKeyed ∷ Palette → ByteString → Maybe (RecordKey, Record)
-unpackKeyed palette b = do
+unpackKeyed ∷ RunCells → ByteString → Maybe (RecordKey, Record)
+unpackKeyed cells b = do
   tree ← if BS.length b > 2 then lookup (tagAt b 0) [(tagOf (treeCode t), t) | t ← recordTrees] else Nothing
   let (k, v) = BS.splitAt (fromIntegral (heldAt KeyBytes Byte b 1)) (BS.drop 2 b)
   key ← decodeKey tree k
-  (key,) <$> decodeValue palette key v
+  (key,) <$> decodeValue cells key v
 
 -- | The packed fact of a floor answer: the empty value for none, else the run's lower end and its encoded value (the upper end, the
--- tag, the payload and the node it names), which is at least 17 bytes. The value is decoded again with the palette the window
+-- tag, the payload and the node it names), which is at least 17 bytes. The value is decoded again with the cells of the store the window
 -- was made for ('unpackRun'), so a fact is only ever read as the run it was made from.
-floorFact ∷ Palette → Maybe (Int64, Int64, RunValue) → ShortByteString
+floorFact ∷ RunCells → Maybe (Int64, Int64, RunValue) → ShortByteString
 floorFact _ Nothing = SBS.empty
-floorFact palette (Just (lo, hi, run)) = toShort (BS.append (be64 (fromIntegral lo)) (encodeValue palette (runRecord hi run)))
+floorFact cells (Just (lo, hi, run)) = toShort (BS.append (be64 (fromIntegral lo)) (encodeValue cells (runRecord hi run)))
 
 -- | The run a packed floor answer holds, if its bytes are well formed: the value is validated as a stored run is.
-unpackRun ∷ Palette → Column → ShortByteString → Maybe (Int64, Int64, RunValue)
-unpackRun palette c v
+unpackRun ∷ RunCells → Column → ShortByteString → Maybe (Int64, Int64, RunValue)
+unpackRun cells c v
   | BS.length b < 17 = Nothing
   | otherwise = do
-      record ← decodeValue palette (KeyRun c lo) (BS.drop 8 b)
+      record ← decodeValue cells (KeyRun c lo) (BS.drop 8 b)
       (hi, run) ← recordRun record
       Just (lo, hi, run)
   where
@@ -623,6 +624,10 @@ windowIdentity = wIdent
 -- | The palette of the arena the window was made for: what an exact cell's index names.
 windowPalette ∷ Window → Palette
 windowPalette = siPalette . wIdent
+
+-- | The cells the records of the store the window was made for take.
+windowCells ∷ Window → RunCells
+windowCells = storeCells . wIdent
 
 -- | The accounted bytes a window holds: each page's 4 KiB buffer and the map entry
 -- and headers around it ('windowPageOverhead').
@@ -1573,7 +1578,7 @@ deleteKey tree root@(Just r0) k = do
 -- | What the shared exit of a write does with an inner node of @n@ children whose separators are the given keys: @\"none\"@
 -- (emptied, dropped), @\"one\"@ (fits a page, rewritten) or @\"two\"@ plus the payload bytes of the two halves (split).
 exitProbe ∷ [ByteString] → Either Stop (String, [Int])
-exitProbe seps = fst <$> runM act (newEdit maxBound (emptyWindow (StoreIdentity (ArenaId 1) 7 emptyPalette) 0))
+exitProbe seps = fst <$> runM act (newEdit maxBound (emptyWindow (StoreIdentity (ArenaId 1) 7 emptyPalette RefuseExactCorners) 0))
   where
     body = NInner [(k, Fresh 0) | k ← seps]
     act = do
@@ -1820,7 +1825,7 @@ shapeViolations tree (Just root) = go True Nothing Nothing Nothing root
 -- | What the exit shared by insertion and deletion answers for a root that split into two nodes at the given level: the level of the
 -- new root it makes, or the typed refusal ('TooTall') when that level is past 'maxLevel'.
 exitRootProbe ∷ Int → Either Stop Int
-exitRootProbe level = fst <$> runM act (newEdit maxBound (emptyWindow (StoreIdentity (ArenaId 1) 7 emptyPalette) 0))
+exitRootProbe level = fst <$> runM act (newEdit maxBound (emptyWindow (StoreIdentity (ArenaId 1) 7 emptyPalette RefuseExactCorners) 0))
   where
     body = if level == 0 then NLeaf [(BS.singleton 1, BS.empty)] else NInner [(BS.singleton 1, Fresh 0)]
     act = do

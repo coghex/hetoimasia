@@ -40,6 +40,7 @@ module Hetoimasia.Terrain.Runtime.Backed.Gather
   , Chunks
   , chunkList
   , GatherRefusal (..)
+  , pinOrdinary
   , startGather
   , startGatherWith
   , startGatherCapped
@@ -116,7 +117,7 @@ import Hetoimasia.Terrain.Runtime.Storage.Internal.Service
   )
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (StorageFailure (BackingClosed))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (readerPinnedCacheBytes)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo, TreeId (..))
+import Hetoimasia.Terrain.Runtime.Store.Internal.Format (ExactCorners (..), PageNo, StoreIdentity (..), TreeId (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
   ( Condition (..)
   , ReadOutcome (..)
@@ -130,6 +131,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Model
   , readerWindow
   , releaseReader
   , storeConfig
+  , storeIdentity
   )
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (IntegrityWhy, RangeStart (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records (encodeKey)
@@ -286,7 +288,22 @@ data GatherRefusal
     NoPin !ReaderRefusal
   | -- | The pin the store had just handed out was refused by its own window: a defect.
     PinRefused
+  | -- | The store's runs may hold exact corner contents ('AcceptExactCorners'), which no gather, load, query or regional copy takes:
+    -- nothing was pinned or read.
+    ExactCornersUnread
   deriving stock (Eq, Show)
+
+-- | Pin the committed version for an ordinary read, with its window and its version. EVERY READ OF THE LIVE SIDE BEGINS HERE (a gather, a
+-- load, a query, a regional build), so a store that accepts exact corner contents is refused before one of them can reach a reader that
+-- has no form for them.
+pinOrdinary ∷ Store → Either GatherRefusal (ReaderToken, Store, Window, Word64)
+pinOrdinary store
+  | siExactCorners (storeIdentity store) == AcceptExactCorners = Left ExactCornersUnread
+  | otherwise = case acquireReader store of
+      Left refusal → Left (NoPin refusal)
+      Right (token, pinned) → case (readerWindow pinned token, readerVersion pinned token) of
+        (Right window, Right version) → Right (token, pinned, window, version)
+        _ → Left PinRefused
 
 -- | Pin the committed version and begin reading the runs of the columns that meet their ranges.
 startGather ∷ Store → [(Column, Int64, Int64)] → Either GatherRefusal (Store, Gather)
@@ -353,11 +370,9 @@ startGatherWhere floored pin cap store columns = startGatherOf floored pin cap s
 
 -- | Pin the committed version for a gather of this demand, keeping @asked@ as what it was asked to read.
 startGatherOf ∷ Bool → Int → Int → Store → Demand → [(Column, Int64, Int64)] → Either GatherRefusal (Store, Gather)
-startGatherOf floored pin cap store demand asked = case acquireReader store of
-  Left refusal → Left (NoPin refusal)
-  Right (token, pinned) → case (readerWindow pinned token, readerVersion pinned token) of
-    (Right window, Right version) → Right (pinned, Gather token window demand Nothing pin maxRangeRecords 0 0 [] Nothing cap 0 asked Nothing version False Map.empty floored (pure ()))
-    _ → Left PinRefused
+startGatherOf floored pin cap store demand asked = do
+  (token, pinned, window, version) ← pinOrdinary store
+  Right (pinned, Gather token window demand Nothing pin maxRangeRecords 0 0 [] Nothing cap 0 asked Nothing version False Map.empty floored (pure ()))
 
 -- | A gather on a pin its caller already holds and keeps (a regional build's one committed version):
 -- it reads through the window it is given, refuses the pages the caller already failed to read, and

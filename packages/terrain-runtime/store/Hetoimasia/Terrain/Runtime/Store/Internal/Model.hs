@@ -242,7 +242,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records (regionOfTile)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
-import Hetoimasia.Terrain.Runtime.Store.Internal.WorkRecords (encodeWork, packRequest)
+import Hetoimasia.Terrain.Runtime.Store.Internal.WorkRecords (encodeWork, packRequest, storableWork)
 
 -- ---------------------------------------------------------------------------
 -- The store
@@ -640,7 +640,7 @@ planClosureWith bounds env s win0 entries = case rPrivate roots of
     -- the replacement is certified once, whether it begins a build or not
     case beginClosureTraced env (rHeader roots) prov (readCapped bounds (editAllowance env)) entries of
       -- the build begins with the marks of the regions its cells are in, in its candidate: published with them at the switch, never before
-      (Right (ClosureBegun ws), rs) → PlacedBy (settleReads bounds fp win rs (prepare bounds s win (Preparation (CandidateBegins (requested s ws) (sealingMarks ws)) (workEntries s ws) Nothing [])))
+      (Right (ClosureBegun ws), rs) → PlacedBy (settleReads bounds fp win rs (privately s ws (prepare bounds s win (Preparation (CandidateBegins (requested s ws) (sealingMarks ws)) (workEntries s ws) Nothing []))))
       (Right (ClosureDecided outcome), rs) → placed bounds s phase rs outcome
       (Left refusal, _) → PlacedBy (Refused (refusalOf refusal))
   Building {} → orWaits BuildActive
@@ -702,7 +702,7 @@ planBuildStepThrough throughWork throughRecords bounds env s win0 = case rPrivat
     work next =
       let hdr = pinHeader next
           prov = providerFacts (below s win) hdr (committedRoot s)
-          written rs ws = smaller (settleReads bounds fp win rs (prepare bounds s win (Preparation CandidateKept (workEntries s ws) (completed ws) [])))
+          written rs ws = smaller (settleReads bounds fp win rs (privately s ws (prepare bounds s win (Preparation CandidateKept (workEntries s ws) (completed ws) []))))
        in case stepClosureWithin units env hdr prov private allow {allowWrites = closureStepUnits} of
             (Left refusal, _) → Refused (refusalOf refusal)
             (Right (ClosureAdvanced ws), rs) → written rs ws
@@ -801,6 +801,12 @@ prepare bounds s win p = planPreparation bounds (sCfg s) (sIdent s) (sRoots s) (
 workEntries ∷ Store → [WorkWrite] → [(ByteString, Maybe ByteString)]
 workEntries s = concatMap (uncurry (encodeWork (siPalette (sIdent s))))
 
+-- | The plan that writes these private records, or its refusal when the pages cannot hold one of them.
+privately ∷ Store → [WorkWrite] → Planned → Planned
+privately s ws planned
+  | all (maybe True (storableWork (siPalette (sIdent s))) . snd) ws = planned
+  | otherwise = Refused (Invalid UnsupportedRecordKind)
+
 noReads ∷ ReadSet
 noReads = ReadSet [] [] [] [] [] []
 
@@ -809,7 +815,7 @@ stopWhy stop' = whyMissing [Left stop']
 
 -- | A read that waits: for its page, when the window can take it, else through a checkpoint of what was read.
 waiting ∷ Bounds → Fingerprint → Window → ReadSet → Either IntegrityWhy (Maybe PageNo) → Planned
-waiting bounds fp win rs = waitingWith bounds fp win (packReads (windowPalette win) rs)
+waiting bounds fp win rs = waitingWith bounds fp win (packReads (windowCells win) rs)
 
 waitingWith ∷ Bounds → Fingerprint → Window → PackedReads → Either IntegrityWhy (Maybe PageNo) → Planned
 waitingWith bounds fp win reads' = \case
@@ -829,13 +835,13 @@ readPhase s win0 =
 
 -- | How many of the answers a read phase was given the window does not carry as facts yet.
 newReadFacts ∷ Window → ReadSet → Int
-newReadFacts win rs = fst (packedReadsFresh (packReads (windowPalette win) rs) win)
+newReadFacts win rs = fst (packedReadsFresh (packReads (windowCells win) rs) win)
 
 -- | A read phase's checkpoint: every record it resolved, as facts the next window carries. With no new fact it is the typed window
 -- result (the window cannot hold one read, so no retry helps); with more facts than the plan's RAM may hold it is the shrinkable
 -- 'TxnRamExceeded' (a discovery batch halves its work; a removal reads too few for it to happen).
 checkpointReads ∷ Bounds → Fingerprint → Window → ReadSet → Planned
-checkpointReads bounds fp win = checkpointPacked bounds fp win . packReads (windowPalette win)
+checkpointReads bounds fp win = checkpointPacked bounds fp win . packReads (windowCells win)
 
 checkpointPacked ∷ Bounds → Fingerprint → Window → PackedReads → Planned
 checkpointPacked bounds fp win packed
@@ -852,7 +858,7 @@ readsAt s win rs = \case
   LookupArea tile | Just at ← areaProgress (below s win) (rHeader (sRoots s)) (committedRoot s) tile → withAreaProgress tile at packed
   _ → packed
   where
-    packed = packReads (windowPalette win) rs
+    packed = packReads (windowCells win) rs
 
 -- | A read phase the model suspended: the page when the window can take it, else a checkpoint of what was read. A chunk of a function
 -- source's ground is no page: the plan names its region ('ChunkNeeded'), and nothing is planned. The one rule for every plan.
@@ -1289,7 +1295,7 @@ readerCheckpoint s tok win asked = do
           [((kind, axis, up, v), a) | LookupBound kind axis up v ← asked, Just a ← [told (fetchBound prov kind axis up v)]]
           -- ground is the caller's: no page answers a chunk
           []
-      packed = foldr (uncurry withAreaProgress) (packReads (windowPalette win) answers) [(t, at) | LookupArea t ← asked, isNothing (told (fetchArea prov t)), Just at ← [areaProgress (pinView s p win) (pinHeader p) (rootsOfPins p) t]]
+      packed = foldr (uncurry withAreaProgress) (packReads (windowCells win) answers) [(t, at) | LookupArea t ← asked, isNothing (told (fetchArea prov t)), Just at ← [areaProgress (pinView s p win) (pinHeader p) (rootsOfPins p) t]]
       seen = windowFactsFor fp win
   pure (if fst (packedReadsFresh packed seen) == 0 then Nothing else Just (windowCheckpoint (Facts fp [] packed) win))
   where
