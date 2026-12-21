@@ -272,7 +272,8 @@ exactContents = describe "exact corner contents" $ do
         column = mustColumn 0 0
         key = KeyRun column 1
         env = fnRigEnv (newFnRig defaultDiscoveryLimits (bankWorld 15 Nothing))
-        header record = (retainedHeader (newRetained (ArenaId 1))) {hBytes = entryBytes key record}
+        -- only a replacement makes an exact run, so the history records one
+        header record = (retainedHeader (newRetained (ArenaId 1))) {hReplaced = True, hBytes = entryBytes key record}
         recordOf cell = runRecord 2 (RunValue (BodyExact cell) Nothing)
         provided cell = recordProvider (header (recordOf cell)) (Map.singleton key (recordOf cell))
         exact = exactCell [(NorthWest, stone, FullCorner), (NorthEast, stone, PartialCorner 3)]
