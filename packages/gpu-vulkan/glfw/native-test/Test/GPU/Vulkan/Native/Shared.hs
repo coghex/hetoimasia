@@ -17,6 +17,7 @@ module Test.GPU.Vulkan.Native.Shared (spec) where
 
 import Control.Concurrent (isCurrentThreadBound, myThreadId)
 import Control.Concurrent.STM (atomically)
+import Control.Exception (bracket)
 import Control.Monad (when)
 import Data.Maybe (isJust)
 import Data.Text (Text)
@@ -196,26 +197,29 @@ spec fixture = describe "the shared roots" $ do
     _ ← publishObservation fixture service window
     first ← awaitGeneration vulkan service (const True)
     Just old ← pure (activeOf first)
-    held ← atomically (useVulkanGeneration controller (viewGeneration old)) >>= either (fail . show) pure
-    before ← destroyedSwapchains
-    let asked = Window.Extent 240 180
-    commandWindow fixture "resizing the window" (setWindowSizeCommand window asked)
-    -- The command's end is not the resize's: an X11 window manager applies it
-    -- later. The observation that shows it is both the one published to the
-    -- owner and the one the replacement is compared with.
-    resized ← awaitObservation fixture "the window's resize to 240x180" window ((== Observed asked) . observedLogicalExtent)
-    _ ← publishObserved fixture service resized
-    Observed framebuffer ← pure (observedFramebufferExtent resized)
-    second ← awaitGeneration vulkan service (\view → viewActive view /= Just (viewGeneration old))
-    Just new ← pure (activeOf second)
-    let extent = planExtent (viewPlan new)
-    (extentWidth extent, extentHeight extent) `shouldBe` (fromIntegral (Window.extentWidth framebuffer), fromIntegral (Window.extentHeight framebuffer))
-    -- The old generation was handed over and retired, and it is still owned:
-    -- its hold has not ended, so its swapchain has not been destroyed.
-    lookup (viewGeneration old) [(viewGeneration each, (viewStanding each, viewHandedOver each, isJust (viewSwapchain each))) | each ← viewGenerations second]
-      `shouldBe` Just (GenerationRetiredHeld, True, True)
-    destroyedSwapchains `shouldReturn'` before
-    atomically (endVulkanGenerationUse controller held)
+    -- The hold ends however this part ends: one left behind by a failure would
+    -- keep the old generation, and the shared session could not end.
+    let hold = atomically (useVulkanGeneration controller (viewGeneration old)) >>= either (fail . show) pure
+    before ← bracket hold (atomically . endVulkanGenerationUse controller) $ \_ → do
+      before ← destroyedSwapchains
+      let asked = Window.Extent 240 180
+      commandWindow fixture "resizing the window" (setWindowSizeCommand window asked)
+      -- The command's end is not the resize's: an X11 window manager applies it
+      -- later. The observation that shows it is both the one published to the
+      -- owner and the one the replacement is compared with.
+      resized ← awaitObservation fixture "the window's resize to 240x180" window ((== Observed asked) . observedLogicalExtent)
+      _ ← publishObserved fixture service resized
+      Observed framebuffer ← pure (observedFramebufferExtent resized)
+      second ← awaitGeneration vulkan service (\view → viewActive view /= Just (viewGeneration old))
+      Just new ← pure (activeOf second)
+      let extent = planExtent (viewPlan new)
+      (extentWidth extent, extentHeight extent) `shouldBe` (fromIntegral (Window.extentWidth framebuffer), fromIntegral (Window.extentHeight framebuffer))
+      -- The old generation was handed over and retired, and it is still owned:
+      -- its hold has not ended, so its swapchain has not been destroyed.
+      lookup (viewGeneration old) [(viewGeneration each, (viewStanding each, viewHandedOver each, isJust (viewSwapchain each))) | each ← viewGenerations second]
+        `shouldBe` Just (GenerationRetiredHeld, True, True)
+      destroyedSwapchains `shouldReturn'` before
+      pure before
     _ ← awaitWithin 10 "the old generation's destruction" $
       readVulkanGenerations controller (graphicsAttachment service) >>= \case
         Just view | viewGeneration old `notElem` map viewGeneration (viewGenerations view) → pure (Just ())
