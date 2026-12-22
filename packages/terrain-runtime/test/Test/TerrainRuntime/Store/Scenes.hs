@@ -38,6 +38,8 @@ module Test.TerrainRuntime.Store.Scenes
   , sealedStackGround
   , mixedFamiliesGround
   , yardGround
+  , yardWith
+  , stepGround
   , roomsGround
   , junctionGround
 
@@ -58,7 +60,7 @@ import qualified Data.List.NonEmpty as NonEmpty
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
 import qualified Data.Set as Set
-import Hetoimasia.Terrain.Cell (Cell)
+import Hetoimasia.Terrain.Cell (Cell, Column (..))
 import Hetoimasia.Terrain.Changes (CellReplacement, Changes)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord (..), axisValue)
 import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratedSource, GeneratorSpec (..), HeldSource, PackedChunk, Stretch (..), generatedMaterials, holdChunk, holding, noChunks, packChunk, withGenerated)
@@ -335,7 +337,17 @@ mixedFamiliesGround = groundScene "mixed families" (stoneBut 8 (air caveCells <>
 
 -- | Stone below level 4 and open sky above it: a flat yard where a pile can stand anywhere.
 yardGround ∷ GroundScene
-yardGround = groundScene "yard" (stoneBut 4 []) (aroundOrigin [0])
+yardGround = yardWith (aroundOrigin [0])
+
+-- | The yard with the chunks of these regions supplied and no other.
+yardWith ∷ [CellRegion] → GroundScene
+yardWith = groundScene "yard" (stoneBut 4 [])
+
+-- | The step of the design's strike: the yard with one full block standing on it at (15, 15, 4), where four regions meet, under open sky.
+stepGround ∷ GroundScene
+stepGround = groundScene "step" ground (aroundOrigin [0])
+  where
+    ground = (stoneBut 5 (air [(x, y, 4) | x ← [-16 .. 31], y ← [-16 .. 31], (x, y) /= (15, 15)])) {genSkyLevel = \(Column x y) → if (toInteger (axisValue x), toInteger (axisValue y)) == (15, 15) then 5 else 4}
 
 -- | The level the rock of 'roomsGround' and 'junctionGround' ends at, above every level the examples edit.
 rockTop ∷ Integer

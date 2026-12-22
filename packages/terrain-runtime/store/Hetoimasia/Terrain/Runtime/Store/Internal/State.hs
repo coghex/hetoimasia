@@ -105,6 +105,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.State
   , maxRetireInternals
   , maxPendingEntries
   , pendingSoftCap
+  , functionHeldCap
   , changeRoom
   , foldUnitEntries
 
@@ -150,7 +151,8 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.State
 import Data.ByteString.Short (ShortByteString)
 import Data.Maybe (fromMaybe)
 import Data.Word (Word32, Word64)
-import Hetoimasia.Terrain.Discovery (Authority (..), ClosureTaken, Header (..), headerBytes, maxBatchUpdates, worstEdgeWrites, worstEditReads, worstNarrowReads, worstPlaceReads)
+import Hetoimasia.Terrain.Changes (maxReplacedCells)
+import Hetoimasia.Terrain.Discovery (Authority (..), ClosureTaken, Header (..), headerBytes, maxBatchUpdates, placeWritesOf, worstEdgeWrites, worstEditReads, worstNarrowReads, worstPlaceReads)
 import Hetoimasia.Terrain.Residency (ArenaId, Revision (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Page (maxPackedPayloadBytes, overlayNodeBytes)
@@ -303,9 +305,10 @@ pageSetElemBytes = 64
 rootRecordBytes ∷ Int
 rootRecordBytes = 512 + requestBytes + looseCap * pageListCellBytes
 
--- | What the packed request of a build retains: 61 bytes, with the string and array headers (96), held to 128.
+-- | What the packed request of a build retains, with the string and array headers: 160 for the 125 bytes of three cells over function ground
+-- (measured), 96 for a closure's 61. Every plan is charged the larger, whichever the arena can hold.
 requestBytes ∷ Int
-requestBytes = 128
+requestBytes = 160
 
 -- | What one entry of the active transaction's map of page states retains: a map node and the boxed page number (measured).
 pageStateEntryBytes ∷ Int
@@ -450,6 +453,12 @@ upkeepPages = 1
 -- run had and has and the six of each name it wrote and writes. While more are held, the owner runs maintenance before anything else.
 pendingSoftCap ∷ Int
 pendingSoftCap = maxPendingEntries - 14 * maxEditWrites
+
+-- | The most boundary changes held when the private work of three cells over function ground begins, so that those of its record writes fit the
+-- candidate's leaf beside them and no step folds. It is below 'pendingSoftCap', the most maintenance leaves: whoever begins that work has the
+-- held changes folded to this first.
+functionHeldCap ∷ Int
+functionHeldCap = maxPendingEntries - 14 * placeWritesOf maxReplacedCells
 
 -- | The most changes one maintenance transaction folds: each is an update of the boundary order's own path, and a transaction that
 -- cannot hold them is planned again with half.
@@ -792,7 +801,8 @@ data Private
     NoBuild
   | -- | A closure is prepared: the header it is pinned to with the candidate's record roots, and, once its records are complete, what
     -- the candidate has taken of them. Only the committed roots are read; a publication that changes a record tree ends the build.
-    -- The request is the one the build began with: the build's own records cannot change it.
+    -- The request is the one the build began with. For work over function ground the checksum of the work as it stands follows it, replaced by the
+    -- transaction of each step. The build's own records cannot change either.
     Building !ShortByteString !Pins !(Maybe Taking)
   | -- | The build ended without a switch. Maintenance frees the pages it made and deletes its records.
     Discarded

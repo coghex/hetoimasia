@@ -235,6 +235,8 @@ entries =
           , FirstPassOnly FunctionReplacements.settledPlacements
           , Repeated FunctionReplacements.heldAndOvertaken
           , FirstPassOnly FunctionReplacements.settledKnowledge
+          , FirstPassOnly FunctionReplacements.threeSettled
+          , Repeated FunctionReplacements.threeInterrupted
           ]
       ]
   , Split "FunctionRegional"

@@ -96,6 +96,8 @@ module Hetoimasia.Terrain.Runtime
   , acknowledgeReceipt
   , acknowledgeReceiptSTM
   , inspectReceiptsSTM
+  , ReplacementCeilings (..)
+  , inspectReplacementCeilingsSTM
   , inspectRetiringReceiptSlotsSTM
   , ReceiptTable
   , receiptTableBytes
@@ -229,6 +231,7 @@ module Hetoimasia.Terrain.Runtime
   , censusRetiring
   , censusRegionBytes
   , censusRetainedBytes
+  , censusWideReceipts
   , RequestCensus
   , censusRegions
   , censusRemoval
@@ -299,8 +302,8 @@ import Hetoimasia.Terrain.Runtime.Internal.Core
 import Hetoimasia.Terrain.Shape (CornerMask)
 import Hetoimasia.Terrain.Runtime.Internal.Owner (handWork, ownerDefinition)
 import Hetoimasia.Terrain.Runtime.Internal.Generation (generationDefinition)
-import Hetoimasia.Terrain.Runtime.Internal.Receipts (ReceiptTable, packedTiles, slotsHeld, slotsReserved)
-import Hetoimasia.Terrain.Runtime.Receipt (Acknowledgment, OperationId, ReceiptRequest, receiptTableBytes)
+import Hetoimasia.Terrain.Runtime.Internal.Receipts (ReceiptTable, packedTiles, slotWidths, slotsHeld, slotsReserved)
+import Hetoimasia.Terrain.Runtime.Receipt (Acknowledgment, OperationId, ReceiptRequest, receiptSlotEntries, receiptTableBytes)
 import Hetoimasia.Terrain.Runtime.Internal.Snapshot
 import Hetoimasia.Terrain.Runtime.Internal.Types
 import Hetoimasia.Terrain.Runtime.Settlement
@@ -455,7 +458,7 @@ withTerrainService config ports body = do
     acquire limits storage bank storeConfig compileBank = do
       tag <- newUnique
       var <- newTVarIO (initialState config limits)
-      pure (Service tag var config (portAdmission ports) (portLogger ports) (portProbe ports) storage bank (spDirectory sp) storeConfig compileBank (spBuildRefusal sp))
+      pure (Service tag var config (portAdmission ports) (portLogger ports) (portProbe ports) storage bank (spDirectory sp) storeConfig compileBank (spBuildRefusal sp) (spGroundWithheld sp))
     -- Close admission, ask the owner to stop, and wait for both proofs: the
     -- owner's worker has published its terminal outcome, and no borrower is
     -- outstanding. There is no deadline and no detach. Any exception received
@@ -625,7 +628,7 @@ removeAt svc lease tile precondition = arrival (\case ARemoved a → Just a; _ �
 narrowAt ∷ Service → ArenaLease → TileCoord → Cell → CornerMask → Maybe Precondition → IO (Either Refused (Pending RemoveAnswer))
 narrowAt svc lease tile expected target precondition = arrival (\case ANarrowed a → Just a; _ → Nothing) (\ep → narrowWith svc ep lease tile expected target precondition)
 
--- | Replace one or two observed cells under an operation identity ('replaceWith') with the ordinary arrival box. The answer
+-- | Replace one to three observed cells under an operation identity ('replaceWith') with the ordinary arrival box. The answer
 -- names the operation, the incarnation, the committed content revision and whether terrain changed; a retained receipt's
 -- replay is the original answer.
 replaceAt ∷ Service → ArenaLease → OperationId → ReceiptRequest → IO (Either Refused (Pending ReplaceAnswer))
@@ -635,6 +638,17 @@ replaceAt svc lease op request = arrival (\case AReplaced a → Just a; _ → No
 -- pending request: the receipt outlives the request that produced it.
 acknowledgeReceipt ∷ Service → ArenaLease → OperationId → IO (Either Refused Acknowledgment)
 acknowledgeReceipt svc lease op = atomically (acknowledgeReceiptSTM svc lease op)
+
+-- | The most cells one replacement through a lease may name, and the most when one of them asks for a chunk. Admission and
+-- 'replacementRefusalSTM' refuse more by these same figures: three only over a function arena opened to accept exact corner contents, under
+-- limits and a retained bank that hold them. A replacement within them can still be refused for a cell or for room. Read-only; nothing when the
+-- lease is no lease of this service or its arena is closed.
+inspectReplacementCeilingsSTM ∷ Service → ArenaLease → STM (Maybe ReplacementCeilings)
+inspectReplacementCeilingsSTM svc lease = do
+  st <- readSt svc
+  pure $ case leaseOf svc lease st of
+    Right (_, ls) → replacementCeilingsOf (serviceConfig svc) (R.modelLimits (stateModel st)) <$> Map.lookup (leaseArena ls) (stateArenas st)
+    Left _ → Nothing
 
 -- | The slots a lease's arena table holds and the ones of them reserved and not yet settled. Read-only, for verification; nothing when
 -- the lease is no lease of this service or its arena is closed.
@@ -1239,6 +1253,7 @@ stagedEditEffect svc (Request tag rid)
                 EditUnchanged → StagedUnchanged
                 EditStale → StagedStale
                 EditSeals → StagedAdvances
+                EditBuilds → StagedAdvances
         _ → Nothing
 
 -- | Whether the edit this request has staged would advance the arena's revision: @Just True@ for a staged removal that changes a cell
@@ -1314,7 +1329,7 @@ inspectCensusSTM ∷ Service → STM Census
 inspectCensusSTM svc = do
   st <- readSt svc
   let arenaRows retiring arenas =
-        [ ArenaCensus aid retiring (regionBytesOf (arenaResident a)) 0
+        [ ArenaCensus aid retiring (regionBytesOf (arenaResident a)) 0 (if retiring then 0 else length (filter (> receiptSlotEntries) (slotWidths (arenaReceipts a))))
         | (aid, a) ← Map.toList arenas
         ]
       -- What the detail itself holds in each vertical region: the fixed metadata of a

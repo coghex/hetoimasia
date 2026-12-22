@@ -11,7 +11,8 @@
 --      4 box(24)        7 box(24)                        25
 --      5 node(52)       6 node(52)                       53
 --      8 kind(1) record-key                         10 .. 54
---      9 page(8)        10 page(8)                        9   -- a page the candidate made; a page of the base it replaced
+--      9 page(8)        10 page(8)                        9   -- a page the candidate made; a page of the base it replaced, whatever the build is over
+--      11, 12                                                  -- work over function ground ("FunctionWork"), read by none of these
 -- val  a chunk of the control record                     64
 --      0 | 1 box(24)                                1 .. 25   -- a domain box, and its class once labelled
 --      box(24)                                           24   -- a queued box
@@ -37,6 +38,22 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.WorkRecords
   , privatePageKey
   , privatePageOf
   , privatePageMark
+  , noRecord
+  , progressChunkBytes
+
+    -- * Codecs, for the work over function ground ("Hetoimasia.Terrain.Runtime.Store.Internal.FunctionWork")
+  , Codec (..)
+  , as
+  , (&.)
+  , number
+  , ranged
+  , word
+  , tag
+  , only
+  , flag
+  , tile
+  , authority
+  , whole
   ) where
 
 import Control.Monad (guard)
@@ -249,11 +266,13 @@ progress palette =
   where
     counts p = (progressBytes p, (progressGrown p, (progressDelta p, (progressWrites p, (progressChanged p, progressGained p)))))
     digests p = (progressDigest p, (progressGainDigest p, progressConsumed p))
-    authority =
-      as
-        (\(Authority (ArenaId arena) (Revision content) (Revision knowledge) (Revision store)) → (arena, (content, (knowledge, store))))
-        (\(arena, (content, (knowledge, store))) → Authority (ArenaId arena) (Revision content) (Revision knowledge) (Revision store))
-        (word AnyNumber &. word AnyNumber &. word AnyNumber &. word AnyNumber)
+
+authority ∷ Codec Authority
+authority =
+  as
+    (\(Authority (ArenaId arena) (Revision content) (Revision knowledge) (Revision store)) → (arena, (content, (knowledge, store))))
+    (\(arena, (content, (knowledge, store))) → Authority (ArenaId arena) (Revision content) (Revision knowledge) (Revision store))
+    (word AnyNumber &. word AnyNumber &. word AnyNumber &. word AnyNumber)
 
 -- | The cells of a request, one or two.
 entries ∷ Palette → Codec [CellReplacement]

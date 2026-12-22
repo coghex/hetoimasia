@@ -237,15 +237,17 @@ removeWith svc ep lease tile precondition = atomically (admit svc ep (SubRemove 
 narrowWith ∷ Service → Endpoint → ArenaLease → TileCoord → Cell → CornerMask → Maybe Precondition → IO (Either Refused Request)
 narrowWith svc ep lease tile expected target precondition = atomically (admit svc ep (SubNarrow lease tile expected target precondition))
 
--- | Replace one or two observed cells with their exact final cells, under an operation identity of the caller's: both cells
--- change at one content revision or neither does. Any live lease of the arena may submit one, and is admitted or refused at
+-- | Replace one to three observed cells with their exact final cells, under an operation identity of the caller's: all of them
+-- change at one content revision or none does. A third cell is taken only by an arena over a function that was opened to accept exact
+-- corner contents, under limits that hold it ('Hetoimasia.Terrain.Runtime.inspectReplacementCeilingsSTM'); any other refuses the whole
+-- request ('RefusedInvalid'), and does so before it answers that anything is busy. Any live lease of the arena may submit one, and is admitted or refused at
 -- once. The arena's receipt table decides first: the receipt of this very request is delivered again, whatever has been edited
 -- since; the identity held for another request settles 'IdentityConflict'; a request still in flight, and a fresh identity with
 -- no free slot, are refused ('BusyReceipts'). A fresh request is refused if it is malformed, settles 'StaleView' unless its
 -- incarnation, revision and every observed cell are the arena's now. Its cells may hold exact corner contents where the arena was opened
 -- to accept them ('openGeneratedArenaWithCorners'); elsewhere such a request is refused whole, never answered with one material. One that adds solid and that the local detour test does
 -- not certify is prepared through the store's build of its closure, over as many publications as that takes, and then commits
--- like any other. Only a success keeps a receipt.
+-- like any other. So is one of three cells that changes any of them, through a build of its own that no reader sees before the commit. Only a success keeps a receipt.
 replaceWith ∷ Service → Endpoint → ArenaLease → OperationId → ReceiptRequest → IO (Either Refused Request)
 replaceWith svc ep lease op request = atomically (admit svc ep (SubReplace lease op request))
 

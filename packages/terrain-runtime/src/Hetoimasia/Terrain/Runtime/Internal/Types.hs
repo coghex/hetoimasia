@@ -132,6 +132,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Types
   , censusRetiring
   , censusRegionBytes
   , censusRetainedBytes
+  , censusWideReceipts
   , censusRegions
   , censusRemoval
   , censusCells
@@ -396,7 +397,7 @@ data Answer
   | ARemoved !RemoveAnswer
   | -- | A conditional corner edit: the same answer as a removal's (incarnation, committed content revision, changed).
     ANarrowed !RemoveAnswer
-  | -- | A replacement of one or two observed cells, or the replay of its retained receipt.
+  | -- | A replacement of one to three observed cells, or the replay of its retained receipt.
     AReplaced !ReplaceAnswer
   | -- | The creator's growth: the allowance now committed, and whether it changed (an
     -- equal size succeeds idempotently with nothing changed).
@@ -831,6 +832,8 @@ data Service = Service
     serviceCompileBank ∷ !Word64
   , -- | The port's test refusal of a build step ('Hetoimasia.Terrain.Runtime.Backed.Port.spBuildRefusal').
     serviceBuildRefusal ∷ !(STM (Maybe CapacityWhy))
+  , -- | The port's test answer that an edit is planned without its ground ('Hetoimasia.Terrain.Runtime.Backed.Port.spGroundWithheld').
+    serviceGroundWithheld ∷ !(STM Bool)
   }
 
 -- ---------------------------------------------------------------------------
@@ -864,7 +867,7 @@ data Cmd
   | -- | A conditional narrowing: the cell the caller observed, by the arena's palette ('ObservedCell'), the corners it keeps, and its
     -- precondition.
     CNarrow !TileCoord !ObservedCell !CornerMask !(Maybe Precondition)
-  | -- | A replacement of one or two observed cells, as its receipt slot holds the request: the incarnation and revision the
+  | -- | A replacement of one to three observed cells, as its receipt slot holds the request: the incarnation and revision the
     -- caller observed (its precondition) and the entries in the order of their positions. Its operation identity is the
     -- request's ('reqReceipt').
     CReplace !PackedRequest
@@ -1342,20 +1345,24 @@ runningRegional work = [(hid, regions, bytes) | (hid, (regions, bytes)) ← Map.
 -- | One arena as the service holds it: whether it is retiring, the accounted bytes its
 -- resident detail holds in each vertical region (from the detail itself), and the
 -- bytes of its retained changes.
-data ArenaCensus = ArenaCensus !ArenaId !Bool !(Map RegionCoord Word64) !Word64
+data ArenaCensus = ArenaCensus !ArenaId !Bool !(Map RegionCoord Word64) !Word64 !Int
   deriving stock (Eq, Show)
 
 censusArena ∷ ArenaCensus → ArenaId
-censusArena (ArenaCensus a _ _ _) = a
+censusArena (ArenaCensus a _ _ _ _) = a
 
 censusRetiring ∷ ArenaCensus → Bool
-censusRetiring (ArenaCensus _ r _ _) = r
+censusRetiring (ArenaCensus _ r _ _ _) = r
 
 censusRegionBytes ∷ ArenaCensus → Map RegionCoord Word64
-censusRegionBytes (ArenaCensus _ _ m _) = m
+censusRegionBytes (ArenaCensus _ _ m _ _) = m
 
 censusRetainedBytes ∷ ArenaCensus → Word64
-censusRetainedBytes (ArenaCensus _ _ _ n) = n
+censusRetainedBytes (ArenaCensus _ _ _ n _) = n
+
+-- | The requests of three entries the arena's receipt table holds, reserved or settled; none of an arena that retires.
+censusWideReceipts ∷ ArenaCensus → Int
+censusWideReceipts (ArenaCensus _ _ _ _ n) = n
 
 -- | One request as the service holds it: the regions it demands, whether it is a
 -- removal, whether the model still holds its record and credits, whether it has
@@ -1464,6 +1471,10 @@ data Arena = Arena
   , -- | Whose closure the store's build is, from the publication of its first step until an edit commits. It says nothing
     -- of whether the build is still live: the store does ('buildLive').
     arenaClosure ∷ !(Maybe Closure)
+  , -- | The replacements of three cells a discovery batch has published past since they were staged, which may have cost them their
+    -- build or the room to begin one. While any of them is pending with an eligible host the arena's discovery waits, so it passes each
+    -- once. Written by the batch's publication and emptied by an edit's; one that has ended is ignored.
+    arenaPassed ∷ !(Set RequestId)
   }
 
 -- | An arena's untouched ground, as its open named it.
@@ -1741,11 +1752,15 @@ data LineHead = LineHead
   }
   deriving stock (Eq, Show)
 
--- | The request a closure is built for, and whether a discovery batch has ended one of its builds: then the arena's
--- discovery waits while the request's next build is live and its host eligible.
+-- | The request the store's build is for, a sealing replacement's closure or three cells of function ground, and whether a discovery batch
+-- has ended one of its builds: then the arena's discovery waits while the request's next build is live and its host eligible. (What holds
+-- it for three cells reaches further: 'arenaPassed'.)
 data Closure = Closure
   { closureOwner ∷ !RequestId
   , closureOvertaken ∷ !Bool
+  , -- | Of three cells: the build's next step needs the ground of the chunks its request asked for. Written when a step given none
+    -- names one, and gone with the next step that publishes: the steps before the switch read no ground, and take no hand.
+    closureGround ∷ !Bool
   }
 
 -- | The committed authority of an arena: its incarnation and its content, knowledge and
@@ -1928,6 +1943,9 @@ data SlotWork
   = SlotRemoval !RequestId
   | SlotDiscovery
   | SlotReclaim
+  | -- | Maintenance a replacement of three cells waits for before it begins its build: it leaves fewer held boundary changes than
+    -- 'SlotReclaim' does, so it is work of its own, idle at a state of its own.
+    SlotRoom
   | -- | The end of a build its request no longer wants: reclamation in everything but readiness, since it frees no page
     -- and so no reader holds it back.
     SlotAbandon
@@ -1964,6 +1982,10 @@ data SlotTask = SlotTask
   , -- | The run is a reveal chain's plan (discovery over a function arena), recorded at the grant: what the run means is the
     -- chain's even once the arena is gone.
     slotChain ∷ !Bool
+  , -- | The chunks the run was planned without and may name: those a step of a three-cell build asked for, when it was given no ground.
+    -- Such a step ends with its build as it was, and is planned again with every one of them. A run that names any other is a defect; of
+    -- every other work there is none it may name.
+    slotUngrounded ∷ ![RegionCoord]
   }
 
 -- | A closed arena's backing, kept until everything of it has drained and its file has

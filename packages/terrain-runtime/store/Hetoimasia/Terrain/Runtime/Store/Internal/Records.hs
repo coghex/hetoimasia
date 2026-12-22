@@ -112,6 +112,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Records
   , encodeBound
   , decodeBound
   , nodeBytesLength
+  , functionName
   , encodeBoundCount
   , decodeBoundCount
   , encodeBoundChange

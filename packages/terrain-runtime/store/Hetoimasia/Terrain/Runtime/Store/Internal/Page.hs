@@ -83,6 +83,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Crc32c (crc32c)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Ranges (Encoding (..), Field (..), changeRoom, heldAt, maxPendingEntries, pageAt, readAt, storedAt, tagAt, tagOf, within)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records
+import Hetoimasia.Terrain.Runtime.Store.Internal.FunctionWork (validFunctionEntry, validFunctionKey)
 import Hetoimasia.Terrain.Runtime.Store.Internal.WorkRecords (decodeWorkKey, privatePageOf, validWorkEntry)
 
 -- | A child of an internal page: its page number and the checksum its page carries.
@@ -376,13 +377,13 @@ unpackBody isLeaf count0 payload0
 -- key decodes (a column, level and category within the coordinate range), a free extent's key
 -- is a page number, a retirement tree's key is a version or a retired page's marker and number.
 -- A separator that is not would make a descent skip records that exist and answer absent.
-validateSeparator ∷ Word64 → TreeId → ByteString → Either PageError ()
-validateSeparator total tree k = case tree of
+validateSeparator ∷ RunCells → Word64 → TreeId → ByteString → Either PageError ()
+validateSeparator cells total tree k = case tree of
   TreeFree → ok (BS.length k == 8 && isRight (pageAt total Be64 k 0))
   TreeRetire → ok (BS.length k == retireKeyBytes && (tagAt k 0 == tagOf retireEntryTag && isJust (storedAt Version Be64 k 1) || tagAt k 0 == tagOf retirePageTag && isRight (pageAt total Be64 k 1)))
   TreePending → ok (decodeBound k /= Nothing)
   TreeOrder | not (isAreaKey k) → ok (decodeBound k /= Nothing || decodeAreaGroup k /= Nothing || isAreaCellKey k)
-  TreeWork → ok (decodeWorkKey k /= Nothing || privatePageOf total k /= Nothing)
+  TreeWork → ok (decodeWorkKey k /= Nothing || privatePageOf total k /= Nothing || validFunctionKey cells k)
   -- the links tree's keys are a node's or a region's mark's
   TreeLinks → ok (decodeKey tree k /= Nothing || decodeMarkKey k /= Nothing)
   _ → ok (decodeKey tree k /= Nothing)
@@ -406,10 +407,10 @@ checkEntry cells tree total (Seen before room fault) entry = Seen (Just entry) r
     itself = case entry of
       LeafEntry k v
         | tree /= TreeWork → validateEntry cells tree total k v
-        | validWorkEntry (cellsPalette cells) total k v → Right ()
+        | validWorkEntry (cellsPalette cells) total k v || validFunctionEntry cells k v → Right ()
         | otherwise → Left MalformedValue
       -- a separator is a key of the tree it indexes (the least key its child may hold)
-      InnerEntry k _ → validateSeparator total tree k
+      InnerEntry k _ → validateSeparator cells total tree k
       ListEntry _ → Right ()
     beside = case (before, entry) of
       (Just (LeafEntry ka va), LeafEntry kb vb)

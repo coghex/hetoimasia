@@ -225,14 +225,17 @@ ground and keeps them whole.
   ground takes it.
 
 A source and a generator state one material and a mask, so they cannot express
-exact contents. **Live paths stay closed.** The 17-bit packed cell holds one
+exact contents. The 17-bit packed cell holds one
 material, so `packCell` and `internCell` refuse them (`ExactCornersNotPacked`), and
-so does every store that packs a cell. The live service admits no
-edit naming them: a replacement is refused where it is packed, a narrowing by a guard
-of its own, though `narrowedCell` takes them. A load that meets them is refused whole
-before any detail of them is built (`materializeReusingOrdinary`) and publishes nothing, and the patch of an edited cell takes a packed value only. Its column and surface answers hold only
-ordinary cells, and its charges cover no other. The Lua provider refuses a reply that would hold them
-rather than name one material, and the 2D terrain plan refuses a level that
+so does every store that packs a cell. **The live service takes them only in a
+function arena opened to accept them** (see
+[its contract](../terrain-runtime/README.md#exact-corner-contents-in-a-function-arena)),
+and so does [Lua](../lua-engine/README.md#exact-corner-contents): there reads,
+replacements and narrowings carry them whole. In any other arena an edit naming
+them is refused before any reservation, and a load that meets them is refused whole
+before any detail of them is built (`materializeReusingOrdinary`) and publishes nothing;
+its column and surface answers hold only ordinary cells, and its charges cover no
+other. Nothing names one material for several, and the 2D terrain plan refuses a level that
 holds them (`CellExactContents` in `hetoimasia-terrain-render-2d`). Air,
 corner solids, mask zero, ordinary cell layout and every packed format are
 unchanged.

@@ -37,7 +37,8 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.Int (Int32, Int64)
 import Data.Word (Word16, Word32, Word64, Word8)
-import Hetoimasia.Terrain.Discovery (controlRecordBytes, edgeCount)
+import Hetoimasia.Terrain.Changes (maxReplacedCells)
+import Hetoimasia.Terrain.Discovery (controlRecordBytes, edgeCount, placeWritesOf)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 
 -- | A stored number with a constant range.
@@ -122,6 +123,13 @@ data Field
   | ChangedCells
   | GainedClasses
   | FinishedObligations
+  | -- | Three-cell work over function ground: a value of its control record, the cells of its request, those it changes, its outputs, and the one
+    -- it is at, which is one of them ('decodeFunctionControl').
+    FunctionFragment
+  | FunctionCells
+  | FunctionChanged
+  | FunctionOutputs
+  | FunctionPlace
   | -- | A number any value of which its writer may produce: an obligation's number, an authority's numbers, a digest.
     AnyNumber
   | -- | One that must equal what the store expects: the arena, the source, the page's own number, its checksum and the zero bytes of its header
@@ -177,6 +185,11 @@ fieldRange = \case
   ChangedCells → (0, 2)
   GainedClasses → (0, maxRecords)
   FinishedObligations → (0, maxRecords)
+  FunctionFragment → (0, 2)
+  FunctionCells → (functionCells, functionCells)
+  FunctionChanged → (1, functionCells)
+  FunctionOutputs → (1, functionWrites)
+  FunctionPlace → (0, functionWrites - 1)
   AnyNumber → (0, greatest)
   Expected → (0, greatest)
   where
@@ -187,6 +200,9 @@ fieldRange = \case
     -- the greatest retained limit there is; every record accounts for at least 88 bytes of it
     maxRetained = 2 ^ (40 ∷ Int)
     maxRecords = 2 ^ (34 ∷ Int)
+    functionCells = toInteger maxReplacedCells
+    -- the records a replacement writes, and the mark of each cell's region
+    functionWrites = toInteger (placeWritesOf maxReplacedCells + maxReplacedCells)
 {-# INLINE fieldRange #-}
 
 -- | Whether a number is one its field's writer produces.
