@@ -84,7 +84,7 @@ import Hetoimasia.Terrain.Runtime.Storage.Internal.Service (ReadMode (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Service (PreparedGrowth)
 import qualified Hetoimasia.Terrain.Runtime.Storage.Internal.Service as Storage
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (maxQueuedJobs)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Condition (..), GrowthDecision (..), GrowthView (..), Store, TxnId, clearCondition, conditions, growthView, oldestPin, proposeGrowth, storeConfig, storeHeader, storeIdentity, storeRoots, storeVersion)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Condition (..), GrowthDecision (..), GrowthView (..), TxnId, clearCondition, conditions, growthView, oldestPin, proposeGrowth, storeConfig, storeHeader, storeIdentity, storeRoots, storeVersion)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (ExactCorners (..), PageNo, StoreIdentity (siExactCorners))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (TxClass (..), availablePages)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (cfgAllowanceBytes, maxClaimPages)
@@ -2055,10 +2055,6 @@ commitWaits st open rid req offer
         (Just at, Just arena) → not (readCurrent arena (reqCmd req) at)
         (Just _, Nothing) → True
       OfferWork sg → workWaits st rid req sg
-
--- | Whether a store has published its last revision or version: every transaction needs one more of each.
-historyEnded ∷ Store → Bool
-historyEnded store = D.authStore (D.hAuthority (storeHeader store)) == Revision maxBound || storeVersion store == maxBound
 
 -- | 'commitWaits' of staged work other than a read's answer.
 workWaits ∷ St → RequestId → Req → Staged → Bool

@@ -63,6 +63,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Backed
     -- * The slot
   , Contender (..)
   , contenders
+  , historyEnded
   , editsForHand
   , editHandLost
   , grantSlot
@@ -152,7 +153,7 @@ import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (IoFailure (..), IoOp (
 import qualified Hetoimasia.Terrain.Runtime.Store.Internal.Admission as A
 import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (Admission)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (ExactCorners (..), PageNo, StoreIdentity (..))
-import Hetoimasia.Terrain.Runtime.Store.Internal.Model (ActiveView (..), BuildStep (BuildExhausted), Condition (..), buildLive, buildReady, functionReady, discoveryOwed, GrowthProposal, Store, activeView, storeConfig, TxnId, conditions, maintenanceOwed, oldestPin, pauseFor, storeFromRoots, storeRoots, storeVersion)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Model (ActiveView (..), BuildStep (BuildExhausted), Condition (..), buildLive, buildReady, functionReady, discoveryOwed, GrowthProposal, Store, activeView, storeConfig, storeHeader, TxnId, conditions, maintenanceOwed, oldestPin, pauseFor, storeFromRoots, storeRoots, storeVersion)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Plan, Planned (NoWork), RamCharge (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Protocol (abandonPlanner, buildPlanner, closurePlanner, discoveryPlanner, functionBuildPlanner, functionPlanner, functionRoomPlanner, maintenancePlanner, narrowingPlanner, removalPlanner, replacementPlanner)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (Roots (..), StoreConfig, emptyRoots, maxReaders, readStepPages, windowPageBytes)
@@ -1321,10 +1322,16 @@ firstPendingOf host st = foldM firstOf Map.empty (sortOn (reqSeq . snd) (Map.toL
       CGeneratedKnowledge {} → True
       _ → False
 
+-- | Whether a store has published its last revision or version: every transaction needs one more of each.
+historyEnded ∷ Store → Bool
+historyEnded store = D.authStore (D.hAuthority (storeHeader store)) == Revision maxBound || storeVersion store == maxBound
+
 -- | What an edit's staging offers for the slot: its target and its effect, when it is staged as advancing the revision (or sealing),
 -- at the arena's current revision and store version. Only an edit whose effect is to advance the revision contends for the writer:
 -- one the commit will settle stale (its precondition is past) or unchanged never reaches storage, so no storage failure can reach
 -- it; nor does one judged at a store version since replaced: it is staged again first.
+-- Nor does any once the arena's revisions have run out: the commit settles it superseded ('historyEnded', which it asks too), and neither
+-- its own plan nor the maintenance it would wait for could publish.
 stagedOffer ∷ St → RequestId → Req → Maybe (EditTarget, EditEffect)
 stagedOffer st rid req = case (reqPhase req, reqArena req >>= \aid → Map.lookup aid (stateArenas st)) of
   (StagedPhase sg, Just arena)
@@ -1332,7 +1339,8 @@ stagedOffer st rid req = case (reqPhase req, reqArena req >>= \aid → Map.looku
     , Just effect ← stagedEditEffectOf st rid req sg
     , effect == EditAdvances || takesBuild effect
     , stagedRevision sg == arenaRevision arena
-    , not (storeMoved rid arena (stagedWork sg)) →
+    , not (storeMoved rid arena (stagedWork sg))
+    , not (historyEnded (arenaStore arena)) →
         Just (target, effect)
   _ → Nothing
 
