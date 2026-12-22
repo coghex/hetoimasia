@@ -87,4 +87,5 @@ past the table or the push block is not the declared size, the draw path the
 colour atlas's mark routes the quads to, and the bytes the renderer writes for the
 records. The offscreen proof on a real device is the `tra17-terrain` scenario of
 `vulkan-native-tests` (the complete Q-13 matrix, run directly) and its bounded
-required selection `tra17-terrain-ci`; see `docs/evidence/terrain/tra17/`.
+required selection `tra17-terrain-ci`; the measured verdict is in
+[removed records](../../docs/removed_records.md).

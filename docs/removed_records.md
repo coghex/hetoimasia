@@ -209,3 +209,11 @@ packages, whose READMEs are the contracts.
 | Path under `docs/evidence/terrain/` | Conclusion | Last present at |
 | --- | --- | --- |
 | `tra14/` | #656: CPU-generated cutout and normal-map evidence of the 16 side-shape canonical assets against the legacy reference masks; the side family was retired with #836, the corner catalog has its own maps | `30c57819` |
+
+## Device evidence of the terrain material and data textures
+
+| Path under `docs/evidence/terrain/` | Conclusion | Last present at |
+| --- | --- | --- |
+| `tra8/` | #644: the per-face terrain material passed Q-13 offscreen on 29 fixtures on one Apple M3 Max. That model was removed after TRA-17 replaced it with cell quads | `f6c01daf0` |
+| `tra15/` | #657: on an Apple M3 Max a texture requested as colour reads back as authored and one requested as data is taken as linear light (128 reads 188), each within 1 step; the retained facts of a normal map match its table version | `f6c01daf0` |
+| `tra17/` | #659: the cell-quad, atlas-region, lit and depth-shaded material passed the amended Q-13 on 133 fixtures on an Apple M3 Max (MoltenVK 1.4.2) and on the 11 bounded fixtures on CI's software device, with a texel bias of 1/128. No bias and a bias of 1/10000 each selected a wrong texel there. Not proved: live streaming and retirement, and parity with Synarchy's lighting | `f6c01daf0` |

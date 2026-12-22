@@ -1,6 +1,6 @@
 # Test suites
 
-Moved from `AGENTS.md`, which points here. Choose what to run with
+Choose what to run with
 `python3 tools/validation/plan.py --base origin/master --head HEAD`
 ([validation.md](validation.md)); the tiers and the `$test` probe inventory
 are in [test_classification.md](test_classification.md).
@@ -29,657 +29,501 @@ cabal test --project-file cabal.project.cpu hetoimasia-render-2d-oracle:render-2
 cabal test hetoimasia-tests --test-show-details=direct
 ```
 
+`gpu-model-tests` and `diagnostics-tests` also run with
+`--project-file cabal.project.cpu`, which is the command of their validation groups
+(`test.vulkan`, `test.vulkan-diagnostics`). The ordinary command above checks the
+suite's contract; the CPU project also proves that the suite needs no native SDK.
+
 ## Platform-only confinement probes
 
-- On Linux only,
-  `cabal test hetoimasia-scripting-lua:linux-confinement-probe --test-show-details=direct`
-  runs LUA-14's confinement probe. Its validation group
-  `test.lua-confinement-linux` is optional and local-only; a green run is
-  evidence rather than a verdict: where the machine cannot install the profile
-  every experiment reports itself unproven. Its components are not built off
-  Linux. Read [its verdict](https://github.com/coghex/hetoimasia/blob/19bc8adea4325c1271f09a37d1efb65bbc5f9621/docs/archive/lua_linux_confinement_verdict.md) before
-  building on it — the answer is `inconclusive`.
-- On macOS only,
-  `cabal test hetoimasia-scripting-lua:macos-confinement-probe --test-show-details=direct`
-  runs LUA-15's confinement probe. It is local evidence, not a routine check:
-  its validation group `test.macos-confinement` is optional, no CI runs it, and
-  its components are not built off Darwin. The library owns its two threads (an endpoint's
-  backlog thread and a launched helper's output reader) with `base` alone, and
-  `Test.MacOS.Ownership` (`--test-options='--match "#598"'`) judges both. A pull-request request block must
-  name neither it nor `all-hspec`. Read
-  [its verdict](https://github.com/coghex/hetoimasia/blob/19bc8adea4325c1271f09a37d1efb65bbc5f9621/docs/archive/macos_confinement_verdict.md) before building on it — the
-  answer is `inconclusive`.
+Both are optional, local-only feasibility probes, and both verdicts are
+`inconclusive`: read the verdict before building on either. A pull-request request
+block must name neither of them nor `all-hspec`.
+
+- **Linux only**, group `test.lua-confinement-linux`:
+  `cabal test hetoimasia-scripting-lua:linux-confinement-probe --test-show-details=direct`.
+  A green run is evidence rather than a verdict: where the machine cannot install
+  the profile, every experiment reports itself unproven.
+  [Its verdict](https://github.com/coghex/hetoimasia/blob/19bc8adea4325c1271f09a37d1efb65bbc5f9621/docs/archive/lua_linux_confinement_verdict.md).
+- **macOS only**, group `test.macos-confinement`:
+  `cabal test hetoimasia-scripting-lua:macos-confinement-probe --test-show-details=direct`.
+  The library owns its two threads with `base` alone, and `Test.MacOS.Ownership`
+  (`--test-options='--match "#598"'`) judges both.
+  [Its verdict](https://github.com/coghex/hetoimasia/blob/19bc8adea4325c1271f09a37d1efb65bbc5f9621/docs/archive/macos_confinement_verdict.md).
+
+Their components are not built on the other platform.
 
 ## Which suite owns what
 
-- `asset-image-tests` (`packages/asset-image/test/`, group `test.asset-image`, the CPU project) owns the image codecs and, for
-  the Lua texture profile, the bounded PNG preflight and decoder. Its data-map examples (TRA-15, `Test.Asset.Image.DataMap`) own
-  the decoder's `DecodeData` policy (every fixture's hand-stated straight texels, byte for byte the general decoder's data image,
-  the colour policy's charges), the generic binary-coverage plane (bits, partial bytes, row order, the first nonbinary texel), the
-  exact normalized sampling rule at representable boundaries, and the `unit-normal-rgb-v1` validator. A new decoder or data-map
-  rule belongs there.
-- `terrain-tests` (`packages/terrain/test/`, group `test.terrain`, the CPU project) owns the pure terrain kernel. Its
-  discovery examples (TRA-19: `Test.Terrain.Discovery`, with the explicit flood-and-knowledge oracle and driver
-  `Test.Terrain.DiscoveryHarness`, which uses the independent portal and flood oracle `Test.Terrain.ConnectivityOracle` and
-  builds function ground with `Test.Terrain.StatedSource` from data `Test.Terrain.Model` reads) own the knowledge model's
-  contract:
-  initial knowledge, paired removal and obligation candidates, bounded resumable batches, knowledge queries, replay from
-  retained records, validated limits and allowances, stale and foreign candidates, and the negative controls. A new discovery
-  rule belongs there, and a domain fixture such as the bounded record provider stays beside it, not in
-  `hetoimasia-test-support`.
-- `terrain-render-2d-tests` (`packages/terrain-render-2d/test/`, group `test.terrain-render-2d`, the CPU project) owns the
-  pure planner and picker (TRA-7), the terrain material's pure model, presentation settings and atlas adaptation (TRA-17) and, in `Test.TerrainRender2D.MapAssets` (TRA-14),
-  the canonical cutout and unit-normal map assets: the committed catalog under `packages/terrain-render-2d/test-data/content/textures/facemap/`
-  against an independent reference worked from the P-9 height table with hand-stated normal bytes, the rotated lookup, the
-  tie rule, joined cells, the sampling and colour-coverage model and the reproduced N/E reference defect, and the generator
-  `terrain-mapgen` through its command-line function (read-only `--check`, two temporary regenerations, negative controls).
-  Every example reads committed files or writes temporary directories; none starts a thread, a process or a window. A new
-  asset or generator rule belongs there; the loader that consumes the maps (TRA-15) and the GPU qualification (TRA-17) do not.
-  The cell-quad planner and coverage picker (TRA-16) are owned by `Test.TerrainRender2D.Cells` (the whole-cell
-  representation table for all 16 identities at all four facings in ordinary, fogged and mixed states from the committed
-  catalog; agreement of every frontmost classification and every known cell's exact order with the independent view-ray
-  oracle of `Test.TerrainRender2D.CellFixtures` over roofs, cavities, ramps, stacked spans, a steep separation, cutaways
-  through undiscovered air, chunk and region seams and both coordinate extremes; negative controls for reversed order, wrong
-  facing, swapped masks and a floating key), `CellsCoverage` (the raster and texel conventions with synthetic technical-fixture
-  planes), `CellsProgress` (pending ahead of and behind a hit, reveal, offload, reload and late knowledge, hidden-truth
-  alternatives, atomic mixed-part admission under capacity, bounded resumable steps and obsolete continuations, visible
-  demand before prefetch, viewport demand against a brute-force sprite enumeration, compressed summaries, refusals),
-  `CellsWork` (the one work meter: no step charges more than `clStepWork`, and a property over every input dimension
-  — unused materials, knowledge runs, columns and regions, readiness intervals and chunks, retained
-  removals, viewport and margin — grown 1x, 10x and 100x shows the meter reading unchanged and a step's allocation not
-  following the input), `CellsClient` (the package boundary) and `CellsEvidence` (the reproducible CPU evidence record under
-  `docs/evidence/terrain/tra16/`, written only when `HETOIMASIA_TRA16_EVIDENCE_DIR` names a directory). A new rule of the
-  cell-quad path belongs there; the device's raster, depth and sampling agreement is TRA-17's.
-- `terrain-runtime-tests` (`packages/terrain-runtime/test/`, TRA-4) owns the
-  scoped transactional terrain service, composed by
-  `Test.TerrainRuntime.Spec` (the examples whose guarantee depends on concurrency run a second
-  time, last, on 2 capabilities; those that check a settled result run once: [the pass](test_classification.md#the-multi-capability-pass); the by-hand
-  control is `terrain-runtime-tests --capability-control +RTS -N<K> -RTS`): the cancel, stage and commit races in the arrival and
-  delayed-eligibility host fixtures, closure against pending work and the parent
-  session's admission, the arena, lease and view limits and identity exhaustion,
-  bounded budgets against real resident detail, offload and reload against an
-  independent model, superseded work and the deterministic replay of an ordered
-  trace, startup, cancellation and unexpected-exit lifecycles, and the external-client
-  boundary. It drives the production service through controlled gates (`Probe`), so
-  no example sleeps; every thread it starts is owned through `Test.Support.Owned` and
-  its waits are bounded. The temporary store's pure model (TRA-20) is in the same
-  suite (`Test.TerrainRuntime.Store.*`, with no file, thread or clock): its page codec
-  and CRC32C against independent bytes, the copy-on-write indexes against a reference
-  map and an independent page-ownership traversal, #661's removals and discovery
-  replayed through pages, staged-transaction failure, cancellation and abort, pinned
-  readers and reclamation, the allowance, the protected reserve and growth, the
-  transaction bounds exactly and one past, the edit bank's admission division,
-  seeded update/abort/publish/read/reclaim cycles, forced-result allocation, a
-  separately compiled client of the public store interface, and the evidence printer
-  (`--match "TRA-20 evidence"`: at the routine depth here, at the depth the TRA-20 record quotes in
-  `terrain-runtime-full-depth-tests`). The store's long families run at bounded representatives, the pure ones in
-  parallel, with fixtures built on first read; their rule, budget and full depth are in
-  [the classification policy](test_classification.md#the-suites-budget-and-its-parallel-group). The store's implementation is a private library of the
-  package, reached by the suite alone. The storage backend (TRA-21,
-  `Test.TerrainRuntime.Storage.*`) is in the same suite and owns the deterministic safety
-  cases of the reserved backing files and the two I/O workers, against real files on the
-  filesystem the suite runs on through the production service and the production native
-  adapter (a recording seam observes the native calls and holds or faults one; nothing
-  substitutes a backend): `Open` (private creation, the unlink before readiness, every
-  setup and reservation stage failing with complete cleanup, the sparse control, serialized
-  reservations), `Io` (exact offsets after short, interrupted, zero-progress and truncated
-  transfers, integrity failures, the refusals before any I/O, every failed or cancelled
-  staged-write prefix with the old pages intact), `Lifetime` (the queue, the workers,
-  scheduling and the protected staging, cancellation, close behind a held call and a
-  borrower, descriptor reuse, two arenas, the primary and cleanup failures), `Growth`,
-  `Memory` (the accounted job record measured against the live heap) and `Opacity` (a
-  separately compiled client). A new deterministic storage case belongs there; capacity,
-  latency and filesystem experiments belong to the probe below, never to this suite.
-  No example opens an arena or a store over a recipe, and no client does: every ground of
-  the suite is stated by a function. What only the frozen recipe has (a sealing
-  replacement, a closure's build, the compile's bound and account, the validation of a
-  recipe at an open) has no example. It is
-  the CPU group `test.terrain-runtime`, mandatory and outside the floor, on the
-  `haskell-engine` worker with a reusable receipt. See
-  [the package's contract](../packages/terrain-runtime/README.md).
-- `terrain-runtime-full-depth-tests` (`packages/terrain-runtime/full/`) owns the complete original
-  parameters of the store families that the routine suite bounds: `Test.TerrainRuntime.Store.Rebalance`,
-  `Scattered`, `Large`, `Protocol`, `History`, `Trees`, `Evidence`, `Fuzz`, `FuzzTrees` and `Cycles`, each module's
-  `fullSpec`, and the regional snapshots' every-cell oracle over every fixture on its own
-  (`Test.TerrainRuntime.Regional.fullSpec`: seven grounds stated by functions, every cell of their ten held regions
-  compared with the live reads and the independent expectation. The routine suite holds one region with every fixture's
-  shape, compares every cell of it with that expectation, and compares with the live reads the cells of the shapes, the cells
-  beside them and one plain column), in one selection (it re-runs the examples of those modules that the routine suite keeps unchanged,
-  so base-equivalent coverage is the routine run plus this run). It is the optional probe group
-  `test.terrain-runtime-full-depth` (`category: probe`, no CI worker route, never selected by an affected
-  path, a routine suite command or a pull-request request); a new family bounded in the routine suite
-  adds its `fullSpec` here. It prints the figures `evidence/terrain/tra20/README.md` quotes with
-  `--test-option=--match --test-option="TRA-20 evidence"`.
-- `terrain-storage-probe` (`packages/terrain-runtime/probe/`, TRA-21) owns the real-platform
-  qualification of that backend: the production native backend on a capped, disposable
-  volume, macOS/APFS on Darwin and ext4 on Linux, with the minimum, a middle and the default
-  allowance reserved and proven, every page written and read back, a rewrite with the volume
-  exhausted, growth under exhaustion, a failed release retained and retried, the unlinked
-  file's borrowers and the reclamation after the last close, the refused unqualified
-  filesystem and the sparse negative control. It is the optional probe group
-  `test.terrain-storage-qualification` (`category: probe`, no CI worker route, never selected
-  by an affected path or a routine suite command); it fills a volume, so it refuses to run
-  except against the fixture `tools/terrain-storage/` makes. Run it through the lab,
-  `quruntul --repo . test --target terrain-storage-probe --ref HEAD`, in the candidate
-  checkout of each platform; see [the evidence](evidence/terrain/tra21/README.md).
+- **Tests belong to the package whose contract they assert.** A new example goes in
+  the component spec that owns the behaviour, beside that component's own helpers. A
+  domain fixture stays there too, not in `hetoimasia-test-support`.
+- Run one component with `--test-options='--match <Component>'` on the suite that
+  owns it. **A selector that matches no example fails the suite** rather than
+  reporting a silent pass.
+- **Every new helper thread and subprocess is an owned start**; see
+  [Owned helpers](#owned-helpers). The sites that remain are the guard's known-debt
+  baseline, to be removed and not extended.
 
-- Tests belong to the package whose contract they assert. `foundation-tests`
-  (`packages/foundation/test/`) owns the `Logging`, `Resources`, `Failures`,
-  `Recovery`, `Workers`, `Messaging`, `Time`, and `Ownership` components, composed by
-  `Test.Foundation.Spec`; it depends on no runtime, GLFW, or console code.
-  `runtime-tests` (`packages/runtime/test/`) owns the `Runtime` group, composed
-  by `Test.Runtime.Spec`: the runner and application lifecycle, logging
-  lifetime, reporting, supervision, inbox services, runtime opacity, the
-  resource smoke, and the supervised channel and snapshot waits, against real
-  foundation services; it depends on no GLFW or console code. `glfw-tests`
-  (`packages/glfw/test/`) owns the headless `GLFW` group, composed by
-  `Test.GLFW.Spec`: the session, window, command, control, host, dynamic
-  window, monitor, input, and mode examples over the test seam, the link
-  declarations, and the external-client opacity examples; it initializes no
-  GLFW and needs no display. Root `hetoimasia-tests` (`test/`, composed by
-  `Test.Engine.Spec`) is **profile-dependent**. In the default and CPU builds it owns only
-  `Console` (the executable's startup and exit mapping, run as a child process) and depends on
-  no GLFW package; its second source directory is `test-cpu/` and adds nothing. In the
-  full-product build (the Vulkan project, flag `full-product`; group `test.vulkan-headless`) it
-  also owns `Run` (`test-full/`): the `hetoimasia run` command's grammar, the exit status as a
-  pure function (including `--vulkan-validation`: accepted before the folder, a literal root after
-  `--`, and each usage error), the exit status as a pure function, the production host's empty
-  request and the optional validation's record, the composition over real temporary content with no
-  graphics (roles, failures, boot refusals, stops), the built executable's usage, help and boot
-  refusals, and the suite's own binary as a child under real signals. None acquires a native session, reads consent or opens a
-  window. Every helper thread these examples start is an owned thread (#600, `Test.Support.Owned`): the callers of
-  the production scope and the senders that interrupt them, the writers queued in a held sink, the scenario thread beside the
-  command, the 32 clients of the signal coordinator's overlap example and the runner of the console's exit path are ended and
-  joined when the example's scope returns, whether the example returned, failed or was cancelled. A thread held at a gate only
-  the example opens has the gate opened by the scope (`withOwnedThreadOpening`), and a thread that supplies what an exit needs
-  (a sender, the scenario that signals the command) is in a scope that encloses that exit. Four shapes have regressions that
-  run twice with one judgement, through the facility and through the deliberately unowned start of `Test.Engine.Unowned`
-  (the negative control, which must fail): a caller parked in the queued callback before it is armed, with its sender and the
-  production session it started; a caller held uninterruptibly by the child it asked to stop; and the 32 signal clients held
-  at their start gate. Select them with `--test-options='--match "#600"'`. A
-  new runtime example belongs in `runtime-tests`, beside that component's own
-  helpers; a headless GLFW example belongs in `glfw-tests`, and one that needs a
-  real native session in `glfw-native-tests`; a console example belongs in root
-  `Console`;
-  in general a new example belongs in the component spec that owns the
-  behaviour it asserts. `lua-host-tests`
-  (`packages/scripting-lua/test/`) owns two components: the bridge's own
-  examples (the module loader's, LFE-9, among them: `--test-options='--match "the module loader"'`, `"the loader's"`,
-  `"stopping the loader"` and `"failures of the engine"`; LFE-11's placed roots, `"placed roots"`, and the export table crossing
-  into Lua by reference, `"an export table crossing"`), and `Protocol` (`Test.Lua.Protocol.Spec`), the pure task,
-  admission, request, subscription, epoch, failure, and stop model in the
-  package's private `model` sublibrary. Select the model's examples with
-  `--test-options='--match Protocol'`; they construct no interpreter, and the
-  group's last example reports that they acquired none. Every VM the suite
-  constructs goes through `Test.Lua.Support.acquireVm`, which is what makes
-  that report the suite's whole construction record. Run one component with
-  `--test-options='--match <Component>'` on the suite that owns it; a selector
-  that matches no example fails the suite rather than reporting a silent pass.
-  Every thread this suite starts is owned (#598): started through
-  `Test.Support.Owned`, with the gates an example alone opens let go by the registered stop,
-  except the `detached` runner and the two starts of the `Reentry` examples, which run inside
-  an owner that may be trapped in a `safe` foreign call and stay in the guard's baseline with
-  their reason recorded at the start. The regression examples for the helpers that start
-  threads, with a negative control each, are `Test.Lua.Ownership`
-  (`--test-options='--match "#598"'`).
-  `lua-runtime-tests` (`packages/scripting-lua/runtime-lua-test/`, composed by
-  `Test.LuaRuntime.Spec`, group `test.scripting-lua-runtime`) owns the runtime
-  adapter's examples (every thread the suite starts is owned, #598: the example bound
-  `Test.LuaRuntime.Support.boundedAfter` ends and joins its watchdog and interrupter before it
-  returns, and the regression examples with their negative controls are
-  `Test.LuaRuntime.Ownership`, `--test-options='--match "#598"'`): readiness, identity, submission and its bounds,
-  settlement, host failures, stop, independent owners, and the refused reply
-  wait from a Lua callback, with real VMs under a real `withSupervision`, the module loader hosted on a scheduled
-  owner (`Test.LuaRuntime.Loading`, `--match 'module loader on a scheduled owner'`, LFE-9; its `placed roots` examples are
-  LFE-11's), the scheduler's `tickQuietBefore` (`Test.LuaRuntime.Scheduler.Requests`), plus
-  the adapter's dependency closure, which needs no VM. It selects and fails on
-  an empty selection the same way.
-  `lua-engine-tests` (`packages/lua-engine/test/`, composed by `Test.LuaEngine.Spec`,
-  group `test.lua-engine`, the CPU project) owns the Lua-first engine's pure
-  configuration boundary (LFE-3): the strict manifest parser's accepted examples,
-  byte and nesting limits, syntax and schema refusals and exact tick conversion, the
-  fixed M1 profile and its smaller validated test profiles, and the package's
-  dependency and import boundary, the manifest and entry boot checkpoint (LFE-6)
-  composed with the content inventory over real temporary folders (`Test.LuaEngine.Boot`), the M1
-  behavior selection and the export-module and loader ceilings the profile gives a VM, the session coordinator
-  (LFE-13, `Test.LuaEngine.Session.*`, `--match Session`: the pure model and its invariants after every step of every sequence of
-  five events, and real Lua on real owners the coordinator starts, with an injected clock, a fake timer, recording sinks and held
-  points: both `init` orders, validation before either root, stop and failure on each side of the gates, the clocks and their
-  limits, the failure policy, the evidence, the stop and drain, construction and cancellation at every step of every acquisition, the
-  teardown protocol of every exit (the all-owner stop barrier, one accounting commit, the drain proof, the registered releases and a retirement
-  published only when proven, each with a control that removes the protection it proves; the logger held at each class of site while a stop, an owner's end, its drain and its retirement go on, because the session's own writer is the only caller of the sink; and every text of the failure record counted in its bound), and a separately compiled client),
-  and the M1 request adapter
-  (LFE-7, `Test.LuaEngine.Request.*`): the busy record, the exact `ready`/`take`/`cancel`/`wait` records, handles
-  and phases, the profile's limits, a texture lease, and required and optional failure, over real Lua instances on
-  a supervised owner with controlled fake providers. The owned texture pipeline (LFE-16, `Test.LuaEngine.Texture.*`) is
-  covered over a real content root, inventory and shared read pool, the real bounded PNG decoder and a gated fake upload
-  backend: the admission banks, the lanes, workers and queues, the stage-by-stage charges, cancellation at every stage,
-  failures, independent loads and release, the close and drain, and a separately compiled public client; its data textures
-  and shared versioned coverage (TRA-15, `Test.LuaEngine.Texture.DataMaps`, `--match 'data textures and shared versioned
-  coverage'`: the image kind reaching the backend as the interpretation, the declared policies refused as `invalid_image`
-  before any upload, the injected 128 MiB account's reservation at the one admission at the worst case then exact, exact fit
-  and one byte short, another consumer's simultaneous charge, accepted work never turned busy, two overlapping versions, a Lua
-  release leaving a consumer's interest, GPU retirement and CPU coverage ending independently, handle reuse, and every end of
-  the work returning its reservation once), the facade's image options (`Test.LuaEngine.Facade.Graphics`) and a second
-  separately compiled client of the generic data-map boundary that cannot forge a retained texture, an account, a reservation
-  or a version. The fixed M1 scene schema (LFE-19, `Test.LuaEngine.Scene.*`, `--match Scene`) is covered on real instances that own real textures behind the injected backend and a controlled sink: the schema's accepted and refused tables, the colour and geometry rules, the limits at the limit and one past under the fixed and smaller profiles, the calling instance's texture authority, refusals as ordinary Lua errors, and the translation to the renderer's snapshot under its validation, draw plan and oracle; the host's per-binding argument limits are `lua-host-tests`' (`Test.Lua.Boundary.ArgumentLimits`) and the non-throwing lease borrow `lua-runtime-tests`' (`Test.LuaRuntime.Instance.Lease.*`). The module coordinator (LFE-11, `Test.LuaEngine.Modules.*`, `--match Modules`): real modules through real VMs on supervised scheduled owners over a real content root, inventory and read pool, with the production reader behind gates and nothing slept, and a separately compiled client. The authoring facade (LFE-12, `Test.LuaEngine.Facade.*`, `--match Facade`): the accepted P-72 example, every call's schema table-driven in every role and phase, instance ownership, the lexical import and the instance-rooted requests, the request records, the role clocks and waits under an injected clock and fake timer, print and warn with their exact bound, the sinks under contention and failure, and a separately compiled client, on real instances over a real content root, inventory and read pool with recording sinks and nothing slept. It starts no window or GPU; its one example of the Lua host's
-  module loader under the fixed profile (`Test.LuaEngine.Loader`, LFE-9) starts an in-process Lua owner. The terrain calls (TRA-5,
-  TRA-23, `Test.LuaEngine.Terrain.*`, `--match Terrain`) run real Lua over the production backed terrain service, on arenas a native
-  host opens over generated ground (`Test.LuaEngine.Terrain.Support`: the host keeps the creator lease, and a script attaches by
-  name or through the published arena; none opens an arena), each script stepped one update at a time by the pump of `Test.LuaEngine.Facade.Support` (its own examples: `Test.LuaEngine.Terrain.Pump`);
-  every example of that set runs in its place on one capability and once more, last, on 2 capabilities
-  ([the pass](test_classification.md#the-multi-capability-pass); the set is named in
-  `Test.LuaEngine.Terrain.Spec`); the storage examples
-  (`Test.LuaEngine.Terrain.Storage`, `Test.LuaEngine.Terrain.StorageFaults`) inject native faults and causal gates through the terrain
-  service's test-only library (`hetoimasia-terrain-runtime:testing`, this suite's fixture `Test.LuaEngine.Terrain.Seam`). A new
-  manifest or profile example belongs there, in the component spec that owns it.
-  Every helper thread `lua-engine-tests` starts is an owned start through `Test.Support.Owned` (#599): the scenario runners
-  (`runScenarioWith`, `runCaught`, `runHeld`), the cancellers, closing threads and workers parked in a held sink, grant or
-  hook, and the two helpers of the texture suite (`withJanitor`, and `withNested`'s helper, which supplies what the nested pipeline's
-  drain waits for and whose scope therefore encloses that exit). However the scope that needed a thread ends, it has ended and been
-  joined before the scope returns, and what only the example can open (the held sink, the pool reader's gates, a recorder's
-  hold) is let go by the same release, before the kill. The shapes have regressions (`Test.LuaEngine.Owned`,
-  `--test-options='--match "the threads the helpers start are owned (#599)"'`) that run twice with one judgement, through the
-  facility and through the previous form of the helper or the deliberately unowned start of `Test.LuaEngine.Unowned` (the negative
-  control, which must fail): the runner's thread when the session's run is cancelled before the scenario started and when the
-  example is cancelled once the session has ended, a canceller waiting for a point never reached, a writer parked in a held sink, and a
-  supplier that is not ended before the exit it serves. The runner's seams (`RunnerSeams`) exist test-side only.
-  `lua-runtime-tests` also owns the host's opt-in admission (`Test.LuaRuntime.Admission.*`, including the caller's instance),
-  the notification of a hook's segments (`Test.LuaRuntime.Instance.Behavior`, `--match 'notification of a hook'`), the elapsed wait through the whole
-  Word64 range (`Test.LuaRuntime.Scheduled.Execution`) and the shared bounded output (`Test.LuaRuntime.Runner.Output`)
-  and `lua-host-tests` the argument checks (`Test.Lua.Boundary.ArgumentChecks`) and the naming of the module whose code runs (`Test.Lua.Boundary.Loader`).
-  `content-tests` (`packages/content/test/`, composed by `Test.Content.Spec`, group
-  `test.content`, the CPU project) owns the content package's anchored native roots, its
-  logical identity policy and, from LFE-6, its bounded whole-folder inventory and verified
-  reads, over temporary trees each example owns. Select a component with
-  `--test-options='--match <Component>'`: `Roots`, `Links`, `Reading`, `Enumeration`,
-  `Lifecycle`, `Opacity`, `Identity`, or `Inventory` with its components `Scan`, `Limits`,
-  `Changes`, `Aliases`, `Reading`, `Lifecycle` and `Inventory boundary`. A new inventory
-  or verified-read example belongs there, in the component that owns the behavior.
-  Selectors moved with their examples: on the root suite, `--match Runtime`,
-  `Resources`, `Recovery`, `Workers`, `Messaging`, `Logging`, `Failures`, and
-  `GLFW` now select nothing and fail; on `runtime-tests`, `--match Supervision`
-  or `--match 'Logging lifetime'` select runtime subgroups as they did at root,
-  and on `glfw-tests` the GLFW group names, such as `--match 'GLFW session'`,
-  select what they selected at root or in the removed window-examples executable.
-- Every helper thread the `foundation-tests`, `runtime-tests` and `asset-image-tests`
-  suites start is an owned start through `Test.Support.Owned` (#597): however the scope
-  that needed it ends (a return, a failed assertion, a timeout of the example, a
-  cancellation) the thread has ended and been joined before the scope returns, and a
-  thread held at a gate only the example can open (an uninterruptible release, a
-  worker parked behind a hook) is let go by the same release, before the kill. A gate
-  opener or observer that supplies what a surrounding exit needs in order to finish
-  encloses that exit. Each suite's helpers are scoped (`withOwner`, `withWaiter`,
-  `withChild`, `withObserving`, `withOpenWhenWaiting`, ...), and each family has an
-  example that ends the scope by a failing body and by a cancellation and judges the
-  thread, with a negative control that applies the same judgement to the previous
-  unowned start and must fail. They are selected, on `foundation-tests`, by
-  `--match 'The owner helper'`, `--match 'The runner of a production scope'`,
-  `--match 'The masked runner'` and `--match 'The waiter helper'`, and on
-  `runtime-tests` by `--match 'The gate opener'`. The controls keep their one raw start
-  in `Test.Foundation.OwnedControl` and `Test.Runtime.OwnedControl`, exempt by binding
-  (see [validation.md](validation.md#the-owned-start-guard)). A new thread in these
-  suites is started through the facility, as the guard requires.
-- `workflow-tests` (`tools/test/`, group `test.workflow`) owns the contracts of
-  the workflow tooling and, since #584 and #588, the shared owned-thread and
-  owned-subprocess facilities and the guard that keeps test sources using them.
-  Select them with
-  `--test-options='--match <name>'`: `the shared owned-thread facility`
-  (`OwnedThread`: every way a scope can end with a thread parked at a gate, each
-  with a negative control that applies the same judgement to a deliberately
-  unowned start and must fail; the thread that ended on its own; the
-  uninterruptible release; the interruptibility the body runs with; since #610 the
-  capability-pinned starts (`withOwnedThreadOn`, `withOwnedThreadOpeningOn`: every
-  ending again, the thread placed and pinned on the capability asked for, a
-  cancellation pending against a masked target from the moment its sender, on the
-  same capability, is seen blocked, a deterministic negative control (a sender
-  blocked delivering to a decoy leaves nothing pending, and the target's effect
-  runs), and a scope cancelled after the target entered its step and before its
-  sender was published that still joins); since #593 the
-  owned bound start (`withOwnedBoundThread`: every ending again, with a plain
-  `forkOS` start as the negative control; the thread is bound and the unbound
-  start is not; the gate the scope opens for a thread that keeps waiting after a
-  kill; the interruptibility the body and the thread run with; and a cancellation
-  already pending when the start returns from its acquisition) and the rescue of
-  the negative controls themselves (a worker registered even when a cancellation
-  is pending as the control starts it, and a stop-and-join that a pending
-  cancellation does not abandon); the
-  cancellation helpers behind the two `Library.hs` helpers and the parked-release
-  orchestration behind `ChildSpec`, with their former unowned forms as controls)
-  `the shared subprocess facility` (`OwnedSubprocess`: a command run to completion
-  (status, both streams beyond a pipe buffer, environment, working directory and
-  input, a descendant holding a pipe open past the drain bound, a run bound that
-  expires on a child that ignores SIGTERM, a cancelled call, and a converted
-  helper that suites call, `Sandbox.run`); a scoped child ended whichever way its
-  scope ends (a return, an exception, the run bound, a cancellation in the body,
-  a failure after the child exists, a cancellation delivered while the release is
-  parked) with its descendant in the group; a leader that exits on SIGTERM or by
-  itself while a descendant ignores it; the escalation (SIGTERM then SIGKILL to
-  the group, no SIGKILL to a child that obeys, nothing to a child that left no
-  member); a reap or a group's end that is not confirmed, injected through the
-  facility's test-side seams; the stream choices and the handles the caller
-  opened; a child that has exited and not been reaped; where a child is placed (a
-  group of its own in the caller's session, or the caller's group with only its
-  identifier signalled); a call that states no bound and is unbounded; and a test-owner
-  process, this very executable re-run with `HETOIMASIA_SUBPROCESS_OWNER` set,
-  whose process group is ended from outside while its body is parked. Each
-  ownership and timeout example has a negative control that applies the same
-  judgement to the library call the converted sites used and must fail),
-  `the hosted subprocess` (`OwnedHost`, #608: every cell of the host's state-by-operation
-  table and every row of its cause table, each example named after its cell; the three
-  abandonment races for a request's handles; a cancellation delivered into each cleanup
-  the host adds; the limit of a body that is not cancellable; and a captured run, the
-  shape the display-helper suites use; none sleeps, and a run bound passes when the
-  example says so) and
-  `The unowned-start guard` (`OwnedStarts`: fixture trees for a new unowned
-  start, an owned start, a baselined start, a stale or shrunken baseline entry, a
-  count raised with its baseline, a new start in a file that has an exempt helper,
-  and the three sites the issue named; then this repository: the guard passes,
-  the baseline has not grown, and every directory it scans is an input of the
-  group). The facility's own sources live in `tools/test-support`, which both
-  `workflow-tests` and `run-native-tests` depend on; the real child helper runs
-  under the same parked-release orchestration in `Test.Run.Native.ChildSpec`
-  (group `test.vulkan-run-native`, selected with `--match 'the child helper'`).
-  A test that starts a thread starts it through `Test.Support.Owned`, and one that
-  starts a subprocess through `Test.Support.Subprocess` (#588 converted the
-  subprocess sites the baseline listed; #608 converted the two display-helper suites,
-  which run the helper on a host of `Test.Support.Subprocess.Host` so that its
-  process group outlives the call, and whose probe calls are one-shot owned calls). `glfw-tests` was converted in #593 and #612: every thread it starts is owned
-  (`Test.GLFW.Support`'s `onThread`, `onBoundThread`, `withDeferredThread`, `withMainThread`,
-  `withMainThreadKeepingContextVia` and the scoped helpers beside the specs that use them), and no
-  baseline entry is left for it. #593 was narrowed by the owner (2026-11-02) and left nine examples
-  to #612, which converted or rescued them: `Owner/Port.hs` `testPortFullReported` and
-  `testFullPortDoesNotBlockExit`, `Owner/Exit/Settlement.hs` `testUnannouncedDirectAttachSettles`,
-  `testUnannouncedClosedSettles` and `testCoherentDestructionSnapshot`, `Owner/Handover.hs`
-  `testHandoffOrder` and `testHandoverRecovery`, `Owner/Failure/Interruption.hs`
-  `testRetirementRecordSurvivesCancellation` (its harasser is an owned start that
-  delivers one cancellation, after the retirement call returned, and the owner's later calls wait for
-  it; under `-N2` the old stream of cancellations outlasted the target's retirement and reached the
-  owner's destruction, which production rightly leaves unverified; a cancellation that interrupts
-  the call instead is its own example), and `Protected.hs`
-  `testStallWarningCancelledAtItsSink` (its supplier and runner are owned; the scope that owns the
-  runner releases the registered owners and the sink's hold before it kills the runner).
-  The seven that hold the owner's startup or its destruction are cut at every boundary of the
-  owner's start by `Test.GLFW.Owner.Fixture.Cut` (`boundaryExamples`, and `boundaryControls` where
-  the fixture without its rescue strands): the private host hooks `ownerBoundary` (called, on the
-  starting thread, with `OwnerBeforePublication` before the owner's handle is published,
-  `OwnerPublished` once it is, `OwnerAwaitingStartup` before the wait for the worker's startup, and
-  `OwnerStarted` after the start has published it) and `ownerWorkerBoundary` (on the worker's
-  thread, which holds the worker before its acknowledgement for the `AwaitingStartup` cut and after
-  it for the `AwaitingEntry` cut), the rig's startup callback, and the body's entry, each ending the
-  run by a failure, a cancellation pending when the boundary is reached, or a cancellation delivered
-  while the run is parked there. A pending cancellation is made pending by a sender pinned to the
-  target's capability (`withOwnedThreadOn`, #610), because across capabilities a throw is a message
-  that is taken in later. The rescue is the exit's own: the wait for the owner's destruction opens
-  the fixture's gate on its first snapshot (`afterDestructionSnapshot`), and the body opens it on
-  every way out (`heldBody`). **The four boundaries before the owner's run action begins (#613)**
-  have no rescue and no control, because the exit has nothing to wait for: the starter withdraws
-  an owner whose worker was drained without running its action, so each of those cells judges that
-  the exit finished without a destruction snapshot, that the backend was asked for nothing, and that
-  the failure, caught on the main thread where it still carries its context, holds the
-  abandoned-start evidence of one drained worker. `Test.GLFW.Owner.Failure.AbandonedStart` holds
-  what the matrix cannot say: an owner whose run began and ended without evidence is still waited
-  for when the start is abandoned afterwards (and the exit retains everything until independent
-  evidence ends the wait), an owner withdrawn from an exit whose quiescence committed before or while
-  it was published has its publications closed, and a worker that ends before it acknowledges while
-  the start's wait returns is withdrawn too (the owner it returns refuses every publication and handover, and a failure or
-  cancellation right after the start returns it finishes the exit; `afterUnacknowledgedExamples`). The examples that hold the
-  conversion to account run in `glfw-tests` (`--match '#593'`), each as an owned
-  example and a negative control: the start-and-wait helper, the bound
-  main-thread helper and the bound start in a session, a deferred thread, a
-  submitter, a waiting admission and a publication parked in an admission or
-  demand hook with its gate closed (`GLFW admission helper threads`), an injector
-  and the helper it never reaches, a runner parked in its construction whose
-  rollback waits at a second gate, and an evidence supplier waiting for an owner
-  that never exists (`GLFW protected host`, `the drain`). `glfw-native-tests` was
-  converted in #594: its `onThread`, `runOwned`'s borrower, the harness's
-  `withForked`, the launch-interruption example's launcher, `wokenWait` and
-  `wokenWaitBy`, the private-session rounds' wakers and the two Wayland scenario
-  workers start their threads through `Test.GLFW.Native.Threads`, which takes the
-  boundness (`Unbound` or `Bound`) in place of a fork primitive, and all 17 of its
-  baseline references (14 sites) left the baseline; `WaylandScenarios.hs:938` was
-  #588's. Its regressions run with no consent in `--match "owns the threads its
-  helpers start"` (under `the native opt-in`), each as an owned example and a
-  negative control through the deliberately unowned start of
-  `Test.GLFW.Native.Unowned`. The thread sites that
-  remain in other suites are a known-debt baseline to be removed by follow-up
-  changes, not to be extended.
+| Suite | Where | Owns |
+| --- | --- | --- |
+| `foundation-tests` | `packages/foundation/test/` | `Logging`, `Resources`, `Failures`, `Recovery`, `Workers`, `Messaging`, `Time`, `Ownership`. Depends on no runtime, GLFW, or console code. |
+| `runtime-tests` | `packages/runtime/test/` | The `Runtime` group: runner, lifecycle, logging lifetime, reporting, supervision, inbox services, opacity, resource smoke, supervised channel and snapshot waits, against real foundation services. Depends on no GLFW or console code. |
+| `glfw-tests` | `packages/glfw/test/` | Every headless GLFW example, over the test seam. It initializes no GLFW and needs no display. |
+| `glfw-native-tests` | `packages/glfw/native-tests/` | Every GLFW example that needs a real native session. |
+| `hetoimasia-tests` | `test/` | `Console`, and in the full-product build `Run`; [below](#the-root-suite). |
+| `lua-host-tests` | `packages/scripting-lua/test/` | The Lua bridge and `Protocol`; [below](#the-lua-suites). |
+| `lua-runtime-tests` | `packages/scripting-lua/runtime-lua-test/` | The runtime adapter; [below](#the-lua-suites). |
+| `lua-engine-tests` | `packages/lua-engine/test/` | The Lua-first engine; [below](#the-lua-suites). |
+| `content-tests` | `packages/content/test/` | Anchored native roots, the logical identity policy, the bounded inventory and verified reads, over temporary trees each example owns. Components: `Roots`, `Links`, `Reading`, `Enumeration`, `Lifecycle`, `Opacity`, `Identity`, and `Inventory` (`Scan`, `Limits`, `Changes`, `Aliases`, `Reading`, `Lifecycle`, `Inventory boundary`). |
+| `asset-image-tests` | `packages/asset-image/test/` | The image codecs, the bounded PNG preflight and decoder, and, in `Test.Asset.Image.DataMap`, the `DecodeData` policy, the binary-coverage plane, the exact normalized sampling rule and the `unit-normal-rgb-v1` validator. |
+| `terrain-tests` | `packages/terrain/test/` | The pure terrain kernel, discovery included; [below](#the-terrain-suites). |
+| `terrain-render-2d-tests` | `packages/terrain-render-2d/test/` | The pure planner and picker, the terrain material's model, and the map assets; [below](#the-terrain-suites). |
+| `terrain-runtime-tests` | `packages/terrain-runtime/test/` | The terrain service, its temporary store and its storage backend; [below](#the-terrain-suites). |
+| `workflow-tests` | `tools/test/` | The workflow tooling, the shared owned-thread and owned-subprocess facilities, and the guard that keeps test sources using them. |
+
+The other suites. A command that is not written here is in
+[Focused suites](#focused-suites) or is the one of the named validation group; a local
+probe's command and conditions are in
+[the probe inventory](test_classification.md#local-probe-inventory).
+
+| Suite | Where | Owns | Must not | Command or group |
+| --- | --- | --- | --- | --- |
+| `math-tests` | `packages/math/` | vector, matrix, transform and projection contracts | need a native prerequisite | `test.math` |
+| `gpu-model-tests` | `packages/gpu-vulkan/model/` | the pure retention and frame model, with scripted time | use a Vulkan device | `test.vulkan` |
+| `diagnostics-tests` | `packages/gpu-vulkan/diagnostics/` | the C validation capture and its diagnostic lifetime, with injected sinks | use a Vulkan device | `test.vulkan-diagnostics` |
+| `render-api-tests` | `packages/render-api/` | the texture handle and its external-client boundary | need a native prerequisite | `test.render-api` |
+| `render-2d-tests` | `packages/render-2d/` | snapshot validation, the view mapping, the instance layout, opacity | need a native prerequisite | `test.render-2d` |
+| `render-2d-oracle-tests` | `packages/render-2d-oracle/` | the oracle's expected pixels, indeterminate cases and refusals | need a native prerequisite | `test.render-2d-oracle` |
+| `lua-domains-tests` | `samples/lua-domains/` | the two-domain sample's contract | sleep | `test.lua-domains` |
+| `glfw-native-tests` on Wayland | `packages/glfw/native-tests/` | the `GLFW native/on an isolated Wayland session` examples, under `tools/display/wayland.sh` | run outside the isolated compositor | `test.glfw-wayland`; the whole suite is `test.glfw-native`, `cabal test glfw-native-tests` |
+| `workflow-tests` | `tools/test/` | see above | | `cabal test workflow-tests` |
+| `x11-helper-tests`, `wayland-helper-tests` | `tools/x11-test/`, `tools/wayland-test/` | the display helpers' isolation, failure and cleanup, over stub programs | open a desktop | local probes |
+| `lua-hazard-probes` | `packages/scripting-lua/hazard-test/` | deliberately nonterminating Lua in a child | join the routine host suite | local probe |
+| `lua-forced-exit-probe` | root package, `probe/` | the forced exit on a second signal during a stuck stop | | local probe |
+| `lua-domains-profile` | `samples/lua-domains/` | the sample's profile figures | assert a threshold | local probe |
+| `run-native-repeat-probe` | root package, `run-native-repeat/` | repeated full native runs, on Darwin | run without the owner's request: it holds the desktop for the whole batch | local probe |
+| `terrain-storage-probe` | `packages/terrain-runtime/probe/` | [below](#the-terrain-suites) | run without its fixture | local probe |
+| `allocator-parity-probe` | `packages/gpu-vulkan/native/probe/` | figures of the VMA integration | be a catalog group | [outside the catalog](test_classification.md#outside-the-catalog) |
+
+### The root suite
+
+`hetoimasia-tests` (composed by `Test.Engine.Spec`) is **profile-dependent**:
+
+- In the default and CPU builds it owns only `Console`, the executable's startup and
+  exit mapping, run as a child process. It depends on no GLFW package, and its second
+  source directory, `test-cpu/`, adds nothing.
+- In the full-product build (the Vulkan project, flag `full-product`, group
+  `test.vulkan-headless`) it also owns `Run` (`test-full/`): the `hetoimasia run`
+  command's grammar and exit status as pure functions, the production host's empty
+  request and validation record, the composition over real temporary content with no
+  graphics, the built executable's usage, help and boot refusals, and the suite's own
+  binary as a child under real signals. None acquires a native session, reads consent
+  or opens a window.
+
+### The Lua suites
+
+**`lua-host-tests`** owns the bridge's examples and `Protocol`
+(`Test.Lua.Protocol.Spec`), the pure task, admission, request, subscription, epoch,
+failure and stop model in the private `model` sublibrary.
+
+- `--match Protocol` constructs no interpreter, and the group's last example reports
+  that it acquired none. That report is the suite's whole construction record only
+  because **every VM the suite constructs goes through `Test.Lua.Support.acquireVm`**.
+- The module loader: `--match "the module loader"`, `"the loader's"`, `"stopping the
+  loader"`, `"failures of the engine"`, `"placed roots"`, and `"an export table
+  crossing"`.
+- `Test.Lua.Boundary.ArgumentChecks` and `Test.Lua.Boundary.ArgumentLimits` own the
+  argument checks and the per-binding limits, and `Test.Lua.Boundary.Loader` the
+  naming of the module whose code runs.
+
+**`lua-runtime-tests`** (composed by `Test.LuaRuntime.Spec`) owns readiness, identity,
+bounded submission, settlement, host failures, stop, independent owners, and the
+refused reply wait from a Lua callback, with real VMs under a real `withSupervision`.
+It also owns:
+
+| Subject | Module or selector |
+| --- | --- |
+| the module loader on a scheduled owner | `Test.LuaRuntime.Loading`, `--match 'module loader on a scheduled owner'` |
+| the scheduler's `tickQuietBefore` | `Test.LuaRuntime.Scheduler.Requests` |
+| the host's opt-in admission, the caller's instance included | `Test.LuaRuntime.Admission.*` |
+| the notification of a hook's segments | `Test.LuaRuntime.Instance.Behavior`, `--match 'notification of a hook'` |
+| the non-throwing lease borrow | `Test.LuaRuntime.Instance.Lease.*` |
+| the elapsed wait through the whole Word64 range | `Test.LuaRuntime.Scheduled.Execution` |
+| the shared bounded output | `Test.LuaRuntime.Runner.Output` |
+| the adapter's dependency closure, which needs no VM | the suite |
+
+**`lua-engine-tests`** (composed by `Test.LuaEngine.Spec`) starts no window or GPU. Most
+examples run real Lua on real supervised owners, over a real content root, inventory and
+read pool. Among the injected parts:
+
+- **sessions**: the clock, the timer, the sinks and the held points;
+- **requests**: the providers, their banks and the lease resources;
+- **textures**: the upload backend, which is a gated fake; the PNG decoder is the real
+  bounded one;
+- **scenes**: the backend behind real textures and leases, and the sink;
+- **modules**: gates in front of the production reader;
+- **the facade**: the clock, the timer and the sinks.
+
+Separately compiled clients cover the public boundary, and the data-map one shows that a
+client cannot forge a retained texture, an account, a reservation or a version. A new
+manifest or profile example belongs here.
+
+| Component | Module or selector |
+| --- | --- |
+| the manifest, the fixed M1 profile, the package's dependency and import boundary | the configuration specs, pure |
+| the manifest and entry boot checkpoint | `Test.LuaEngine.Boot` |
+| the session coordinator | `Test.LuaEngine.Session.*`, `--match Session` |
+| the M1 request adapter | `Test.LuaEngine.Request.*` |
+| the owned texture pipeline | `Test.LuaEngine.Texture.*` |
+| data textures and shared versioned coverage | `Test.LuaEngine.Texture.DataMaps`, `--match 'data textures and shared versioned coverage'` |
+| the fixed M1 scene schema | `Test.LuaEngine.Scene.*`, `--match Scene` |
+| the module coordinator | `Test.LuaEngine.Modules.*`, `--match Modules` |
+| the authoring facade | `Test.LuaEngine.Facade.*`, `--match Facade` |
+| the host's module loader under the fixed profile | `Test.LuaEngine.Loader`; it starts an in-process Lua owner |
+| the terrain calls | `Test.LuaEngine.Terrain.*`, `--match Terrain` |
+
+- **The terrain calls** run real Lua over the production backed terrain service, on
+  arenas a native host opens over generated ground (`Test.LuaEngine.Terrain.Support`).
+  The host keeps the creator lease and a script attaches by name or through the
+  published arena; **no script opens an arena**. Each script is stepped one update at a
+  time by the pump of `Test.LuaEngine.Facade.Support`, whose own examples are
+  `Test.LuaEngine.Terrain.Pump`.
+- Every example of the terrain set (named in `Test.LuaEngine.Terrain.Spec`) runs in its
+  place on one capability and once more, last, on 2
+  ([the pass](test_classification.md#the-multi-capability-pass)).
+- `Test.LuaEngine.Terrain.Storage` and `StorageFaults` inject native faults and causal
+  gates through the test-only library `hetoimasia-terrain-runtime:testing`; the fixture
+  is `Test.LuaEngine.Terrain.Seam`.
+
+### The terrain suites
+
+**`terrain-tests`.** The knowledge model's contract (initial knowledge, paired removal
+and obligation candidates, bounded resumable batches, queries, replay from retained
+records, limits and allowances, stale and foreign candidates) belongs to
+`Test.Terrain.Discovery`. Its driver and flood-and-knowledge oracle are
+`Test.Terrain.DiscoveryHarness`, over the independent portal and flood oracle
+`Test.Terrain.ConnectivityOracle`; `Test.Terrain.StatedSource` builds function ground
+from data `Test.Terrain.Model` reads.
+
+**`terrain-render-2d-tests`.** Every example reads committed files or writes temporary
+directories; none starts a thread, a process or a window.
+
+- `Test.TerrainRender2D.MapAssets` owns the canonical cutout and unit-normal maps under
+  `packages/terrain-render-2d/test-data/content/textures/facemap/` and their generator
+  `terrain-mapgen`, whose `--check` is read-only. A new asset or generator rule belongs
+  there. The loader that consumes the maps, and the device's raster, depth and sampling
+  agreement, do not.
+- The cell-quad planner and coverage picker are `Test.TerrainRender2D.Cells`
+  (representation and order, against the independent view-ray oracle of
+  `CellFixtures`), `CellsCoverage` (raster and texel conventions), `CellsProgress`
+  (pending, reveal, offload and reload, bounded resumable steps), `CellsWork`,
+  `CellsClient` (the package boundary) and `CellsEvidence`. A new rule of that path
+  belongs there.
+- `CellsWork` holds the one work meter: no step charges more than `clStepWork`. Each
+  input dimension is grown 1, 10 and 100 times. The meter must read the same at every
+  size and at most 8,192, except for viewport and margin, which are held only to that
+  bound; a step's allocation may exceed the smallest size's by at most 10 % plus
+  16,384 bytes.
+- `CellsEvidence` writes its record only when `HETOIMASIA_TRA16_EVIDENCE_DIR` names a
+  directory.
+
+**`terrain-runtime-tests`** (composed by `Test.TerrainRuntime.Spec`) drives the
+production service through controlled gates (`Probe`), so no example sleeps, and every
+wait is bounded.
+
+- Examples whose guarantee depends on concurrency run a second time, last, on 2
+  capabilities; those that check a settled result run once
+  ([the pass](test_classification.md#the-multi-capability-pass)). The by-hand control is
+  `terrain-runtime-tests --capability-control +RTS -N<K> -RTS`.
+- **The temporary store** is `Test.TerrainRuntime.Store.*`, with no file, thread or
+  clock. Its implementation is a private library of the package, reached by the suite
+  alone; a separately compiled client covers the public store interface. Its long
+  families run at bounded representatives, the pure ones in parallel, with fixtures
+  built on first read ([rule, budget and full
+  depth](test_classification.md#the-suites-budget-and-its-parallel-group)).
+- **The storage backend** is `Test.TerrainRuntime.Storage.*`: the deterministic safety
+  cases of the reserved backing files and the two I/O workers, against real files on the
+  filesystem the suite runs on, through the production service and native adapter. A
+  recording seam observes the native calls and holds or faults one; **nothing substitutes
+  a backend**. Components: `Open`, `Io`, `Lifetime`, `Growth`, `Memory`, `Opacity`. A new
+  deterministic storage case belongs here; **capacity, latency and filesystem experiments
+  belong to the probe below, never to this suite**.
+- Every ground is stated by a function, except for one arena opened over a recipe to
+  check its two-cell ceiling. What only the frozen recipe has (a sealing replacement, a
+  closure's build, the compile's bound and account, the validation of a recipe at an open)
+  has no example.
+
+**`terrain-runtime-full-depth-tests`** (`packages/terrain-runtime/full/`, optional group
+`test.terrain-runtime-full-depth`) owns the complete original parameters of the families
+the routine suite bounds: the `fullSpec` of `Test.TerrainRuntime.Store.Rebalance`,
+`Scattered`, `Large`, `Protocol`, `History`, `Trees`, `Evidence`, `Fuzz`, `FuzzTrees`
+and `Cycles`, and of `Test.TerrainRuntime.Regional` (every cell of the ten held regions
+of each of seven stated grounds, compared with the live reads and the independent
+expectation; the routine suite holds one region with every fixture's shape, compares
+every cell with the expectation, and compares with the live reads only the shapes'
+cells, the cells beside them and one plain column).
+
+- It re-runs the unchanged examples of those modules, so base-equivalent coverage is the
+  routine run plus this run.
+- **A new family bounded in the routine suite adds its `fullSpec` here.**
+- `--test-option=--match --test-option="TRA-20 evidence"` prints the figures
+  `evidence/terrain/tra20/README.md` quotes; the routine suite prints them at its own
+  depth.
+
+**`terrain-storage-probe`** (`packages/terrain-runtime/probe/`, optional group
+`test.terrain-storage-qualification`) owns the real-platform qualification of the
+production backend on a capped, disposable volume, macOS/APFS on Darwin and ext4 on Linux.
+A run qualifies the backend only when the minimum, a middle and the default allowance
+are each reserved and proven, every page is written and read back, with the volume exhausted a rewrite
+succeeds and a growth is refused, a failed release is retained and retried, the space comes
+back after the last close, and an unqualified filesystem and the sparse control are refused.
+**It fills a volume, so it refuses to run except against the fixture
+`tools/terrain-storage/` makes.** Run it through the lab, in the candidate checkout of each
+platform: `quruntul --repo . test --target terrain-storage-probe --ref HEAD`; see
+[the evidence](evidence/terrain/tra21/README.md).
+
+Neither probe has a CI worker route. Neither is ever selected by an affected path or a
+routine suite command, and neither may be named in a pull-request request.
+
+### Owned helpers
+
+A new thread in any suite starts through `Test.Support.Owned` and a new subprocess through
+`Test.Support.Subprocess` (`tools/test-support`), as
+[the guard](validation.md#the-owned-start-guard) requires. The rules every suite's helpers
+follow:
+
+- **However the scope that needed a thread ends** (a return, a failed assertion, a timeout
+  of the example, a cancellation), the thread has ended and been joined before the scope
+  returns.
+- A thread held at a gate only the example or the scope can open is let go **by the same
+  release, before the kill** (`withOwnedThreadOpening`).
+- **A helper that supplies what a surrounding exit needs in order to finish** (a gate
+  opener, a sender, an evidence supplier, an observer) **is in a scope that encloses that
+  exit.**
+- A regression runs twice with one judgement, through the facility and through the
+  deliberately unowned start or the helper's previous form. The second is the negative
+  control and must fail. The control's own stop-and-join is independent of the facility
+  and uninterruptible, so a cancellation cannot leave its thread behind.
+- A cancellation that must be pending against a masked target is sent by a thread pinned
+  to the target's capability (`withOwnedThreadOn`): across capabilities a throw is a
+  message that is taken in later.
+
+| Suite | Its helpers and exceptions | Regressions |
+| --- | --- | --- |
+| `workflow-tests` | The facilities themselves, and `Test.Support.Subprocess.Host` for the display-helper suites. The subprocess owner examples re-run this executable with `HETOIMASIA_SUBPROCESS_OWNER` set. | `--match` `the shared owned-thread facility`, `a thread pinned to a capability`, `the shared subprocess facility`, `the hosted subprocess`, `The unowned-start guard` |
+| `foundation-tests`, `runtime-tests`, `asset-image-tests` | `withOwner`, `withWaiter`, `withChild`, `withObserving`, `withOpenWhenWaiting`, ... | `--match` `The owner helper`, `The runner of a production scope`, `The masked runner`, `The waiter helper`; on `runtime-tests` `The gate opener` |
+| `hetoimasia-tests` | | `--match "#600"` |
+| `lua-host-tests` | **Three starts are deliberately not owned**: the `detached` runner and two of the `Reentry` examples run inside an owner that may be trapped in a `safe` foreign call. They stay in the guard's baseline. | `Test.Lua.Ownership`, `--match "#598"` |
+| `lua-runtime-tests` | The example bound `Test.LuaRuntime.Support.boundedAfter` ends and joins its watchdog and interrupter before it returns. | `Test.LuaRuntime.Ownership`, `--match "#598"` |
+| `lua-engine-tests` | `runScenarioWith`, `runCaught`, `runHeld`, `withJanitor`, `withNested` (its helper supplies what the nested pipeline's drain waits for). The runner's seams (`RunnerSeams`) exist test-side only. | `Test.LuaEngine.Owned`, `--match "the threads the helpers start are owned (#599)"` |
+| `glfw-tests` | `Test.GLFW.Support`'s `onThread`, `onBoundThread`, `withDeferredThread`, `withMainThread`, `withMainThreadKeepingContextVia` | `--match '#593'` |
+| `glfw-native-tests` | `Test.GLFW.Native.Threads`, which takes the boundness (`Unbound` or `Bound`) in place of a fork primitive | `--match "owns the threads its helpers start"`, with no consent |
+| `run-native-tests` | The child helper `Test.Run.Native.Child` | `Test.Run.Native.ChildSpec`, `--match 'the child helper'` |
+
+**The graphics owner's start in `glfw-tests`.** `Test.GLFW.Owner.Fixture.Cut` cuts the
+examples that hold the owner's startup or destruction at every boundary of the start: the
+private host hooks `ownerBoundary` (on the starting thread: `OwnerBeforePublication`,
+`OwnerPublished`, `OwnerAwaitingStartup`, `OwnerStarted`) and `ownerWorkerBoundary` (on the
+worker's thread), the startup callback, and the body's entry. Each cut is a failure, a
+pending cancellation, or a cancellation delivered while the run is parked.
+
+- The rescue is the exit's own: the wait for the owner's destruction opens the fixture's
+  gate on its first snapshot (`afterDestructionSnapshot`), and the body opens it on every
+  way out (`heldBody`).
+- **The four boundaries before the owner's run action begins have no rescue and no
+  control**, because the exit has nothing to wait for: the starter withdraws an owner whose
+  worker was drained without running its action. Those cells judge that the exit finished
+  without a destruction snapshot, that the backend was asked for nothing, and that the
+  failure holds the abandoned-start evidence of one drained worker.
+- `Test.GLFW.Owner.Failure.AbandonedStart` holds what the matrix cannot say: an owner
+  whose run began and ended without evidence is still waited for after an abandoned
+  start, and the exit retains everything until independent evidence ends the wait; an
+  owner withdrawn from an exit whose quiescence committed before or while it was
+  published has its publications closed; and a worker that ends before it acknowledges
+  while the start's wait returns is withdrawn too, so the owner it returns refuses every
+  publication and handover, and a failure or cancellation right after that start still
+  finishes the exit.
+- **A stream of cancellations is not one cancellation**: under `-N2` it can outlast the
+  target's retirement and reach the owner's destruction, which production rightly leaves
+  unverified. `testRetirementRecordSurvivesCancellation` therefore delivers exactly one,
+  after the retirement call returned.
 
 ## Vulkan suites
 
-- The Vulkan native backend and window integration packages, the 2D
-  renderer's Vulkan recorder (`packages/render-2d-vulkan`), the terrain
-  material for it (`packages/terrain-render-2d-vulkan`, TRA-17, with the pure
-  `packages/terrain` and `packages/terrain-render-2d` as prerequisites), and the
-  triangle, sprites, image2d and scene3d samples, build only through `cabal.project.vulkan`, by
-  `bash tools/vulkan/run.sh`. Its test mode runs their headless suites
-  (`native-tests`, `shader-tests`, `integration-tests`, `triangle-tests`,
-  `sprites-tests`, `image2d-tests`, `scene3d-tests`, `render-2d-vulkan-tests`,
-  `terrain-render-2d-vulkan-tests` (the terrain material's declaration, record
-  conversion and draw path, device-free),
-  the Lua-first engine's graphics adapter's `lua-engine-graphics-tests`, and the root package's
-  full-product `hetoimasia-tests`) — the group `test.vulkan-headless` — and needs no consent. The native suite `vulkan-native-tests` (`test.vulkan-native`) opens
-  windows and presents on macOS, so it takes the same desktop opt-in, under the
-  same standing approval, as `glfw-native-tests`; on Linux its runner starts an
-  isolated X11 display, and `test.vulkan-wayland` runs it on the isolated
-  headless Wayland compositor. See [gpu_backend.md](gpu_backend.md#the-native-suite).
-  Its terrain material scenarios (TRA-17, Q-13) draw the cell-quad plans of the
-  terrain arena through the existing fixed-quad and material ABI over the packed
-  colour and normal atlases into surface-free targets with a real `D32_SFLOAT`
-  depth image and judge every pixel against the render-2d oracle (given the
-  material's model) and against an independent hand model of the quad contract; they
-  create no window and fail (never skip) where the device chooses another depth
-  format. `tra17-terrain-ci` is the bounded required selection (in the complete
-  profile, inside the 20-second child deadline). **`tra17-terrain` is the complete
-  Q-13 qualification and is run directly, not part of `--complete`**
-  (`optInScenarios` in `Test.GPU.Vulkan.Native.Private`, an explicit documented
-  exclusion, not an Hspec filter); a direct child run has no parent deadline:
+The Vulkan native backend and window integration packages, `packages/render-2d-vulkan`,
+`packages/terrain-render-2d-vulkan`, the Lua-first engine's graphics adapter
+(`packages/lua-engine-graphics`), and the triangle, sprites, image2d and scene3d samples
+build only through `cabal.project.vulkan`, by `bash tools/vulkan/run.sh`.
+
+**Headless**, group `test.vulkan-headless`, the runner's test mode, no consent and no
+device: `native-tests`, `shader-tests`, `integration-tests`, `triangle-tests`,
+`sprites-tests`, `image2d-tests`, `scene3d-tests`, `render-2d-vulkan-tests`,
+`terrain-render-2d-vulkan-tests`, `lua-engine-graphics-tests`, and the full-product
+`hetoimasia-tests`.
+
+**Native.** Each suite's `--complete` run opens windows on macOS, although some subgroups open
+none. It runs under the owner's standing approval when an issue or pull request needs it, with
+`HETOIMASIA_NATIVE_SESSION=desktop` on the one command; on Linux the runner starts an
+isolated X11 display. Each runs as
+`bash tools/vulkan/run.sh native SUITE -- --complete`, which builds nothing and refuses an
+executable whose recorded [build identity](validation.md#a-native-runs-build-identity) is
+missing or stale; `-- --match '...'` selects one subgroup, and an empty selection fails.
+
+| Suite | Group |
+| --- | --- |
+| `hetoimasia-gpu-vulkan-glfw:test:vulkan-native-tests` | `test.vulkan-native`, and `test.vulkan-wayland` on the isolated headless Wayland compositor; see [gpu_backend.md](gpu_backend.md#the-native-suite) |
+| `hetoimasia:test:run-native-tests` | `test.vulkan-run-native` |
+| `hetoimasia-lua-engine-graphics:test:lua-engine-graphics-native-tests` | `test.vulkan-lua-engine-native` |
+
+### `vulkan-native-tests`: the terrain material
+
+The terrain material scenarios draw the cell-quad plans of the terrain arena through the
+existing fixed-quad and material ABI over the packed colour and normal atlases, into
+surface-free targets with a real `D32_SFLOAT` depth image. They judge every pixel against
+the render-2d oracle and against an independent hand model of the quad contract. They create
+no window and **fail, never skip**, where the device chooses another depth format.
+
+- `tra17-terrain-ci` is the bounded required selection, in the complete profile, inside the
+  20-second child deadline.
+- **`tra17-terrain` is the complete Q-13 qualification and is run directly, not part of
+  `--complete`** (`optInScenarios` in `Test.GPU.Vulkan.Native.Private`, an explicit exclusion
+  and not an Hspec filter). A direct child run has no parent deadline:
 
   ```sh
   HETOIMASIA_NATIVE_SESSION=desktop HETOIMASIA_VALIDATION_EVIDENCE=DIR \
     bash tools/vulkan/run.sh native hetoimasia-gpu-vulkan-glfw:test:vulkan-native-tests -- --private-roots tra17-terrain
   ```
 
-  It reads the committed atlases under `packages/terrain-render-2d/test-data/content/textures/terrain-atlas/`
-  through the bounded decoder. The terrain case's own upload configuration allows a
-  4 MiB single upload request (the packed normal atlas is 1,179,648 bytes); it is
-  the harness's staging bound, not a texture-admission bank. Its evidence is under
-  `docs/evidence/terrain/tra17/`; the replaced `tra8-terrain` captures under
-  `docs/evidence/terrain/tra8/` are labelled history of the per-face model.
-  Every helper thread `diagnostics-tests`, `native-tests`, `integration-tests`,
-  `render-2d-vulkan-tests` and the `allocator-parity-probe` start is an owned start
-  through `Test.Support.Owned` (#595): however the scope that needed it ends (a return, a
-  failed assertion, a timeout of the example, a cancellation) it has ended and been
-  joined before the scope returns. A thread held where only the scope can reach it (a
-  hold, a gate, a scene transition's hook) is let go by the same release, before the kill,
-  and an evidence supplier, the helper that publishes what a run's exit needs in order to
-  finish, is in a scope that encloses that exit (`withRunHelper` of
-  `Test.GPU.Vulkan.GLFW.StandIn`). The shared helpers are `onOtherThread` and
-  `withOtherThread` (`Test.GPU.Vulkan.Native.Threads`), `withOwnedThreads` (the
-  diagnostics `Support`), `onOtherThread`, `withRunHelper` and the `ProceedGate` of the
-  integration `StandIn`; the integration suite's example bound, `Bound.hs`, is not
-  converted and is recorded as three audited helpers (see
-  [validation.md](validation.md#the-owned-start-guard)). Five shapes have regressions
-  that run twice with one judgement, through the facility and through the deliberately
-  unowned start of each suite's `Unowned` module (the negative control, which must fail):
-  the start-and-wait helper, the stepper parked at a held creation with the killer aimed at
-  it, a producer held after announcing itself with the lifetime closing around it, an
-  evidence supplier (also judged alive when the exit it serves begins), and the thread
-  parked in a scene transition with the thrower aimed at it. Select them with
-  `--test-options='--match "#595"'` on `native-tests` and `diagnostics-tests`, and on
-  `integration-tests` with `--match "#595"`, `--match "owns the thread parked"` and
-  `--match "negative control"`.
-  Every helper thread `vulkan-native-tests` starts is an owned start through `Test.Support.Owned` (#596): the shared fixture's
-  borrower (the Hspec run, served by the process main thread), the interrupted-launch launcher of `a bounded child launcher`,
-  the interaction probe's scene thread, the retention case's watcher (its scope is the whole case, because the watcher supplies the
-  evidence the host's exit waits for), the bound discharger of the bridge case (`withOwnedBoundThread`), and the killers and workers
-  of the construction and publication examples, which are pinned to one capability (`withOwnedThreadOn`; the killer is started with
-  the worker and outlives the arm, `Test.Vulkan.Proof.PendingCancellation`). However the scope that needed a thread ends, it has ended
-  and been joined before the scope returns. The consent-free regressions are in the suite's approval-free group, `--match "without a
-  native session"`: `a bounded child launcher` (the launcher and its child, by a failure and by a cancellation) and `the shared
-  fixture's borrower is owned (#596)` (a cancellation while serving is idle, while the stand-in session is served, and after a session
-  failure the dispatch caught, with and without a following cancellation (the wait for the borrower after a reported failure is
-  bounded, so a parked borrower is stopped and joined and the dispatch raises), and a cancellation that escapes the session). Each runs twice with one judgement, through the facility
-  and through the deliberately unowned start of `Test.GPU.Vulkan.Native.Unowned` (the negative control, which must fail). The controls' own
-  stop-and-join is uninterruptible, and `the negative controls' own cleanup (#596)` holds that to account (a cancellation while its
-  kill is blocked, and the example cancelled before the worker is let go, each with its control), as the GLFW native suite's does
-  (#594). The fixture's
-  seams (`runSharedWith`) exist test-side only. The pinned start's own examples, with a plain `forkOn` control, are in `workflow-tests`
-  (`--match "a thread pinned to a capability"`).
-  The generic run command's real-device suite `run-native-tests` (the root package, `run-native-test/`,
-  full-product build only, group `test.vulkan-run-native`) takes the same desktop consent as the other
-  window-opening native suites, under the same standing approval, and the runner starts an isolated X11
-  display on Linux. It runs the command's production composition with real windows (the shipped
-  content's scene adopted and a genuine native close delivered through
-  `Hetoimasia.GLFW.NativeCheck`, a script that quits, a required texture that cannot be read, and the
-  assembled facade's capacity behavior), and starts the built full-product `hetoimasia run` as a child
-  of the suite, named by the runner in `HETOIMASIA_RUN_EXECUTABLE`, for exactly one SIGTERM and exit
-  130, twice: with Vulkan validation not requested, and with `--vulkan-validation` (LFE-28), where the
-  layer and synchronization validation must be recorded as requested and enabled (a layer missing from
-  the prefix fails the case), the layer must announce itself to the diagnostic capture (the child runs
-  with `HETOIMASIA_DEBUG=gpu.vulkan.diagnostics`) with synchronization validation among its enables, and
-  the diagnostic verdict must be clean through teardown. Each case sends the
-  signal only after the resolved root, the validation record and the session's start gate, and requires
-  `failures=0 verdict=VerdictInterrupted`. The suite's child helper (`Test.Run.Native.Child`) has its own harness examples first
-  (`Test.Run.Native.ChildSpec`: a failure part-way through acquisition, a cancellation during the release, a child that
-  cannot be confirmed reaped or drained, the body's failure preserved), run against `/bin/sh` children with no native session. It is built, with the executable it launches, in the group's preparation stage
-  (`bash tools/vulkan/run.sh build hetoimasia:exe:hetoimasia hetoimasia:test:run-native-tests`) and run by
-  `bash tools/vulkan/run.sh native hetoimasia:test:run-native-tests -- --complete`, which builds nothing and presents the
-  build identity the preparation recorded (see [validation.md](validation.md#a-native-runs-build-identity)). It
-  captures no pixel and reads no window back in its smoke cases. See [run_command.md](run_command.md).
-  Its `Lua native milestone` subgroup (LFE-25, [#540](https://github.com/coghex/hetoimasia/issues/540), selectable alone with
-  `--match 'Lua native milestone'` and part of `--complete`) is the final qualification of native windows: a two-instance harness composed through
-  the public Haskell interfaces over a host the suite composes with the validation layer and synchronization validation (one UI VM with two
-  engine-owned instances of the shipped content, an independent logical owner, one PNG path requested by both) whose diagnostic verdict fails on any
-  issue; one instance ended while its accepted scene holds its released texture, with its texture read held at the pool's reader and with its
-  window creation outcome withheld, each with the peer kept live; resize, minimize and restore through the public window commands with the metrics
-  actually reported and the published revision unchanged (the restore is the regression check for #581); a genuine platform-delivered user close
-  of either window as one whole-session quit; a labelled injected clean refusal; the unwinding of a failing scenario; and the actual built command with
-  `--vulkan-validation` as an owned child (a genuine `WM_DELETE_WINDOW` close with exit 0, a logical failure leaving the UI on the exact red clear until a
-  close with exit 1, a Lua quit with exit 0). On the isolated X11 display each window is captured through the external helper
-  `tools/x11-window/x11_window.py` (identity-checked, lossless, judged against landmarks written from the fixture) and the captures are
-  retained with records and checksums in [the evidence](evidence/lua_first_native/README.md); its device-free examples run in `test.workflow`, and
-  its preparation (`prepare`) fails rather than skips. macOS has no OS capture: the unattended receipt (`--complete`) records the owner's visual
-  confirmations as pending and never holds, and the supervised run (the desktop consent with the narrower `--match` selection) holds at each
-  checkpoint for the operator's line on standard input, bounded.
-  The adapter's real-device suite `lua-engine-graphics-native-tests`
-  (`packages/lua-engine-graphics`, group `test.vulkan-lua-engine-native`) enters
-  the same kind of session: it starts the production graphics owner with no
-  surface, loads real PNGs through the texture pipeline and the production
-  backend, and reads the device's evidence back. Its subgroup `window provider`
-  (LFE-18) opens real windows: two instances' visible windows on one protected
-  host, an empty scene published to each after the owner's admission, one
-  instance ended with its window destroyed after retirement while the other's
-  stays usable, a cancelled real creation, and a genuine native close made through
-  `Hetoimasia.GLFW.NativeCheck`, routed to one session stop. It takes the same
-  desktop consent as `vulkan-native-tests`, under the same standing approval (on
-  macOS `HETOIMASIA_NATIVE_SESSION=desktop` on the one command; on Linux the
-  runner starts its own X11 display), and is built in the group's preparation
-  stage and run by
-  `bash tools/vulkan/run.sh native hetoimasia-lua-engine-graphics:test:lua-engine-graphics-native-tests -- --complete`, which builds
-  nothing and refuses an executable whose recorded build identity is missing or stale;
-  the subgroup alone by the same command with `-- --match 'window provider'`. Its
-  headless counterpart is the `window provider` group of `lua-engine-graphics-tests`
-  (group `test.vulkan-headless`), a gated fake port inside the real request
-  admission, leases and a Lua owner; the shared composition lives in the
-  package's `test-common` directory, not in either suite's spec modules.
-  The `does work linear in …` examples of `lua-engine-graphics-tests` bound the work of the backend's pump and of the fake owner by what
-  they examine, never by time (#679). `withBackendObserved` and `Test.LuaEngine.Graphics.Work` charge candidates and records by site, and
-  the fake keeps its history in counted collections that charge what each operation traverses. The example over the Lua scenario (it reads
-  the same run of the thousand-texture scenario as the example that keeps its count, its sixteen request places and its 8 s bound, and
-  compares it with 250) asserts, with threads running freely, only what no interleaving moves: the most one operation or pump evaluation
-  charged at each site, the committed units for each texture, and the sixfold bound at the sites its own operations fix. The mass-release
-  examples (250 to 2000 textures released at once with the release lane full) run with no concurrency in what they measure: the pump and the
-  fake owner are advanced by the example one step at a time (`withBackendUnpumped`, `pumpOnce`, `ownerOnce`, `settle`), in a named order
-  (`Alternating`, or `PumpToBlock`), the same at every size, and assert the sixfold bound at every site under each schedule separately. The seams that stepping needs live in the package's private `internal` sub-library, and `Test.LuaEngine.Graphics.Boundary` compiles external clients to show that the public library exposes none of them. A
-  further example asserts that the textures waiting for a full lane are released in the order of their ids, whatever the order they were
-  asked in. The attempts a scheduler restarts are reported and never asserted.
-  Every helper thread `lua-engine-graphics-tests` and `lua-engine-graphics-native-tests` start is an owned start
-  (#599): `withFakeOwner` and the peers rig's `mainLoop` (whose scope encloses the retirement and the windows' teardown, which
-  may wait for a main-thread step), the backend scope forked by `withForkedScope` (whose `forkedJoin` may be made again, so the
-  scope's own join never waits on a signal an example consumed), the scenario threads of the facade, the window coordinator and the
-  native `Facade` and `Pixels` groups, and the native session's bound OS thread that runs the complete profile (`withProfileBeyond`,
-  `Test.LuaEngine.Graphics.Served`). That thread is started by `withOwnedBoundThread` before the owner host and joined after the
-  host's own teardown, because the host and the texture backend's drain wait for windows that only the thread's example scopes can
-  close, and those windows retire only while the process main thread serves the owner loop: when the loop is left abnormally,
-  `serveProfile` (inside the backend's scope, before its drain) kills the thread through a second owned thread and serves the loop
-  again until the thread has ended. The order and its waits are tabulated in the pull request that made it (#620). A latched
-  supervision failure that makes serving the loop again impossible is a known gap with its own issue. The headless regressions are
-  `Test.LuaEngine.Graphics.Owned` (`--match "the threads the helpers start are owned (#599)"`), each run through the facility and
-  through the previous form of the helper (the negative control): the fake owner and the main-step loop cancelled between the fork
-  and the body's first step, a scope held at a gate it waits at uninterruptibly, the real drain a stop latches the fake's holds
-  for, and a model of the whole shutdown order for the normal, assertion-failure and main-thread-cancellation exits. The native
-  sites are covered by their examples still passing in `test.vulkan-lua-engine-native` and by the baseline guard; the live-window
-  cancellation is the probe `bash tools/vulkan/run.sh native hetoimasia-lua-engine-graphics:test:lua-engine-graphics-native-tests --
-  --probe-cancel-loop` (a window-opening run, so the desktop opt-in on that one command; it is not part of the catalog group).
-  Its scene publication (LFE-20) has a second native subgroup, `scene retention`:
-  a published scene adopted by the real owner, its texture protected and recorded
-  again after Lua released it, a publication naming the released lease refused,
-  retirement only after the scene is replaced and the frames that used it
-  completed, a peer instance's scene kept adopted and recorded when the first
-  ends, and the largest legal scene recorded; the same consent and command, with
-  `-- --match 'scene retention'`. It reads the host's frame events and scene state
-  and captures no pixel. Its headless counterparts in `lua-engine-graphics-tests`
-  are `scene retention` (the production ledger and backend over the fake owner and
-  a model of the host's ledger rules, which is injected evidence), `scene
-  publication` (real Lua instances, leases, pipeline and window provider) and `the
-  frame of an adopted scene` (the pure adaptation against the render-2d oracle).
-  Its presentation input (TRA-6) is covered in four layers, none of which delivers a real key, button or scroll (no public API can):
-  the CPU facade's `input calls` group of `lua-engine-tests` (`test.lua-engine`: real Lua over an injected ordered port: the exact
-  packet, order and epoch, a prefix and then the remainder, 128 events, the observation, and every refusal before a read);
-  the graphics adapter's `input adapter over a controlled feed` and `input through the production graphics injection` groups of
-  `lua-engine-graphics-tests` (`test.vulkan-headless`: the consumer over a model of the feed in `Test.LuaEngine.Graphics.InputFeed`,
-  and real Lua over the production injection, the real leases and the window provider's fake port; both injected evidence); and one
-  native example in the `graphics facade` subgroup of `lua-engine-graphics-native-tests` (`test.vulkan-lua-engine-native`) that polls a
-  real window's feed through the production host and reads the public suspension reset, its acknowledgement and the paused feed.
-  Its surface-free scene target (LFE-27) has a third native group, `an offscreen scene
-  target on a real device (LFE-27)`, which opens no window: with the owner held on a
-  gate it makes a scene naming a texture the target's latest value, releases the
-  texture through the production lane before the owner has adopted it (the host's own
-  scene state shows the revision published, the revision adopted and the release request
-  queued behind a barrier naming the target), lets the owner adopt, draws and reads back
-  the texture after the Lua release, and sees it freed only after that recording's own
-  ticket completed; the same consent and command, with `-- --match 'an offscreen scene
-  target on a real device'`, and an empty selection fails. Its headless counterpart is
-  the `Offscreen scene targets (LFE-27)` group of the window integration's
-  `integration-tests` (`Test.GPU.Vulkan.GLFW.Targets`, group `test.vulkan-headless`):
-  registration and its refusals, the bound on targets, the barrier, adoption and release
-  driven only by a batch's own ticket (completion withheld, one of several batches
-  completed, a batch discarded), the retention limit and its deferral, teardown at every
-  exit, and a host with a window and a target, over the stand-in native layers. The
-  production texture release lane cannot be composed over those stand-ins from the
-  adapter's suites (its host is private), so the lane's behaviour under a key is the
-  `scene retention` group's model, which is generic in the key and injected evidence, and
-  the native group above.
-  Its pixel evidence (LFE-24) is the fourth native group, `Lua offscreen pixels`, which also opens
-  no window and renders no screen: the shipped `samples/lua-quad/content` unchanged and small
-  purpose-built Lua programs with committed technical PNG fixtures run as the roles of a real
-  `runSession` over the production host, facade, scene publisher, hold ledger and release barrier,
-  with only the display target substituted (a surface-free offscreen scene target registered
-  through LFE-27's interface, recorded only through the host's recording boundary into a managed
-  RGBA8 sRGB colour target and read back after the batch's own ticket completed). Every
-  determinate pixel is judged by the render-2d oracle, and independently by hand-stated colours
-  and the oracle over the specification. It writes lossless PNG readbacks and a machine-readable
-  record per image under `HETOIMASIA_VALIDATION_EVIDENCE`. The same consent and command, with
-  `-- --match 'Lua offscreen pixels'`; an empty selection fails; its record reports `windows: 0`.
-  Its data-texture pixels (TRA-15) are the `validated data texture pixels (TRA-15)` group of the same executable, which also opens
-  no window: tiny explicitly labelled technical PNG fixtures built byte by byte are loaded through the real content pipeline
-  and the production texture adapter, the same file as colour and as data, drawn through the renderer's public path into a
-  surface-free sRGB colour target and read back after the batch's own ticket completed (an intermediate channel of 128 reads
-  128 through the colour route and 188 through the data route, judged by the render-2d oracle and by hand-stated
-  expectations); a data texture's coverage plane and checked profile are reached only through `retainTexture`; a zero-vector
-  normal map and a nonbinary alpha under `coverage = "binary"` leave no registration, live texture or charge. The same consent
-  and command, with `-- --match 'validated data texture pixels (TRA-15)'`; an empty selection fails; it retains lossless PNG
-  readbacks and a machine-readable record per image (input hashes, request, target, build identity, `windows: 0`, every
-  comparison) under `HETOIMASIA_VALIDATION_EVIDENCE`. It qualifies format routing, not the later terrain material or its
-  all-shape picking proof. Its device-free halves are the data-texture examples of `lua-engine-graphics-tests` (the
-  production injection over the fake owner: data allocates and registers linear, the default stays sRGB, the incompatible
-  combination reaches no owner).
-  The `Lua offscreen pixels` group's device-free half is the `Lua offscreen pixels comparator` group of `lua-engine-graphics-tests`
-  (group `test.vulkan-headless`): the committed fixtures against their SHA-256 and the decoder, the
-  hand-stated numbers against the oracle, and the comparator rejecting the representative defects
-  on synthetic readbacks. The design's wording for the owner of these tests is "the Vulkan headless
-  runner"; that lane (`run.sh test`) creates no device by contract, so the real-pixel group is in the
-  native lane, as R2D-7's offscreen pixels are. See
-  [the adapter's README](../packages/lua-engine-graphics/README.md#lua-offscreen-pixels-lfe-24) and
+- It reads the committed atlases under
+  `packages/terrain-render-2d/test-data/content/textures/terrain-atlas/` through the bounded
+  decoder. Its own upload configuration allows a 4 MiB single upload request (the packed
+  normal atlas is 1,179,648 bytes); that is the harness's staging bound, **not a
+  texture-admission bank**.
+
+### `run-native-tests`
+
+The root package's `run-native-test/`, in the full-product build only: the generic run command's
+production composition with real windows, and the built
+full-product `hetoimasia run` as a child, named by the runner in
+`HETOIMASIA_RUN_EXECUTABLE`. See [run_command.md](run_command.md). The preparation is
+`bash tools/vulkan/run.sh build hetoimasia:exe:hetoimasia hetoimasia:test:run-native-tests`.
+
+- The child is stopped by exactly one SIGTERM with exit 130, twice: without Vulkan
+  validation, and with `--vulkan-validation`. In the second case the layer and
+  synchronization validation must be recorded as requested and enabled (**a layer
+  missing from the prefix fails the case**), the layer must announce itself, with
+  synchronization validation among its enables, to the diagnostic capture, for which the
+  child runs with `HETOIMASIA_DEBUG=gpu.vulkan.diagnostics`, and the verdict must be
+  clean through teardown.
+- Each case signals only after the resolved root, the validation record and the session's
+  start gate, and requires `failures=0 verdict=VerdictInterrupted`.
+- The smoke cases capture no pixel and read no window back.
+
+`--match 'Lua native milestone'`, part of `--complete`, is the final qualification of native
+windows: a two-instance harness over a host with synchronization validation, whose diagnostic
+verdict fails on any issue, and the built command with `--vulkan-validation` as an owned child.
+
+- The restore after minimize is the regression check for #581.
+- On the isolated X11 display each window is captured through
+  `tools/x11-window/x11_window.py`, identity-checked and lossless, judged against
+  landmarks written from the fixture, and retained with records and checksums in [the
+  evidence](evidence/lua_first_native/README.md). The helper's device-free examples run
+  in `test.workflow`, and its preparation (`prepare`) fails rather than skips.
+- **macOS has no OS capture.** The unattended receipt (`--complete`) records the owner's visual
+  confirmations as pending and never holds. The supervised run (the desktop consent with the
+  narrower `--match`) holds at each checkpoint for the operator's line on standard input,
+  bounded.
+
+### The graphics adapter's suites
+
+`lua-engine-graphics-native-tests` starts the production graphics owner with no surface.
+`lua-engine-graphics-tests` is its device-free counterpart; the shared composition lives in the
+package's `test-common` directory, not in either suite's spec modules.
+
+| Subject | Native subgroup | Headless counterpart |
+| --- | --- | --- |
+| real windows: two instances on one protected host, a cancelled creation, a genuine native close | `window provider` (opens windows) | `window provider`: a gated fake port inside the real request admission, leases and a Lua owner |
+| a published scene protected and recorded after Lua released its texture | `scene retention`; reads the host's frame events and scene state, captures no pixel | `scene retention` (injected evidence: a model of the host's ledger rules), `scene publication`, `the frame of an adopted scene` |
+| presentation input | one example of `graphics facade`: a real window's suspension reset, its acknowledgement and the paused feed | `input adapter over a controlled feed`, `input through the production graphics injection` (both injected evidence), and `input calls` of `lua-engine-tests` |
+| a surface-free scene target | `an offscreen scene target on a real device (LFE-27)`; opens no window | `Offscreen scene targets (LFE-27)` of `integration-tests` |
+| offscreen pixels of real Lua programs | `Lua offscreen pixels`; opens no window, its record reports `windows: 0` | `Lua offscreen pixels comparator` |
+| a file as colour and as data | `validated data texture pixels (TRA-15)`; opens no window | the data-texture examples |
+
+- **No layer delivers a real key, button or scroll**: no public API can.
+- **The production texture release lane cannot be composed over the stand-in host** from the
+  adapter's suites, because its host is private. The lane's behaviour under a key is the
+  `scene retention` group's model, which is generic in the key and injected evidence, and the
+  native group.
+- The offscreen scene target shows retention only in this order: with the owner held before the new adoption, the
+  revision published, the one adopted before it, and the release request queued behind a barrier naming the target are observed
+  **before** the owner may adopt; the texture is drawn and read back after the Lua release, and is
+  freed only after that recording's own ticket completed.
+- `Lua offscreen pixels` runs the shipped `samples/lua-quad/content` unchanged, and
+  small Lua programs, over the production host, facade, scene publisher, hold ledger and
+  release barrier, **with only the display target substituted**: a managed RGBA8 sRGB
+  colour target registered as an offscreen scene target, and read back after the batch's
+  own ticket completed. Every determinate pixel is judged by the render-2d oracle and
+  independently by hand-stated colours. It writes lossless PNG readbacks and a
+  machine-readable record per image under `HETOIMASIA_VALIDATION_EVIDENCE`. The
+  real-pixel group is in the native lane because the headless lane creates no device by
+  contract. See [the adapter's
+  README](../packages/lua-engine-graphics/README.md#lua-offscreen-pixels-lfe-24) and
   [the evidence](evidence/lfe24-offscreen-pixels/README.md).
+- `Lua offscreen pixels comparator` shows that the comparator rejects known defective synthetic
+  readbacks; it judges no pixel a device made.
+- `validated data texture pixels (TRA-15)` loads the same file as colour and as data
+  through the real content pipeline and adapter, draws both through the renderer's
+  public path into a surface-free sRGB target, and reads them back after the batch's own
+  ticket completed. **An intermediate channel of 128 must read 128 through the colour route and 188 through the data route**, judged by the render-2d
+  oracle and by hand-stated expectations. It qualifies format routing, **not the terrain
+  material or its all-shape picking proof**. A data texture's coverage plane and checked
+  profile are reached only through `retainTexture`. It retains lossless readbacks and a
+  record per image: input hashes, request, target, build identity, `windows: 0` and
+  every comparison.
+
+**Work bounds, never time.** The `does work linear in …` examples bound the work of the backend's
+pump and of the fake owner by what they examine, charged by site (`withBackendObserved`,
+`Test.LuaEngine.Graphics.Work`).
+
+- The example over the Lua scenario compares the thousand-texture run, the same run
+  whose count, sixteen request places and 8 s bound another example checks, with one of
+  250. It runs with threads free, and asserts only what no interleaving moves: the most
+  one operation or pump evaluation charged at each site, the committed units for each
+  texture, and the sixfold bound at the sites its own operations fix.
+- The mass-release examples (250 to 2000 textures released at once with the release lane full)
+  run with no concurrency in what they measure: the example advances the pump and the fake owner
+  one step at a time (`withBackendUnpumped`, `pumpOnce`, `ownerOnce`, `settle`) in a named order,
+  the same at every size (`Alternating` or `PumpToBlock`), and asserts the sixfold bound at every
+  site under each schedule.
+- Textures waiting for a full lane are released in the order of their ids, whatever the order
+  they were asked in.
+- The attempts a scheduler restarts are reported and never asserted.
+- The stepping seams live in the private `internal` sub-library;
+  `Test.LuaEngine.Graphics.Boundary` shows that the public library exposes none of them.
+
+### Owned helpers of the Vulkan suites
+
+The rules are [those above](#owned-helpers).
+
+| Suite | Its helpers and exceptions | Regressions |
+| --- | --- | --- |
+| `diagnostics-tests`, `native-tests`, `integration-tests`, `render-2d-vulkan-tests`, `allocator-parity-probe` | `onOtherThread` and `withOtherThread` (`Test.GPU.Vulkan.Native.Threads`), `withOwnedThreads` (the diagnostics `Support`), `onOtherThread`, `withRunHelper` and `ProceedGate` (`Test.GPU.Vulkan.GLFW.StandIn`). The integration suite's example bound, `Bound.hs`, is not converted: three audited helpers. | `--match "#595"` on `native-tests`, `diagnostics-tests` and `integration-tests`, and on the last also `"owns the thread parked"` and `"negative control"` |
+| `vulkan-native-tests` | The retention case's watcher has the whole case as its scope, because it supplies the evidence the host's exit waits for. The killers of the construction and publication examples are pinned to one capability with their workers and outlive the arm. The wait for the shared fixture's borrower after a reported session failure is bounded: a parked borrower is stopped and joined, and the dispatch raises. The fixture's seams (`runSharedWith`) exist test-side only. | `--match "without a native session"`: consent-free |
+| `lua-engine-graphics-tests`, `lua-engine-graphics-native-tests` | `withFakeOwner`, the peers rig's `mainLoop` (its scope encloses the retirement and the windows' teardown, which may wait for a main-thread step), `withForkedScope` (whose `forkedJoin` may be made again) | `Test.LuaEngine.Graphics.Owned`, `--match "the threads the helpers start are owned (#599)"` |
+
+**The adapter's native profile thread** (`withProfileBeyond`,
+`Test.LuaEngine.Graphics.Served`) runs the complete profile on a bound OS thread.
+`withOwnedBoundThread` starts it before the owner host and joins it **after** the host's
+own teardown: the host and the texture backend's drain wait for windows that only the
+thread's example scopes can close, and those windows retire only while the process main
+thread serves the owner loop. When the loop is left abnormally, `serveProfile` (inside
+the backend's scope, before its drain) kills the thread through a second owned thread
+and serves the loop again until the thread has ended. **A latched supervision failure
+that makes serving the loop again impossible is a known gap.** The live-window
+cancellation is a separate probe, a window-opening run outside the catalog group, with
+the desktop opt-in on that one command:
+
+```sh
+bash tools/vulkan/run.sh native hetoimasia-lua-engine-graphics:test:lua-engine-graphics-native-tests -- --probe-cancel-loop
+```
