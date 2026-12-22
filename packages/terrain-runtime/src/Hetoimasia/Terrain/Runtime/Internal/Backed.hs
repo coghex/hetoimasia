@@ -1140,7 +1140,8 @@ internalPlace = \case
 -- A REPLACEMENT OF THREE CELLS of function ground goes the same way, through a build of its own: it begins once the store is ready for
 -- one of three cells, which takes maintenance that leaves less held ('ContendRoom'). A discovery batch can take its build, or the room to
 -- begin one while it waits for its chunks' analysis, so once a batch has published past it the arena's discovery waits until it has
--- ended, while its host is eligible ('arenaPassed'): it is passed once, not for ever. A reader it waits for holds no discovery up.
+-- ended, while its host is eligible ('arenaPassed'): it is passed once, not for ever. While the arena's
+-- first request waits for a reader's release no request of the arena can move, and none holds its discovery up.
 contenders ∷ Host → St → STM [Contender]
 contenders host st = do
   -- per-arena admission order: a removal takes the slot only when no earlier data request of its
@@ -1162,7 +1163,7 @@ contenders host st = do
           , awaitsReader rid req aid arena
           ]
   waiting ← or <$> traverse (waitingRemoval blocked) (Map.toList (stateRequests st))
-  held ← fmap Set.fromList . fmap concat . traverse heldDiscovery $ Map.toList (stateArenas st)
+  held ← fmap Set.fromList . fmap concat . traverse (heldDiscovery blocked) $ Map.toList (stateArenas st)
   -- INTERNAL WORK TAKES ITS TURNS IN ROTATION: over (arena, kind) pairs in a fixed order, starting
   -- after the pair granted last, so reclamation that is always wanted (a stream of removals retires
   -- pages at every commit) cannot keep discovery from its turns, nor one arena's backlog another's
@@ -1216,9 +1217,9 @@ contenders host st = do
           Just EditBuilds → not (functionReady (arenaStore arena)) && idle (aid, SlotRoom) arena
           _ → False
       _ → False
-    heldDiscovery (aid, arena) = do
-      passed ← or <$> sequence [hostEligible host rid req | rid ← Set.toList (arenaPassed arena), Just req ← [Map.lookup rid (stateRequests st)], threeCells (reqCmd req), not (isDone req), not (awaitsReader rid req aid arena)]
-      if passed then pure [aid] else heldClosure aid arena
+    heldDiscovery blocked (aid, arena) = do
+      passed ← or <$> sequence [hostEligible host rid req | rid ← Set.toList (arenaPassed arena), Just req ← [Map.lookup rid (stateRequests st)], threeCells (reqCmd req), not (isDone req)]
+      if passed && not (Set.member aid blocked) then pure [aid] else heldClosure aid arena
     heldClosure aid arena = case (arenaClosure arena, buildOwnerOf st aid arena) of
       (Just closure, Just (owner, req))
         | closureOvertaken closure → do

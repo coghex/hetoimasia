@@ -16,7 +16,7 @@ module Test.TerrainRuntime.FunctionReplacements
 import Control.Concurrent (forkIO)
 import Control.Concurrent.STM
 import Control.Exception (finally)
-import Control.Monad (forM_, unless, void)
+import Control.Monad (forM, forM_, unless, void)
 import qualified Data.Set as Set
 import qualified Data.Text as Text
 import Hetoimasia.Terrain.Cell (Cell (..), Column (..), CornerFill (..), mkCornerCell, mkMaterialId)
@@ -344,10 +344,9 @@ threeSettled = do
           censusRequests <$> atomically (inspectCensusSTM svc) >>= (`shouldSatisfy` null)
           chunkCalls rig `shouldReturn` []
           -- the same with no slot free: never a busy answer
-          filled ← if configRetainedBytes config < 4096 then pure 1 else pure receiptSlots
-          forM_ [1 .. toInteger filled] $ \n → replaced svc lease n (asking 0 [((0, 0, 60), Air, Air)]) >>= (`shouldBe` Right (answer n 0 False))
+          forM_ [1 .. toInteger receiptSlots] $ \n → replaced svc lease n (asking 0 [((0, 0, 60), Air, Air)]) >>= (`shouldBe` Right (answer n 0 False))
           refusedAlike 20
-          slotsOf svc lease `shouldReturn` Just (filled, 0)
+          slotsOf svc lease `shouldReturn` Just (receiptSlots, 0)
           -- and two of the three are taken as they always were
           acknowledgeReceipt svc lease (op 1) `shouldReturn` Right Acknowledged
           replaced svc lease 21 (asking 0 (take 2 asked)) >>= (`shouldBe` Right (answer 21 1 True))
@@ -563,21 +562,52 @@ threeInterrupted = do
       replaced svc lease 1 (asking 0 strike) >>= (`shouldBe` Right (answer 1 1 True))
       settleChecks svc
 
+  it "goes on revealing while three cells wait for a reader's release, whatever waits behind them, and commits them once it lets go" $ do
+    rig ← newRig
+    storage ← H.newProbe
+    withRigServicePort rig threeConfig noProbe (\port → port {spSeam = H.seamFor storage}) $ \svc → do
+      lease ← openStrike svc rig
+      replaced svc lease 1 (asking 0 strike) >>= (`shouldBe` Right (answer 1 1 True))
+      restIdle svc lease
+      firstRead ← H.addGateOnce storage (\case OpReadAt {} → True; _ → False)
+      flip finally (H.openGate firstRead) $ do
+        -- a read that keeps its version from here on: the pages the next commit replaces wait for it, and three more cells for them
+        reading ← okOf (editedIn svc lease strikeRegions)
+        H.awaitReached firstRead 1
+        replaced svc lease 2 (asking 1 (row 40 Air)) >>= (`shouldBe` Right (answer 2 2 True))
+        waiting ← newHost True
+        void (okOf (replaceWith svc (hostEndpoint svc Nothing waiting) lease (op 3) (asking 2 (row 0 Air))))
+        behind ← newHost True
+        last' ← okOf (replaceWith svc (hostEndpoint svc Nothing behind) lease (op 4) (asking 2 (row 48 (granite 15))))
+        -- each chunk loaded has a pocket the chain publishes, the second past both requests as the first was
+        [_, first, second] ← forM [Nothing, Just 0, Just 16] $ \loaded → do
+          forM_ loaded $ \x → readCell svc lease (tile x 64 0)
+          void (waitFor (stagedEditEffect svc last' >>= check . (== Just StagedUnchanged)))
+          void (waitFor (heldStatusSTM svc lease >>= check . (== DiscoveryIdle) . statusDiscovery))
+          fmap viewStoreRevision <$> inspectArena svc lease
+        second `shouldSatisfy` (> first)
+        ((,) <$> settledOf waiting <*> settledOf behind) `shouldReturn` ([], [])
+        H.openGate firstRead
+        void (await svc reading >>= expectSuccess)
+        settlesAs waiting [Succeeded (AReplaced (answer 3 3 True))]
+        settlesAs behind [Failed StaleView]
+      settleChecks svc
+
   it "commits three cells while the reveal chain always has another chunk to work on, and the chain goes on after them" $ do
     rig ← newRig
     stop ← newTVarIO False
     stopped ← newTVarIO False
     withRigService rig threeConfig $ \svc → do
       lease ← openStrike svc rig
-      -- another caller keeps loading chunks nobody read, each of which owes the chain its staging, until the three have committed
+      -- another caller keeps loading chunks nobody read, each with a pocket the chain publishes, until the three have committed
       let load n = do
             over ← readTVarIO stop
-            unless over (cellAt svc lease (tile (16 * (n `mod` 90)) (32 + 16 * (n `div` 90)) 0) >>= either (const (pure ())) (void . await svc) >> load (n + 1))
+            unless over (cellAt svc lease (tile (16 * (n `mod` 20)) (64 + 16 * (n `div` 20)) 0) >>= either (const (pure ())) (void . await svc) >> load (n + 1))
       void (forkIO (load (0 ∷ Integer) `finally` atomically (writeTVar stopped True)))
       flip finally (atomically (writeTVar stop True) >> waitFor (readTVar stopped >>= check)) $
         forM_ [1 .. 4] $ \n → do
-          let row = [((x, 0, 0), if odd n then granite 15 else Air, if odd n then Air else granite 15) | x ← [0, 16, 32]]
-          replaced svc lease n (asking (fromIntegral n - 1) row) >>= (`shouldBe` Right (answer n (fromIntegral n) True))
+          let there = [((x, 0, 0), if odd n then granite 15 else Air, if odd n then Air else granite 15) | x ← [0, 16, 32]]
+          replaced svc lease n (asking (fromIntegral n - 1) there) >>= (`shouldBe` Right (answer n (fromIntegral n) True))
       restIdle svc lease
       settleChecks svc
 
@@ -612,14 +642,20 @@ settlesAs host expected = do
 -- Worlds and cells
 
 -- | Granite up to level 1 in the columns of region @(0, 0)@ and up to level 0 elsewhere, open sky above: the ground of the strike. From
--- the region 20 east, 32 levels of granite and gravel in turn, whose chunks are large: a few dozen fill the bank ('leaveMemory').
+-- the region 4 north, up to level 2, with one hidden pocket of air at level 1 in each. From the region 20 east, 32 levels of granite
+-- and gravel in turn, whose chunks are large: a few dozen fill the bank ('leaveMemory').
 strikeWorld ∷ World
-strikeWorld = World (\c → if axisValue (columnX c) >= 320 then 32 else if inFirst c then 2 else 1) $ \(RegionCoord x y z) _ _ → case z of
+strikeWorld = World (\c → if axisValue (columnX c) >= 320 then 32 else if inFirst c then 2 else if axisValue (columnY c) >= 64 then 3 else 1) $ \(RegionCoord x y z) lx ly → case z of
   0 | x >= 20 → concat (replicate 16 [SolidStretch 1 Rock FullBlock, SolidStretch 1 Dirt FullBlock])
+  0 | y >= 4 → if (lx, ly) == (8, 8) then [SolidStretch 1 Rock FullBlock, AirStretch 1, SolidStretch 1 Rock FullBlock] else [SolidStretch 3 Rock FullBlock]
   0 → [SolidStretch (if (x, y) == (0, 0) then 2 else 1) Rock FullBlock]
   _ → []
   where
     inFirst c = c `Set.member` Set.fromList [column i j | i ← [0 .. 15], j ← [0 .. 15]]
+
+-- | One cell of the ground in each of the first three regions along a row north, replaced by this.
+row ∷ Integer → Cell → [Edit]
+row north final = [((x, north, 0), granite 15, final) | x ← [0, 16, 32]]
 
 -- | An arena over it, opened to accept exact corner contents, of granite and gravel.
 openStrike ∷ Service → Rig → IO ArenaLease
