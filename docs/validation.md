@@ -393,9 +393,7 @@ invariants. A client compiled outside the package shows its checked
 constructors, validated limits, model state and private modules unreachable,
 including through record update. It is mandatory but outside the floor, like `test.math`, and
 runs through `cabal.project.cpu`: the library depends on `base`, `containers`
-and `array` (a GHC boot library) alone, so no native prerequisite exists. The
-package's `terrain-measure` benchmark is not part of this group and asserts
-nothing. Its
+and `array` (a GHC boot library) alone, so no native prerequisite exists. Its
 package directory and its two Cabal files are inputs of `test.workflow` as well,
 because the owned-start guard scans every test suite of the packages
 `cabal.project` lists. See [the package's contract](../packages/terrain/README.md).
