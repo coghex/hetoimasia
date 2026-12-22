@@ -620,7 +620,7 @@ Every record the service itself holds for a request is charged **from admission*
 take, discard or cancellation, in the retained bank (160 accounted bytes each, a
 one-region command record; a replacement's, of one cell or two, its replay's and its identity conflict's is a two-region one, 192, so that what the bank admits to commit it also admits to replay; a cell, surface, knowledge or regional snapshot read's is 384, 128 bytes and two of an edited-region read's 128-byte units, and a column read's is 384 + 96 × N (120 × N in an arena that [may hold exact corner contents](#exact-corner-contents-in-a-function-arena)), N being the levels its range asks for, at most the query limits' `limitReturnedRuns` (a limit below zero counting as zero), so that it covers every answer the read can stage (98,688 for a column of 1,024 or more levels under the default limit of 1,024), from its admission until its answer is settled, whatever it waits for meanwhile: its regions, its job, its host's grant, or a stale answer read again; it is never lowered before then, so a column never asks the bank for more after it is admitted): a removal's (pending, then its settled result, a no-op's
 included, until the holder takes it with `await`, or `retire` for a host), a pending
-open's or attach's, and a read's until it settles; a settled regional snapshot's, which keeps only its hold, is charged 160 until it is taken or released. A settled edit's record keeps nothing of its command or demand. A settled result the model no longer records, and a pending open
+open's or attach's, and a read's until it settles; a settled regional snapshot's, which keeps only its hold, is charged 160 until it is taken or released. An edit's record keeps no demand in any state: the regions a waiting edit needs resident, with their chunks, are made from its command and its arena's ground each time they are asked for, and one whose demand cannot be made is not ready. A settled edit's record keeps nothing of its command either. A settled result the model no longer records, and a pending open
 or attach, also hold a command slot. Admission of any of them is busy once the slots
 are full or the bank cannot hold one more record, and a snapshot cannot take space
 promised to a pending request, nor the reverse; a read's record stays charged by the
@@ -636,6 +636,13 @@ from its command. In a recipe arena, a stale surface read is admitted again for 
 In a [function arena](#function-arenas), a walk can narrow its demand to the tile it finds. If an edit supersedes the read,
 the owner discards the old window, restores the original range and starts the walk again from the top.
 The registered clients are bounded too (`configMaxClients`, 256).
+
+While an edit is staged, the service's whole record of it (its request, its command and what was staged) is held to the sum of what the
+edit is charged for its records, not to its retained charge alone: the retained record, the 128 + 32 × R of its command record and 64 × R
+of interests, R being the regions it writes in. That is 384 bytes for a removal or a narrowing, and for a replacement 416 in one region, 512
+in two and 608 in three. A replacement's packed request and operation identity are its receipt slot's, which the table is charged for, and
+are not counted again. The sum does not show that every byte is charged once: the command and interest charges are the accounting model's,
+for its own records of the edit, which keep a copy of the demand and are not measured here.
 
 Removing air is a no-op: `changed = false` and the unchanged revision. A removal
 whose staged revision was superseded is recomputed against the current revision and
@@ -2547,8 +2554,9 @@ therefore rebuilt so that it does not depend on that cause (round 10, `Memory.hs
   zero, and the rule caught it).
 * **No row passes vacuously**: a measured value of zero or below fails (`max 0` and the least-of-N are gone), and a signal below
   `neededSignal` fails a standalone row; both are shown on values (`rulesSpec`). A row read in the service fails at its own lower bound
-  (above), which a measurement of zero is under. The majority rule is shown on values at a fixed floor (`quietFloor`, 16), so what those examples
-  say does not depend on the floor the process measured.
+  (above), which a measurement of zero is under. The majority rule is shown on values at fixed floors (`quietFloor`, 16, and `noisyFloor`, 12,368,
+  where the same samples are shown to agree that are UNSTABLE at 16), so what those examples say does not depend on the floor the process
+  measured.
 * **The retention rows** (a directory, a filesystem name, the names of a configuration: views of 2 MiB buffers copied, K held at once)
   are bounded by the service's own limits and have a signal BELOW `neededSignal` (about 21,700, 3,400, 8,700 and 11,400 bytes at K = 24, 8, 24
   and 24, against 40,000). Their power is not their signal but the control: with the copy undone the service retains megabytes a job,
