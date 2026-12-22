@@ -634,11 +634,12 @@ evictingConfig = defaultConfig {configLimits = limitsOf (over (smallest + 8 * ch
     over bytes = regionalSpec {specResidentBytes = bytes}
     smallest = until (\bytes → either (const False) (const True) (mkLimits (over bytes))) (+ 100) 1000
 
--- | 'evictingConfig' for a service that funds exact corner contents.
+-- | 'evictingConfig' for a service that funds exact corner contents, with the command slots and the room beside its smallest bank that
+-- the batches of 'answersOf' take.
 exactConfig ∷ Config
-exactConfig = defaultConfig {configLimits = limitsOf (over (smallest + 8 * chunkFigure))}
+exactConfig = defaultConfig {configLimits = limitsOf (over (smallest + 64 * chunkFigure))}
   where
-    over bytes = regionalSpec {specResidentBytes = bytes}
+    over bytes = regionalSpec {specResidentBytes = bytes, specQueuedCommands = 128}
     smallest = until (\bytes → either (const False) (const True) (mkLimits (over bytes) >>= fundExactCorners)) (+ 100) 1000
 
 -- | The default configuration with this many reader pins an arena.
