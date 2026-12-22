@@ -1105,7 +1105,8 @@ maps it to a mask: a script that authored `shape = 0` (the full block) writes `c
   metamethod run: wrong arity or fields, a sparse list, a metatable, a cycle, a function, a value of the wrong type or of the float subtype (an
   integral float included), invalid UTF-8, an arena name that is empty or over 128 characters, a material identifier that is empty or over 64 UTF-8
   bytes, a cell coordinate or a lower interval end outside `[-2^62, 2^62 - 1]`, an upper end above `2^62`, a corner mask outside 0 to 15, a `shape`
-  field, a layer or solid patch value with no `corner_mask`, a `corner_mask` without a `material`, an air patch value that carries either, a `column`
+  field, a layer or solid patch value with no `corner_mask`, an ordinary solid (one without `corners`) with a `corner_mask` and no `material`,
+  [exact contents](#exact-corner-contents) with no `corner_mask` or with a `material` or `air` beside them, an air patch value that carries either, a `column`
   range that is empty or inverted, a handle of another kind or another instance, open's options that are not `nil` or a record of at most
   `storage_bytes`, an allowance (`storage_bytes`, `new_bytes`) that is not a Lua integer, is below 64 MiB, is not a whole number of MiB or is above
   [the largest](#storage-status-growth-and-recovery-tra-23), a growth or a retry through a lease that is not the arena's creator lease, a replacement
@@ -1199,13 +1200,16 @@ replacement](../terrain-runtime/README.md#conditional-replacement). An `ENTRY` i
 `{air = true}`, `{material = TEXT, corner_mask = INT}` or [exact corner contents](#exact-corner-contents), `{corner_mask = INT, corners = CORNERS}`; a
 `shape` in either is refused. `operation` is 1 to 2^63 − 1 (and no more than the VM's integer ceiling). `incarnation` is what `incarnation` answers
 and `revision` what a read of the cells answered. With a `pick`, both are left out and the pick supplies them. The cells are distinct, may each lie in
-another region, and their order means nothing. All change, or none. Any live lease of the calling instance may replace.
+another region, and their order means nothing. Every observed cell is checked together with the revision; whatever
+changes is published at one revision, or nothing is, and an entry whose cell already is its `final` may stand beside ones that change. Any live lease
+of the calling instance may replace.
 
 One or two cells may be asked of any arena. Three may be asked only of an arena the host opened over its generator to accept exact corner contents
 (`openGeneratedArenaCorners` with `AcceptExactCorners`, by a service configured with `configFundExactCorners`), even when every cell is an ordinary
 one, and only under limits that hold them ([three cells of a function arena](../terrain-runtime/README.md#three-cells-of-a-function-arena)). A script
 reaches such an arena with `attach` or `attach_host`. An arena of `open`, over a recipe, takes two. Three cells take one request place and one
-receipt, as one does.
+receipt, as one does. As soon as any of three cells changes, the service prepares them in a [private
+build](../terrain-runtime/README.md#three-cells-of-a-function-arena) that no reader sees before the commit.
 
 The [receipt](../terrain-runtime/README.md#edit-receipts) is the arena's, shared with native clients: asking again with the same operation and the
 same cells, incarnation and revision, from either side and in any order, answers the original receipt whatever has changed since; a retry that used a
@@ -1249,7 +1253,7 @@ end
 | No receipt slot is free, or the identical request is still in flight | settles `receipt_capacity`: nothing reserved. After an acknowledgment, or once the first settles, ask again |
 | The identity is held for a different request | settles `identity_conflict` |
 | The incarnation, the revision, an observed cell or the pick is no longer true | settles `stale_view` |
-| A cell that gains solid may seal a way through | the service [seals](../terrain-runtime/README.md#conditional-replacement) it: success with the same receipt, once its closure is built |
+| In an arena over a recipe, a cell that gains solid may seal a way through | the service [seals](../terrain-runtime/README.md#conditional-replacement) it: success with the same receipt, once its closure is built |
 | The arena or its storage cannot take it | settles `edit_capacity`, `storage_full`, `storage_io` or `storage_integrity`, as a removal does |
 | The arena closed | settles `arena_closed` |
 | The script cancels before the commit | settles cancelled |

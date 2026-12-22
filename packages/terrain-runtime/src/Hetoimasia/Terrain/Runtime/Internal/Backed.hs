@@ -1353,7 +1353,7 @@ editStandsBut st firstPending rid req aid arena =
     && null (conditions (arenaStore arena))
     && not (Set.member aid (stateNeedsMaintenance st))
 
--- | THE EDITS THAT NEED THE HAND and do not have it, in admission order (D-23 as amended): each asked for chunks, every one of which
+-- | THE EDITS THAT NEED THE HAND and do not have it, in admission order: each asked for chunks, every one of which
 -- is held, and is the edit its arena would offer for the slot but for its ground ('stagedOffer', 'editStandsBut', its host
 -- eligible). An edit that will settle stale or unchanged never needs it.
 editsForHand ∷ Host → St → STM [RequestId]
