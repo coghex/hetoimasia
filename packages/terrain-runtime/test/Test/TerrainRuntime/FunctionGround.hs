@@ -462,6 +462,24 @@ snapshots = do
       [(zRangeLo (Q.runRange r), zRangeHi (Q.runRange r), Q.runCell r) | r ← joined] `shouldBe` [(33, 35, fourCorners 3), (35, 36, dirt)]
       settleChecks svc
 
+  it "charges a region whose cells of four materials were loaded apart and then joined no more than it has held, through a later replacement and removal" $ do
+    rig ← newRig
+    let limits = either (error . show) id (mkLimits (generatedSpec 4 (256 * 1024 * 1024)) {specExtentX = 1, specExtentY = 1, specExtentZ = 3})
+        ground z = maybe Air block (expectedCell 0 0 z)
+    withRigServicePort rig defaultConfig {configLimits = limits} noProbe fundedPort $ \svc → do
+      (_, lease) ← openGeneratedWith svc (withMore (generatorOver rig uniformWorld))
+      let place n z = placeCells svc lease n [((0, 0, z), ground z, marker (fromIntegral n))]
+          charged = restIdle svc lease >> (\m → [regionBytes i | i ← modelRegions m, regionCoord i == region 0 0 0]) <$> inspectModel svc
+      place 1 0
+      place 2 2
+      apart ← charged
+      place 3 1
+      charged `shouldReturn` apart
+      void (removeCell' svc lease (tile 0 0 1))
+      charged `shouldReturn` apart
+      forM_ [(0, fourCorners 1), (1, Air), (2, fourCorners 2)] $ \(z, expected) → cellValue <$> readCell svc lease (tile 0 0 z) `shouldReturn` expected
+      settleChecks svc
+
 -- ---------------------------------------------------------------------------
 -- Helpers
 

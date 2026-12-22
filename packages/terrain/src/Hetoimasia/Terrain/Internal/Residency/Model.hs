@@ -1449,27 +1449,32 @@ submit m rid a rev demands written removal = do
   case [demandRegion d | d ← demands, demandChunk d] of
     r : _ | limitChunkBytes (mLimits m) == 0 → Left (Invalid (ChunksDisabled r))
     -- so is an edit that asks and writes more cells than the limits hold with their chunks
-    _ : _ | cells > limitEditChunkCells (mLimits m) → Left (Invalid (EditTooLarge written (limitEditChunkCells (mLimits m))))
+    _ : _ | cells > mostAsking → Left (Invalid (EditTooLarge written mostAsking))
     _ → Right ()
   arena ← liveArena m a
   if arRevision arena /= rev then Left (Stale (RevisionMismatch (arRevision arena) rev)) else Right ()
   -- an edit of two cells is admitted only under limits whose explicit reserve holds it ('limitEditCells'), and may then
   -- name its two regions whatever the query cap; limits too small for it refuse it from every state
-  if cells > max 1 (limitEditCells (mLimits m)) then Left (Invalid (EditTooLarge written (limitEditCells (mLimits m)))) else Right ()
+  if cells > max 1 most then Left (Invalid (EditTooLarge written most)) else Right ()
   checkDemand m (Just (max cells (limitQueryRegions (mLimits m)))) demands
   let count = fromIntegral (length demands)
       recordBytes = commandRecordBytes count
-      extras = Extras True (recordBytes + cells * removalStagingBytes) cells
+      extras = Extras True (recordBytes + cells * staging) cells
   plan ← planAdmission m a (OwnerRequest rid) demands extras
   let (m1, admission, funding) = applyPlan m a (OwnerRequest rid) plan
       reservation
         | written == 0 = Nothing
-        | otherwise = Just (EditReservation demands rev (cells * removalRetainedBytes) (cells * removalStagingBytes) removal)
+        | otherwise = Just (EditReservation demands rev (cells * removalRetainedBytes) (cells * staging) removal)
       (active, deferred, awaiting) = fromMaybe (0, 0, Map.empty) funding
       request = Request a (map demandRegion demands) recordBytes reservation active deferred awaiting
   Right (m1 {mRequests = Map.insert rid request (mRequests m1)}, Accepted admission)
   where
     cells = fromIntegral written ∷ Word64
+    -- what an edit's cells reserve of staging and the most it may write are its arena's own: an arena whose cells may hold exact
+    -- corner contents reserves more for each, and the ordinary arenas beside it keep the ordinary figures
+    (staging, most, mostAsking)
+      | arenaExact m a = (exactRemovalStagingBytes, limitExactEditCells (mLimits m), limitExactEditChunkCells (mLimits m))
+      | otherwise = (removalStagingBytes, limitEditCells (mLimits m), limitEditChunkCells (mLimits m))
 
 -- | The request-only checks: a nonempty demand of distinct, supported regions
 -- within the cap for its kind (an explicit request has one; camera demand is best

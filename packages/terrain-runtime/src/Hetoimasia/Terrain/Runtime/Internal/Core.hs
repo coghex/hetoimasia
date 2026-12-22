@@ -2202,14 +2202,15 @@ retireArenaRecord svc aid = do
 -- under and, for a removal, the resident growth, staging and retained-edit bytes its
 -- buffers and its result can hold (a segment's worst case, 'maxSegmentPayloadBytes': a dense
 -- segment of 32 cells, two bytes and a tag bit each). Recorded for inspection only.
-preparationWorkOf ∷ RequestId → Req → PreparationWork
-preparationWorkOf rid req = case reqCmd req of
+preparationWorkOf ∷ ExactCorners → RequestId → Req → PreparationWork
+preparationWorkOf exact rid req = case reqCmd req of
   CRemove {} → editWork 1
   CNarrow {} → editWork 1
   CReplace request → editWork (fromIntegral (length (packedTiles request)))
   _ → PreparationWork rid (reqArena req) False recordBytes 0 0 0
   where
-    editWork cells = PreparationWork rid (reqArena req) True recordBytes (cells * (fromIntegral maxSegmentPayloadBytes - 2)) (cells * R.removalStagingBytes) (cells * R.removalRetainedBytes)
+    editWork cells = PreparationWork rid (reqArena req) True recordBytes (cells * (fromIntegral maxSegmentPayloadBytes - 2)) (cells * staging) (cells * R.removalRetainedBytes)
+    staging = case exact of RefuseExactCorners → R.removalStagingBytes; AcceptExactCorners → R.exactRemovalStagingBytes
     recordBytes = R.commandRecordBytes (fromIntegral (Set.size (Set.fromList (map R.demandRegion (reqDemand req)))))
 
 -- | Keep the record of accepted load jobs in step with the jobs the model holds, in the
@@ -2273,7 +2274,7 @@ beginRunning svc rid = do
   case Map.lookup rid (stateRequests st) of
     Nothing → pure False
     Just req → do
-      modifySt svc (\s → s {stateRunning = Just (rid, reqArena req), stateWork = (stateWork s) {rwPreparation = Just (preparationWorkOf rid req)}})
+      modifySt svc (\s → s {stateRunning = Just (rid, reqArena req), stateWork = (stateWork s) {rwPreparation = Just (preparationWorkOf (maybe RefuseExactCorners arenaExactCorners (reqArena req >>= \aid → Map.lookup aid (stateArenas st))) rid req)}})
       pure True
 
 -- | The owner's safe point: no preparation is running, so what was deferred is

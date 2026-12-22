@@ -40,6 +40,7 @@ module Hetoimasia.Terrain.Internal.Residency.Coverage
   , loadRunsBytes
   , removalRetainedBytes
   , removalStagingBytes
+  , exactRemovalStagingBytes
   , regionColumnReserveBytes
   , regionSegmentReserveBytes
   , regionSegmentStoredBytes
@@ -223,16 +224,19 @@ exactMetadataBytes ∷ Word64
 exactMetadataBytes = 16
 
 -- | The most one column of an extent @levels@ high is ever charged for its segments when its cells may hold exact corner contents,
--- in whatever order loads made them known. Segments that touch are one, so a cell starts a segment only where neither neighbour is
--- known: at most every other level does, each at 48 bytes of metadata and 15 of payload (3 for its shape, 4 for the map, 8 of
--- lanes). A cell that joins two segments adds less than the 52 bytes the second one gives back, and is charged nothing. One that
--- only lengthens a segment adds its 8 and at most two runs, 16 in all, and beside that many starts an even extent has one such.
+-- in whatever order loads and edits made them so. It is the most its segments can hold at once, and a region is charged the most its
+-- detail has held: what a load or an edit shrinks is credited, and later growth spends the credit first. Segments that touch are one,
+-- so at most every other level starts one, each at 48 bytes of metadata and 15 of payload (3 for its shape, 4 for the map, 8 of
+-- lanes). A cell that joins two segments adds less than the 52 bytes the second one gives back. One that only lengthens a segment
+-- adds its 8 and at most two runs, 16 in all, and beside that many starts an even extent has one such.
 exactColumnStoredBytes ∷ Word64 → Word64
 exactColumnStoredBytes levels = 63 * ((levels + 1) `div` 2) + (if even levels then 16 else 0)
 
 -- | The most a whole-cell removal can raise the payload of the segment it edits:
 -- a segment's payload is at least 2 bytes (uniform) and at most 68 (dense, 32
--- cells, one a corner), and the edit rebuilds exactly that one segment.
+-- cells, one a corner), and the edit rebuilds exactly that one segment. It bounds every edit that writes ordinary cells, in a
+-- segment with exact corner contents too: such an edit adds no level of them, so their map, lanes and metadata do not grow, and the
+-- payload beside them is an ordinary one.
 removalResidentGrowthBytes ∷ Word64
 removalResidentGrowthBytes = segmentPayloadBound - 2
 
@@ -306,6 +310,12 @@ removalRetainedBytes = fromIntegral (max (2 * replacementRunBytes) (replacementR
 -- staged overlay (at the tagged-run figure) and the result settlement.
 removalStagingBytes ∷ Word64
 removalStagingBytes = 576
+
+-- | The same in an arena whose cells may hold exact corner contents, where the segment an edit rebuilds may hold them whatever the
+-- edit writes: beside the ordinary figure, the levels and lanes of that segment as lists, 80 bytes for each of its 32 levels, as
+-- 'exactScratchBytes' counts them, and in the rebuilt copy its map, its lanes and the metadata an ordinary segment has not.
+exactRemovalStagingBytes ∷ Word64
+exactRemovalStagingBytes = removalStagingBytes + 80 * fromIntegral maxSegmentLevels + fromIntegral (exactDetailBytes maxSegmentLevels) + exactMetadataBytes
 
 -- | What 'reserveCost' charges for one column index entry of a job.
 regionColumnReserveBytes ∷ Word64

@@ -5,6 +5,7 @@
 module Hetoimasia.Terrain.Runtime.Backed.LoadJob
   ( runJob
   , runGeneratedJob
+  , chargeEdit
   , realPieces
   , checkPieces
   , columnsSegmentStats
@@ -71,10 +72,17 @@ runJob source changes = runJobWith (\palette resident pieces → either (Left . 
 -- publish. An arena that accepts them reserves what they take ('exactReserveCost', 'exactScratchBytes'), and its loads keep them. Its
 -- cost is all payload, the growth of what its columns' segments are charged in all: a segment that holds exact contents has more
 -- metadata than the ordinary 32 bytes 'costSegments' stands for.
-runGeneratedJob ∷ ExactCorners → HeldSource s → Changes → Palette → Resident → RegionCoord → Coverage → Either String (Palette, Resident, Cost)
-runGeneratedJob exact held changes = case exact of
-  RefuseExactCorners → runJobWith (settled materializeReusingOrdinary)
-  AcceptExactCorners → runJobMeasured whole (settled materializeReusing)
+--
+-- The region's credit is given and answered ('chargeEdit'). In such an arena a load that joins segments may shrink what they hold: that
+-- is credited, and what a load grows spends the credit first, so the region is charged the most its detail has held and never more
+-- than 'exactColumnStoredBytes' a column. An ordinary arena's loads are charged their growth and leave the credit as it is.
+runGeneratedJob ∷ ExactCorners → Word64 → HeldSource s → Changes → Palette → Resident → RegionCoord → Coverage → Either String (Palette, Resident, Cost, Word64)
+runGeneratedJob exact credit held changes palette0 resident0 region cover = case exact of
+  RefuseExactCorners → (\(palette, resident, cost) → (palette, resident, cost, credit)) <$> runJobWith (settled materializeReusingOrdinary) palette0 resident0 region cover
+  AcceptExactCorners → do
+    (palette, resident, Stored _ was, Stored _ now) ← runJobMeasured whole (settled materializeReusing) palette0 resident0 region cover
+    let !(!charged, !credit') = chargeEdit credit was now
+    Right (palette, resident, Cost (coverageColumns cover) 0 charged, credit')
   where
     settled reusing palette resident pieces = case reusing (fromInteger regionLevelsInteger) held changes palette resident pieces of
       Left failure → Left (show failure)
@@ -84,14 +92,18 @@ runGeneratedJob exact held changes = case exact of
 
 -- | A load's work with its way of making a column's pieces resident.
 runJobWith ∷ (Palette → Resident → [(Column, ZRange)] → Either String (Palette, Resident)) → Palette → Resident → RegionCoord → Coverage → Either String (Palette, Resident, Cost)
-runJobWith = runJobMeasured (\(segments, payload, _) → Stored segments payload)
+runJobWith materializeOf palette0 resident0 region cover = do
+  (palette, resident, Stored segmentsBefore payloadBefore, Stored segmentsAfter payloadAfter) ← runJobMeasured (\(segments, payload, _) → Stored segments payload) materializeOf palette0 resident0 region cover
+  Right (palette, resident, Cost (coverageColumns cover) (grew segmentsAfter segmentsBefore) (grew payloadAfter payloadBefore))
+  where
+    grew a b = if a > b then a - b else 0
 
--- | 'runJobWith' given which of a column's figures its cost counts.
-runJobMeasured ∷ ((Word64, Word64, Word64) → Stored) → (Palette → Resident → [(Column, ZRange)] → Either String (Palette, Resident)) → Palette → Resident → RegionCoord → Coverage → Either String (Palette, Resident, Cost)
+-- | The same work, answering what the job's columns held before and after it, given which of a column's figures to count.
+runJobMeasured ∷ ((Word64, Word64, Word64) → Stored) → (Palette → Resident → [(Column, ZRange)] → Either String (Palette, Resident)) → Palette → Resident → RegionCoord → Coverage → Either String (Palette, Resident, Stored, Stored)
 runJobMeasured counted materializeOf palette0 resident0 region cover = go (Stored 0 0) (Stored 0 0) palette0 resident0 (coverageIntervals cover)
   where
-    go !(Stored segmentsBefore payloadBefore) !(Stored segmentsAfter payloadAfter) !palette !resident = \case
-      [] → Right (palette, resident, Cost (coverageColumns cover) (grew segmentsAfter segmentsBefore) (grew payloadAfter payloadBefore))
+    go !before@(Stored segmentsBefore payloadBefore) !after@(Stored segmentsAfter payloadAfter) !palette !resident = \case
+      [] → Right (palette, resident, before, after)
       next : rest → do
         pieces ← columnPieces region next
         let columns = take 1 (map fst pieces)
@@ -99,7 +111,15 @@ runJobMeasured counted materializeOf palette0 resident0 region cover = go (Store
         (palette', resident') ← materializeOf palette resident pieces
         let Stored segments' payload' = counted (columnsSegmentStats resident' columns)
         go (Stored (segmentsBefore + segments) (payloadBefore + payload)) (Stored (segmentsAfter + segments') (payloadAfter + payload')) palette' resident' rest
-    grew a b = if a > b then a - b else 0
+
+-- | What an edit, or a load of an arena whose cells may hold exact corner contents, that took a region's detail from @was@ to @now@
+-- accounted bytes adds to the region's charge, and the room its charge then has beyond the detail. A region's charge is never lowered:
+-- what is shrunk is credited, and a later growth spends the credit first, so a cell changed back and forth accumulates nothing. The
+-- charge added is never more than the region grew.
+chargeEdit ∷ Word64 → Word64 → Word64 → (Word64, Word64)
+chargeEdit credit was now
+  | now >= was = let grown = now - was; spent = min grown credit in (grown - spent, credit - spent)
+  | otherwise = (0, credit + (was - now))
 
 -- | Segments and payload bytes, summed over a job's columns.
 data Stored = Stored !Word64 !Word64

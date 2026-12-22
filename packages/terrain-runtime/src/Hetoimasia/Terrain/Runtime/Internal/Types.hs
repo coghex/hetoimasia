@@ -148,6 +148,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Types
   , arenaRecipe
   , arenaGenerator
   , arenaExactCorners
+  , keepCredit
   , Generator (..)
   , GenChunks (..)
   , noGenChunks
@@ -1429,8 +1430,8 @@ data Arena = Arena
     arenaGround ∷ !ArenaGround
   , arenaPalette ∷ !Palette
   , arenaResident ∷ !Resident
-  , -- | For each resident region edits have shrunk, the bytes its model charge has beyond its detail ('chargeEdit'): written
-    -- by the publication decision of an edit, dropped with the region's detail.
+  , -- | For each resident region edits have shrunk, or loads that may keep exact corner contents, the bytes its model charge has beyond
+    -- its detail ('chargeEdit'): written by the publication decision of an edit and a load's completion ('keepCredit'), dropped with the region's detail.
     arenaShrunk ∷ !(Map RegionCoord Word64)
   , -- | The committed store: roots, header (the authority), reader pins, the one
     -- active transaction's claim and the pause conditions. Written by the owner only:
@@ -1472,6 +1473,10 @@ arenaRecipe arena = case arenaGround arena of
 -- | Whether an arena's cells may hold exact corner contents: what its store's identity says, fixed at its open.
 arenaExactCorners ∷ Arena → ExactCorners
 arenaExactCorners = siExactCorners . storeIdentity . arenaStore
+
+-- | A region's credit as 'arenaShrunk' holds it: none is no entry.
+keepCredit ∷ RegionCoord → Word64 → Map RegionCoord Word64 → Map RegionCoord Word64
+keepCredit region credit = if credit == 0 then Map.delete region else Map.insert region credit
 
 -- | The generator of an arena over a function.
 arenaGenerator ∷ Arena → Maybe Generator

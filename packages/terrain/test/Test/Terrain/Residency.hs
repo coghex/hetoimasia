@@ -238,6 +238,27 @@ limitSpec = describe "validated limits" $ do
     reservedFor funded OpenArena `shouldReturn` plain
     -- a one-cell load: 28 bytes more of detail (16 of metadata, a 4-byte map and the cell's 8), and the scratch of one segment
     reservedFor funded OpenExactArena `shouldReturn` (fst plain + 28, snd plain + 4 * 32 + 80 * 32)
+    -- an edit's cell: beside its load, the levels and lanes of the segment it rebuilds, 80 bytes for each of 32, and in the copy a
+    -- map, 32 cells' lanes and 16 of metadata, 276
+    let stagingOfRemoval limits open = do
+          m0 ← fst <$> stepOk (newModel limits) (open a1 rev0)
+          m1 ← fst <$> stepOk m0 (SubmitRemoval (RequestId 1) a1 rev0 (tileAt 0 0 0) False)
+          pure (ledgerReserved (bankLedger m1 StagingBank))
+    plainRemoval ← stagingOfRemoval defaultLimits OpenArena
+    stagingOfRemoval funded OpenArena `shouldReturn` plainRemoval
+    stagingOfRemoval funded OpenExactArena `shouldReturn` plainRemoval + (4 * 32 + 80 * 32) + (80 * 32 + 276)
+    -- the cells an edit may write are the arena's own as well: these limits hold two of an ordinary arena, funded or not, and one of an
+    -- arena that may hold exact corner contents, open beside it
+    let narrow = defaultSpec {specQueryRegions = 1, specExtentX = 1, specExtentY = 4, specExtentZ = 20, specChunkBytes = 0}
+        pair = [(tileAt 0 0 0, False), (tileAt 0 1 0, False)]
+    unfunded ← either (fail . show) pure (mkLimits narrow)
+    both ← either (fail . show) pure (fundExactCorners unfunded)
+    (limitEditCells unfunded, limitEditCells both, limitExactEditCells both) `shouldBe` (2, 2, 1)
+    -- the default limits hold two in either, with their chunks or without
+    [f funded | f ← [limitEditCells, limitEditChunkCells, limitExactEditCells, limitExactEditChunkCells]] `shouldBe` [2, 2, 2, 2]
+    beside ← fst <$> (stepOk (newModel both) (OpenArena a1 rev0) >>= \(m, _) → stepOk m (OpenExactArena (ArenaId 2) rev0))
+    _ ← stepOk beside (SubmitReplacement (RequestId 1) a1 rev0 pair)
+    stepRefused beside (SubmitReplacement (RequestId 1) (ArenaId 2) rev0 pair) `shouldReturn` Invalid (EditTooLarge 2 1)
     minimumBytes defaultSpec EditBank `shouldBe` 72
   it "refuses a zero, negative or unrepresentable limit by field, without clamping" $ do
     let spec0 = baseSpec

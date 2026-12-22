@@ -102,7 +102,7 @@ import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (Column (..))
 import Hetoimasia.Terrain.Changes (ChangeLimits (..), Changes, changeColumnBytes, gatheredColumnFoldBytes, gatheredOverheadBytes, gatheredStepBytes, replacementRunBytes)
 import qualified Hetoimasia.Terrain.Query as Q
-import Hetoimasia.Terrain.Segment (decodedCellBytes, maxSegmentLevels, maxSegmentPayloadBytes)
+import Hetoimasia.Terrain.Segment (decodedCellBytes, maxExactSegmentPayloadBytes, maxSegmentLevels, maxSegmentPayloadBytes)
 import qualified Hetoimasia.Terrain.Connectivity as C
 import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord)
 import qualified Hetoimasia.Terrain.Discovery as D
@@ -187,31 +187,35 @@ gathersPerArena config = fromInteger (min (toInteger maxReaders) (A.ebsReadersPe
 -- read over the cell and its two neighbours, at most four runs of one column, and the working
 -- run, one, each at the tagged run's figure 'replacementRunBytes') and the result settlement (a settled result's record).
 removalStagingParts ∷ [(Text, Integer)]
-removalStagingParts = editStagingParts 1
+removalStagingParts = editStagingParts RefuseExactCorners 1
 
 -- | The same for an edit of this many cells, which reserves that many removals' staging: a segment, its copy and an overlay
 -- for each cell, and one result record. A replacement keeps no overlay (only its verdict), and the runs it reads and the
 -- detour test's scratch are held under its read's credit, so the figure covers it.
-editStagingParts ∷ Integer → [(Text, Integer)]
-editStagingParts cells =
+editStagingParts ∷ ExactCorners → Integer → [(Text, Integer)]
+editStagingParts exact cells =
   [ ("decoded segment", cells * decoded)
   , ("rebuilt copy", cells * rebuilt)
   , ("staged overlay", cells * (column + 4 * interval + column + interval))
   , ("result settlement", toInteger (R.commandRecordBytes (fromInteger cells)))
   ]
   where
-    decoded = toInteger decodedCellBytes * toInteger maxSegmentLevels
-    rebuilt = toInteger maxSegmentPayloadBytes
+    -- the segment an edit rebuilds may hold exact corner contents, where its arena may: their levels and lanes as they are decoded
+    -- (80 bytes a level as lists), and in the copy their map and lanes and 16 bytes more of metadata
+    (decoded, rebuilt) = case exact of
+      RefuseExactCorners → (ordinaryDecoded, toInteger maxSegmentPayloadBytes)
+      AcceptExactCorners → (ordinaryDecoded + 80 * toInteger maxSegmentLevels, toInteger maxExactSegmentPayloadBytes + 16)
+    ordinaryDecoded = toInteger decodedCellBytes * toInteger maxSegmentLevels
     column = toInteger changeColumnBytes
     interval = toInteger replacementRunBytes
 
--- | The parts of an edit's staging, of one cell or two, fit the staging it reserves: refused at construction otherwise,
+-- | The parts of an edit's staging, of one cell or two, fit the staging it reserves, in either kind of arena: refused at construction otherwise,
 -- so the constant cannot drift below what it holds.
 removalStagingChecked ∷ Either ConfigError ()
 removalStagingChecked =
-  forM_ [1 .. toInteger maxReceiptEntries] $ \cells → do
-    let need = sum (map snd (editStagingParts cells))
-        reserved = cells * toInteger R.removalStagingBytes
+  forM_ [(exact, figure, cells) | (exact, figure) ← [(RefuseExactCorners, R.removalStagingBytes), (AcceptExactCorners, R.exactRemovalStagingBytes)], cells ← [1 .. toInteger maxReceiptEntries]] $ \(exact, figure, cells) → do
+    let need = sum (map snd (editStagingParts exact cells))
+        reserved = cells * toInteger figure
     unless (need <= reserved) (Left (ConfigRemovalStaging need reserved))
 
 -- | The edit bank the service's grants draw on. The configured amounts are checked first, each in itself and then together, and only then is the

@@ -31,6 +31,8 @@ module Hetoimasia.Terrain.Internal.Residency.Limits
   , limitExplicitStagingBytes
   , limitEditCells
   , limitEditChunkCells
+  , limitExactEditCells
+  , limitExactEditChunkCells
   , limitCameraRegionStagingBytes
   , limitExplicitResidentBytes
   , limitHoldRegions
@@ -50,6 +52,7 @@ import Hetoimasia.Terrain.Internal.Residency.Coverage
   , commandRecordBytes
   , descriptionBytes
   , exactColumnStoredBytes
+  , exactRemovalStagingBytes
   , holdRecordBytes
   , interestRecordBytes
   , loadRunsBytes
@@ -179,6 +182,9 @@ data Limits = Limits
     lEditCells ∷ !Word64
   , -- | The most cells an edit that asks for a chunk may write: none under a chunk figure of zero.
     lEditChunkCells ∷ !Word64
+  , -- | The same two for an edit of an arena whose cells may hold exact corner contents.
+    lExactEditCells ∷ !Word64
+  , lExactEditChunkCells ∷ !Word64
   , lChunk ∷ !Word64
   , -- | Whether the reserves cover arenas whose cells hold exact corner contents ('fundExactCorners').
     lExact ∷ !Bool
@@ -221,7 +227,8 @@ mkLimitsFor detail spec = do
   mapM_ (atLeast spec) allBanks
   -- The cap of an edit that asks for no chunk is decided from the reserves worked out with no chunk: it can take the
   -- unkept chunks of its own regions, so it never has to make room beside one. An edit that asks meets a second cap.
-  pure (Limits resident edit staging jobs commands pins aging query (fromInteger ex, fromInteger ey, fromInteger ez) (fromInteger (explicitMinimumFor detail spec StagingBank)) (fromInteger (explicitMinimumFor detail spec ResidentBank)) hold camera (if holdsCells detail spec {specChunkBytes = 0} edit 2 then 2 else 1) (editChunkCells detail spec edit) chunk (detail == EitherDetail))
+  -- An ordinary arena's caps are worked out from the ordinary figures alone, whatever else the reserves cover.
+  pure (Limits resident edit staging jobs commands pins aging query (fromInteger ex, fromInteger ey, fromInteger ez) (fromInteger (explicitMinimumFor detail spec StagingBank)) (fromInteger (explicitMinimumFor detail spec ResidentBank)) hold camera (editCells Ordinary spec edit) (editChunkCells Ordinary spec edit) (editCells detail spec edit) (editChunkCells detail spec edit) chunk (detail == EitherDetail))
   where
     check field top n
       | n <= 0 = Left (LimitNotPositive field n)
@@ -302,6 +309,10 @@ exactScratchFor detail cells = case detail of
 intervalFor ∷ Detail → Integer
 intervalFor detail = toInteger regionSegmentReserveBytes + (case detail of Ordinary → 0; EitherDetail → 28)
 
+-- | The staging one cell of an edit reserves.
+editStagingFor ∷ Detail → Integer
+editStagingFor detail = toInteger (case detail of Ordinary → removalStagingBytes; EitherDetail → exactRemovalStagingBytes)
+
 -- | The most one region can occupy, whatever sequence of requests and edits made
 -- it: its metadata, a column index entry for each of the extent's columns, and for
 -- each cell at most one segment of its own (32 bytes of metadata) with three payload
@@ -357,7 +368,7 @@ explicitMinimumFor detail spec bank = case bank of
   StagingBank →
     maximum
       [ toInteger (commandRecordBytes 0) + 32 * queryN + interest * queryN + queryN * (scratch + chunk)
-      , toInteger (commandRecordBytes 1) + toInteger removalStagingBytes + interest + 256 + toInteger (cellsScratchBytes (fromInteger (min z (toInteger maxSegmentLevels)))) + toInteger (loadRunsBytes (fromInteger z) 1) + exactScratchFor detail (min z (toInteger maxSegmentLevels))
+      , toInteger (commandRecordBytes 1) + editStagingFor detail + interest + 256 + toInteger (cellsScratchBytes (fromInteger (min z (toInteger maxSegmentLevels)))) + toInteger (loadRunsBytes (fromInteger z) 1) + exactScratchFor detail (min z (toInteger maxSegmentLevels))
       , stored
       ]
   where
@@ -433,6 +444,8 @@ defaultLimits =
     , lCamera = 16384
     , lEditCells = 2
     , lEditChunkCells = 2
+    , lExactEditCells = 2
+    , lExactEditChunkCells = 2
     , lChunk = fromIntegral maxPackedChunkBytes
     , lExact = False
     }
@@ -472,13 +485,17 @@ holdsCells detail spec edit cells =
     && explicitMinimumFor detail spec ResidentBank >= n * (storedFor detail x y z + toInteger regionColumnReserveBytes + intervalFor detail + toInteger removalResidentGrowthBytes + chunk)
     && explicitMinimumFor detail spec StagingBank
       >= toInteger (commandRecordBytes cells)
-        + n * (toInteger removalStagingBytes + toInteger interestRecordBytes + 256 + toInteger (cellsScratchBytes (fromInteger (min z (toInteger maxSegmentLevels)))) + toInteger (loadRunsBytes (fromInteger z) 1) + exactScratchFor detail (min z (toInteger maxSegmentLevels)) + chunk)
+        + n * (editStagingFor detail + toInteger interestRecordBytes + 256 + toInteger (cellsScratchBytes (fromInteger (min z (toInteger maxSegmentLevels)))) + toInteger (loadRunsBytes (fromInteger z) 1) + exactScratchFor detail (min z (toInteger maxSegmentLevels)) + chunk)
   where
     n = toInteger cells
     chunk = specChunkBytes spec
     x = specExtentX spec
     y = specExtentY spec
     z = specExtentZ spec
+
+-- | The most cells an edit that asks for no chunk may write under this specification, one or two.
+editCells ∷ Detail → LimitsSpec → Word64 → Word64
+editCells detail spec edit = if holdsCells detail spec {specChunkBytes = 0} edit 2 then 2 else 1
 
 -- | The most cells an edit that asks for a chunk may write under this specification: none when no arena holds chunks,
 -- otherwise the most, of two, that the limits hold with their chunks ('holdsCells').
@@ -495,6 +512,12 @@ limitEditCells = lEditCells
 -- the chunk figure, and 0 when that is zero. Either may be the smaller, and such an edit may write the smaller of the two.
 limitEditChunkCells ∷ Limits → Word64
 limitEditChunkCells = lEditChunkCells
+
+-- | 'limitEditCells' and 'limitEditChunkCells' for an arena whose cells may hold exact corner contents, whose edits reserve more. An
+-- ordinary arena's stay what they are without it.
+limitExactEditCells, limitExactEditChunkCells ∷ Limits → Word64
+limitExactEditCells = lExactEditCells
+limitExactEditChunkCells = lExactEditChunkCells
 
 limitBytes ∷ Limits → Bank → Word64
 limitBytes l ResidentBank = lResident l

@@ -351,7 +351,7 @@ decide svc credit dec = do
       applyEvent svc event >>= \case
         Left refusal → throwSTM (DecisionDefect (Text.pack ("the accounting model refused " <> show event <> ": " <> show refusal)))
         Right _ → pure ()
-    shrinkage rooms (EditedRegion region _ _ room) = if room == 0 then Map.delete region rooms else Map.insert region room rooms
+    shrinkage rooms (EditedRegion region _ _ room) = keepCredit region room rooms
     -- the new store, and for a removal the rebuilt detail, in one write; a fault record is kept only
     -- while its condition still pauses the new store (a growth's commit clears capacity). Only the fields a publication owns are
     -- written, onto the arena as it stands: a host callback that ran in this transaction may have changed another (its receipts), and

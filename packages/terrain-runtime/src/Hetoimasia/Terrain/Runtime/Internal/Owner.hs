@@ -1222,7 +1222,7 @@ forgetLoad svc jid = modifySt svc (\st → st {stateLoadJobs = Map.delete jid (s
 -- such a job fails for its cells (a page that could not be read, not the generator), the failure is none of the copy's: its ask is made
 -- again in this transaction, and its own reads decide what of it is unavailable. The job its ask makes then loads no cell and
 -- reads no page, so it cannot fail so again.
-finishJob ∷ Service → R.JobId → Either Failure (Palette, Resident, R.Cost) → STM (Maybe Text)
+finishJob ∷ Service → R.JobId → Either Failure (Palette, Resident, R.Cost, Word64) → STM (Maybe Text)
 finishJob svc jid result = do
   -- The job's report ends its record, in the same transaction as the report.
   endJobWork svc jid
@@ -1256,14 +1256,14 @@ finishJob svc jid result = do
                 if copies && ofCells then askCopyAgainSTM svc rid else terminate svc rid (Failed why)
             _ → pure ()
           pure Nothing
-        Right (palette, resident, cost) →
+        Right (palette, resident, cost, credit) →
           -- a job that took an arrived chunk reports its bytes; any other reports none
           applyEvent svc (R.JobCompleted jid cost (maybe 0 (\(_, _, bytes) → bytes) arrival)) >>= \case
             Right report
               | R.Published {} <- R.reportDecision report → do
                   forM_ aid $ \a →
                     modifySt svc $ \s →
-                      s {stateArenas = Map.adjust (\x → x {arenaPalette = palette, arenaResident = resident, arenaGeneration = bumpGeneration (arenaGeneration x)}) a (stateArenas s)}
+                      s {stateArenas = Map.adjust (\x → x {arenaPalette = palette, arenaResident = resident, arenaShrunk = maybe id (\j → keepCredit (R.jobRegion j) credit) modelJob (arenaShrunk x), arenaGeneration = bumpGeneration (arenaGeneration x)}) a (stateArenas s)}
                   forM_ arrival $ \(a, region, _) → publishChunk svc (a, region)
                   pure Nothing
               | otherwise → pure Nothing
@@ -1392,8 +1392,8 @@ delivered svc key gathered = (case key of GatherRequest rid → probe svc (Point
         -- result is then discarded by 'finishJob'); a job of any other region read columns no
         -- commit changed, which the model's restamp says too.
         result <- case Map.lookup aid (stateArenas st) of
-          Just arena → case arenaGround arena of
-            RecipeSource source → evaluate (runJob source changes (arenaPalette arena) (arenaResident arena) region cover)
+          Just arena → let credit = Map.findWithDefault 0 region (arenaShrunk arena) in case arenaGround arena of
+            RecipeSource source → evaluate ((\(palette, resident, cost) → (palette, resident, cost, credit)) <$> runJob source changes (arenaPalette arena) (arenaResident arena) region cover)
             -- over a function: the chunks the arena holds and the one this job took, read with the sky level its read's caller
             -- asked; a job that keeps none (one created for a view, or for a read that needed none) makes its cells from the chunk
             -- and the stated levels alone ('chunkGround'). No function of the game runs here.
@@ -1401,7 +1401,7 @@ delivered svc key gathered = (case key of GatherRequest rid → probe svc (Point
               held <- atomically (readTVar chunks)
               let withArrival = maybe id holdChunk (Map.lookup region (genArrived held)) (genHeld held)
                   ground = maybe chunkGround (withSkyLevel . toInteger) (R.jobSky jid (stateModel st)) (holding source withArrival)
-              evaluate (runGeneratedJob (arenaExactCorners arena) ground changes (arenaPalette arena) (arenaResident arena) region cover)
+              evaluate (runGeneratedJob (arenaExactCorners arena) credit ground changes (arenaPalette arena) (arenaResident arena) region cover)
           Nothing → pure (Left "arena closed while its load ran")
         _ <- pure revision
         defect <- atomically (finishJob svc jid (either (Left . SourceFailure . Text.pack) Right result))

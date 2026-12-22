@@ -50,7 +50,7 @@ import Hetoimasia.Terrain.Segment (segmentMetadataBytes, segmentPayloadBytes)
 import Hetoimasia.Terrain.Shape (CornerMask, cornerMaskValue)
 import Hetoimasia.Terrain.Source (Source)
 import Hetoimasia.Terrain.Generated (GroundFailure, HeldSource)
-import Hetoimasia.Terrain.Runtime.Backed.LoadJob (checkPieces, columnsSegmentStats, regionLevelsInteger, runJob)
+import Hetoimasia.Terrain.Runtime.Backed.LoadJob (chargeEdit, checkPieces, columnsSegmentStats, regionLevelsInteger, runJob)
 
 -- | The demand of one cell: its region and the one-cell coverage inside it.
 tileDemand ∷ TileCoord → RegionDemand
@@ -221,15 +221,6 @@ rebuildCell palette0 resident tile cell = do
       bytesOf r = maybe 0 (\s → fromIntegral (segmentPayloadBytes s + segmentMetadataBytes s)) (residentSegmentAt r column (axisValue z))
   (palette, resident') ← either (Left . show) Right (patchResidentCell palette0 resident column (axisValue z) cell)
   Right (palette, resident', bytesOf resident, bytesOf resident')
-
--- | What an edit that took a region's detail from @was@ to @now@ accounted bytes adds to the region's charge, and the room its
--- charge then has beyond the detail. A region's charge is never lowered: what an edit shrinks is credited, and a later growth
--- spends the credit first, so a cell changed back and forth accumulates nothing. The charge added is never more than the
--- edit grew the region.
-chargeEdit ∷ Word64 → Word64 → Word64 → (Word64, Word64)
-chargeEdit credit was now
-  | now >= was = let grown = now - was; spent = min grown credit in (grown - spent, credit - spent)
-  | otherwise = (0, credit + (was - now))
 
 -- | Keep only the resident detail inside the given regions. The result shares no
 -- unaccounted detail with the original: a snapshot built from it holds exactly
