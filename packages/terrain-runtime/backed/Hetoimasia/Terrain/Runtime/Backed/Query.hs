@@ -37,7 +37,7 @@ import Hetoimasia.Terrain.Coordinate (RegionCoord)
 import Hetoimasia.Terrain.Discovery (Lookup (..), Observed (..), Provider, Unresolved (..))
 import Hetoimasia.Terrain.Runtime.Backed.Backend
 import Hetoimasia.Terrain.Runtime.Backed.Fault
-import Hetoimasia.Terrain.Runtime.Backed.Gather (GatherRefusal (..), gatherPinLimit, lostTicket, supplied)
+import Hetoimasia.Terrain.Runtime.Backed.Gather (GatherRefusal, gatherPinLimit, lostTicket, pinOrdinary, supplied)
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Io (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Service
   ( ReadMode (..)
@@ -54,11 +54,9 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Model
   ( Condition (..)
   , ReaderToken
   , Store
-  , acquireReader
   , readerCheckpoint
   , readerMissing
   , readerProviderFor
-  , readerVersion
   , readerWindow
   , releaseReader
   , storeConfig
@@ -102,11 +100,9 @@ queryCharge q = windowSize (qWindow q) + (windowReadFactBytes (qWindow q) + leng
 
 -- | Pin the committed version and begin the query.
 startQuery ∷ Store → (Provider → Observed a) → Either GatherRefusal (Store, Query a)
-startQuery store run = case acquireReader store of
-  Left refusal → Left (NoPin refusal)
-  Right (token, pinned) → case (readerWindow pinned token, readerVersion pinned token) of
-    (Right window, Right version) → Right (pinned, Query token window version run Nothing False gatherPinLimit True [] Map.empty)
-    _ → Left PinRefused
+startQuery store run = do
+  (token, pinned, window, version) ← pinOrdinary store
+  Right (pinned, Query token window version run Nothing False gatherPinLimit True [] Map.empty)
 
 -- | A query on a pin its caller already holds and keeps (a regional build's one committed version),
 -- through the window an earlier read on that pin left: the caller takes it back with 'queryWindow',

@@ -15,6 +15,7 @@ module Test.TerrainRuntime.Store.Harness
   , smallSpec
   , identOf
   , ident0
+  , plainCells
   , uncheckedWindow
 
     -- * Planning
@@ -120,7 +121,11 @@ ident0 ∷ StoreIdentity
 ident0 = identOf 1 7
 
 identOf ∷ Word64 → Word64 → StoreIdentity
-identOf a s = StoreIdentity (ArenaId a) s emptyPalette
+identOf a s = StoreIdentity (ArenaId a) s emptyPalette RefuseExactCorners
+
+-- | The cells of a recipe's store over the empty palette: its runs name none.
+plainCells ∷ RunCells
+plainCells = ordinaryCells emptyPalette
 
 -- | The default 64 MiB specification with a given overhead, so a test reaches a
 -- small usable page space through a checked configuration.

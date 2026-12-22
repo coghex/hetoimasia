@@ -31,6 +31,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.WorkRecords
   , progressChunks
   , progressKeys
   , validWorkEntry
+  , storableWork
   , packRequest
   , PrivatePage (..)
   , privatePageKey
@@ -330,7 +331,16 @@ encodeWork palette key record = case key of
       WorkWaiting at → put box at
       WorkCounted (Tally known gains) → BS.singleton (fromIntegral (fromEnum known + 2 * fromEnum gains))
       WorkNumber n → be64 n
-      WorkWrites record' → maybe noRecord (encodeValue palette) record'
+      WorkWrites record' → maybe noRecord (encodeValue (ordinaryCells palette)) record'
+
+-- | Whether the private pages can hold a record: a control record whose every cell, and an output whose record, has a form that reads back.
+-- Exact corner contents have none, whatever the store takes, for a build works over a recipe. One that cannot be held is refused before
+-- it is planned: its bytes would be read as malformed, never as a deletion or another record.
+storableWork ∷ Palette → WorkRecord → Bool
+storableWork palette = \case
+  WorkState p → (fst <$> get (progress palette) (put (progress palette) p)) == Just p
+  WorkWrites record → maybe True (storableRecord (ordinaryCells palette)) record
+  _ → True
 
 -- | The private record a key's value bytes hold; the control record's are its chunks joined in order.
 decodeWork ∷ Palette → WorkKey → ByteString → Maybe WorkRecord
@@ -348,7 +358,7 @@ decodeWork palette key bs = case key of
   WorkGain _ → mark
   WorkOutput k
     | bs == noRecord → Just (WorkWrites Nothing)
-    | otherwise → WorkWrites . Just <$> decodeValue palette k bs
+    | otherwise → WorkWrites . Just <$> decodeValue (ordinaryCells palette) k bs
   _ → Nothing
   where
     mark = if bs == BS.singleton 0 then Just WorkMark else Nothing

@@ -74,6 +74,9 @@ data Field
     CornerMask
   | -- | Of a material the palette assigns ('unpackCell', where a run or a request is decoded).
     PackedCell
+  | -- | The four corners of exact contents, 16 bits each, north-west the least significant. The least raises that corner alone, partial
+    -- (0x1), of the palette's first material (0x001). 'decodeValue' checks each corner.
+    CornerLanes
   | -- | A group of the areas' size classes, on one axis.
     AreaGroup
   | -- | A size class of an area, on one axis.
@@ -148,6 +151,7 @@ fieldRange = \case
   NameRevision → (1, greatest)
   CornerMask → (1, 15)
   PackedCell → (0, 2 ^ (17 ∷ Int) - 1)
+  CornerLanes → (0x1001, greatest)
   AreaGroup → (0, 7)
   AreaClass → (0, 21)
   CellBlock → (negate (2 ^ (53 ∷ Int)), 2 ^ (53 ∷ Int) - 1)

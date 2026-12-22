@@ -11,7 +11,7 @@
 -- TreeRuns    key  x(8) y(8) lo(8)                       24   -- Column x y, lower end
 --             val  hi(8) 0                                9    -- RecRun: an air run
 --                  hi(8) 1 mask(1)                       10   -- RecMaskRun: each level limited to a corner mask 1 .. 15
---                  hi(8) tag payload node?             9..64  -- RecRunWith: any other run, below
+--                  hi(8) tag payload node?             9..69  -- RecRunWith: any other run, below
 -- TreeLinks   key  0 tile(24) 3 * (present(1) coord(8))  52   -- SrcNode
 --                  1 x(8) y(8) lo(8) zeros(27)            52   -- RunNode
 --                  2 x(8) y(8) lo(8) zeros(27)            52   -- CellNode
@@ -59,9 +59,15 @@
 -- tag 1  a corner mask                mask(1), 1 .. 15
 -- tag 2  one exact solid cell         packed cell(3): the arena palette's index and the side or corner value of the cell
 -- tag 3  the source's own cell        no payload; the run only names the void
+-- tag 4  exact corner contents        lanes(8): one big-endian word, 16 bits a corner, north-west in the least significant, then
+--                                     north-east, south-east and south-west; a lane is the material's index (low 12 bits) and
+--                                     its fill (high 4: 0 full, 1 .. 15 partial), and zero for a corner that is not raised
 -- @
 --
--- The widest run value is 8 + 1 + 3 + 52 = 64 bytes, an exact cell that names a source component. A tag 0 or 1 value that names
+-- Tag 4 has a form only in a store that accepts exact corner contents ('ExactCorners'); in any other, and in every private record of a
+-- build, it is no tag. A cell of one material full at each corner it raises is tag 2, never tag 4, so a cell has one form.
+--
+-- The widest run value is 8 + 1 + 8 + 52 = 69 bytes, exact corner contents that name a void (a node key takes 52 bytes whatever it names). A tag 0 or 1 value that names
 -- no node is the 'RecRun' or 'RecMaskRun' the first two lines describe, so equal runs have one form.
 --
 -- A function source's records name their nodes unpadded ('nameBytes'): the node's tag and as many bytes as that kind of node
@@ -73,9 +79,9 @@
 -- work is distinguished from an edit's plain obligation by its length: only that one is 25 bytes.
 --
 -- A value that decodes is also checked: a tile and a column are in the supported
--- range, an interval has @lo < hi@ inside the level limits, a run's tag is one of the four, a mask is in @1 .. 15@ (a zero or
--- larger mask is malformed), a packed cell is canonical, is a solid and names an index the arena's palette assigns, a node key
--- decodes, a class size is at least 1, a flag is 0 or 1, an absent optional coordinate is written as zero
+-- range, an interval has @lo < hi@ inside the level limits, a run's tag is one of those above, a mask is in @1 .. 15@ (a zero or
+-- larger mask is malformed), a packed cell is canonical, is a solid and names an index the arena's palette assigns, corner lanes raise a corner, name an index the palette
+-- assigns at each they raise and are no cell tag 2 holds, a node key decodes, a class size is at least 1, a flag is 0 or 1, an absent optional coordinate is written as zero
 -- bytes, a name in a function source's record is of a kind that record may name and one 'pocketNameValid' accepts when it is a
 -- pocket's, an ask is carried only under a pocket's key, and no byte is left over. Everything is bounded by the format's
 -- 'maxKeyBytes' and 'maxValueBytes'.
@@ -144,20 +150,21 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Records
   , packed24
   ) where
 
-import Data.Bits (bit, complement, countLeadingZeros, finiteBitSize, shiftR, (.&.), (.|.))
+import Control.Monad (foldM)
+import Data.Bits (bit, complement, countLeadingZeros, finiteBitSize, shiftL, shiftR, (.&.), (.|.))
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS hiding (head, index, last, uncons, unpack, unsnoc)
 import Data.Int (Int32, Int64)
-import Data.Maybe (isJust)
+import Data.Maybe (catMaybes, isJust)
 import Data.Word (Word16, Word32, Word64, Word8)
-import Hetoimasia.Terrain.Cell (Cell (..), Column (..), mkColumn)
+import Hetoimasia.Terrain.Cell (Cell (..), Column (..), CornerContents, CornerFill (..), contentsCorners, mkColumn, mkCornerCell)
 import Hetoimasia.Terrain.Connectivity (Axis (..), keyOrigin, keyParameters, mkComponentKey)
 import Hetoimasia.Terrain.Coordinate (AxisCoord, RegionCoord (..), TileCoord (..), axisFromInteger, axisValue, decomposeTile, tileCoord)
 import Hetoimasia.Terrain.Discovery (Boundary (..), ChunkTodo (..), Link (..), chunkTodoPlausible, Node (..), Own (..), Record (..), RecordKey (..), Ring (..), Root (..), RunBody (..), RunValue (..), Todo (..), askDown, askUp, linkRecord, pocketNameValid, runRecord, validRun)
 import Hetoimasia.Terrain.Pockets (PocketId (..))
-import Hetoimasia.Terrain.Palette (Palette, mkPackedBits, packCell, packedBits, unpackCell)
+import Hetoimasia.Terrain.Palette (Palette, mkPackedBits, packCell, packedBits, paletteIndex, paletteMaterial, unpackCell)
 import Hetoimasia.Terrain.Residency (Revision (..))
-import Hetoimasia.Terrain.Shape (cornerMaskValue, mkCornerMask)
+import Hetoimasia.Terrain.Shape (Corner (..), cornerMaskValue, mkCornerMask)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Ranges (Encoding (..), Field (..), Tag, be64, biased, le16, le32, le64, pageAt, storedAt, tagAt, tagOf, within)
 
@@ -386,10 +393,10 @@ decodeMarkValue v
 regionOfTile ∷ TileCoord → RegionCoord
 regionOfTile = fst . decomposeTile
 
--- | The value bytes of a logical record, the cells of its runs by the arena's palette. A run this palette cannot hold (an
--- exact cell of a material it does not assign, or air) is the one reserved byte no reader accepts, never another run:
+-- | The value bytes of a logical record, the cells of its runs by what the store takes. A run they cannot hold (an
+-- exact cell of a material the palette does not assign, air, or exact corner contents where they are refused) is the one reserved byte no reader accepts, never another run:
 -- 'storableRecord' names it, and the planner refuses it before anything is encoded.
-encodeValue ∷ Palette → Record → ByteString
+encodeValue ∷ RunCells → Record → ByteString
 encodeValue _ (RecRun hi) = BS.snoc (biased hi) runAirTag
 encodeValue _ (RecMaskRun hi mask) = BS.append (BS.snoc (biased hi) runMaskTag) (BS.singleton (fromIntegral (cornerMaskValue mask)))
 encodeValue _ (RecRoot (Root size known)) = BS.concat [BS.singleton 0, be64 size, BS.singleton (if known then 1 else 0)]
@@ -419,19 +426,49 @@ encodeValue _ (RecOwed own first)
       OwnChunk todo → BS.concat [BS.singleton 3, chunkBytes todo, nameBytes first]
       OwnDone → BS.cons 4 (nameBytes first)
   | otherwise = BS.singleton unsupportedTag
-encodeValue palette (RecRunWith hi (RunValue body origin)) = case bodyBytes of
+encodeValue cells (RecRunWith hi (RunValue body origin)) = case bodyBytes of
   Just bytes | origin /= Just SkyNode → BS.concat [biased hi, bytes, maybe BS.empty nodeBytes origin]
   _ → BS.singleton unsupportedTag
   where
     bodyBytes = case body of
       BodyAir → Just (BS.singleton runAirTag)
       BodyMask mask → Just (BS.pack [runMaskTag, fromIntegral (cornerMaskValue mask)])
-      BodyExact cell → BS.cons runExactTag . packed24 <$> exactBits cell
+      BodyExact Air → Nothing
+      BodyExact (CornerExact contents) → case cellsExactCorners cells of
+        AcceptExactCorners → BS.cons runCornersTag . be64 <$> cornerLanes palette contents
+        RefuseExactCorners → Nothing
+      BodyExact cell → either (const Nothing) (Just . BS.cons runExactTag . packed24 . packedBits) (packCell palette cell)
       BodySource → Just (BS.singleton runSourceTag)
-    exactBits cell = case (cell, packCell palette cell) of
-      (Air, _) → Nothing
-      (_, Right p) → Just (packedBits p)
-      (_, Left _) → Nothing
+    palette = cellsPalette cells
+
+-- | The corners' lanes, from the least significant.
+laneCorners ∷ [(Int, Corner)]
+laneCorners = zip [0, 16 ..] [NorthWest, NorthEast, SouthEast, SouthWest]
+
+-- | The four lanes of exact corner contents, or 'Nothing' for a material the palette does not assign.
+cornerLanes ∷ Palette → CornerContents → Maybe Word64
+cornerLanes palette contents = foldM raise 0 [(at, material, fill) | (at, corner) ← laneCorners, (raised, material, fill) ← contentsCorners contents, raised == corner]
+  where
+    raise lanes (at, material, fill) = (\index → lanes .|. ((fromIntegral index .|. codeOf fill `shiftL` 12) `shiftL` at)) <$> paletteIndex palette material
+    codeOf = \case
+      FullCorner → 0
+      PartialCorner code → fromIntegral code
+
+-- | The cell four lanes hold: 'Nothing' for a raised corner that names no material the palette assigns (a fill with no index is one), and
+-- for lanes of a cell that has another form (none raised, or one material full at each).
+cellOfLanes ∷ Palette → Word64 → Maybe Cell
+cellOfLanes palette lanes = do
+  raised ← traverse corner laneCorners
+  case mkCornerCell (catMaybes raised) of
+    Right cell@(CornerExact _) → Just cell
+    _ → Nothing
+  where
+    corner (at, raised) = case (lanes `shiftR` at) .&. 0xFFFF of
+      0 → Just Nothing
+      lane → (\material → Just (raised, material, fillOf (lane `shiftR` 12))) <$> paletteMaterial palette (fromIntegral (lane .&. 0xFFF))
+    fillOf = \case
+      0 → FullCorner
+      code → PartialCorner (fromIntegral code)
 
 -- | A packed cell (17 bits) as three big-endian bytes.
 packed24 ∷ Word32 → ByteString
@@ -441,9 +478,10 @@ packed24 w = BS.pack [fromIntegral (w `shiftR` 16), fromIntegral (w `shiftR` 8),
 unsupportedTag ∷ Word8
 unsupportedTag = 0xFF
 
--- | Whether this format, with this palette, can hold a record: an exact cell is a solid of a material the palette assigns.
-storableRecord ∷ Palette → Record → Bool
-storableRecord palette r = encodeValue palette r /= BS.singleton unsupportedTag
+-- | Whether this format, with these cells, can hold a record: an exact cell is a solid of materials the palette assigns, and holds
+-- exact corner contents only where they are accepted.
+storableRecord ∷ RunCells → Record → Bool
+storableRecord cells r = encodeValue cells r /= BS.singleton unsupportedTag
 
 -- | A chunk obligation's bytes: its region, its faces, the faces left and its position.
 chunkBytes ∷ ChunkTodo → ByteString
@@ -468,9 +506,9 @@ widestLinkValueBytes ∷ Int
 widestLinkValueBytes = 1 + 33 + 1 + 33
 
 -- | The record a value names under a key, if the value is well formed and of the kind the key requires, and, for a run, if
--- every cell it names is a solid of a material the palette assigns.
-decodeValue ∷ Palette → RecordKey → ByteString → Maybe Record
-decodeValue palette (KeyRun _ lo) bs
+-- every cell it names is a solid of materials the palette assigns and one the store takes.
+decodeValue ∷ RunCells → RecordKey → ByteString → Maybe Record
+decodeValue cells (KeyRun _ lo) bs
   | BS.length bs >= 9 = do
       hi ← storedAt LevelEnd Biased bs 0
       (body, rest) ← case tagAt bs 8 of
@@ -482,8 +520,11 @@ decodeValue palette (KeyRun _ lo) bs
               Just (BodyMask mask, BS.drop 10 bs)
           | tag == tagOf runExactTag, BS.length bs >= 12 → do
               packed ← storedAt PackedCell Be24 bs 9 >>= either (const Nothing) Just . mkPackedBits
-              cell ← either (const Nothing) Just (unpackCell palette packed)
+              cell ← either (const Nothing) Just (unpackCell (cellsPalette cells) packed)
               Just (BodyExact cell, BS.drop 12 bs)
+          | tag == tagOf runCornersTag, cellsExactCorners cells == AcceptExactCorners, BS.length bs >= 17 → do
+              cell ← storedAt CornerLanes Be64 bs 9 >>= cellOfLanes (cellsPalette cells)
+              Just (BodyExact cell, BS.drop 17 bs)
           | tag == tagOf runSourceTag → Just (BodySource, BS.drop 9 bs)
         _ → Nothing
       origin ← if BS.null rest then Just Nothing else Just <$> getNode rest
@@ -563,6 +604,10 @@ runExactTag = 2
 -- | The tag of a run that only names the void of its levels, which read the source.
 runSourceTag ∷ Word8
 runSourceTag = 3
+
+-- | The tag of a run of exact corner contents, before its lanes.
+runCornersTag ∷ Word8
+runCornersTag = 4
 
 -- ---------------------------------------------------------------------------
 -- The boundary order
@@ -762,8 +807,8 @@ decodeRetiredPage _ _ _ = Nothing
 
 -- | Whether a leaf entry of a tree is well formed, with the page space the store
 -- has (for the bookkeeping trees' page references).
-validateEntry ∷ Palette → TreeId → Word64 → ByteString → ByteString → Either PageError ()
-validateEntry palette tree total k v = case tree of
+validateEntry ∷ RunCells → TreeId → Word64 → ByteString → ByteString → Either PageError ()
+validateEntry cells tree total k v = case tree of
   TreeFree → maybe (Left MalformedValue) (const (Right ())) (decodeFree total k v)
   TreeRetire
     | BS.length k == retireKeyBytes && tagAt k 0 == tagOf retirePageTag → maybe (Left MalformedValue) (const (Right ())) (decodeRetiredPage total k v)
@@ -779,7 +824,7 @@ validateEntry palette tree total k v = case tree of
     | not (isAreaKey k) → boundary (decodeBoundCount v)
   _ → do
     key ← maybe (Left MalformedKey) Right (decodeKey tree k)
-    _ ← maybe (Left MalformedValue) Right (decodeValue palette key v)
+    _ ← maybe (Left MalformedValue) Right (decodeValue cells key v)
     Right ()
   where
     boundary ∷ Maybe a → Either PageError ()

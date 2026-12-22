@@ -42,6 +42,12 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Format
   , treeCode
   , treeFromCode
   , StoreIdentity (..)
+  , ExactCorners (..)
+  , RunCells
+  , ordinaryCells
+  , storeCells
+  , cellsPalette
+  , cellsExactCorners
   , evaluated
 
     -- * Failures
@@ -75,7 +81,7 @@ pagePayloadBytes = pageChecksumOffset - pageHeaderBytes
 -- | The only format version this implementation reads or writes; one header version covers every tree and the retirement
 -- lists. There is no reader of an earlier version and no mixed-version store; the file lives for one arena session.
 formatVersion ∷ Word16
-formatVersion = 6
+formatVersion = 7
 
 -- | The most new pages one update of a tree of the given height writes: a copy of the path, a split at every level and a new
 -- root. The ONE definition: the bookkeeping reserve, the pages the worst removal and the smallest unit of discovery write, and
@@ -123,8 +129,8 @@ minEntryBytes = 2 + 9 + 4
 maxKeyBytes ∷ Int
 maxKeyBytes = 64
 
--- | The longest encoded value a page holds (D-19 as amended, 2026-12-12). The widest real values are a run's, an exact cell that
--- names a source component (64 bytes), and a function source's link record that names a born parent and a born next and carries an
+-- | The longest encoded value a page holds (D-19 as amended, 2026-12-12). The widest real values are a run's, exact corner
+-- contents that name a void (69 bytes), and a function source's link record that names a born parent and a born next and carries an
 -- ask (68: 'Hetoimasia.Terrain.Runtime.Store.Internal.Records.widestLinkValueBytes'). Every figure that follows from the limit is
 -- derived from this constant.
 maxValueBytes ∷ Int
@@ -236,12 +242,43 @@ evaluated a = (a == a) `seq` a
 -- identity the owner supplied and the arena's palette, which gives an exact cell its index. A page of another arena or
 -- source is refused even when its checksum is valid; a run that names an index the palette does not assign is a malformed
 -- value. The palette is the incarnation's own and never changes: it is interned from the immutable source when the arena opens.
+-- Whether its runs may hold exact corner contents is as fixed.
 data StoreIdentity = StoreIdentity
   { siArena ∷ !ArenaId
   , siSource ∷ !Word64
   , siPalette ∷ !Palette
+  , siExactCorners ∷ !ExactCorners
   }
   deriving stock (Eq, Show)
+
+-- | Whether a store's runs may hold exact corner contents ('Hetoimasia.Terrain.Cell.CornerExact'). It is its owner's to say, and only of a
+-- store over a function's ground: nothing derives it, not from a palette nor from what a history lacks. It is part of the store's identity,
+-- so a window, its facts, a reader's pin, a plan and a transaction of one store are refused by a store that differs in it alone.
+data ExactCorners
+  = -- | A recipe's store, and every live arena's: such a run is refused before it is planned, and its bytes are malformed.
+    RefuseExactCorners
+  | -- | A function source's store whose every reader takes such contents. No live arena is one.
+    AcceptExactCorners
+  deriving stock (Eq, Show)
+
+-- | What the codec reads and writes the cells of a run by: the palette that gives a material its index, and whether exact corner contents
+-- have a form. There are two ways to one: a store's records go by what its identity says ('storeCells'), and a build's private
+-- records, whichever store holds them, never take exact contents ('ordinaryCells').
+data RunCells = RunCells !Palette !ExactCorners
+
+-- | Cells that refuse exact corner contents.
+ordinaryCells ∷ Palette → RunCells
+ordinaryCells palette = RunCells palette RefuseExactCorners
+
+-- | The cells the records of a store take.
+storeCells ∷ StoreIdentity → RunCells
+storeCells ident = RunCells (siPalette ident) (siExactCorners ident)
+
+cellsPalette ∷ RunCells → Palette
+cellsPalette (RunCells palette _) = palette
+
+cellsExactCorners ∷ RunCells → ExactCorners
+cellsExactCorners (RunCells _ exact) = exact
 
 -- | Why a page or a record could not be used. Every one is an explicit integrity
 -- or format result: none reads as absent history, empty terrain or pristine

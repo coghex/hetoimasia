@@ -229,8 +229,8 @@ exact contents. **Live paths stay closed.** The 17-bit packed cell holds one
 material, so `packCell` and `internCell` refuse them (`ExactCornersNotPacked`), and
 so does every store that packs a cell. The live service admits no
 edit naming them: a replacement is refused where it is packed, a narrowing by a guard
-of its own, though `narrowedCell` takes them. A load that would make them resident is
-refused whole and publishes nothing, and the patch of an edited cell takes a packed value only. Its column and surface answers hold only
+of its own, though `narrowedCell` takes them. A load that meets them is refused whole
+before any detail of them is built (`materializeReusingOrdinary`) and publishes nothing, and the patch of an edited cell takes a packed value only. Its column and surface answers hold only
 ordinary cells, and its charges cover no other. The Lua provider refuses a reply that would hold them
 rather than name one material, and the 2D terrain plan refuses a level that
 holds them (`CellExactContents` in `hetoimasia-terrain-render-2d`). Air,
@@ -681,7 +681,9 @@ A service that holds chunks for its callers uses five more pure exports, none of
   lowest level the below material, at or above the highest air, every other level the chunk's. It answers what the source answers,
   because a packed chunk already holds air at and above every column's sky level.
 * `materializeReusing` materializes over a held source keeping the resident cells it is merged with as they are, and asks the source
-  only for the levels no resident segment holds, so a load needs no chunk its own levels do not.
+  only for the levels no resident segment holds, so a load needs no chunk its own levels do not. `materializeReusingOrdinary` does the
+  same for a caller whose reservations cover ordinary cells only: exact corner contents in a level read (`ExactCornersNotPacked`) or in
+  a segment it would keep (`ResidentHoldsExact`) refuse the whole call before any of their detail is decoded or built.
 
 ### Held ground with no type parameter
 

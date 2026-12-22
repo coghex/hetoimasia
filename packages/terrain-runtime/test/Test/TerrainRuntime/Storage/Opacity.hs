@@ -127,7 +127,7 @@ supportedClient =
     , "run :: StoreConfig -> StorageService -> IO ()"
     , "run store svc = do"
     , "    -- the volume the client runs on may not be a qualified one: either way the answer is typed"
-    , "    Right ticket <- submitOpen svc ExplicitWork (OpenSpec \".\" (StoreIdentity (ArenaId 1) 7 emptyPalette) store)"
+    , "    Right ticket <- submitOpen svc ExplicitWork (OpenSpec \".\" (StoreIdentity (ArenaId 1) 7 emptyPalette RefuseExactCorners) store)"
     , "    atomically (awaitTicket svc ticket)"
     , "    outcome <- withOutcome svc ticket pure"
     , "    case outcome of"

@@ -20,7 +20,6 @@ import Hetoimasia.Terrain.Coordinate (RegionCoord (..))
 import Hetoimasia.Terrain.Discovery (Node (..), Record, RecordKey (..))
 import Hetoimasia.Terrain.Pockets (PocketId (..))
 import Hetoimasia.Terrain.Residency (Revision (..))
-import Hetoimasia.Terrain.Palette (emptyPalette)
 import Hetoimasia.Terrain.Residency (ArenaId (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
@@ -58,7 +57,7 @@ deepStore perLeaf counts = (h, ref, counts)
     leafKey l i = runKey (toInteger l) 0 (100 * toInteger i)
     recOf i = runRec (100 * toInteger i + 3)
     leaves = sum counts
-    leafPage l = Page TreeRuns 0 (PageNo (fromIntegral l)) (Leaf [(encodeKey (leafKey l i), encodeValue emptyPalette (recOf i)) | i ← [1 .. perLeaf]])
+    leafPage l = Page TreeRuns 0 (PageNo (fromIntegral l)) (Leaf [(encodeKey (leafKey l i), encodeValue plainCells (recOf i)) | i ← [1 .. perLeaf]])
     crcOf pg = getLe32' (either (error . show) id (encodePage ident0 pg)) 4092
     childOf pg = Child (pgNo pg) (crcOf pg)
     starts = scanl (+) 0 counts
@@ -124,7 +123,7 @@ specDeletion depth = describe "deletion against trees deep enough to merge and r
         keys = Map.keys ref
         -- one entry of every other leaf leaves, and comes back
         touched = [k | (i, k) ← zip [0 ∷ Int ..] keys, i `mod` (2 * underfillLeaf) == 0]
-        value k = maybe (error "no record") (encodeValue emptyPalette) (Map.lookup k ref)
+        value k = maybe (error "no record") (encodeValue plainCells) (Map.lookup k ref)
         writes = do
           start ← pure (Disk <$> rootOf (storeRoots (hStore h)) TreeRuns)
           (root, held) ← foldM one (start, []) touched
