@@ -17,12 +17,18 @@
 -- THE MEASUREMENT (rewritten in round 5, after the CI runner showed the live-heap difference is noisy in BOTH directions
 -- by several KiB, so that "noise only adds" is false and small rows could pass vacuously): the live heap a major
 -- collection leaves is read twice, and the difference of two readings carries a FLOOR, the amplitude it shows when
--- nothing that matters happened between them ('noiseFloor', measured in the process). Every ASSERTED row therefore
--- has a SIGNAL far above that floor: either K instances held at once and divided (K raised until the total added is at
--- least 'signalMultiple' times the floor), or a standalone value built that many at a time, or a structure whose size
--- already is that large (a transfer buffer). A measured value of zero or below FAILS the row (it measured nothing); there
--- is no least-of-N and no clamp. A row that cannot reach that signal in the service itself is printed as an observation
--- and its bound is carried by a standalone row.
+-- nothing that matters happened between them ('noiseFloor', measured in the process). Every STANDALONE row therefore
+-- has a SIGNAL far above that floor: its value is built N at a time, with N raised until the total added is at least
+-- 'signalMultiple' times the floor ('sound'). A measured value of zero or below FAILS every asserted row (it measured nothing);
+-- there is no least-of-N and no clamp.
+--
+-- A row read in the service itself holds a FIXED number of instances, so it cannot raise its signal, and a high floor would fail it
+-- whatever the service retains (#932). It is not held against the floor. What fails it when it measured too little is a lower bound of
+-- its own: 15 percent under the standalone model for the finished write reports, half of the page bytes an instance holds for the
+-- transfer buffer and the finished result ('holdsItsPages'), 'smallestCopiedByteString' for the retention rows. A reading in the service
+-- that has none of these is printed as an observation and its bound is carried by a standalone row.
+--
+-- The measured floor still decides, for every measured row, how far its samples may disagree ('allowedFor').
 --
 -- The standalone rows rebuild what the service holds per element, with the same constructors it uses: the job table
 -- node, the queue's element and the admission's own entry for the grant (a job), the backing map's node and the volume
@@ -168,15 +174,23 @@ noiseFloor = do
   pure (max (median aa) (median lst), maximum (aa <> lst), median aa)
 
 -- | The one measurement of the floor in the process, taken at the start of the Memory group ('settleFloor'): the floor, the largest single
--- difference of any sample, and the median of the two-reading series alone. Every row is held against the first, and 'floorSpec' prints all three:
+-- difference of any sample, and the median of the two-reading series alone. The rows use the first ('theFloor'), and 'floorSpec' prints all three:
 -- the example reads this measurement instead of taking a second one.
 theMeasurement ∷ (Double, Double, Double)
 theMeasurement = unsafePerformIO noiseFloor
 {-# NOINLINE theMeasurement #-}
 
--- | The floor every row is held against.
+-- | The measured floor: what a standalone row's signal is held against, and what every measured row's tolerance is taken from.
 theFloor ∷ Double
 theFloor = (\(f, _, _) → f) theMeasurement
+
+-- | The floor the majority rule is checked at on values: what a quiet host measures.
+quietFloor ∷ Double
+quietFloor = 16
+
+-- | A floor as high as a CI runner has measured (#932), for the one control that shows the tolerance following the floor it is given.
+noisyFloor ∷ Double
+noisyFloor = 12368
 
 -- | Forces the measurement before the first example of a describe runs: the first describe of the Memory group to run pays for the measurement.
 settleFloor ∷ SpecWith a → SpecWith a
@@ -200,7 +214,7 @@ floorSpec = describe "Storage backend: the live-heap reading's noise floor" $ se
       putStrLn ("memory floor | two settled readings, nothing between | median of batch maxima " <> show (round aaMedian ∷ Integer))
       putStrLn ("memory floor | the floor of this measurement (the larger of the two series' medians of batch maxima) " <> show (round fl ∷ Integer) <> " | the LARGEST single difference of any sample " <> show (round worst ∷ Integer) <> " | readings discarded as artifacts of a minor collection " <> show discarded)
       putStrLn ("memory floor | around an open and close (observation: it leaves garbage a later collection frees) | min " <> show (round (minimum oc) ∷ Integer) <> " max " <> show (round (maximum oc) ∷ Integer))
-      putStrLn ("memory floor | the floor every asserted row must beat " <> show (round signalMultiple ∷ Integer) <> " times | " <> show (round theFloor ∷ Integer))
+      putStrLn ("memory floor | the floor every standalone row must beat " <> show (round signalMultiple ∷ Integer) <> " times (a row read in the service has a lower bound of its own), and the one every measured row's tolerance is taken from | " <> show (round theFloor ∷ Integer))
 
 -- | The rule that no row passes vacuously, shown on values: a measurement of zero or below, and a signal below
 -- 'signalMultiple' times the floor, each FAIL the row.
@@ -229,12 +243,13 @@ rulesSpec = describe "Storage backend: a memory row cannot pass without measurin
     r ← liveWith (atomicModifyIORef' transient (\_ → (Nothing, ())))
     -- a reading that had taken the transient in would be at least `spike` above the base
     (fromIntegral r - fromIntegral base ∷ Double) `shouldSatisfy` (< 50000)
-  -- THE CONTROLS OF THE MAJORITY RULE, on values (n = 24 instances; a spike is the runner's 497,536 bytes in total)
+  -- THE CONTROLS OF THE MAJORITY RULE, on values (n = 24 instances; a spike is the runner's 497,536 bytes in total) and at a fixed floor
+  -- ('quietFloor', and 'noisyFloor' where the tolerance is shown to follow the floor): the verdict is the rule's, never the process's
   it "establishes a row's value by a majority of its samples: one bad sample never fails or moves it, a retention in every sample is not hidden, and a persistent disagreement is UNSTABLE" $ do
     let n = 24 ∷ Int
         calm = 400 ∷ Double
         spike = calm + 497536 / fromIntegral n
-        value xs = fst <$> establish n xs
+        value xs = fst <$> establish quietFloor n xs
     -- [calm, spike, calm] establishes calm at once (three samples); [spike, calm, calm] and [calm, calm, spike] too
     value [calm, spike, calm] `shouldBe` Just calm
     value [spike, calm, calm] `shouldBe` Just calm
@@ -264,13 +279,19 @@ rulesSpec = describe "Storage backend: a memory row cannot pass without measurin
     let once = do
           c ← atomicModifyIORef' calls (\x → (x + 1, x))
           pure (if c == 2 then spike else calm)
-    v ← medianOf "control: one bad sample" n once
+    v ← medianOf quietFloor "control: one bad sample" n once
     v `shouldBe` calm
     cyc ← newIORef (0 ∷ Int)
     let cycling = do
           c ← atomicModifyIORef' cyc (\x → (x + 1, x))
           pure (cycle [calm, calm + 100000 / fromIntegral n, calm + 300000 / fromIntegral n] !! c)
-    (try (medianOf "control: persistent disagreement" n cycling) ∷ IO (Either SomeException Double)) >>= \r → either (const (pure ())) (const (expectationFailure "a persistent three-way disagreement was established")) r
+    (try (medianOf quietFloor "control: persistent disagreement" n cycling) ∷ IO (Either SomeException Double)) >>= \r → either (const (pure ())) (const (expectationFailure "a persistent three-way disagreement was established")) r
+    -- the tolerance is taken from the floor GIVEN: at 'noisyFloor' samples may differ by 154,600 bytes in total, so the three clusters that are
+    -- UNSTABLE at 'quietFloor' (above) have a majority 100,000 apart, and their median is the value
+    fst <$> establish noisyFloor n cycle3 `shouldBe` Just (calm + 100000 / fromIntegral n)
+    writeIORef cyc 0
+    noisy ← medianOf noisyFloor "control: the same disagreement at a high floor" n cycling
+    noisy `shouldBe` calm + 100000 / fromIntegral n
   it "fails a row whose signal is below the floor times the multiple, and passes one above it" $ do
     fails (checkSignal "signal too small" 10 1)
     -- the signal a row needs is never less than a stack chunk, whatever the floor: 30,000 bytes at a floor of 16 FAIL
@@ -304,7 +325,7 @@ holdLive x size = do
   _ ← evaluate (size x)
   pure (readIORef ref >>= \y → evaluate (size y))
 
--- | A row's signal must be far above the floor and its value above zero (zero or below measured nothing).
+-- | A standalone row's signal must be far above the floor and its value above zero (zero or below measured nothing).
 checkSignal ∷ String → Int → Double → Expectation
 checkSignal name n m = do
   let signal = m * fromIntegral n
@@ -312,6 +333,15 @@ checkSignal name n m = do
   putStrLn ("memory signal | " <> name <> " | instances " <> show n <> " | signal " <> show (round signal ∷ Integer) <> " | needed " <> show (round need ∷ Integer) <> " | floor " <> show (round theFloor ∷ Integer))
   m `shouldSatisfy` (> 0)
   signal `shouldSatisfy` (>= need)
+
+-- | THE LOWER BOUND OF A ROW THAT HOLDS WHOLE PAGES (a transfer buffer, a finished result; 256 pages an instance): an instance measured
+-- at least half of the page bytes it holds. The rows hold a fixed number of instances, so they are not held against the measured floor;
+-- a measurement of nothing, or one that missed the pages, fails here whatever the floor is.
+holdsItsPages ∷ String → Double → Expectation
+holdsItsPages name m = do
+  let least = fromIntegral (256 * pageSize) / 2 ∷ Double
+  putStrLn ("memory pages | " <> name <> " | measured " <> show (round m ∷ Integer) <> " | at least " <> show (round least ∷ Integer))
+  m `shouldSatisfy` (>= least)
 
 -- | The fraction of a row's signal by which its samples may disagree (largest minus smallest total) before the row is UNSTABLE.
 unstableFraction ∷ Double
@@ -329,9 +359,10 @@ stackChunkQuantum = 40000
 -- per-instance figure (each its own settled readings and, for an in-service row, its own service). The value is ESTABLISHED when a MAJORITY of the
 -- samples taken so far (more than half) agree within the row's tolerance (the largest total they may differ by); the row's value is the MEDIAN of ALL
 -- the samples taken (the upper middle for an even count), which lies in every agreeing group (not a minimum, not a maximum, not the median of one window). A real retention shows in EVERY sample, so the majority agrees
--- on the larger figure and the row fails as over its charge: it is not hidden.
-establish ∷ Int → [Double] → Maybe (Double, [Double])
-establish n xs
+-- on the larger figure and the row fails as over its charge: it is not hidden. The first argument is the floor the tolerance is taken from
+-- ('allowedFor'): the measured one for a measured row, a fixed one where the rule is checked on values.
+establish ∷ Double → Int → [Double] → Maybe (Double, [Double])
+establish noise n xs
   | k < 2 = Nothing
   | otherwise = case [w | size ← [k, k - 1 .. need], i ← [0 .. k - size], let w = take size (drop i sorted), agrees w] of
       -- ESTABLISHED iff some majority window agrees; the VALUE is the median of ALL the samples (it lies in every majority window: a window of more
@@ -343,21 +374,21 @@ establish n xs
     k = length xs
     need = k `div` 2 + 1
     sorted = Data.List.sort xs
-    agrees w = (maximum w - minimum w) * fromIntegral n <= allowedFor n (medianOfSorted w)
+    agrees w = (maximum w - minimum w) * fromIntegral n <= allowedFor noise n (medianOfSorted w)
 
 medianOfSorted ∷ [Double] → Double
 medianOfSorted w = w !! (length w `div` 2)
 
--- | THE SIGNAL A ROW MUST HAVE (one definition, used by 'checkSignal' and by 'sound', which raises the instances until it is reached): the floor times
+-- | THE SIGNAL A STANDALONE ROW MUST HAVE (one definition, used by 'checkSignal' and by 'sound', which raises the instances until it is reached): the floor times
 -- the multiple, and never less than one stack chunk. The settled floor is tiny (16 bytes where readings agree), but one sample may step by a chunk
 -- and samples "agree" within 'stackChunkQuantum', so a signal smaller than that has not measured its figure.
 neededSignal ∷ Double
 neededSignal = max (signalMultiple * theFloor) stackChunkQuantum
 
 -- | The largest total by which samples of a row may differ and still agree: one stack chunk and a little, or 'unstableFraction' of the signal (the
--- smallest signal a row may have is 'neededSignal').
-allowedFor ∷ Int → Double → Double
-allowedFor n med = max stackChunkQuantum (unstableFraction * max (abs med * fromIntegral n) (signalMultiple * theFloor))
+-- smallest signal a standalone row may have is 'neededSignal'), with the floor @noise@ given.
+allowedFor ∷ Double → Int → Double → Double
+allowedFor noise n med = max stackChunkQuantum (unstableFraction * max (abs med * fromIntegral n) (signalMultiple * noise))
 
 -- | The first samples taken for a row, and the most (more are taken one at a time until a majority agrees).
 minSamples, maxSamples ∷ Int
@@ -367,16 +398,16 @@ maxSamples = 7
 -- | A discarded warm-up run (the first run of a row in the process pays costs that are not the row's: a first-use initialization, a first evaluation of
 -- a shared constant), then samples until the value is established ('establish'); the samples, how many were needed and how many agree are PRINTED, so the
 -- evidence shows how often the runner disturbed a row. A row whose samples still have no agreeing majority at 'maxSamples' (a persistent
--- disagreement, a real finding) fails as UNSTABLE with every sample in the message.
-medianOf ∷ String → Int → IO Double → IO Double
-medianOf name n sample = do
+-- disagreement, a real finding) fails as UNSTABLE with every sample in the message. The first argument is the floor, as 'establish' takes it.
+medianOf ∷ Double → String → Int → IO Double → IO Double
+medianOf noise name n sample = do
   _ ← sample
   go []
   where
     go xs = do
       x ← sample
       let xs' = xs <> [x]
-      case (if length xs' >= minSamples then establish n xs' else Nothing) of
+      case (if length xs' >= minSamples then establish noise n xs' else Nothing) of
         Just (v, agreeing) → do
           putStrLn ("memory samples | " <> name <> " | " <> show (map (round ∷ Double → Integer) xs') <> " | needed " <> show (length xs') <> " | agreeing " <> show (length agreeing) <> " | value " <> show (round v ∷ Integer))
           pure v
@@ -393,7 +424,7 @@ sound name n0 at = go n0 (0 ∷ Int)
   where
     need = neededSignal
     go n tries = do
-      m ← medianOf name n (at n)
+      m ← medianOf theFloor name n (at n)
       if m * fromIntegral n >= need || tries >= 4
         then checkSignal name n m >> pure m
         else go (min 60000 (max (n * 2) (ceiling (need / max m 1) * 2))) (tries + 1)
@@ -553,12 +584,12 @@ perJob n submit = do
   heapAfter ← live
   pure ((fromIntegral heapAfter - fromIntegral heapBefore) / fromIntegral n, ts)
 
--- | The rest of what the service holds. The transfer buffer and the result are structures of about a megabyte: their
--- signal is already far above the floor, and the rows assert it.
+-- | The rest of what the service holds. The transfer buffer and the result are structures of about a megabyte, a
+-- fixed number of them held: each row asserts that it measured at least half of the pages an instance holds ('holdsItsPages').
 spec2 ∷ Spec
 spec2 = describe "Storage backend: every other accounted figure is measured" $ settleFloor $ do
   it "charges a held transfer buffer at least the live heap it adds" $ do
-    perRead ← medianOf "held transfer buffer" 2 $ withEnv $ \env → do
+    perRead ← medianOf theFloor "held transfer buffer" 2 $ withEnv $ \env → do
       b ← openBacking env ident (hCfg h0)
       g ← addGate (envProbe env) (\op → case op of OpReadAt _ _ → True; _ → False)
       heapBefore ← live
@@ -568,11 +599,11 @@ spec2 = describe "Storage backend: every other accounted figure is measured" $ s
       openGate g
       forM_ ts (awaitOutcome env)
       pure ((fromIntegral heapAfter - fromIntegral heapBefore) / 2 ∷ Double)
-    checkSignal "held transfer buffer" 2 perRead
+    holdsItsPages "held transfer buffer" perRead
     row "held 256-page read (buffer and record)" (transferBufferBytes 256 + jobRecordBytes) perRead
 
   it "charges a finished, untaken result at least the live heap it holds" $ do
-    held ← medianOf "finished 256-page result" 1 $ withEnv $ \env → do
+    held ← medianOf theFloor "finished 256-page result" 1 $ withEnv $ \env → do
       b ← openBacking env ident (hCfg h0)
       heapBefore ← live
       t ← submitRead (envSvc env) b ExplicitWork (hCfg h0) (PageNo 1000) 256 ReadProbe >>= either (fail . show) pure
@@ -580,7 +611,7 @@ spec2 = describe "Storage backend: every other accounted figure is measured" $ s
       heapAfter ← live
       _ ← awaitOutcome env t
       pure (fromIntegral heapAfter - fromIntegral heapBefore ∷ Double)
-    checkSignal "finished 256-page result" 1 held
+    holdsItsPages "finished 256-page result" held
     row "finished, untaken 256-page result (and its record)" (256 * resultPageBytes + jobRecordBytes) held
 
   it "charges a backing's record at least its largest entry, measured as a value, with the service's own places for it" $
@@ -660,7 +691,7 @@ spec3 = describe "Storage backend: every retained structure is charged and measu
     reportFirstFailed ← sound "write report, first page failed (model)" 20 (outcomeRow (writeReportOf swModel True))
     forM_ [("all written", False, reportOk), ("first page failed, 255 not attempted", True, reportFirstFailed)] $ \(label, failing, report) → do
       let k = 24 ∷ Int
-      perJobBytes ← medianOf ("service: " <> label) k $ withEnv $ \env → do
+      perJobBytes ← medianOf theFloor ("service: " <> label) k $ withEnv $ \env → do
         b ← openBacking env ident (hCfg h0)
         -- one write first, taken, so the service's one-time state is not counted
         counter ← newIORef (1 ∷ Int)
@@ -687,10 +718,10 @@ spec3 = describe "Storage backend: every retained structure is charged and measu
         forM_ ts (awaitOutcome env)
         pure ((fromIntegral heapAfter - fromIntegral heapBefore) / fromIntegral k ∷ Double)
       let modelled = recordModel + report
-      checkSignal ("service: " <> label) k perJobBytes
       row ("service, finished untaken write report (" <> label <> "), per job, " <> show k <> " held at once, the test's own pages dropped") (jobCharge' maxIoPages) perJobBytes
       putStrLn ("memory model | write report (" <> label <> ") | service " <> show (round perJobBytes ∷ Integer) <> " | standalone record + report " <> show (round modelled ∷ Integer))
-      -- the model must not drift from the service: within 15 percent either way
+      -- the model must not drift from the service: within 15 percent either way. The lower side is also what fails a measurement of nothing,
+      -- or of too little: K is fixed by the service's own limits, so the row is not held against the measured floor
       perJobBytes `shouldSatisfy` (<= modelled * 1.15)
       perJobBytes `shouldSatisfy` (>= modelled * 0.85)
 
@@ -760,7 +791,7 @@ spec4 ∷ Spec
 spec4 = describe "Storage backend: what the service retains of what it is handed is its own" $ settleFloor $ do
   it "a directory that is a short slice of a large buffer costs the copy and not the buffer: K finished, untaken opens held at once" $ do
     let k = 24 ∷ Int
-    perJobBytes ← medianOf "retention: finished untaken open" k $ withEnv $ \env → do
+    perJobBytes ← medianOf theFloor "retention: finished untaken open" k $ withEnv $ \env → do
       let produce n = do
             t ← submitOpen (envSvc env) ExplicitWork (OpenSpec (sliceOf n) ident (hCfg h0)) >>= either (fail . show) pure
             bounded (atomically (awaitTicket (envSvc env) t))
@@ -779,7 +810,7 @@ spec4 = describe "Storage backend: what the service retains of what it is handed
 
   it "a directory that is a short slice of a large buffer costs the copy and not the buffer: K queued opens" $ do
     let k = 8 ∷ Int
-    perJobBytes ← medianOf "retention: queued open" k $ withEnv $ \env → do
+    perJobBytes ← medianOf theFloor "retention: queued open" k $ withEnv $ \env → do
       g ← addGate (envProbe env) (== OpCreateFile)
       held ← forM [1, 2 ∷ Int] (\i → submitOpen (envSvc env) ExplicitWork (OpenSpec (sliceOf (100 + i)) ident (hCfg h0)) >>= either (fail . show) pure)
       awaitReached g 2
@@ -799,7 +830,7 @@ spec4 = describe "Storage backend: what the service retains of what it is handed
         config k = either (error . show) id (mkStorageConfig [viewOf k, viewOf (k + 1)] minHeadroomBytes)
     _ ← evaluate (length (scQualified (config 0)))
     let k = 24 ∷ Int
-    perConfig ← medianOf "retention: configuration" k $ do
+    perConfig ← medianOf theFloor "retention: configuration" k $ do
       heapBefore ← live
       cs ← forM [1 .. k] (\i → evaluate (config (100 + i)))
       heapAfter ← live
@@ -819,7 +850,7 @@ spec4 = describe "Storage backend: what the service retains of what it is handed
           profile k = profileOf productionSeam {seamNative = native k} (crFd c) >>= either (\e → fail (show e)) pure
       _ ← profile 0
       let k = 24 ∷ Int
-      perProfile ← medianOf "retention: volume profile" k $ do
+      perProfile ← medianOf theFloor "retention: volume profile" k $ do
         heapBefore ← live
         ps ← forM [1 .. k] profile
         heapAfter ← live
