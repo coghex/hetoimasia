@@ -243,7 +243,7 @@ leafPage ∷ Word8 → (ByteString, ByteString) → ByteString
 leafPage tree (k, v) =
   let payload = BS.concat [BS.pack [fromIntegral (BS.length k), fromIntegral (BS.length v)], k, v]
       used = 40 + BS.length payload
-      header = BS.concat [BC.pack "HTRP", le16' 6, BS.pack [1, tree], le64' 1, le64' 7, le64' 5, BS.pack [0, 0], le16' 1, le16' (fromIntegral used), le16' 0]
+      header = BS.concat [BC.pack "HTRP", le16' 7, BS.pack [1, tree], le64' 1, le64' 7, le64' 5, BS.pack [0, 0], le16' 1, le16' (fromIntegral used), le16' 0]
       unsealed = BS.concat [header, payload, BS.replicate (4092 - used) 0]
    in BS.append unsealed (le32' (refCrc32c unsealed))
 
@@ -283,25 +283,24 @@ spec = describe "a function source's records in the store" $ do
           , (KeyTodo 8, RecOwed OwnDone cell, 26)
           ]
         throughPage (key, record) = do
-          bytes ← encodePage ident0 (Page (treeOfKey key) 0 (PageNo 5) (Leaf [(encodeKey key, encodeValue emptyPaletteOf record)]))
+          bytes ← encodePage ident0 (Page (treeOfKey key) 0 (PageNo 5) (Leaf [(encodeKey key, encodeValue plainCells record)]))
           Page _ _ _ body ← decodePage ident0 16128 (PageNo 5) bytes
           pure body
-        emptyPaletteOf = siPalette ident0
     maxValueBytes `shouldBe` 72
     forM_ records $ \(key, record, len) → do
       let k = encodeKey key
-          v = encodeValue emptyPaletteOf record
+          v = encodeValue plainCells record
       (key, BS.length k, BS.length v) `shouldBe` (key, if treeOfKey key == TreeTodo then 8 else 52, len)
       either (Left . show) Right (throughPage (key, record)) `shouldBe` Right (Leaf [(k, v)])
-      (decodeKey (treeOfKey key) k, decodeValue emptyPaletteOf key v) `shouldBe` (Just key, Just record)
+      (decodeKey (treeOfKey key) k, decodeValue plainCells key v) `shouldBe` (Just key, Just record)
     -- the longest is a child that names a born parent and a born next, within the limit
     maximum [len | (_, _, len) ← records] `shouldBe` 68
     -- the chunk keys: the tag after every node's, the region and zeros to a node key's length
     encodeKey (KeyProcessed region) `shouldBe` BS.concat [BS.singleton 6, regionBytes, BS.replicate 27 0]
     encodeKey (KeyWanted region) `shouldBe` BS.concat [BS.singleton 7, regionBytes, BS.replicate 27 0]
     -- a link with no next and no ask is the plain root or child, in today's bytes
-    encodeValue emptyPaletteOf (linkRecord (LinkRoot (Root 3 True)) noRing) `shouldBe` BS.concat [BS.singleton 0, BS.pack [0, 0, 0, 0, 0, 0, 0, 3], BS.singleton 1]
-    encodeValue emptyPaletteOf (linkRecord (LinkChild pocket) noRing) `shouldBe` BS.cons 1 (encodeKey (KeyLink pocket))
+    encodeValue plainCells (linkRecord (LinkRoot (Root 3 True)) noRing) `shouldBe` BS.concat [BS.singleton 0, BS.pack [0, 0, 0, 0, 0, 0, 0, 3], BS.singleton 1]
+    encodeValue plainCells (linkRecord (LinkChild pocket) noRing) `shouldBe` BS.cons 1 (encodeKey (KeyLink pocket))
     -- a value one byte past the limit is refused by the page codec, encoding and decoding
     let pocketKey = encodeKey (KeyLink pocket)
     encodePage ident0 (Page TreeLinks 0 (PageNo 5) (Leaf [(pocketKey, BS.replicate 73 1)])) `shouldBe` Left (ValueLength 73)
@@ -311,7 +310,7 @@ spec = describe "a function source's records in the store" $ do
           Left MalformedValue → True
           Left MalformedKey → True
           _ → False
-        child = encodeValue emptyPaletteOf (RecLink (LinkChild pocket) (Ring (Just cell) 0))
+        child = encodeValue plainCells (RecLink (LinkChild pocket) (Ring (Just cell) 0))
         runName = BS.take 25 (encodeKey (KeyLink run))
         cases =
           [ ("an unknown tag of a link", 1, (pocketKey, BS.pack (9 : replicate 10 0)))
@@ -319,7 +318,7 @@ spec = describe "a function source's records in the store" $ do
           , ("a name of the wrong kind: a source component as a parent", 1, (encodeKey (KeyLink run), BS.concat [BS.singleton 3, BS.take 33 (encodeKey (KeyLink (srcNode 1 2 3))), BS.singleton 0, runName]))
           , ("leftover bytes after a link", 1, (encodeKey (KeyLink run), BS.snoc child 0))
           , ("leftover bytes after a processed chunk", 1, (encodeKey (KeyProcessed region), BS.pack [1, 0]))
-          , ("leftover bytes after an owed list's first", 2, (encodeKey (KeyTodo 8), BS.snoc (encodeValue emptyPaletteOf (RecOwed OwnDone cell)) 0))
+          , ("leftover bytes after an owed list's first", 2, (encodeKey (KeyTodo 8), BS.snoc (encodeValue plainCells (RecOwed OwnDone cell)) 0))
           , ("an empty want", 1, (encodeKey (KeyWanted region), BS.empty))
           , ("a new-form root with no next and no ask", 1, (pocketKey, BS.concat [BS.singleton 2, BS.pack [0, 0, 0, 0, 0, 0, 0, 1], BS.pack [1, 0]]))
           , ("a new-form child with no next and no ask", 1, (encodeKey (KeyLink run), BS.concat [BS.singleton 3, BS.take 28 pocketKey, BS.singleton 0]))

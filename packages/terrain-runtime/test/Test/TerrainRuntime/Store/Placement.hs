@@ -10,17 +10,20 @@ module Test.TerrainRuntime.Store.Placement (spec) where
 import Control.Monad (foldM, forM_)
 import Data.List (isInfixOf)
 import Data.Word (Word64)
-import Hetoimasia.Terrain.Cell (Cell (..), Column, mkColumn, mkMaterialId, mkZRange)
+import Hetoimasia.Terrain.Cell (Cell (..), Column, CornerFill (..), mkColumn, mkCornerCell, mkMaterialId, mkZRange)
 import Hetoimasia.Terrain.Residency (Revision (..))
 import Hetoimasia.Terrain.Changes (CellReplacement (..), ChangeLimits (..), ChangeRun (..), Changes, ReplaceOutcome (..), changesFromRuns, emptyChanges, narrowedCell, replaceCells)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, tileCoord)
 import Hetoimasia.Terrain.Discovery
-import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo (..), TreeId (..), StoreIdentity (..), maxLevel, maxTxnPages, probeBytes, worstUpdatePages)
+import Hetoimasia.Terrain.Runtime.Backed.Gather (GatherRefusal (..), startGather)
+import Hetoimasia.Terrain.Runtime.Backed.Query (startQuery)
+import Hetoimasia.Terrain.Runtime.Backed.Regional (startBuild)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Format (ExactCorners (..), PageNo (..), TreeId (..), StoreIdentity (..), maxLevel, maxTxnPages, probeBytes, worstUpdatePages)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Bounds (..), CapacityWhy (..), Measure (..), PlanRefusal (..), Plan (..), Planned (..), ramTotal, standardBounds)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (Roots (..), bookkeepingReserve, cfgUsablePages, maxClaimPages, maxEditReads, maxEditWrites, maxRetiredPages, maxWindowBytes, reservePages, txnRamLimit, windowPageBytes)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (Window, readFactOverheadBytes, recordFactBytes, windowInsert)
-import Hetoimasia.Terrain.Shape (CornerMask, mkCornerMask)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (Window, readFactOverheadBytes, recordFactBytes, windowInsert, windowSize)
+import Hetoimasia.Terrain.Shape (Corner (..), CornerMask, mkCornerMask)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Delta (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records (decodeKey)
 import qualified Hetoimasia.Terrain.Runtime.Store.Internal.Plan as Plan
@@ -47,6 +50,19 @@ stoneCorner ∷ Int → Cell
 stoneCorner n = case stone of
   CornerSolid m _ → CornerSolid m (mask n)
   other → other
+
+-- | A full stone and a partial slab across a cell's south side, its north side open: exact corner contents that differ in one fill.
+mixedCorners ∷ Int → Cell
+mixedCorners fill = either (error . show) id (mkCornerCell [(SouthEast, material "stone", FullCorner), (SouthWest, material "slab", PartialCorner fill)])
+  where
+    material name = either (error . show) id (mkMaterialId name)
+
+-- | A run of a scene over a function source's store that takes exact corner contents.
+openRun ∷ GroundScene → Run
+openRun scene = let run = newGroundRun smallSpec scene 64 in run {runH = newH smallSpec (openIdent scene)}
+
+openIdent ∷ GroundScene → StoreIdentity
+openIdent scene = (groundIdent scene) {siExactCorners = AcceptExactCorners}
 
 -- | An entry observing the cell the pure overlay holds at the tile.
 entry ∷ GroundScene → Changes → TileCoord → Cell → CellReplacement
@@ -192,6 +208,49 @@ pairSpec = describe "certified replacements through the page-resident store" $ d
     case through h2 tok2 (\w → readerFloorRun (hStore h2) tok2 w (columnOf 16 2) 4) of
       Right (Just (lo, hi, RunValue (BodyExact c) _)) → ((lo, hi), c) `shouldBe` ((4, 5), stone)
       other → expectationFailure ("the new version's run: " <> show other)
+  it "stores a pair of exact corner contents in a store that takes them, reads its cells and origins back through fresh and replayed windows, and keeps an older pin's fill" $ do
+    let pair changes = [entry yardGround changes support (mixedCorners 3), entry yardGround changes pile (mixedCorners 9)]
+        first = oracle yardGround emptyChanges (pair emptyChanges)
+    -- the records, origins included, and the header equal the reference's, read through a window that holds nothing before
+    run1 ← placed (openRun yardGround) (pair emptyChanges)
+    changes1 ← must (storeChanges run1)
+    changes1 `shouldBe` first
+    map (groundCell yardGround changes1) [support, pile] `shouldBe` [mixedCorners 3, mixedCorners 9]
+    must (storeRecords (runH run1)) >>= \rs → length [() | (_, RecRunWith _ (RunValue (BodyExact (CornerExact _)) (Just _))) ← rs] `shouldSatisfy` (> 0)
+    -- a reader's checkpoint drops every page and keeps the packed answers to a record, a floor and a successor lookup of each run: each is the
+    -- whole run, its cell and its origin
+    records ← must (storeRecords (runH run1))
+    let s1 = hStore (runH run1)
+        runs = [(c, lo, hi, value, r) | (KeyRun c lo, r) ← records, Just (hi, value) ← [recordRun r]]
+        asked = concat [[LookupRecord (KeyRun c lo), LookupFloor c lo, LookupNext (Just (KeyRun c (lo - 1)))] | (c, lo, _, _, _) ← runs]
+    (tok, pinned) ← must (either (Left . show) Right (acquireReader s1))
+    let refusing ∷ Show e ⇒ Either e a → Either String a
+        refusing = either (Left . show) Right
+        filled w key = refusing (readerMissing pinned tok w key) >>= \case
+          Right (Just p) → maybe (Left ("missing page " <> show p)) Right (diskRead (hDisk (runH run1)) p) >>= \bs → refusing (windowInsert (cfgUsablePages (hCfg (runH run1))) p bs w) >>= (`filled` key)
+          Right Nothing → Right w
+          Left why → Left (show why)
+    paged ← must (refusing (readerWindow pinned tok) >>= \w → foldM filled w asked)
+    replayed ← must (refusing (readerCheckpoint pinned tok paged asked) >>= maybe (Left "nothing was carried") Right)
+    (windowSize paged > 0, windowSize replayed) `shouldBe` (True, 0)
+    answers ← must (refusing (readerProviderFor pinned tok replayed))
+    [(fetchRecord answers (KeyRun c lo), fetchFloorRun answers c lo, fetchNext answers (Just (KeyRun c (lo - 1)))) | (c, lo, _, _, _) ← runs]
+      `shouldBe` [(Found r, Found (lo, hi, value), Found (KeyRun c lo, r)) | (c, lo, hi, value, r) ← runs]
+    -- only the fill of one corner changes: the committed version holds the new one, a reader of the older version still the old
+    run2 ← placed run1 {runH = (runH run1) {hStore = pinned}} [entry yardGround changes1 pile (mixedCorners 10)]
+    changes2 ← must (storeChanges run2)
+    map (groundCell yardGround changes2) [support, pile] `shouldBe` [mixedCorners 3, mixedCorners 10]
+    let held token h = (\case Just (_, _, RunValue body _) → Just body; Nothing → Nothing) <$> through h token (\w → readerFloorRun (hStore h) token w (columnOf 16 2) 4)
+    held tok (runH run2) `shouldBe` Right (Just (BodyExact (mixedCorners 9)))
+    (tok2, now) ← must (either (Left . show) Right (acquireReader (hStore (runH run2))))
+    held tok2 (runH run2) {hStore = now} `shouldBe` Right (Just (BodyExact (mixedCorners 10)))
+    -- no gather, query or regional build begins on such a store: none has a form for these contents
+    either Just (const Nothing) (startGather s1 [(columnOf 16 2, 0, 8)]) `shouldBe` Just ExactCornersUnread
+    either Just (const Nothing) (startQuery s1 (\p → queryCell (runEnv run1) p pile)) `shouldBe` Just ExactCornersUnread
+    either Just (const Nothing) (startBuild s1 (runEnv run1) [RegionCoord 0 0 0]) `shouldBe` Just ExactCornersUnread
+    -- the same pair over the same ground is refused by a store that does not take them, which stays as it was
+    let h = runH yardRun
+    must (placeUnplanned h (\w → planReplacement (runEnv yardRun) (hStore h) w (pair emptyChanges))) `shouldReturn` PlacedBy (Refused (Invalid Plan.UnsupportedRecordKind))
   where
     columnOf ∷ Integer → Integer → Column
     columnOf x y = either (error . show) id (mkColumn x y)
@@ -227,17 +286,20 @@ boundsSpec = describe "the joint edit's bounds, counted from the one explicit-ed
     minimumRemovalPages `shouldBe` pagesWritten
     (windowNeed, pagesWritten <= maxTxnPages) `shouldBe` (1635136, True)
   it "charges the reads it keeps at no less than the largest mix of them an edit can make" $ do
-    -- an answer's packed bytes: a floor leaves the run's record and the answer itself, and a link, an area and a successor leave one;
+    -- an answer's packed bytes: a floor leaves the run's record (69 bytes at the widest, exact corner contents naming a void) and the
+    -- answer itself, which repeats the value after its lower end, and a link, an area and a successor leave one;
     -- the widest successor is a function source's link (68 bytes: a child naming a born parent and a born next)
     let packed question answer = question + answer + readFactOverheadBytes
         chain = (worstNarrowReads - 3) `div` 3
-        floors = packed 24 64 + packed 24 (8 + 64)
+        run = packed 24 69
+        floors = run + packed 24 (8 + 69)
         link = packed 52 53
         area = packed 26 (2 + 25 + 57)
         successor = packed (2 + 52) (2 + 52 + 68)
-        placement = placeCellReads * floors + 2 * chain * link + 2 * area + 12 * packed 24 64
+        placement = placeCellReads * floors + 2 * chain * link + 2 * area + 12 * run
         narrowing = 3 * floors + 3 * chain * link
-    (recordFactBytes, maximum [link, area, successor, packed 24 64]) `shouldBe` (successor, successor)
+    (recordFactBytes, maximum [link, area, successor, run, packed 24 (8 + 69)]) `shouldBe` (successor, successor)
+    (run, floors) `shouldBe` (221, 450)
     (max placement narrowing <= maxEditReads * recordFactBytes) `shouldBe` True
   it "rests under the approved ceilings: the pages, the window bytes and the RAM stay at the values they have and each is the smallest 64 KiB step that holds its account" $ do
     (maxTxnPages, maxWindowBytes, txnRamLimit) `shouldBe` (256, 1638400, 4784128)
@@ -281,10 +343,9 @@ boundsSpec = describe "the joint edit's bounds, counted from the one explicit-ed
         q3 = q2 {runH = (runH q2) {hStore = forged (hStore (runH q2))}}
         third = let changes = overlayOfRef (runRef q3) in [entry yardGround changes (tile 5 3 4) stone, entry yardGround changes (tile 6 3 4) stone]
     refusedWith isBacklog q3 third
-  it "completes the pair under a RAM bound forced to its own charge and is refused one byte below it, with the store as it was" $ do
-    let run = newGroundRun smallSpec yardGround 64
-        source = yardGround
-        entries = [entry source emptyChanges (tile 15 2 3) (stoneCorner 7), entry source emptyChanges (tile 16 2 4) stone]
+  it "completes the pair, of ordinary cells and of exact corner contents, under a RAM bound forced to its own charge and is refused one byte below it, with the store as it was" $ forM_ [(newGroundRun smallSpec yardGround 64, stoneCorner 7, stone), (openRun yardGround, mixedCorners 3, mixedCorners 9)] $ \(run, below, above) → do
+    let source = yardGround
+        entries = [entry source emptyChanges (tile 15 2 3) below, entry source emptyChanges (tile 16 2 4) above]
         h = runH run
         env = runEnv run
         plan bounds = placeUnplanned h (\win → planReplacementWith bounds env (hStore h) win entries)
@@ -365,12 +426,12 @@ integritySpec = describe "records that break the rules of their history" $ do
     knowledgeThrough h (\prov → queryNodeClass env prov (RunNode col 9)) `shouldBe` Right (RunNode col 9)
     h2 ← commitWith True h [(KeyLink parent, Just (RecRoot (Root 2 True)))]
     knowledgeThrough h2 (\prov → queryNodeClass env prov child) `shouldBe` Right parent
-  it "refuses runs that overlap across a boundary between two leaves, at the floor read and the range read that meet them" $ do
+  it "refuses runs that overlap, or are one run left unjoined, across a boundary between two leaves, at the floor read and the range read that meet them" $ do
     -- two hundred plain runs in one column fill two leaves; the last run of the first leaf then reaches past the first run of the second
     let runLo i = 10 * i ∷ Integer
         fillers = [(KeyRun col (fromInteger (runLo i)), Just (RecRun (fromInteger (runLo i) + 5))) | i ← [0 .. 199]]
         chunks xs = case splitAt 60 xs of ([], _) → []; (now, later) → now : chunks later
-    h1 ← foldM (commitWith True) (newH smallSpec overGround) (chunks fillers)
+    h1 ← foldM (commitWith True) (newH smallSpec (openIdent yardGround)) (chunks fillers)
     root ← maybe (fail "no runs tree") (\(PageNo p) → pure p) (committedRoot (hStore h1) TreeRuns)
     page ← maybe (fail "no root page") pure (diskRead (hDisk h1) (PageNo root)) >>= \bs → must (parsePage 1 (siSource (hIdent h1)) bs)
     sepLo ← case rpBody page of
@@ -393,5 +454,16 @@ integritySpec = describe "records that break the rules of their history" $ do
       readTree h2 (\s tok w → readerFloorRun s tok w col z) >>= (`shouldSatisfy` refusedRead)
       readTree h2 (\s tok w → readerRange s tok w TreeRuns (Plan.RangeFloor (KeyRun col z)) 4) >>= (`shouldSatisfy` refusedRead)
     readTree h2 (\s tok w → readerRange s tok w TreeRuns (Plan.RangeFrom (KeyRun col sepLo)) 4) >>= (`shouldSatisfy` refusedRead)
+    -- two touching runs of exact corner contents on either side of the boundary: a difference in one fill keeps them two, each read whole, and
+    -- the same contents are one run left unjoined
+    let filled n = RunValue (BodyExact (mixedCorners n)) Nothing
+        across n = commitWith True h1 [(KeyRun col (sepLo - 10), Just (RecRunWith sepLo (filled 3))), (KeyRun col sepLo, Just (RecRunWith (sepLo + 5) (filled n)))]
+        floorAt h z = readTree h (\s tok w → readerFloorRun s tok w col z)
+    apart ← across 4
+    floorAt apart (sepLo - 1) >>= (`shouldBe` Right (Just (sepLo - 10, sepLo, filled 3)))
+    floorAt apart sepLo >>= (`shouldBe` Right (Just (sepLo, sepLo + 5, filled 4)))
+    unjoined ← across 3
+    floorAt unjoined (sepLo - 1) >>= (`shouldSatisfy` refusedRead)
+    floorAt unjoined sepLo >>= (`shouldSatisfy` refusedRead)
   where
     treeOfKeyFor = \case KeyRun _ _ → TreeRuns; KeyLink _ → TreeLinks; KeyTodo _ → TreeTodo; KeyArea _ → error "no tree holds an area"; KeyProcessed _ → error "no tree holds a processed chunk"; KeyWanted _ → error "no tree holds a want"

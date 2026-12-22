@@ -179,7 +179,7 @@ supportedClient =
     , "    chunk ← either (fail . show) pure (packChunk source (RegionCoord 0 0 0))"
     , "    pure (mkFunctionEnv limits source (withChunk (groundChunk source chunk) noGround), generatedMaterials source)"
     , "  palette ← either (fail . show) pure (foldM (\\held material → snd <$> internMaterial material held) emptyPalette materials)"
-    , "  let ident = StoreIdentity (ArenaId 1) 7 palette"
+    , "  let ident = StoreIdentity (ArenaId 1) 7 palette RefuseExactCorners"
     , "      s0 = newStore cfg ident"
     , "  putStrLn (\"allowance \" <> show (usAllowanceBytes (usage s0)))"
     , "  tile ← either (fail . show) pure (tileCoord 3 3 3)"
