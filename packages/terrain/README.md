@@ -872,10 +872,9 @@ The void of an untouched cell is open sky (`SkyNode`) or its chunk's pocket (`Po
   both sides one class. A void it leaves in open sky stays open sky: a run that names no node at an untouched open-sky position reads as open sky. So
   the void is known at once, with no knowledge advance and no record, and two such voids are one space. **The cost: it stays open sky, and known, even
   once placed solid boxes it in.**
-* There is no compiled component: `queryComponentKnown`, `queryComponentParts` and `queryKnownBoundary` answer `UnknownComponent`, and
-  `planRegionKnowledgeOf` plans cell by cell (`planRegionKnowledgeCells`; a region outside the supported coordinates has no tile). A plan by
-  runs, in the kernel alone, is deferred until a measured regional copy shows that this is too slow. It must then evaluate fewer cells, answer every
-  cell as `queryCell` does and report its evaluations.
+* There is no compiled component: `queryComponentKnown`, `queryComponentParts` and `queryKnownBoundary` answer `UnknownComponent`.
+  `planRegionKnowledgeOf` plans a region cell by cell and needs no chunk (`planRegionKnowledgeCells`; a region outside the supported coordinates has
+  no tile). `planRegionColumns` plans by runs, every column on its own, from the supplied chunks ([Regions](#regions-1)).
 * A record may name a pocket, never open sky. Replay checks a pocket's name by its shape alone (`pocketNameValid`: a supported region, a first cell
   inside the chunk).
 
@@ -1285,6 +1284,14 @@ regional snapshot). It is pure and read-only.
   its first, one interior and its last cell. A box whose components keep the level as a parameter, and a piece inside a mask or exact run in the
   column or beside it, is evaluated at every level of the piece, counted apart (`planPerLevelTiles`). The assembled answer equals `queryCell` at every
   cell.
+* Over a function source `planRegionColumns env region runs columns` plans the columns it is asked for, each a class of its own: two columns of the same
+  content can lie in different pockets, so none shares an answer. A column is cut where its own ground or that of the four columns beside it changes (the
+  ends of a chunk's runs, the sky level, the lowest and the highest stated level) and at the ends of the runs of those five columns. A piece of full
+  block or of air is evaluated at its first, one interior and its last cell. A piece where one of the five columns holds a slope is evaluated at every
+  level, since two stacked slopes can be two pockets, and so is one inside a run of any kind but air. A column needs its own chunk and those that hold the
+  four columns beside it, on the region's level; the first one not supplied is the answer (`Left`): the columns in the order asked, for each its own
+  chunk, then west, east, the lower and the higher y. A region with no level between the stated ones needs none. `planOfColumns` makes the plan of
+  the pieces of all 256 columns, however many calls planned them.
 * A history that holds a closure is planned by `planRegionKnowledgeCells region`, which evaluates every level of every column. A region outside the
   supported coordinates has no plan (`Nothing`).
 * The caller evaluates `queryCell` at `planTiles`, in order, against the same committed version; `assembleRegionKnowledge` coalesces each class's runs
