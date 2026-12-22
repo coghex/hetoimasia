@@ -51,7 +51,7 @@ import Control.Exception
   , uninterruptibleMask_
   )
 import Data.Unique (newUnique)
-import Control.Monad (forM, forM_, unless, void, when)
+import Control.Monad (forM, forM_, replicateM_, unless, void, when)
 import Data.IORef (IORef, atomicModifyIORef', atomicWriteIORef, newIORef, readIORef, writeIORef)
 import System.IO.Unsafe (unsafePerformIO)
 import GHC.Conc (BlockReason (BlockedOnMVar, BlockedOnException, BlockedOnSTM), ThreadStatus (..), threadStatus)
@@ -270,8 +270,8 @@ spec = before_ clearRegistered $ describe "GLFW protected host" $ do
       (boundedExample testPublicationCloses)
     it "withdraws an interrupted step rather than running it again, and reports the stall"
       (boundedExample testInterruptedStepWithdrawn)
-    it "finishes a withdrawn path on new evidence, published after a duplicate and a refused notice"
-      (boundedExample testNewEvidenceFinishesWithdrawn)
+    it "revives a withdrawn path for new evidence only, never for a duplicate or a refused notice"
+      (boundedExample testOnlyNewEvidenceRevives)
     it "defers a cancellation queued as the last fact is certified until the window is destroyed"
       (boundedExample testCancelledIntoDisposal)
     it "refuses a command or a demand admitted after its exit has closed the host"
@@ -724,13 +724,14 @@ pollingSeam ∷ TVar [Flag] → IO Seam
 pollingSeam = journallingSeamWaiting False
 
 journallingSeamWaiting ∷ Bool → TVar [Flag] → IO Seam
-journallingSeamWaiting blocking = journallingSeamPosting blocking (\_ → pure ())
+journallingSeamWaiting blocking = journallingSeamPosting blocking (pure ()) (\_ → pure ())
 
--- | 'journallingSeamWaiting' whose empty-event post runs an extra scripted step
--- before it is counted, for an example that needs the post itself to report a
--- platform failure.
-journallingSeamPosting ∷ Bool → (Reporter → IO ()) → TVar [Flag] → IO Seam
-journallingSeamPosting blocking posting journal = do
+-- | 'journallingSeamWaiting' with an extra scripted step as each finite wait
+-- begins, for an example that needs to see the owner reach it, and one before
+-- each empty-event post is counted, for an example that needs the post itself to
+-- report a platform failure.
+journallingSeamPosting ∷ Bool → IO () → (Reporter → IO ()) → TVar [Flag] → IO Seam
+journallingSeamPosting blocking waiting posting journal = do
   posts ← newTVarIO (0 ∷ Int)
   held ← newIORef Nothing
   seam ←
@@ -740,7 +741,8 @@ journallingSeamPosting blocking posting journal = do
             destroyed ← readIORef held >>= maybe (pure 0) (fmap latestDestroyed . seamCalls)
             atomically (note journal (WindowGone destroyed))
         , scriptTerminate = \_ → atomically (note journal SessionEnded)
-        , scriptWaitEvents = \_ _ →
+        , scriptWaitEvents = \_ _ → do
+            waiting
             when blocking $
               atomically (readTVar posts >>= \pending → if pending <= 0 then retry else writeTVar posts (pending - 1))
         , scriptPostEmptyEvent = \reporter → posting reporter >> atomically (modifyTVar' posts (+ 1))
@@ -1307,7 +1309,7 @@ protectedSetupScenario k scope atParked = do
         (\_ _ → pure ())
 
 -- | The fixture of the main-thread runners that publish their handles after attaching (#593, 'testRepeatedCancellation',
--- 'testInterruptedStepWithdrawn', 'testNewEvidenceFinishesWithdrawn'), ended while the runner is parked between its first attachment and
+-- 'testInterruptedStepWithdrawn', 'testOnlyNewEvidenceRevives'), ended while the runner is parked between its first attachment and
 -- the publication of its handles. The owner still has its scripted 'Await' steps to take and nothing left to publish for it, so
 -- the runner's drain would wait for ever: the scope's opening must release what the registered owner owes without the handles.
 runnerPartialScenario ∷ Scope → IO () → IO ()
@@ -2109,15 +2111,14 @@ testInterruptedStepWithdrawn = do
     stallReports entries `shouldReturn` 1
     readTVarIO journal `shouldReturn` (retiring "alpha" <> [WindowGone 1, SessionEnded])
 
--- | New evidence revives a withdrawn path and the run finishes, with one stall
--- report, though a duplicate and a refused notice came first. That those two
--- revive nothing by themselves is checked over completed turns in
--- "Test.GLFW.Attachments".
-testNewEvidenceFinishesWithdrawn ∷ Expectation
-testNewEvidenceFinishesWithdrawn = do
+-- | A refused notice and a duplicate fact establish nothing, so neither may
+-- revive a withdrawn path and make a failed disposal run again.
+testOnlyNewEvidenceRevives ∷ Expectation
+testOnlyNewEvidenceRevives = do
   journal ← newTVarIO []
   entries ← newTVarIO []
-  seam ← journallingSeam journal
+  waits ← newTVarIO (0 ∷ Int)
+  seam ← journallingSeamPosting True (atomically (modifyTVar' waits (+ 1))) (\_ → pure ()) journal
   owned ← newTVarIO Nothing
   hostHeld ← newTVarIO Nothing
   let logger = recordingLogger entries
@@ -2154,9 +2155,20 @@ testNewEvidenceFinishesWithdrawn = do
     -- attachment entirely. Both are folded and both establish nothing.
     (stray, strayAcknowledgement) ← strayAttachment
     let target = acknowledgedAttachment acknowledgement
-    void (publishCompletion publisher (completionNotice target acknowledgement CpuUseRetired))
+        duplicate = void (publishCompletion publisher (completionNotice target acknowledgement CpuUseRetired))
+    duplicate
     void (publishCompletion publisher (completionNotice stray strayAcknowledgement CpuUseRetired))
-    -- Real evidence revives it, and the run then finishes.
+    -- A round reads its notices, offers its steps and then waits. The first wait
+    -- to begin from here may belong to a round that had already read its notices;
+    -- the second belongs to a round that began after both were published. Another
+    -- duplicate each time ends the wait before.
+    replicateM_ 2 $ do
+      begun ← readTVarIO waits
+      duplicate
+      atomically (readTVar waits >>= check . (> begun))
+    -- The certified step and the failed one, and neither offered again.
+    readTVarIO (ownerSteps owner) `shouldReturn` 2
+    -- Real evidence does revive it, and the run then finishes.
     publishFacts journal host owner (filter (/= CpuUseRetired) allRetirementFacts)
     takeMVar finished >>= \case
       Right () → unexpected "the required step's failure did not fail the run"
@@ -2890,7 +2902,7 @@ testProtectedWakeWarningFailsBesideAPrimary = do
 -- nothing to be woken for.
 wakeFailingSeam ∷ TVar [Flag] → IO Seam
 wakeFailingSeam =
-  journallingSeamPosting False (\reporter → reportError reporter 0x00010008 "scripted wake failure")
+  journallingSeamPosting False (pure ()) (\reporter → reportError reporter 0x00010008 "scripted wake failure")
 
 -- | Admit one command, whose wake fails and degrades the session's wake path.
 -- Nothing executes it: the exit's quiescence settles it as unexecuted.

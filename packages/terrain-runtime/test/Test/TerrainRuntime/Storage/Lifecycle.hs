@@ -296,7 +296,7 @@ spec = describe "Storage backend: the lifecycle matrix" $ do
                 Just (Opened b _) -> putMVar handoff (svc, b) >> takeMVar finish
                 other -> fail (show other)
       withWorkerGroup $ \group ->
-        withOwnedThread (myThreadId >>= putMVar serviceThread >> runService group >> putMVar serviceDone ()) $ \_ waitService -> do
+        withOwnedThreadOpening (openAllGates probe) (myThreadId >>= putMVar serviceThread >> runService group >> putMVar serviceDone ()) $ \_ waitService -> do
           (svc, b) <- takeMVar handoff
           g <- addGate probe (== OpCloseFile)
           -- a failure must be a failure, never a hang: the gate is let go by the thread's own release
@@ -357,7 +357,7 @@ spec = describe "Storage backend: the lifecycle matrix" $ do
                 Just (Opened b _) -> putMVar handoff (svc, b) >> takeMVar finish
                 other -> fail (show other)
       withWorkerGroup $ \group ->
-        withOwnedThread (myThreadId >>= putMVar serviceThread >> runService group >>= putMVar result) $ \_ waitService -> do
+        withOwnedThreadOpening (openAllGates probe) (myThreadId >>= putMVar serviceThread >> runService group >>= putMVar result) $ \_ waitService -> do
           (svc, b) <- takeMVar handoff
           g <- addGate probe (== OpCloseFile)
           withOwnedThreadOpening (openGate g) (void (closeBacking svc b)) $ \_ waitCloser -> do

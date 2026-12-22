@@ -255,7 +255,10 @@ spec = describe groupLabel $ do
       other → expectationFailure ("dense plan: " <> take 300 (show other)) >> fail "plan"
     -- force every output buffer, then walk the plan and its window as one value: a page both hold is counted once
     _ ← evaluate (sum (map (BS.length . snd) (plPages plan)))
-    held ← sum . map retBytes <$> retainedEach [walkOf [] [] (plan, win)]
+    walked ← retainedEach [walkOf [] [] (plan, win)]
+    -- a closure not yet evaluated would hide what it comes to keep
+    sum (map retThunks walked) `shouldBe` 0
+    let held = sum (map retBytes walked)
     windowSize win `shouldSatisfy` (> leaves)
     mPagesWritten (plMeasure plan) `shouldSatisfy` (> leaves)
     let reported = ramTotal (mRam (plMeasure plan))
