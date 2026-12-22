@@ -20,9 +20,9 @@ import Hetoimasia.Terrain.Runtime.Backed.Query (startQuery)
 import Hetoimasia.Terrain.Runtime.Backed.Regional (startBuild)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (ExactCorners (..), PageNo (..), TreeId (..), StoreIdentity (..), maxLevel, maxTxnPages, probeBytes, worstUpdatePages)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
-import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Bounds (..), CapacityWhy (..), Measure (..), PlanRefusal (..), Plan (..), Planned (..), fingerprintOf, ramTotal, standardBounds)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Bounds (..), CapacityWhy (..), Measure (..), PlanRefusal (..), Plan (..), Planned (..), ramTotal, standardBounds)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (Roots (..), bookkeepingReserve, cfgUsablePages, maxClaimPages, maxEditReads, maxEditWrites, maxRetiredPages, maxWindowBytes, reservePages, txnRamLimit, windowPageBytes)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (Window, factsOf, readFactOverheadBytes, recordFactBytes, windowCheckpoint, windowInsert, windowReadFloor, windowReadRecord)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (Window, readFactOverheadBytes, recordFactBytes, windowInsert, windowSize)
 import Hetoimasia.Terrain.Shape (Corner (..), CornerMask, mkCornerMask)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Delta (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records (decodeKey)
@@ -217,16 +217,26 @@ pairSpec = describe "certified replacements through the page-resident store" $ d
     changes1 `shouldBe` first
     map (groundCell yardGround changes1) [support, pile] `shouldBe` [mixedCorners 3, mixedCorners 9]
     must (storeRecords (runH run1)) >>= \rs → length [() | (_, RecRunWith _ (RunValue (BodyExact (CornerExact _)) (Just _))) ← rs] `shouldSatisfy` (> 0)
-    -- a checkpoint's packed answers, replayed in an empty window, are the records and the answers they were made from
+    -- a reader's checkpoint drops every page and keeps the packed answers to a record, a floor and a successor lookup of each run: each is the
+    -- whole run, its cell and its origin
     records ← must (storeRecords (runH run1))
     let s1 = hStore (runH run1)
-        runs = [(c, lo, hi, value) | (KeyRun c lo, r) ← records, Just (hi, value) ← [recordRun r]]
-        asRead = ReadSet [(key, Just r) | (key, r) ← records] [((c, lo), Just (lo, hi, value)) | (c, lo, hi, value) ← runs] [] [] [] []
-        replayed = windowCheckpoint (factsOf (fingerprintOf (storeIdentity s1) (storeRoots s1) []) [] asRead) (storeWindow s1)
-    [windowReadRecord key replayed | (key, _) ← records] `shouldBe` [Just (Just r) | (_, r) ← records]
-    [windowReadFloor (c, lo) replayed | (c, lo, _, _) ← runs] `shouldBe` [Just (Just (lo, hi, value)) | (_, lo, hi, value) ← runs]
-    -- only the fill of one corner changes: the committed version holds the new one, a reader of the older version still the old
+        runs = [(c, lo, hi, value, r) | (KeyRun c lo, r) ← records, Just (hi, value) ← [recordRun r]]
+        asked = concat [[LookupRecord (KeyRun c lo), LookupFloor c lo, LookupNext (Just (KeyRun c (lo - 1)))] | (c, lo, _, _, _) ← runs]
     (tok, pinned) ← must (either (Left . show) Right (acquireReader s1))
+    let refusing ∷ Show e ⇒ Either e a → Either String a
+        refusing = either (Left . show) Right
+        filled w key = refusing (readerMissing pinned tok w key) >>= \case
+          Right (Just p) → maybe (Left ("missing page " <> show p)) Right (diskRead (hDisk (runH run1)) p) >>= \bs → refusing (windowInsert (cfgUsablePages (hCfg (runH run1))) p bs w) >>= (`filled` key)
+          Right Nothing → Right w
+          Left why → Left (show why)
+    paged ← must (refusing (readerWindow pinned tok) >>= \w → foldM filled w asked)
+    replayed ← must (refusing (readerCheckpoint pinned tok paged asked) >>= maybe (Left "nothing was carried") Right)
+    (windowSize paged > 0, windowSize replayed) `shouldBe` (True, 0)
+    answers ← must (refusing (readerProviderFor pinned tok replayed))
+    [(fetchRecord answers (KeyRun c lo), fetchFloorRun answers c lo, fetchNext answers (Just (KeyRun c (lo - 1)))) | (c, lo, _, _, _) ← runs]
+      `shouldBe` [(Found r, Found (lo, hi, value), Found (KeyRun c lo, r)) | (c, lo, hi, value, r) ← runs]
+    -- only the fill of one corner changes: the committed version holds the new one, a reader of the older version still the old
     run2 ← placed run1 {runH = (runH run1) {hStore = pinned}} [entry yardGround changes1 pile (mixedCorners 10)]
     changes2 ← must (storeChanges run2)
     map (groundCell yardGround changes2) [support, pile] `shouldBe` [mixedCorners 3, mixedCorners 10]
