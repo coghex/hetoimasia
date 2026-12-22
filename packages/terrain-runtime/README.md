@@ -163,8 +163,8 @@ does (`askedChunks`). A dispatched job that loads a chunk gets it from a generat
 time: every job that loads the chunk takes that call's result, the chunk or the failure. A chunk that has arrived stays shareable until a
 completion publishes it (the arena then holds it) or every job that took it has ended without publishing it (it is discarded). A load
 asks the source only for the cells of its coverage that are not already resident and keeps resident cells as they are
-(`materializeReusing`), so it never needs a chunk its own demand did not ask for. Its completion reports `packedChunkBytes`. A load that
-would make exact corner contents resident fails whole and publishes nothing: its reservation covers ordinary cells only. A region
+(`materializeReusingOrdinary`), so it never needs a chunk its own demand did not ask for. Its completion reports `packedChunkBytes`. A load that
+reads or keeps exact corner contents fails whole before any detail of them is built and publishes nothing: its reservation covers ordinary cells only. A region
 taken whole drops its detail and its chunk; a chunk taken alone (`admissionChunkVictims`) drops the chunk and keeps the region's detail.
 A chunk needed again is generated again; nothing of a chunk is written to disk.
 
