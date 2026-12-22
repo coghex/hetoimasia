@@ -354,7 +354,12 @@ spec = describe "An arena's edit receipts" $ do
       map mkOperationId [0, -1, maxOperationId + 1] `shouldBe` [Nothing, Nothing, Nothing]
       fmap operationIdValue (mkOperationId maxOperationId) `shouldBe` Just maxOperationId
       mkReceiptRequest (ArenaId 0) (Revision 0) [] `shouldBe` Left RequestEmpty
-      mkReceiptRequest (ArenaId 0) (Revision 0) [removing solidAt solid, holding airAt Air, holding (0, 0, 51) Air] `shouldBe` Left RequestOversized
+      mkReceiptRequest (ArenaId 0) (Revision 0) [removing solidAt solid, holding airAt Air, holding (0, 0, 51) Air, holding (0, 0, 52) Air] `shouldBe` Left RequestOversized
+      -- any two of three
+      forM_ [[solidAt, solidAt, airAt], [solidAt, airAt, solidAt], [airAt, solidAt, solidAt]] $ \at →
+        mkReceiptRequest (ArenaId 0) (Revision 0) [holding p solid | p ← at] `shouldBe` Left RequestDuplicatePosition
+      -- no more of an endless request is looked at than says it is too large
+      mkReceiptRequest (ArenaId 0) (Revision 0) [holding (x, 0, 5) solid | x ← [0 ..]] `shouldBe` Left RequestOversized
       mkReceiptRequest (ArenaId 0) (Revision 0) [removing solidAt solid, holding solidAt solid] `shouldBe` Left RequestDuplicatePosition
       let refused request = replaceAt svc lease (op 1) request
           invalid found = case refusedWith found of Just (RefusedInvalid _) → pure (); other → expectationFailure ("expected RefusedInvalid, got " <> show other)

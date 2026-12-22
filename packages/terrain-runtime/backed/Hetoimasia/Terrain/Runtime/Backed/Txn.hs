@@ -264,7 +264,7 @@ stalled why = defect ("the planner protocol stalled: " <> show why)
 -- | What 'NeedsChunk' is for a run whose caller supplies no chunk: a planner that reads a recipe's arena, or an edit planned with every
 -- chunk it asked for, suspended on one, which is the defect the stalled protocol always was for it ('Protocol.ChunkUnsupplied'). It is no
 -- defect for a reveal chain's plan, nor for the build of three cells of function ground ('Protocol.functionPlanner',
--- 'Protocol.functionBuildPlanner'), which no run plans yet: each is planned again, in a fresh driver, with the chunk supplied.
+-- 'Protocol.functionBuildPlanner'), of a chunk its request asked for: each is planned again, in a fresh driver, with the chunk supplied.
 unsuppliedDefect ∷ RegionCoord → Handling
 unsuppliedDefect = stalled . Protocol.ChunkUnsupplied
 

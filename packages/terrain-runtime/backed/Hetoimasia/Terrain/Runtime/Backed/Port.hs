@@ -30,8 +30,11 @@ data StoragePort = StoragePort
     -- 'Hetoimasia.Terrain.Runtime.Store.Internal.Model.BuildExhausted' with it. It exists because a build begins only with
     -- room for the largest transaction, which no scene of a test's size outgrows.
     spBuildRefusal ∷ !(STM (Maybe CapacityWhy))
+  , -- | For tests: true plans an edit that has its chunks analysed in hand without them, as an owner that lost one would. It exists because
+    -- an edit is never offered before every chunk it needs is analysed, so the defect a missing one is has no other way to be shown.
+    spGroundWithheld ∷ !(STM Bool)
   }
 
 -- | The production port: the platform's native adapter.
 storagePort ∷ WorkerGroup → StorageConfig → ByteString → StoragePort
-storagePort group config directory = StoragePort group config directory productionSeam (pure Nothing)
+storagePort group config directory = StoragePort group config directory productionSeam (pure Nothing) (pure False)

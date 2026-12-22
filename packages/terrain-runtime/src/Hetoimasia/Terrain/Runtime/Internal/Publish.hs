@@ -259,7 +259,14 @@ decide svc credit dec = do
             -- a batch that ends a build holds the arena's discovery while the request's next build is live
             when (fmap slotWork (stateSlot st) == Just SlotDiscovery && buildLive (arenaStore arena) && not (buildLive (decNext dec))) $
               modifySt svc (\s → s {stateArenas = Map.adjust (\a → a {arenaClosure = fmap (\c → c {closureOvertaken = True}) (arenaClosure a)}) aid (stateArenas s)})
-            slotDone True
+            -- a batch that publishes past a staged replacement of three cells may have cost it its build, or the room to begin one: it is
+            -- the last to pass it while its host is eligible
+            when (fmap slotWork (stateSlot st) == Just SlotDiscovery) $ do
+              let passed = Set.fromList [r | (r, q) ← Map.toList (stateRequests st), reqArena q == Just aid, threeCells (reqCmd q), StagedPhase _ ← [reqPhase q]]
+              unless (Set.null passed) $
+                modifySt svc (\s → s {stateArenas = Map.adjust (\a → a {arenaPassed = Set.union passed (Set.filter (`Map.member` stateRequests s) (arenaPassed a))}) aid (stateArenas s)})
+            -- the room a request waits for is that request's work, no turn of internal work's
+            slotDone (fmap slotWork (stateSlot st) /= Just SlotRoom)
             markFreed svc
             pure (Committed (decAuthority dec))
           ForPrivate rid → case Map.lookup rid (stateRequests st) of
@@ -269,7 +276,7 @@ decide svc credit dec = do
                 else do
                   commitStore Nothing []
                   let overtaken = maybe False (\c → closureOwner c == rid && closureOvertaken c) (arenaClosure arena)
-                  modifySt svc (\s → s {stateArenas = Map.adjust (\a → a {arenaClosure = Just (Closure rid overtaken)}) aid (stateArenas s)})
+                  modifySt svc (\s → s {stateArenas = Map.adjust (\a → a {arenaClosure = Just (Closure rid overtaken False)}) aid (stateArenas s)})
                   slotDone False
                   markFreed svc
                   pure Checkpointed
@@ -365,7 +372,7 @@ decide svc credit dec = do
               Map.adjust
                 ( \cur →
                     ( case rebuilt of
-                        [(edited, palette, resident)] → cur {arenaStore = decNext dec, arenaPalette = palette, arenaResident = resident, arenaShrunk = foldl' shrinkage (arenaShrunk cur) edited, arenaGeneration = bumpGeneration (arenaGeneration cur), arenaClosure = Nothing}
+                        [(edited, palette, resident)] → cur {arenaStore = decNext dec, arenaPalette = palette, arenaResident = resident, arenaShrunk = foldl' shrinkage (arenaShrunk cur) edited, arenaGeneration = bumpGeneration (arenaGeneration cur), arenaClosure = Nothing, arenaPassed = Set.empty}
                         _ → cur {arenaStore = decNext dec}
                     )
                       { arenaFaults = Map.filterWithKey (\c _ → c `elem` conditions (decNext dec)) (arenaFaults cur)

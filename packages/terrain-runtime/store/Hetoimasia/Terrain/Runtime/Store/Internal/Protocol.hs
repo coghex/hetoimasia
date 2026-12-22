@@ -141,8 +141,8 @@ stepped store = \case
   BuildExhausted why _ → Refused (Capacity why)
 
 -- | The first step of a replacement of three cells of function ground, judged like any other. It is planned while the store is ready for it
--- ('Hetoimasia.Terrain.Runtime.Store.Internal.Model.functionReady'), which 'functionRoomPlanner' makes it. No request the service takes is
--- planned by it yet.
+-- ('Hetoimasia.Terrain.Runtime.Store.Internal.Model.functionReady'), which 'functionRoomPlanner' makes it. The
+-- service plans it for a replacement of three cells, with the chunk of every one that asks for one.
 functionPlanner ∷ Env → Store → [CellReplacement] → Planner
 functionPlanner env store entries window = keepingAnEnd store (judged (planFunction env store window entries))
 
@@ -259,7 +259,7 @@ data Stall
   | -- | The plan suspended on a chunk of a function source's ground ('ChunkNeeded'): the chunk it needs and was not given. It
     -- is not the driver's to supply. Two callers end with it and plan again in a fresh driver with the chunk: a reveal chain's plan, and
     -- three cells' build ('functionPlanner', 'functionBuildPlanner'), whose committed progress stays and whose next call is given every
-    -- chunk named so far together, three at most. For any other planner it is a defect, the planner's or its caller's, as a record that cannot be encoded is.
+    -- chunk its request asked for together, three at most. For any other planner it is a defect, the planner's or its caller's, as a record that cannot be encoded is.
     ChunkUnsupplied !RegionCoord
   deriving stock (Show)
 

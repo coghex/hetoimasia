@@ -1,7 +1,8 @@
 -- | The private work of a three-cell replacement over function ground: made from what staging answered, read back whole, and taken by the
 -- candidate one output at a time. Its byte form is "Hetoimasia.Terrain.Runtime.Store.Internal.FunctionWork".
 --
--- INTERNAL. No request reaches any of these: every public planner takes two cells at most, and the service that asks for three is not written.
+-- INTERNAL. The service plans these for an admitted replacement of three cells over an arena opened to accept exact corner contents, through
+-- 'Hetoimasia.Terrain.Runtime.Store.Internal.Protocol.functionPlanner' and the planners beside it; every other public planner takes two cells at most.
 --
 -- The build is a closure's ('Private'): one at a time, begun by 'planFunction', stepped by 'planFunctionStep' until its switch, and ended by a
 -- publication that changes the committed records, by 'planAbandon' or by a step the backing has no room for ('BuildExhausted'); maintenance gives
