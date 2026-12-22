@@ -31,6 +31,8 @@ module Hetoimasia.Terrain.Runtime.Receipt
   , receiptSlotBytes
   , receiptTableBytes
   , receiptSlotParts
+  , receiptSlotEntries
+  , receiptExtensionBytes
   ) where
 
 import Data.List (sortOn)
@@ -67,7 +69,7 @@ data ReceiptEntry = ReceiptEntry
   }
   deriving stock (Eq, Show)
 
--- | The exact request a receipt answers: the incarnation and content revision the caller observed and one or two
+-- | The exact request a receipt answers: the incarnation and content revision the caller observed and one to three
 -- entries at distinct positions. Entry order has no meaning: a request is kept in the order of its positions, so a
 -- reversed request is the same request. Equality is the request's identity; the lease and the host endpoint that carried
 -- it are no part of it.
@@ -94,17 +96,22 @@ data RequestError
     RequestDuplicatePosition
   deriving stock (Eq, Show)
 
--- | The most entries of a request: a slot holds the request exactly, so it holds at most this many.
+-- | The most entries of a request: three observed cells, which only a function arena opened to accept exact corner contents takes; any
+-- other arena takes two and refuses a third. It is no slot's layout: a slot's own charge covers 'receiptSlotEntries', and a held request
+-- of a third entry is charged 'receiptExtensionBytes' beside it.
 maxReceiptEntries ∷ Int
-maxReceiptEntries = 2
+maxReceiptEntries = 3
 
 mkReceiptRequest ∷ ArenaId → Revision → [ReceiptEntry] → Either RequestError ReceiptRequest
 mkReceiptRequest aid rev entries
   | null entries = Left RequestEmpty
   | length (take (maxReceiptEntries + 1) entries) > maxReceiptEntries = Left RequestOversized
-  | otherwise = case sortOn entryTile entries of
-      [a, b] | entryTile a == entryTile b → Left RequestDuplicatePosition
-      ordered → Right (ReceiptRequest aid rev ordered)
+  -- in the order of their positions, two entries of one position are neighbours
+  | or (zipWith (==) tiles (drop 1 tiles)) = Left RequestDuplicatePosition
+  | otherwise = Right (ReceiptRequest aid rev ordered)
+  where
+    ordered = sortOn entryTile entries
+    tiles = map entryTile ordered
 
 -- | What a committed operation delivered, and what a replay returns: the incarnation, the content revision the
 -- deciding transaction committed (the arena's revision at that moment when nothing changed), and whether it changed
@@ -138,19 +145,30 @@ receiptSlots = 8
 -- word, 208 in all, and 48 the layout does not use. A slot is one node of the arena's map, its key, the slot itself (a settled slot is
 -- the larger: the request, the receipt's incarnation, revision and flag) and the request, one closure: its header, incarnation and
 -- revision, and its entries, each a position of three coordinates and two cells, a cell one word of the arena's palette indices and
--- fills. No cell is kept by a material's name, so no request is larger than another, whatever its cells hold. The suite measures a
--- full table of distinct two-entry requests and requires the charge to cover it.
+-- fills. No cell is kept by a material's name, so no request of as many entries is larger than another, whatever its cells hold. The layout
+-- is that of 'receiptSlotEntries' entries; a third is charged beside the table ('receiptExtensionBytes'). The suite measures a full table
+-- of the largest requests of each width and requires the charge to cover it.
 receiptSlotParts ∷ [(String, Word64)]
 receiptSlotParts =
   [ ("map node", 6 * word)
   , ("operation identity", 2 * word)
   , ("slot", 5 * word)
   , ("request", 3 * word)
-  , ("entries", fromIntegral maxReceiptEntries * 5 * word)
+  , ("entries", fromIntegral receiptSlotEntries * 5 * word)
   , ("unused", 6 * word)
   ]
   where
     word = 8
+
+-- | The entries a slot's own charge covers.
+receiptSlotEntries ∷ Int
+receiptSlotEntries = 2
+
+-- | What a held request of three entries is charged in the retained bank beside its arena's table, from the reservation of its slot until
+-- the slot is free again (an acknowledgment, a failure's release or the arena's close): the third entry's 48 bytes and a pointer. A full
+-- table of them is charged 448 more, 2,496 in all.
+receiptExtensionBytes ∷ Word64
+receiptExtensionBytes = 56
 
 -- | One slot's accounted bytes.
 receiptSlotBytes ∷ Word64

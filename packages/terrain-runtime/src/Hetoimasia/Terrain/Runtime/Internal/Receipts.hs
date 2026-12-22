@@ -14,6 +14,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Receipts
   , packedTiles
   , packedReplacements
   , packedUnchanging
+  , packedWide
   , ObservedCell (..)
   , observedCell
   , observedBy
@@ -28,6 +29,8 @@ module Hetoimasia.Terrain.Runtime.Internal.Receipts
   , acknowledgeSlot
   , slotsHeld
   , slotsReserved
+  , slotsWide
+  , slotWidths
   ) where
 
 import Data.Int (Int64)
@@ -49,11 +52,12 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Records (cellLanes, laneCell)
 data PackedEntry = PackedEntry {-# UNPACK #-} !Int64 {-# UNPACK #-} !Int64 {-# UNPACK #-} !Int64 {-# UNPACK #-} !Word64 {-# UNPACK #-} !Word64
   deriving stock (Eq)
 
--- | A request as a slot holds it, in fixed layout: the incarnation, the revision and one or two entries in the order of their
--- positions. Every request takes the same room, and the caller's copy is not kept. Equality is the request's identity.
+-- | A request as a slot holds it, in fixed layout: the incarnation, the revision and one to three entries in the order of their
+-- positions. Every request of as many entries takes the same room, and the caller's copy is not kept. Equality is the request's identity.
 data PackedRequest
   = OneEntry {-# UNPACK #-} !Word64 {-# UNPACK #-} !Word64 {-# UNPACK #-} !PackedEntry
   | TwoEntries {-# UNPACK #-} !Word64 {-# UNPACK #-} !Word64 {-# UNPACK #-} !PackedEntry {-# UNPACK #-} !PackedEntry
+  | ThreeEntries {-# UNPACK #-} !Word64 {-# UNPACK #-} !Word64 {-# UNPACK #-} !PackedEntry {-# UNPACK #-} !PackedEntry {-# UNPACK #-} !PackedEntry
   deriving stock (Eq)
 
 -- | Pack a request against the arena's palette, or 'Nothing' for one with a cell the arena cannot hold ('packedCell'): it can never be
@@ -64,9 +68,10 @@ packRequest exact palette request = do
   let ArenaId aid = requestIncarnation request
       Revision rev = requestRevision request
   Just $! case entries of
+    [a] → OneEntry aid rev a
     [a, b] → TwoEntries aid rev a b
-    a : _ → OneEntry aid rev a
-    [] → error "a request has an entry"
+    [a, b, c] → ThreeEntries aid rev a b c
+    _ → error "a request has one to three entries"
   where
     packEntry e = do
       let TileCoord x y z = entryTile e
@@ -114,11 +119,13 @@ packedPrecondition ∷ PackedRequest → (ArenaId, Revision)
 packedPrecondition = \case
   OneEntry aid rev _ → (ArenaId aid, Revision rev)
   TwoEntries aid rev _ _ → (ArenaId aid, Revision rev)
+  ThreeEntries aid rev _ _ _ → (ArenaId aid, Revision rev)
 
 packedEntryList ∷ PackedRequest → [PackedEntry]
 packedEntryList = \case
   OneEntry _ _ a → [a]
   TwoEntries _ _ a b → [a, b]
+  ThreeEntries _ _ a b c → [a, b, c]
 
 -- | The positions a request names, in order.
 packedTiles ∷ PackedRequest → [TileCoord]
@@ -126,6 +133,14 @@ packedTiles = map entryAt . packedEntryList
 
 entryAt ∷ PackedEntry → TileCoord
 entryAt (PackedEntry x y z _ _) = either (error . show) id (tileCoord (toInteger x) (toInteger y) (toInteger z))
+
+-- | Whether a request has more entries than a slot's own charge covers ('receiptSlotEntries'): three. While its slot holds it, it is
+-- charged 'receiptExtensionBytes' beside the table.
+packedWide ∷ PackedRequest → Bool
+packedWide = \case
+  OneEntry {} → False
+  TwoEntries {} → False
+  ThreeEntries {} → True
 
 -- | Whether every entry's final cell is its observed cell.
 packedUnchanging ∷ PackedRequest → Bool
@@ -233,3 +248,16 @@ slotsReserved (ReceiptTable slots) = Map.size (Map.filter reserved slots)
     reserved = \case
       Reserved _ _ → True
       Settled {} → False
+
+-- | The slots, reserved or settled, that hold a request charged beside the table ('packedWide').
+slotsWide ∷ ReceiptTable → Int
+slotsWide (ReceiptTable slots) = Map.size (Map.filter (packedWide . slotRequest) slots)
+
+-- | How many entries the request of each slot holds, for a check of the charge that asks nothing of 'packedWide'.
+slotWidths ∷ ReceiptTable → [Int]
+slotWidths (ReceiptTable slots) = map (length . packedEntryList . slotRequest) (Map.elems slots)
+
+slotRequest ∷ Slot → PackedRequest
+slotRequest = \case
+  Reserved _ request → request
+  Settled request _ _ _ → request

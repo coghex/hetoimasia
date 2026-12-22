@@ -184,6 +184,9 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , retireInFlightSTM
   , releaseVictimSTM
   , modelLimitsFor
+  , ReplacementCeilings (..)
+  , replacementCeilingsOf
+  , takesThree
   , modelLimitsChecked
   , compileBankFor
   , compileBankChecked
@@ -217,8 +220,8 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (Admission, Grant)
 import qualified Hetoimasia.Terrain.Residency as R
 import Hetoimasia.Terrain.Residency (ArenaId (..), HoldId (..), RegionDemand, RequestId (..), Revision (..), ViewId (..))
 import Hetoimasia.Terrain.Runtime.Internal.Content
-import Hetoimasia.Terrain.Runtime.Internal.Receipts (Claim (..), Standing (..), acknowledgeSlot, cellTaken, emptyReceiptTable, observedCell, packRequest, packedPrecondition, packedReplacements, packedTiles, releaseHeld, releaseSlot, reserveSlot, slotsHeld, standingOf, PackedRequest, packedUnchanging)
-import Hetoimasia.Terrain.Runtime.Receipt (Acknowledgment (..), EditReceipt (..), OperationId, ReceiptEntry (..), ReceiptRequest, maxReceiptEntries, receiptTableBytes, requestEntries)
+import Hetoimasia.Terrain.Runtime.Internal.Receipts (Claim (..), Standing (..), acknowledgeSlot, cellTaken, emptyReceiptTable, observedCell, packRequest, packedPrecondition, packedReplacements, packedTiles, packedWide, releaseHeld, releaseSlot, reserveSlot, slotWidths, slotsHeld, slotsWide, standingOf, PackedRequest, packedUnchanging)
+import Hetoimasia.Terrain.Runtime.Receipt (Acknowledgment (..), EditReceipt (..), OperationId, ReceiptEntry (..), ReceiptRequest, maxReceiptEntries, receiptExtensionBytes, receiptSlotEntries, receiptTableBytes, requestEntries)
 import Hetoimasia.Terrain.Runtime.Internal.Snapshot
 import Hetoimasia.Terrain.Resident (ResidentStats (..), columnIndexBytes, discardRegion, residentStats)
 import Hetoimasia.Terrain.Segment (maxSegmentPayloadBytes)
@@ -650,7 +653,7 @@ data Submission
     SubNarrow !ArenaLease !TileCoord !Cell !CornerMask !(Maybe Precondition)
   | -- | What is known of a cell, with the sky levels its answer can depend on if its caller asked them.
     SubKnowledge !ArenaLease !TileCoord !AskedSkies
-  | -- | A replacement of one or two observed cells under an operation identity: the operation and its exact request.
+  | -- | A replacement of one to three observed cells under an operation identity: the operation and its exact request.
     SubReplace !ArenaLease !OperationId !ReceiptRequest
   | -- | The creator's growth of an arena's allowance to a size in bytes.
     SubGrow !ArenaLease !Integer
@@ -726,7 +729,7 @@ busyWhy ∷ R.Refusal → Short
 busyWhy refusal = case refusal of
   R.Busy reason → ShortRefused (RefusedBusy (BusyModel reason))
   -- the model's edit reservation is sized so that it never refuses (every command slot can hold
-  -- the largest edit's, two cells): a refusal is an accounting defect, never busy
+  -- the largest edit's, three cells): a refusal is an accounting defect, never busy
   R.RetainedEditsExhausted {} → ShortFailed (HostFailure "accounting: the model's edit reservation refused a removal")
   R.Invalid reason → ShortRefused (RefusedInvalid (Text.pack (show reason)))
   R.Stale _ → ShortFailed ArenaClosed
@@ -850,7 +853,7 @@ editDemand ∷ Bool → TileCoord → RegionDemand
 editDemand asks tile = (tileDemand tile) {R.demandChunk = asks}
 
 -- | The chunks an edit of a function arena asks for, in region order: its cells' regions', of each cell that asks ('editAsksChunk'),
--- one for two cells of one region. A removal or a narrowing asks for one at most, a replacement for two. None for any other request.
+-- one for all its cells of one region. A removal or a narrowing asks for one at most, a replacement for three. None for any other request.
 editChunksOf ∷ St → Req → [RegionCoord]
 editChunksOf st req = case reqArena req >>= \aid → Map.lookup aid (stateArenas st) of
   Just arena → Set.toAscList (Set.fromList [fst (decomposeTile tile) | tile ← editTiles (reqCmd req), editAsksChunk arena tile])
@@ -1281,9 +1284,15 @@ resultRecordBytes ∷ Word64
 resultRecordBytes = 160
 
 -- | Bytes the retained bank holds: outstanding snapshots' backing, untaken
--- results and the arenas' receipt tables.
+-- results, the arenas' receipt tables and what the requests of three entries they hold are charged beside them.
 retainedBankUse ∷ Config → St → Word64
-retainedBankUse config st = sum (Map.elems (stateSnapshots st)) + sum (map regionalCharge (Map.elems (stateRegional st))) + sum (Map.elems (stateEditedHeld st)) + retainedRecordBytes config st + receiptTableBytes * fromIntegral (receiptTables st)
+retainedBankUse config st = sum (Map.elems (stateSnapshots st)) + sum (map regionalCharge (Map.elems (stateRegional st))) + sum (Map.elems (stateEditedHeld st)) + retainedRecordBytes config st + receiptTableBytes * fromIntegral (receiptTables st) + receiptExtensions st
+
+-- | What the held requests of three entries are charged beside their tables ('receiptExtensionBytes' each). It is read from the live tables
+-- themselves, so it is taken by the transaction that reserves such a slot and returned by the one that frees it, whichever that is, and
+-- by the close of the arena, whose table goes with it.
+receiptExtensions ∷ St → Word64
+receiptExtensions st = receiptExtensionBytes * fromIntegral (sum (map (slotsWide . arenaReceipts) (Map.elems (stateArenas st))))
 
 -- | The receipt tables the service holds, each charged 'receiptTableBytes' in the retained bank from the admission of the open that
 -- creates its arena until the arena closes: every live arena, every pending open and every open that ended while its task still
@@ -1409,8 +1418,10 @@ limitRows config st =
       | otherwise = 0
     recordOf = requestRecordBytes (configQueryLimits config)
     -- the receipt tables, enumerated from the holders: each live arena's table, and the table each pending or orphaned open is
-    -- to create
-    receiptHeld = receiptTableBytes * (w (Map.size (stateArenas st)) + w (length [() | ClaimPending _ ← Map.elems (stateNames st)]) + w (orphanOpens st))
+    -- to create; and an extension for each request a table holds of more entries than its slot covers
+    receiptHeld =
+      receiptTableBytes * (w (Map.size (stateArenas st)) + w (length [() | ClaimPending _ ← Map.elems (stateNames st)]) + w (orphanOpens st))
+        + sum [receiptExtensionBytes | arena ← Map.elems (stateArenas st), width ← slotWidths (arenaReceipts arena), width > receiptSlotEntries]
 
 -- | Why one more request cannot be admitted for want of command slots or retained
 -- bytes, if it cannot. Every admission consults this, so no kind bypasses it.
@@ -1824,6 +1835,9 @@ decide editStep svc st rid = \case
                 (Just _, Just request)
                   -- each cell whose shape changes needs a pending obligation: more of them than the limit holds can never fit
                   | shapeChanges > obligationLimit → pure (Left (busyWhy (R.Invalid (R.EditTooLarge shapeChanges (fromIntegral obligationLimit)))))
+                  -- A FRESH REQUEST OF THREE CELLS meets every refusal no state can lift before any that will pass, a full table's
+                  -- included; one or two cells meet them in the order they always did
+                  | Just refusal ← wideRefusal aid arena request → pure (Left refusal)
                   | otherwise → case fresh of
                       Full → pure full
                       _ →
@@ -1845,6 +1859,17 @@ decide editStep svc st rid = \case
            in editCommand lease tile precondition (CNarrow tile observed target precondition)
   where
     config = serviceConfig svc
+    -- WHY A REPLACEMENT OF THREE CELLS CAN NEVER BE ADMITTED HERE, whatever is free: an arena that takes two, a retained bank that could
+    -- not hold its record and receipt with nothing else in it, and what the model finds invalid from every state (a cell outside the
+    -- extent, more cells than its ceilings hold with their chunks or without), asked of the model's own step, which is not kept.
+    wideRefusal aid arena request
+      | not (packedWide request) = Nothing
+      | not (takesThree arena) = Just (ShortRefused (RefusedInvalid "a replacement of three cells needs an arena over a function that was opened to accept exact corner contents"))
+      | Left (R.Invalid why) ← modelAnswer = Just (busyWhy (R.Invalid why))
+      | not (fundsThree config) = Just (busyWhy (R.Invalid (R.EditTooLarge (length (packedTiles request)) (fromIntegral receiptSlotEntries))))
+      | otherwise = Nothing
+      where
+        modelAnswer = snd (R.step (stateModel st) (R.SubmitReplacement rid aid (arenaRevision arena) (replacementAsks arena (packedTiles request))))
     -- WHETHER THE CONFIGURATION CAN NEVER SERVE A COPY OF A FUNCTION ARENA, decided from it alone: a part of a copy asks for up to
     -- 'readAnalysedChunkLimit' chunks in one query, and one reader pin of the arena is left that no copy's build holds ('pinToSpare')
     copyInvalid
@@ -1910,13 +1935,18 @@ decide editStep svc st rid = \case
         | stale aid arena precondition → pure (Left (ShortFailed StaleView))
         | Just fault ← pausedFault arena → pure (Left (ShortFailed (StorageFailed fault)))
         | not (neverAdvances cmd), revisionExhausted aid arena → pure (Left (ShortRefused RefusedExhausted))
-        | otherwise → do
-            outcome <- case recordRefusal config st (recordBytesOf (configQueryLimits config) cmd) of
-              Just refusal → pure (Left refusal)
-              Nothing → editStep (event aid (arenaRevision arena))
-            pure $ case outcome of
+        -- the record first, then what a request of three entries is charged beside its table
+        | Just refusal ← recordRefusal config st record → pure (Left (busyWhy refusal))
+        | retainedBankUse config st + record + extension > configRetainedBytes config → pure (Left (ShortRefused (RefusedBusy BusyRetained)))
+        | otherwise →
+            editStep (event aid (arenaRevision arena)) <&> \case
               Left refusal → Left (busyWhy refusal)
               Right _ → Right (Insertion cmd (Just lid) (leaseClient ls) (Just aid) True demands Nothing)
+      where
+        record = recordBytesOf (configQueryLimits config) cmd
+        extension = case cmd of
+          CReplace request | packedWide request → receiptExtensionBytes
+          _ → 0
     -- A READ'S SKY LEVEL. Over a function arena, a read of the levels @[lo, hi)@ whose answer can depend on its column's sky level
     -- ('readsSky') is never a request without that level. Submitted with none asked, it is decided as a read that needs none, with
     -- the model's step not kept: a refusal or an outcome settled at once applies here, in the transaction that decided it; a read
@@ -2900,7 +2930,7 @@ modelLimitsChecked config = either (Left . ConfigError) Right (modelLimitsFor co
 -- of its staging bank and the compile account (every arena's compiled connectivity and the
 -- one active compilation's peak, P-15) out of its resident bank, so the two can never overbook
 -- the approved banks. The model's edit bank is NOT a second edit bank: it is sized so that every
--- command slot can hold one edit's reservation (two cells) and never refuse one, clamped to the
+-- command slot can hold one edit's reservation (three cells) and never refuse one, clamped to the
 -- largest figure a limit may have (a clamped bank still never refuses: every edit cell also holds
 -- 'R.removalStagingBytes' of the staging bank, itself at most that figure and more per cell than the
 -- retained figure, so staging runs out first), and its retained
@@ -2914,7 +2944,7 @@ modelLimitsFor config =
     R.LimitsSpec
       -- the compile account is its own, beside the three banks (owner decision 2026-11-13, option B)
       { R.specResidentBytes = bytes R.ResidentBank
-      -- every command slot can hold an edit of two cells, a removal's retained figure for each
+      -- every command slot can hold an edit of three cells, a removal's retained figure for each
       , R.specEditBytes = min R.limitCeiling (slot R.CommandSlot * toInteger maxReceiptEntries * toInteger R.removalRetainedBytes)
       -- and the chains' analysed chunks and the knowledge read in hand's, reserved from staging at construction (D-23)
       , R.specStagingBytes = bytes R.StagingBank - toInteger (configRetainedBytes config) - toInteger (analysisReservation limits) - toInteger (readAnalysisReservation limits)
@@ -2936,6 +2966,35 @@ modelLimitsFor config =
     bytes = toInteger . R.limitBytes limits
     slot = toInteger . R.limitSlot limits
     (ex, ey, ez) = R.limitExtent limits
+
+-- | Whether an arena takes a replacement of three cells: one over a function, opened to accept exact corner contents.
+takesThree ∷ Arena → Bool
+takesThree arena = functionArena arena && arenaExactCorners arena == AcceptExactCorners
+
+-- | Whether the configured retained bank can hold a replacement of three cells with nothing else in it: its arena's receipt table, its
+-- record and what its receipt is charged beside the table. In a smaller one none could ever be admitted.
+fundsThree ∷ Config → Bool
+fundsThree config = configRetainedBytes config >= receiptTableBytes + replacementRecordBytes + receiptExtensionBytes
+
+-- | The most cells one replacement of an arena may name, under the limits the service runs with.
+data ReplacementCeilings = ReplacementCeilings
+  { ceilingCells ∷ !Word64
+  -- ^ Whatever it asks for: three at the most over a function arena opened to accept exact corner contents, two over any other.
+  , ceilingChunkCells ∷ !Word64
+  -- ^ Of a replacement with a cell between the stated levels of a function arena, which asks for its region's chunk: it may name the
+  -- smaller of the two. None over a recipe, no cell of which asks for one.
+  }
+  deriving stock (Eq, Show)
+
+-- | The ceilings admission holds an arena's replacements to: the model's, for the figures of the arena's cells, and those of what else a third
+-- cell needs ('takesThree', 'fundsThree').
+replacementCeilingsOf ∷ Config → R.Limits → Arena → ReplacementCeilings
+replacementCeilingsOf config limits arena = ReplacementCeilings (within cells) (if functionArena arena then within chunkCells else 0)
+  where
+    within = if takesThree arena && fundsThree config then id else min (fromIntegral receiptSlotEntries)
+    (cells, chunkCells) = case arenaExactCorners arena of
+      AcceptExactCorners → (R.limitExactEditCells limits, R.limitExactEditChunkCells limits)
+      RefuseExactCorners → (R.limitEditCells limits, R.limitEditChunkCells limits)
 
 -- | The next residency generation. It saturates rather than wraps: a generation is
 -- only compared for change, and two states are never confused by its end.

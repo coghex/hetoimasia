@@ -132,6 +132,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Types
   , censusRetiring
   , censusRegionBytes
   , censusRetainedBytes
+  , censusWideReceipts
   , censusRegions
   , censusRemoval
   , censusCells
@@ -396,7 +397,7 @@ data Answer
   | ARemoved !RemoveAnswer
   | -- | A conditional corner edit: the same answer as a removal's (incarnation, committed content revision, changed).
     ANarrowed !RemoveAnswer
-  | -- | A replacement of one or two observed cells, or the replay of its retained receipt.
+  | -- | A replacement of one to three observed cells, or the replay of its retained receipt.
     AReplaced !ReplaceAnswer
   | -- | The creator's growth: the allowance now committed, and whether it changed (an
     -- equal size succeeds idempotently with nothing changed).
@@ -864,7 +865,7 @@ data Cmd
   | -- | A conditional narrowing: the cell the caller observed, by the arena's palette ('ObservedCell'), the corners it keeps, and its
     -- precondition.
     CNarrow !TileCoord !ObservedCell !CornerMask !(Maybe Precondition)
-  | -- | A replacement of one or two observed cells, as its receipt slot holds the request: the incarnation and revision the
+  | -- | A replacement of one to three observed cells, as its receipt slot holds the request: the incarnation and revision the
     -- caller observed (its precondition) and the entries in the order of their positions. Its operation identity is the
     -- request's ('reqReceipt').
     CReplace !PackedRequest
@@ -1342,20 +1343,24 @@ runningRegional work = [(hid, regions, bytes) | (hid, (regions, bytes)) ← Map.
 -- | One arena as the service holds it: whether it is retiring, the accounted bytes its
 -- resident detail holds in each vertical region (from the detail itself), and the
 -- bytes of its retained changes.
-data ArenaCensus = ArenaCensus !ArenaId !Bool !(Map RegionCoord Word64) !Word64
+data ArenaCensus = ArenaCensus !ArenaId !Bool !(Map RegionCoord Word64) !Word64 !Int
   deriving stock (Eq, Show)
 
 censusArena ∷ ArenaCensus → ArenaId
-censusArena (ArenaCensus a _ _ _) = a
+censusArena (ArenaCensus a _ _ _ _) = a
 
 censusRetiring ∷ ArenaCensus → Bool
-censusRetiring (ArenaCensus _ r _ _) = r
+censusRetiring (ArenaCensus _ r _ _ _) = r
 
 censusRegionBytes ∷ ArenaCensus → Map RegionCoord Word64
-censusRegionBytes (ArenaCensus _ _ m _) = m
+censusRegionBytes (ArenaCensus _ _ m _ _) = m
 
 censusRetainedBytes ∷ ArenaCensus → Word64
-censusRetainedBytes (ArenaCensus _ _ _ n) = n
+censusRetainedBytes (ArenaCensus _ _ _ n _) = n
+
+-- | The requests of three entries the arena's receipt table holds, reserved or settled; none of an arena that retires.
+censusWideReceipts ∷ ArenaCensus → Int
+censusWideReceipts (ArenaCensus _ _ _ _ n) = n
 
 -- | One request as the service holds it: the regions it demands, whether it is a
 -- removal, whether the model still holds its record and credits, whether it has
