@@ -482,7 +482,8 @@ integer, float, byte string, UTF-8 text, list, record, capability.
 
 - Integers are exact over 64 bits; floats stay floats. An integer schema
   refuses every float (`1.0` included); a float schema refuses integers;
-  `SNumber` accepts either and keeps which it was.
+  `SNumber` accepts either and keeps which it was. `STextOrInteger` accepts a
+  text or an integer, keeps which it was, and refuses every float.
 - Byte strings and text are distinct schemas; invalid UTF-8 is refused where
   text is declared.
 - A list is a table whose keys are exactly `1..n`; a record's keys are exactly
