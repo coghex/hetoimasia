@@ -47,6 +47,7 @@ import Hetoimasia.Terrain.Runtime.Store.Admission (readerPinnedCacheBytes)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (ExactCorners (..), StoreIdentity (..))
 import Hetoimasia.Terrain.Shape (Corner (..), CornerMask, mkCornerMask)
 import Test.Hspec
+import Test.TerrainRuntime.ExactCells (fourCorners)
 import Test.TerrainRuntime.ExactRegional (commitRecords)
 import qualified Test.TerrainRuntime.Fixtures as F
 import Test.TerrainRuntime.Heap (Retained (..), retainedBy, retainedEach, walkOf)
@@ -198,6 +199,22 @@ spec = describe "what a reader's overlay holds" $ do
         early i = gathered [(column i 4, z, if z < 2867 && even z then masked 0 else exact 1) | z ← [0 .. 8191]]
     widest ← early 0 >>= \runs → overGround (Q.columnRunsOf bound ground (column 0 4) (either (error . show) id (mkZRange 0 8192)) (columnRunsGathered runs))
     length <$> widest `shouldBe` Right 2868
+    -- where cells may hold exact corner contents: as many gathered runs in the same bytes, an answer of 1,024 runs whose cells share
+    -- nothing, walked at 120 bytes a run, and the most runs construction accepts for them. Each fits the credit beside its runs
+    let wide = foldl' (\p name → either (error . show) snd (internMaterial (either (error . show) id (mkMaterialId name)) p)) emptyPalette ["ash", "clay", "slate", "chalk"]
+        mixedColumn joined = evaluate (maybe (error "a run has no packed form") id (packedRunsOf wide [(column 0 5, z, z + 1, D.BodyExact (fourCorners (1 + fromIntegral (joined z)))) | z ← [0 .. 8191]]))
+        read'' limit runs = overGround (Q.columnRunsOf (Q.QueryLimits limit 8192) ground (column 0 5) (either (error . show) id (mkZRange 0 8192)) (columnRunsGathered runs))
+        beside = columnCharge - 1024 * fromIntegral Q.returnedRunBytes
+    forM_ [(1024, \z → (z `div` 8) `mod` 2), (2294, \z → if z < 2293 then z `mod` 2 else 1)] $ \(limit, joined) → do
+      mixed ← mixedColumn joined
+      packedRunCount mixed `shouldBe` 8192
+      returned ← read'' limit mixed
+      _ ← evaluate (either (const 0) length returned)
+      length <$> returned `shouldBe` Right limit
+      bytes ← retBytes <$> retainedBy ["Text"] [] returned
+      putStrLn ("a column of " <> show limit <> " runs of four materials each: answer " <> show bytes <> " B, beside " <> show beside <> " B of its runs and fold")
+      bytes `shouldSatisfy` (<= limit * Q.returnedExactRunBytes + 1024)
+      beside + fromIntegral (limit * Q.returnedExactRunBytes) `shouldSatisfy` (<= credit)
 
   it "delivers a cell, and a surface from a gather that keeps 8,193 runs" $ do
     changes ← gathered [(column 0 3, 0, exact 0)] >>= changesOf

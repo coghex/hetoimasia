@@ -30,7 +30,7 @@ import Data.List (sort)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Word (Word64)
-import Hetoimasia.Terrain.Cell (Cell (..), cellOccupant, mkMaterialId, zRangeHi, zRangeLo)
+import Hetoimasia.Terrain.Cell (Cell (CornerSolid), cellOccupant, mkMaterialId, zRangeHi, zRangeLo)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..))
 import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..))
 import Hetoimasia.Terrain.Query (Run (..), occupiedOccupant)
@@ -66,7 +66,7 @@ data Case = Case
   -- ^ The runs the service's record is charged for: for a column the levels its range asks for, at most the returned-run limit;
   -- none for another read.
   , caseWritten ∷ [((Integer, Integer, Integer), Int)]
-  -- ^ The cells of four materials written before the read, by number ('fourCorners'), over solid soil or the air above it: with any, the
+  -- ^ The cells of four materials written before the read, by number ('fourCorners'), in place of solid soil: with any, the
   -- service funds exact corner contents and the arena may hold them.
   }
 
@@ -96,7 +96,7 @@ cases =
     snapshot (regions manyRegions)
   , -- the same reads where each cell holds four materials at four fills, nothing of one shared with another
     (ordinary "a cell of four materials" groundSpec (\svc ep lease → cellWith svc ep lease (tile 3 3 0)) 1 0 [("ACell", 1), ("CornerExact", 1)] (\case ACell a → cellValue a `shouldBe` fourCorners 1; other → unexpected other) 280 0) {caseWritten = [((3, 3, 0), 1)]}
-  , (ordinary "a surface of four materials" groundSpec (\svc ep lease → surfaceWith svc ep lease (column 3 3)) 1 0 [("ASurface", 1)] (\case ASurface a → fmap occupiedOccupant (surfaceTop a) `shouldBe` fmap fst (cellOccupant (fourCorners 2)); other → unexpected other) 336 0) {caseWritten = [((3, 3, 40), 2)]}
+  , (ordinary "a surface of four materials" groundSpec (\svc ep lease → surfaceWith svc ep lease (column 3 3)) 1 0 [("ASurface", 1)] (\case ASurface a → fmap occupiedOccupant (surfaceTop a) `shouldBe` fmap fst (cellOccupant (fourCorners 2)); other → unexpected other) 336 0) {caseWritten = [((3, 3, 39), 2)]}
   , (ordinary "a column of 16 runs of four materials each" groundSpec (\svc ep lease → columnWith svc ep lease (column 3 3) (range 0 16)) 1 0 [("AColumn", 1), ("Run", 16), ("CornerExact", 16)] (columnReached (0, 16) 16) (256 + 120 * 16) 16) {caseWritten = [((3, 3, z), 1 + fromInteger z `mod` 2) | z ← [0 .. 15]]}
   ]
   where
@@ -182,7 +182,7 @@ measured ∷ Bool → Case → IO ()
 measured preparing c = withServicePort quiet config alwaysAdmitting noProbe (if null (caseWritten c) then id else fundedPort) $ \svc → do
   client ← okOf (registerClient svc)
   lease ← okOf (if null (caseWritten c) then openGeneratedArena svc client "main" (caseGround c) else openGeneratedArena svc client "main" (withMore (caseGround c))) >>= await svc >>= expectSuccess
-  placeCells svc lease 1 [(at, if z < 40 then soil else Air, marker n) | (at@(_, _, z), n) ← caseWritten c]
+  placeCells svc lease 1 [(at, soil, marker n) | (at, n) ← caseWritten c]
   -- the pages those edits left to reclaim and what they gave to discover are done with: the read is the service's only work
   waitDrain (backedQuiescentSTM svc >>= check)
   host ← newHost False

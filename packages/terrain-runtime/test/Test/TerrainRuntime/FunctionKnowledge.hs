@@ -23,6 +23,7 @@ import Hetoimasia.Terrain.Residency (ArenaId (..), LimitsSpec (..), mkLimits)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Settlement
 import Test.Hspec
+import Test.TerrainRuntime.ExactCells (withMore)
 import Test.TerrainRuntime.Fixtures
 import Test.TerrainRuntime.FunctionArena.Rig
 import Test.TerrainRuntime.RevealChain hiding (analysedSize, family, revealing)
@@ -241,11 +242,11 @@ reference = referenceOf caveWorld
 referenceOf ∷ World → Set RegionCoord → [TileCoord] → IO [D.CellKnowledge]
 referenceOf world = referenceWith world []
 
--- | 'referenceOf' over a store whose replacements, each staged and its obligations worked to the end, come before the chunks.
+-- | 'referenceOf' over a store whose replacements (the materials of "Test.TerrainRuntime.ExactCells" among those they may name), each staged and its obligations worked to the end, come before the chunks.
 referenceWith ∷ World → [[CellReplacement]] → Set RegionCoord → [TileCoord] → IO [D.CellKnowledge]
 referenceWith world placed chunks cells = do
   rig ← newRig
-  withGenerated (generatorOver rig world) (fail . show) $ \source → do
+  withGenerated (withMore (generatorOver rig world)) (fail . show) $ \source → do
     packed ← mapM (either (fail . show) pure . packChunk source) (Set.toList chunks)
     let env = D.mkFunctionEnv D.defaultDiscoveryLimits source (foldr (D.withChunk . D.groundChunk source) D.noGround packed)
         allowance = D.allowanceOf (D.envLimits env)
