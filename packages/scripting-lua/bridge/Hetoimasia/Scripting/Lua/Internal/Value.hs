@@ -17,7 +17,7 @@
 -- 64-bit range and floats stay floats: no conversion changes the number's
 -- subtype, so an integral float is refused where an integer is declared, and an
 -- integer where a float is. 'SNumber' is the schema that accepts either and keeps
--- which it was. Byte strings and text are distinct: Lua has one string type, and
+-- which it was, and 'STextOrInteger' does the same for a text and an integer. Byte strings and text are distinct: Lua has one string type, and
 -- the schema says whether a string is read as bytes or as text, in which case
 -- invalid UTF-8 is refused.
 --
@@ -144,6 +144,8 @@ data Schema
     SNumber
   | SBytes
   | SText
+  | -- | A text or an integer, whichever it was. A float is refused, an integral one included.
+    STextOrInteger
   | -- | A sequence of values of one schema.
     SList Schema
   | -- | A record: exactly these fields, an 'SOptional' one possibly absent.
@@ -416,6 +418,7 @@ describeSchema = \case
   SNumber → "number"
   SBytes → "byte string"
   SText → "text"
+  STextOrInteger → "text or integer"
   SList _ → "list"
   SRecord _ → "record"
   SOptional inner → "optional " <> describeSchema inner
@@ -456,6 +459,9 @@ conformRaw context = go []
       (SText, RString value) → case Text.decodeUtf8' value of
         Right text → Right (VText text)
         Left _ → Left (reverse path, RuleInvalidUtf8)
+      (STextOrInteger, RInteger _) → go path SInteger raw
+      (STextOrInteger, RFloat _) → go path SInteger raw
+      (STextOrInteger, RString _) → go path SText raw
       (SList element, RTable entries) → do
         let keyed = [(index, value) | (KeyInteger index, value) ← entries]
         if length keyed /= length entries
@@ -505,6 +511,9 @@ conformValue context = go []
       (SNumber, VFloat _) → Right ()
       (SBytes, VBytes _) → Right ()
       (SText, VText _) → Right ()
+      (STextOrInteger, VInteger _) → Right ()
+      (STextOrInteger, VFloat _) → Left (reverse path, RuleFloatForInteger)
+      (STextOrInteger, VText _) → Right ()
       (SList element, VList values) →
         sequence_
           [ case item of

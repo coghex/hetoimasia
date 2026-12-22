@@ -605,6 +605,27 @@ spec = describe "Terrain matrices" $ do
           -- only the one read the example itself made reached the owner
           (Set.size <$> readIORef captured) `shouldReturn` 1
 
+  it "judges a call by the widest cell its own arena may hold: at a depth that carries exact runs a column of either arena is served, and one below it only the ordinary arena's" $
+    forM_ [(6, True, True), (5, True, False), (5, False, True)] $ \(depth, exact, carried) → do
+      captured ← newIORef (Set.empty ∷ Set.Set RequestId)
+      let probe = Probe $ \point → case point of
+            PointCaptured rid _ _ → modifyIORef' captured (Set.insert rid)
+            _ → pure ()
+          call = "api.terrain.column, A, {x = 0, y = 0, z_min = 0, z_max = 2}"
+      withRigProbe (accepting defaultConfigForRaces) probe $ \rig → do
+        _ ← if exact then openAccepting rig (arenaName rig "modules-test" "main") yardGround else openHost rig "main" yardGround
+        withWorld (counts [(CopiedValueDepth, depth), (SceneDepth, 4), (RequestsPerInstance, 1), (RequestsPerVm, 1)]) (Layout [("lua/main.lua", scriptSource (permanentUnderPressure [call]))]) $ \world _ runtime →
+          withFvm world runtime (presentationOver rig) $ \fvm → do
+            spawned ← spawn world fvm "modules-test" mainPath
+            untilPrintedBy world spawned "done"
+            printed ← outLines world
+            if carried
+              then printed `shouldContain` ["column full\treturned\tbusy", "column free\treturned\taccepted"]
+              else do
+                printed `shouldContain` ["column full\trefused\ttrue", "column free\trefused\ttrue"]
+                -- only the one read the example itself made reached the owner
+                (Set.size <$> readIORef captured) `shouldReturn` 1
+
   it "refuses a cell beyond the service's extent as an ordinary error before any bank, with the bank full or free, and a cell inside it as busy or served" $ do
     captured ← newIORef (Set.empty ∷ Set.Set RequestId)
     let probe = Probe $ \point → case point of

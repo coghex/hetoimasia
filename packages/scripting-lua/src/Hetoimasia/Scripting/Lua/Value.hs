@@ -13,7 +13,8 @@
 --
 -- * An integer schema ('SInteger') accepts integers and refuses every float,
 --   integral ones included. A float schema ('SFloat') accepts floats and refuses
---   integers. 'SNumber' accepts either and keeps which it was.
+--   integers. 'SNumber' accepts either and keeps which it was. 'STextOrInteger'
+--   accepts a text or an integer, keeps which it was and refuses every float.
 -- * A list is a table whose keys are exactly @1..n@. A record is a table whose
 --   keys are exactly its declared field names; an 'SOptional' field may be
 --   absent, and a field it does not declare is refused. A table that carries a

@@ -23,20 +23,23 @@ import Data.Text (Text)
 import qualified Data.Text as Text
 import Data.Word (Word64)
 import GHC.Generics (Generic)
-import Hetoimasia.LuaEngine.Profile (Count (Count), CountLimit (CopiedValueElements, LuaIntegerMaximum, SceneSprites), Profile, ProfileSpec (specCounts), fixedM1Profile, profileSpec, validateProfile)
-import Hetoimasia.LuaEngine.Terrain (TerrainHooks (hookAdmitted), noTerrainHooks, terrainCodesFor)
-import Hetoimasia.Terrain.Cell (Cell (..), cornerCell, materialIdString, mkMaterialId)
-import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, composeTile, mkLocalCoord, tileCoord)
+import Hetoimasia.LuaEngine.Profile (ByteLimit (CopiedValueBytes, DataBytes, SceneInputBytes), Count (Count), CountLimit (CopiedValueElements, LuaIntegerMaximum, SceneSprites), Profile, ProfileSpec (specCounts), fixedM1Profile, profileSpec, validateProfile)
+import Hetoimasia.LuaEngine.Terrain (TerrainFacade (tfExtraBindings), TerrainHooks (hookAdmitted), noTerrainHooks, terrainCodesFor)
+import Hetoimasia.Scripting.Lua.Registration (Binding, asynchronousNativeRequestIn)
+import Hetoimasia.Scripting.Lua.Value (Schema (SRecord, SText), Value (VBoolean, VInteger, VList, VRecord, VText))
+import Hetoimasia.Terrain.Cell (Cell (..), CornerFill (..), cornerCell, materialIdString, mkColumn, mkMaterialId, mkZRange, zRangeHi, zRangeLo)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, axisValue, composeTile, mkLocalCoord, tileCoord)
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec, maxPackedChunkBytes)
 import Hetoimasia.Terrain.Residency (ArenaId (..), LimitsSpec (..), RequestId, Revision (..), mkLimits)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Receipt
 import Hetoimasia.Terrain.Runtime.Testing (NativeOp (OpReadAt))
-import Hetoimasia.Terrain.Shape (cornerMaskValue, mkCornerMask)
+import Hetoimasia.Terrain.Query (Run (..), occupiedCell, occupiedLevel)
+import Hetoimasia.Terrain.Shape (Corner (..), cornerMaskValue, mkCornerMask)
 import Test.Hspec
 import Test.LuaEngine.Facade.Support
-import Test.LuaEngine.Request.Profiles (counts)
+import Test.LuaEngine.Request.Profiles (bytesOf, counts)
 import Test.LuaEngine.Terrain.Seam
 import Test.LuaEngine.Terrain.Support
 import Test.Support.Bounded (bounded)
@@ -69,14 +72,20 @@ nativeDigest snapshot region =
       PartReady _ → Text.pack (show (length keys)) <> "[" <> runs keys <> "]"
       _ → "unavailablenil"
     terrainKey = \case
-      PartReady Air → "air"
-      PartReady (CornerSolid material mask) → Text.pack (materialIdString material) <> ":c" <> Text.pack (show (cornerMaskValue mask))
+      PartReady cell → cellKey cell
       _ → "missing"
     knowledgeKey = \case
       PartReady (D.CellKnowledge solid hollow) → solidText solid <> "/" <> voidText hollow
       _ → "missing"
     solidText = \case D.NoSolid → "none"; D.SolidKnown → "known"; D.SolidUnknown → "unknown"
     voidText = \case D.NoVoidHere → "none"; D.VoidKnown → "known"; D.VoidUnknown → "unknown"
+
+-- | A cell in the words of the scripts' @tkey@.
+cellKey ∷ Cell → Text
+cellKey = \case
+  Air → "air"
+  CornerSolid material mask → Text.pack (materialIdString material) <> ":c" <> Text.pack (show (cornerMaskValue mask))
+  CornerExact contents → exactText contents
 
 -- | A native request, admitted and settled with success.
 settledNative ∷ Service → IO (Either Refused (Pending a)) → IO a
@@ -124,8 +133,8 @@ holdings svc = do
 -- The scripts -------------------------------------------------------------------------------------------------
 
 -- | The Lua every region script shares: the report of a reply, which is the digest 'nativeDigest' makes, and whether the reply's shape
--- is exactly the contract's (its four fields, the two keys of a ready part, a terrain cell with exactly its air, or its material and
--- @corner_mask@ and no @shape@, and a knowledge cell with exactly its two).
+-- is exactly the contract's (its four fields, the two keys of a ready part, a terrain cell with exactly its air, or its material or
+-- @corner_data@ and its @corner_mask@ and no @shape@, and a knowledge cell with exactly its two).
 reportPrelude ∷ [Text]
 reportPrelude =
   [ "local function nkeys(t) local n = 0 for _ in pairs(t) do n = n + 1 end return n end"
@@ -141,7 +150,9 @@ reportPrelude =
   , "  if prev then out[#out + 1] = n .. 'x' .. prev end"
   , "  return table.concat(out, ' ')"
   , "end"
-  , "local function tkey(c) if c.air then return 'air' end return c.material .. ':c' .. c.corner_mask end"
+  ]
+  <> exactPrelude <>
+  [ "local function tkey(c) if c.air then return 'air' end return exact(c) or c.material .. ':c' .. c.corner_mask end"
   , "local function kkey(c) return c.solid .. '/' .. c.void end"
   , "local function part(p, key) if p.state == 'ready' then return #p.cells .. '[' .. rle(p.cells, key) .. ']' end return p.state .. tostring(p.cells) end"
   , "local function wellformed(v)"
@@ -161,7 +172,7 @@ reportPrelude =
   ]
 
 -- | The materials of the shaped ground.
-data Shaped = Rock | Slab | Ore
+data Shaped = Rock | Slab | Ore | Loam
   deriving stock (Bounded, Enum, Eq, Generic)
   deriving anyclass (NFData)
 
@@ -170,6 +181,8 @@ shapedName = \case
   Rock → "stone"
   Slab → "slab"
   Ore → "ore"
+  -- a name whose characters are of two and three bytes, which no ground holds and an edit may ask for
+  Loam → "γῆ"
 
 -- | Stone up to level 8, a cave along X at level 5 beside a sloped slab whose empty side faces nothing the cave reaches (a known
 -- solid over an unknown void, once the cave is opened to the sky by removing the shaft that 'shaftSteps' removes), and one floating shaped ore
@@ -229,6 +242,7 @@ spec = describe "Lua regional read" $ do
   narrowSpec
   cornerSpec
   overlaidSpec
+  exactSpec
   unavailableSpec
   limitsSpec
   refusalSpec
@@ -451,14 +465,105 @@ overlaidSpec =
         printed ← go (elem "done" <$> outLinesSTM world) >> outLines world
         printed `shouldContain` [readLine "region" native <> " slab:c9 stone:c14 air air"]
 
+-- | Exact contents written, read and narrowed by a script, each reading beside the native one of the same revision.
+exactSpec ∷ Spec
+exactSpec =
+  it "writes, reads and narrows exact corner contents as the native client reads them: on cell, column, surface and region, with runs apart by one fill, survivors kept and one material full at every corner an ordinary solid" $
+    withRigConfig (accepting defaultConfig) $ \rig → do
+      host ← openAccepting rig (arenaName rig "modules-test" "main") shapedGround
+      let svc = rgService rig
+          creator = hostLease host
+          at x y z = "{x = " <> n x <> ", y = " <> n y <> ", z = " <> n z <> "}"
+          n = Text.pack . show @Integer
+          place x y z = either (error . show) id (tileCoord x y z)
+          entry x y z observed final = "{x = " <> n x <> ", y = " <> n y <> ", z = " <> n z <> ", observed = " <> observed <> ", final = " <> final <> "}"
+          replacing label op revision entries = Step label ("return api.terrain.replace(A, {operation = " <> n op <> ", incarnation = 0, revision = " <> n revision <> ", cells = {" <> Text.intercalate ", " entries <> "}})") "return tostring(v.changed) .. ' ' .. v.revision"
+          cellOf label x y z = Step label ("return api.terrain.cell(A, " <> at x y z <> ")") "return tkey(v) .. ' ' .. nkeys(v)"
+          narrowing label observed target = Step label ("return api.terrain.narrow(A, " <> at 5 4 7 <> ", " <> observed <> ", " <> n target <> ")") "return tostring(v.changed) .. ' ' .. v.revision"
+          steps =
+            stepsScript
+              (attachNamed "main")
+              ( reportPrelude
+                  <> [ "local ROCK = {material = 'stone', corner_mask = 15}"
+                     , "local function mixed(fill) return {corner_mask = 15, corners = {nw = {material = 'stone', fill = 'full'}, ne = {material = 'γῆ', fill = fill}, se = {material = 'slab', fill = 'full'}, sw = {material = 'γῆ', fill = 15}}} end"
+                     ]
+              )
+              [ quietStep "generated"
+              , replacing "placed" 1 0 [entry 5 4 7 "ROCK" "mixed(3)", entry 5 4 6 "ROCK" "mixed(4)"]
+              , -- one more level of the lower contents, and one material full at every raised corner, stated by corners on both sides
+                replacing
+                  "joined and collapsed"
+                  2
+                  1
+                  [ entry 5 4 5 "ROCK" "mixed(4)"
+                  , entry 6 4 7 "{corner_mask = 15, corners = {nw = {material = 'stone', fill = 'full'}, ne = {material = 'stone', fill = 'full'}, se = {material = 'stone', fill = 'full'}, sw = {material = 'stone', fill = 'full'}}}" "{corner_mask = 3, corners = {nw = {material = 'slab', fill = 'full'}, ne = {material = 'slab', fill = 'full'}}}"
+                  ]
+              , cellOf "upper" 5 4 7
+              , cellOf "lower" 5 4 6
+              , cellOf "collapsed" 6 4 7
+              , Step "column" "return api.terrain.column(A, {x = 5, y = 4, z_min = 3, z_max = 10})" "local o = {} for i, r in ipairs(v.runs) do o[i] = r.z_min .. '-' .. r.z_max .. '|' .. tkey(r) end return table.concat(o, ' ')"
+              , Step "surface" "return api.terrain.surface(A, {x = 5, y = 4})" "return v.z .. '|' .. tkey(v) .. ' ' .. nkeys(v)"
+              , quietStep "placed quiet"
+              , readStep "region" "R0"
+              , narrowing "another fill" "mixed(4)" 10
+              , narrowing "undeclared material" "{corner_mask = 15, corners = {nw = {material = 'ghost', fill = 1}, ne = {material = 'γῆ', fill = 3}, se = {material = 'slab', fill = 'full'}, sw = {material = 'γῆ', fill = 15}}}" 10
+              , cellOf "kept" 5 4 7
+              , narrowing "two survive" "mixed(3)" 10
+              , cellOf "survivors" 5 4 7
+              , narrowing "one survives" "{corner_mask = 10, corners = {ne = {material = 'γῆ', fill = 3}, sw = {material = 'γῆ', fill = 15}}}" 8
+              , cellOf "survivor" 5 4 7
+              , quietStep "narrowed quiet"
+              , readStep "region narrowed" "R0"
+              , narrowing "none survives" "{corner_mask = 8, corners = {sw = {material = 'γῆ', fill = 15}}}" 0
+              , cellOf "cleared" 5 4 7
+              , -- the survivor of a mixed cell may be the ordinary solid
+                Step "to one material" ("return api.terrain.narrow(A, " <> at 5 4 6 <> ", mixed(4), 1)") "return tostring(v.changed) .. ' ' .. v.revision"
+              , cellOf "one material" 5 4 6
+              ]
+          native x y z = cellKey . cellValue <$> settledNative svc (cellAt svc creator (place x y z))
+          mixed fill = [(NorthWest, "stone", FullCorner), (NorthEast, "γῆ", PartialCorner fill), (SouthEast, "slab", FullCorner), (SouthWest, "γῆ", PartialCorner 15)]
+          four fill = "nw=stone:full,ne=γῆ:" <> n fill <> ",se=slab:full,sw=γῆ:15"
+      withScript rig fixedM1Profile presentationOver steps $ \world _ → do
+        let go = stepUntil world
+            line label text = label <> "\tsuccess\t" <> text
+        atWait rig go "generated" (pure ())
+        (region, column, surface, cells) ← atWait rig go "placed quiet" $ do
+          region ← digestOfRegion svc creator (RegionCoord 0 0 0)
+          column ← settledNative svc (columnAt svc creator (either (error . show) id (mkColumn 5 4)) (either (error . show) id (mkZRange 3 10)))
+          surface ← settledNative svc (surfaceAt svc creator (either (error . show) id (mkColumn 5 4)))
+          cells ← mapM (\(x, z) → native x 4 z) [(5, 7), (5, 6), (6, 7)]
+          found ← cellValue <$> settledNative svc (cellAt svc creator (place 5 4 7))
+          found `shouldBe` exactCell (mixed 3)
+          pure (region, column, surface, cells)
+        narrowed ← atWait rig go "narrowed quiet" $ do
+          native 5 4 7 `shouldReturn` "sw=γῆ:15"
+          digestOfRegion svc creator (RegionCoord 0 0 0)
+        printed ← go (elem "done" <$> outLinesSTM world) >> outLines world
+        cells `shouldBe` [four 3, four 4, "slab:c3"]
+        printed `shouldContain` ["placed\tsuccess\ttrue 1", "joined and collapsed\tsuccess\ttrue 2"]
+        printed `shouldContain` [line label (cell <> " 4") | (label, cell) ← zip ["upper", "lower", "collapsed"] cells]
+        -- two levels of one mask and the same materials, one fill apart, are two runs; two equal ones are one
+        let runText (Run range cell) = n (zRangeLo range) <> "-" <> n (zRangeHi range) <> "|" <> cellKey cell
+        Text.unwords (map runText (columnAnswerRuns column)) `shouldBe` Text.unwords ["3-5|stone:c15", "5-7|" <> four 4, "7-8|" <> four 3, "8-10|air"]
+        printed `shouldContain` [line "column" (Text.unwords (map runText (columnAnswerRuns column)))]
+        [(axisValue (occupiedLevel top), cellKey (occupiedCell top)) | Just top ← [surfaceTop surface]] `shouldBe` [(7, four 3)]
+        printed `shouldContain` [line "surface" ("7|" <> four 3 <> " 5")]
+        printed `shouldContain` [readLine "region" region]
+        region `shouldSatisfy` (("1x" <> four 3) `Text.isInfixOf`)
+        -- a narrowing that observed another fill changes nothing, and one that observed the cell keeps what it does not clear
+        printed `shouldContain` ["another fill\tfailure\tstale_view", "undeclared material\tfailure\tstale_view", line "kept" (four 3 <> " 4"), "two survive\tsuccess\ttrue 3"]
+        printed `shouldContain` [line "survivors" "ne=γῆ:3,sw=γῆ:15 4", "one survives\tsuccess\ttrue 4", line "survivor" "sw=γῆ:15 4"]
+        printed `shouldContain` [readLine "region narrowed" narrowed]
+        printed `shouldContain` ["none survives\tsuccess\ttrue 5", line "cleared" "air 2", "to one material\tsuccess\ttrue 6", line "one material" "stone:c1 4"]
+
 -- | A failed page makes unavailable each part that needed it, independently of the other, in the copy as in the native snapshot.
 unavailableSpec ∷ Spec
 unavailableSpec =
   it "reports the knowledge unavailable beside a ready terrain when a page only it needed fails, as the native snapshot does, and both ready once the page reads again" $ do
     faults ← newFaults
     seen ← newIORef []
-    withRigPort defaultConfig noProbe noTerrainHooks (seamPort faults) $ \rig → do
-      lease ← hostLease <$> openHost rig "main" shapedGround
+    withRigPort (accepting defaultConfig) noProbe noTerrainHooks (seamPort faults) $ \rig → do
+      lease ← hostLease <$> openAccepting rig (arenaName rig "modules-test" "main") shapedGround
       let -- one removal in each of the 64 columns beside the region: the knowledge of the region reads their runs and its terrain does not
           ring ∷ [(Int, Int)]
           ring = [(-1, y) | y ← [0 .. 15]] <> [(16, y) | y ← [0 .. 15]] <> [(x, -1) | x ← [0 .. 15]] <> [(x, 16) | x ← [0 .. 15]]
@@ -469,7 +574,9 @@ unavailableSpec =
               reportPrelude
               ( removals
                   <> shaftSteps
-                  <> [ quietStep "quiet"
+                  <> [ -- exact contents in the region, which the ready part beside the unavailable one still states
+                       Step "exact" "return api.terrain.replace(A, {operation = 1, incarnation = 0, revision = 67, cells = {{x = 9, y = 9, z = 7, observed = {material = 'stone', corner_mask = 15}, final = {corner_mask = 9, corners = {nw = {material = 'ore', fill = 'full'}, sw = {material = 'γῆ', fill = 6}}}}}})" "return tostring(v.changed)"
+                     , quietStep "quiet"
                      , Step "faulted" "TEST_WAIT('fault') return api.terrain.region(A, R0)" "return report(v)"
                      , Step "healed" "TEST_WAIT('heal') return api.terrain.region(A, R0)" "return report(v)"
                      ]
@@ -513,6 +620,7 @@ unavailableSpec =
         "unavailable" `Text.isInfixOf` healed `shouldBe` False
         -- the ready terrain part is the native snapshot's, cell for cell, beside the unavailable knowledge (the digests above carry both)
         (unavailable "T" faulted, unavailable "K" faulted) `shouldBe` (False, True)
+        faulted `shouldSatisfy` ("1xnw=ore:full,sw=γῆ:6" `Text.isInfixOf`)
 
 -- | The worst-case region on the stock profile, and a profile too tight for it.
 limitsSpec ∷ Spec
@@ -528,6 +636,30 @@ limitsSpec = do
         printed `shouldContain` [readLine "region" native]
         -- all 8,192 cells of the terrain part are the one solid
         native `shouldSatisfy` Text.isInfixOf ("T 8192[8192x" <> Text.replicate 64 "m" <> ":c15]")
+  it "admits the worst region of an arena that accepts exact contents at exactly the bytes its reply takes, 268 of compact text in every cell beside ready knowledge, carries and decodes that reply, and refuses it one byte below, where an ordinary arena's is still served" $
+    withRigConfig (accepting defaultConfig) $ \rig → do
+      _ ← openAccepting rig (arenaName rig "modules-test" "exact") yardGround
+      _ ← openHost rig "main" yardGround
+      let steps more =
+            stepsScript
+              (attachNamed "main")
+              exactPrelude
+              ( [ Step "exact" "return api.terrain.attach('exact')" "return 'ok'"
+                , Step "worst" "print('worst', pcall(api.terrain.region, V['exact'], {x = 0, y = 0, z = 0})) return nil" "return ''"
+                , Step "ordinary" "return api.terrain.region(A, {x = 0, y = 0, z = 0})" "return v.terrain.state"
+                ]
+                  <> more
+              )
+          reply = Step "reply" "local v, first, n = TEST_WIDEST().value, nil, 0 for _, c in ipairs(v.terrain.cells) do first = first or exact(c) if #c.corner_data == 268 and exact(c) == first then n = n + 1 end end print('reply', n, #v.knowledge.cells, first) return nil" "return ''"
+          widestOver over = (presentationOver over {rgFacade = (rgFacade over) {tfExtraBindings = widestFixture : tfExtraBindings (rgFacade over)}}) {shInitialChunks = shInitialChunks (presentationOver over) <> ["TEST_WIDEST = hetoimasia_engine.terrain_test_widest"]}
+          run bytes more = withScript rig (bytesOf [(CopiedValueBytes, fromIntegral bytes), (DataBytes, 65536), (SceneInputBytes, 65536)]) widestOver (steps more) (\world _ → finished world)
+      atBound ← run widestRegionBytes [reply]
+      atBound `shouldSatisfy` any ("worst\ttrue" `Text.isPrefixOf`)
+      atBound `shouldContain` ["reply\t8192\t8192\t" <> cellKey (widestCell FullCorner)]
+      below ← run (widestRegionBytes - 1) []
+      below `shouldSatisfy` any (\line → "worst\tfalse" `Text.isPrefixOf` line && "copied-value limits cannot carry" `Text.isInfixOf` line)
+      forM_ [atBound, below] (`shouldContain` ["ordinary\tsuccess\tready"])
+      nothingHeld (rgService rig)
   it "refuses a region before admission, as an ordinary error that takes no request place, on a profile whose copied-value limits cannot carry the worst reply" $
     withRig $ \rig → do
       _ ← openHost rig "main" yardGround
@@ -558,6 +690,40 @@ limitsSpec = do
         -- the cell read of the case holds one place; the twenty refusals held none
         printed `shouldContain` ["places after the refusals\t15"]
         nothingHeld (rgService rig)
+
+-- | A fixture that hands a script, across the bridge a taken reply crosses, a region reply of the greatest size: both parts ready, and in every
+-- terrain cell four corners of the longest names. No ground is written cell by cell to hold it.
+widestFixture ∷ Binding
+widestFixture =
+  asynchronousNativeRequestIn "terrain_test_widest" [] [SRecord [("status", SText), ("value", terrainRegionValueSchema)]] $ \_ _ →
+    pure
+      [ VRecord
+          [ ("status", VText "success")
+          , ( "value"
+            , VRecord
+                [ ("content_revision", VInteger maxBound)
+                , ("knowledge_revision", VInteger maxBound)
+                , ("terrain", part (VRecord [("air", VBoolean False), ("corner_mask", VInteger 15), ("corner_data", VText (Text.concat ["64" <> name <> "0" | name ← widestNames]))]))
+                , ("knowledge", part (VRecord [("solid", VText "unknown"), ("void", VText "unknown")]))
+                ]
+            )
+          ]
+      ]
+  where
+    part cell = VRecord [("state", VText "ready"), ("cells", VList (replicate 8192 cell))]
+
+-- | The encoding of the largest reply of an arena that accepts exact contents, as a script takes it. A table is 5 bytes, an entry of a list
+-- 9 more and a field 5 and its name; a text is 5 and its bytes, an integer 9 and a boolean 1.
+widestRegionBytes ∷ Int
+widestRegionBytes = envelope + 8192 * (9 + terrainCell) + 8192 * (9 + knowledgeCell)
+  where
+    field name size = 5 + length (name ∷ String) + size
+    text bytes = 5 + bytes
+    terrainCell = 5 + field "air" 1 + field "corner_mask" 9 + field "corner_data" (text 268)
+    knowledgeCell = 5 + field "solid" (text 7) + field "void" (text 7)
+    part = 5 + field "state" (text 5) + field "cells" 5
+    value = 5 + field "content_revision" 9 + field "knowledge_revision" 9 + field "terrain" part + field "knowledge" part
+    envelope = 5 + field "status" (text 7) + field "value" value
 
 -- | The stock profile with a copied-value element limit under the worst region's 57,355.
 tightProfile ∷ Profile

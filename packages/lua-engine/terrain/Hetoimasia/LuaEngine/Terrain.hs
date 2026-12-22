@@ -71,7 +71,7 @@ import Control.Applicative ((<|>))
 import Control.Monad (forM_, unless, void, when)
 import Data.Functor ((<&>))
 import Data.Int (Int64)
-import Data.List (sortOn)
+import Data.List (find, sortOn)
 import qualified Data.Map.Strict as Map
 import Data.Map.Strict (Map)
 import Data.Maybe (fromMaybe, isJust)
@@ -89,7 +89,10 @@ import Hetoimasia.LuaEngine.Facade
   , TerrainColumnAsk (..)
   , TerrainDefinition (..)
   , TerrainChange (..)
+  , TerrainCorner (..)
+  , TerrainEditValue (..)
   , TerrainExpected (..)
+  , TerrainFill (..)
   , TerrainInjection (..)
   , TerrainRegion (..)
   , TerrainReplacement (..)
@@ -102,6 +105,8 @@ import Hetoimasia.LuaEngine.Facade
   , TerrainVm (..)
   , terrainArenaType
   , terrainCellValueSchema
+  , terrainCornersText
+  , terrainCornersValue
   , terrainColumnValueSchema
   , terrainPickType
   , terrainRegionCells
@@ -149,7 +154,7 @@ import Hetoimasia.Scripting.Lua.Provider
   )
 import Hetoimasia.Scripting.Lua.Registration (ArgumentCheck, Binding, RequestContext, capabilityType)
 import Hetoimasia.Scripting.Lua.Value (Schema (SNil), Value (..), capability)
-import Hetoimasia.Terrain.Cell (Cell (..), Column, IntervalError, MaterialId, Occupant (..), ZRange, materialIdString, maxMaterialIdBytes, mkColumn, mkMaterialId, mkZRange, zRangeHi, zRangeLo)
+import Hetoimasia.Terrain.Cell (Cell (..), Column, CornerContents, CornerFill (..), IntervalError, MaterialId, Occupant (..), ZRange, contentsCorners, contentsMask, materialIdString, maxMaterialIdBytes, mkColumn, mkCornerCell, mkMaterialId, mkZRange, zRangeHi, zRangeLo)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, axisValue, composeTile, decomposeTile, localX, localY, localZ, mkLocalCoord, regionLevels, tileCoord)
 import Hetoimasia.Terrain.Discovery (CellKnowledge (..), SolidKnowledge (..), VoidKnowledge (..), regionKnowledgeAt)
 import Hetoimasia.Terrain.Query (QueryLimits (..), Run (..), cellAt, defaultQueryLimits, occupiedLevel, occupiedOccupant, occupiedShape)
@@ -171,6 +176,7 @@ import Hetoimasia.Terrain.Runtime
   , ArenaView (..)
   , Condition (..)
   , DiscoveryState (..)
+  , ExactCorners (..)
   , GrowAnswer (..)
   , OpenOptions (..)
   , RetryAnswer (..)
@@ -194,6 +200,7 @@ import Hetoimasia.Terrain.Runtime
   , SurfaceAnswer (..)
   , acknowledgeReceiptSTM
   , endClient
+  , exactCornersSTM
   , inspectConfig
   , regionBorrowSnapshot
   , regionKnowledge
@@ -230,7 +237,7 @@ import Hetoimasia.Terrain.Runtime.Settlement
   , surfaceWith
   , takeSTM
   )
-import Hetoimasia.Terrain.Shape (CornerMask, ShapeKey, cornerMaskValue, keyCorner, mkCornerMask)
+import Hetoimasia.Terrain.Shape (CornerMask, ShapeKey, allCorners, cornerMaskValue, cornerWeight, keyCorner, mkCornerMask)
 import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), SourceLimits (..), SourceSpec (..), defaultSourceLimits)
 import Hetoimasia.Terrain.Runtime.Store (StoreSpec (..), allowanceUnitBytes, minAllowanceBytes, mkStoreConfig)
 
@@ -678,7 +685,7 @@ services env =
     , tsCellCheck = \identity key cell owner values →
         firstRefusal
           [ leaseCheck env identity key readAsk owner values
-          , answerCheck env terrainCellValueSchema LargestCell owner values
+          , answerCheck env key terrainCellValueSchema LargestCell owner values
           , pure (either Just (extentRefusal env . cellPlaces) (tileOf cell))
           ]
     , tsCellStart = \_ key cell context → withArena env key $ \lease →
@@ -686,7 +693,7 @@ services env =
     , tsColumnCheck = \identity key ask owner values →
         firstRefusal
           [ leaseCheck env identity key readAsk owner values
-          , answerCheck env terrainColumnValueSchema (LargestColumn (levelsOf ask)) owner values
+          , answerCheck env key terrainColumnValueSchema (LargestColumn (levelsOf ask)) owner values
           , pure (either Just (const (rangeRefusal env ask <|> extentRefusal env (columnPlaces ask))) (columnOf ask))
           ]
     , tsColumnStart = \_ key ask context → withArena env key $ \lease →
@@ -696,7 +703,7 @@ services env =
     , tsSurfaceCheck = \identity key _ _ owner values →
         firstRefusal
           [ leaseCheck env identity key readAsk owner values
-          , answerCheck env terrainSurfaceValueSchema LargestSurface owner values
+          , answerCheck env key terrainSurfaceValueSchema LargestSurface owner values
           ]
     , tsSurfaceStart = \_ key x y context → withArena env key $ \lease →
         case mkColumn (toInteger x) (toInteger y) of
@@ -706,7 +713,7 @@ services env =
         firstRefusal
           [ pickCheck env identity pick
           , leaseCheck env identity key removeAsk owner values
-          , answerCheck env terrainRemoveValueSchema LargestRemove owner values
+          , answerCheck env key terrainRemoveValueSchema LargestRemove owner values
           , pure (either Just (extentRefusal env . cellPlaces) (tileOf cell))
           ]
     , tsRemoveStart = \identity key cell pick context → withArena env key $ \lease → do
@@ -714,12 +721,14 @@ services env =
         case precondition of
           Left why → pure (TerrainRefused why)
           Right found → startOr cell (\tile → start env context removeName removeAsk (AskRemove lease tile found))
+    , tsMaterialValid = either (const False) (const True) . mkMaterialId . Text.unpack
     , tsNarrowCheck = \identity key cell observed target pick owner values →
         firstRefusal
           [ pure (either Just (const Nothing) (narrowingOf observed target))
           , pickCheck env identity pick
           , leaseCheck env identity key narrowAsk owner values
-          , answerCheck env terrainRemoveValueSchema LargestRemove owner values
+          , exactNarrowRefusal env key observed target
+          , answerCheck env key terrainRemoveValueSchema LargestRemove owner values
           , pure (either Just (extentRefusal env . cellPlaces) (tileOf cell))
           ]
     , tsNarrowStart = \identity key cell observed target pick context → withArena env key $ \lease → do
@@ -734,7 +743,7 @@ services env =
           , pure (operationRefusal env (trOperation replacement))
           , pickCheck env identity pick
           , leaseCheck env identity key replaceAsk owner values
-          , answerCheck env terrainReplaceValueSchema LargestReplace owner values
+          , answerCheck env key terrainReplaceValueSchema LargestReplace owner values
           , replacementRefusal env identity key replacement pick
           ]
     , tsReplaceStart = \identity key replacement pick context → withArena env key $ \lease → do
@@ -745,7 +754,7 @@ services env =
     , tsIncarnationCheck = \identity key owner values →
         firstRefusal
           [ leaseCheck env identity key incarnationAsk owner values
-          , m1ReplyCheck (tvRequests (envVm env)) incarnationAsk terrainIncarnationValueSchema (largestReply env LargestIncarnation) owner values
+          , m1ReplyCheck (tvRequests (envVm env)) incarnationAsk terrainIncarnationValueSchema (largestReply env RefuseExactCorners LargestIncarnation) owner values
           ]
     , tsIncarnationStart = \_ key context → withArena env key $ \lease → start env context incarnationName incarnationAsk (AskIncarnation lease)
     , tsAcknowledgeCheck = acknowledgeCheck env
@@ -754,27 +763,27 @@ services env =
         firstRefusal
           [ leaseCheck env identity key statusAsk owner values
           , statusFigureRefusal env key
-          , m1ReplyCheck (tvRequests (envVm env)) statusAsk terrainStatusValueSchema (largestReply env LargestStatus) owner values
+          , m1ReplyCheck (tvRequests (envVm env)) statusAsk terrainStatusValueSchema (largestReply env RefuseExactCorners LargestStatus) owner values
           ]
     , tsStatusStart = \_ key context → withArena env key $ \lease → start env context statusName statusAsk (AskStatus lease)
     , tsGrowCheck = \identity key bytes owner values →
         firstRefusal
           [ creatorCheck env identity key growAsk "grow its storage" owner values
           , pure (growAllowanceRefusal env bytes)
-          , m1ReplyCheck (tvRequests (envVm env)) growAsk terrainGrowValueSchema (largestReply env LargestGrow) owner values
+          , m1ReplyCheck (tvRequests (envVm env)) growAsk terrainGrowValueSchema (largestReply env RefuseExactCorners LargestGrow) owner values
           ]
     , tsGrowStart = \_ key bytes context → withArena env key $ \lease → start env context growName growAsk (AskGrow lease (toInteger bytes))
     , tsRetryCheck = \identity key owner values →
         firstRefusal
           [ creatorCheck env identity key retryAsk "retry its storage" owner values
-          , m1ReplyCheck (tvRequests (envVm env)) retryAsk terrainRetryValueSchema (largestReply env LargestRetry) owner values
+          , m1ReplyCheck (tvRequests (envVm env)) retryAsk terrainRetryValueSchema (largestReply env RefuseExactCorners LargestRetry) owner values
           ]
     , tsRetryStart = \_ key context → withArena env key $ \lease → start env context retryName retryAsk (AskRetry lease)
     , tsRegionCheck = \identity key _ owner values →
         firstRefusal
           [ leaseCheck env identity key regionAsk owner values
           , pure (regionRefusal env)
-          , m1ReplyCheck (tvRequests (envVm env)) regionAsk terrainRegionValueSchema (largestReply env LargestRegion) owner values
+          , answerCheck env key terrainRegionValueSchema LargestRegion owner values
           ]
     , tsRegionStart = \_ key (TerrainRegion x y z) context → withArena env key $ \lease →
         let region = RegionCoord x y z
@@ -939,9 +948,32 @@ levelsOf ∷ TerrainColumnAsk → Int
 levelsOf (TerrainColumnAsk _ _ lo hi) = fromIntegral (toInteger hi - toInteger lo)
 
 -- | A call whose largest answer the VM's copied-value limits could never carry is refused here, before the host's banks, as an ordinary
--- error (see 'm1ReplyCheck'): a permanent fact of the call and the profile, never busy because a bank is full.
-answerCheck ∷ Env → Schema → Largest → ArgumentCheck
-answerCheck env schema largest = m1ReplyCheck (tvRequests (envVm env)) readAsk schema (largestReply env largest)
+-- error (see 'm1ReplyCheck'): a permanent fact of the call, the profile and the arena, never busy because a bank is full.
+answerCheck ∷ Env → Word64 → Schema → Largest → ArgumentCheck
+answerCheck env key schema largest owner values = do
+  exact ← fromMaybe RefuseExactCorners <$> exactOfKey env key
+  m1ReplyCheck (tvRequests (envVm env)) readAsk schema (largestReply env exact largest) owner values
+
+-- | Whether the arena of this lease was opened to accept exact corner contents, which its incarnation never changes, or nothing when the
+-- arena has closed: a request through the lease then settles @arena_closed@ whatever it names, and has no other answer. Asked of the
+-- service, with no request and no reservation.
+exactOf ∷ Env → ArenaLease → IO (Maybe ExactCorners)
+exactOf env lease = either (const Nothing) Just <$> atomically (exactCornersSTM (service env) lease)
+
+-- | 'exactOf' by the handle's key, for a check.
+exactOfKey ∷ Env → Word64 → IO (Maybe ExactCorners)
+exactOfKey env key = withLeaseOr (tvLeases (envVm env)) key (\_ → pure Nothing) (maybe (pure Nothing) (exactOf env) . resourceLease)
+
+-- | An exact observation in an arena that does not accept exact contents is refused for good, by the rule the service's admission of the
+-- narrowing applies ('Hetoimasia.Terrain.Runtime.Settlement.narrowWith'), before any bank: never busy, and never the @stale_view@ of a cell
+-- that differs. It is asked of the native cell, so exact input that is one material full at every corner is the ordinary solid it states.
+exactNarrowRefusal ∷ Env → Word64 → TerrainExpected → Int64 → IO (Maybe Text)
+exactNarrowRefusal env key observed target = case narrowingOf observed target of
+  Right (CornerExact _, _) →
+    exactOfKey env key <&> \case
+      Just RefuseExactCorners → Just "the arena does not accept exact corner contents"
+      _ → Nothing
+  _ → pure Nothing
 
 -- | The service's extent is the columns, rows and levels of a region that may ever be loaded: a cell, or a range of a column, that
 -- names a level of a region beyond it is refused by the service's own admission, permanently. It is decided here from the same extent
@@ -1143,16 +1175,18 @@ pickPrecondition env identity = \case
 -- is a mask whose zero the service resolves to air. A material that cannot be a terrain material identifier
 -- (the facade checks only its length) is refused for good, as the native constructor refuses it.
 narrowingOf ∷ TerrainExpected → Int64 → Either Text (Cell, CornerMask)
-narrowingOf (TerrainExpected material shape) target = do
-  identifier ← either (const (Left "the observed material is not a terrain material identifier")) Right (mkMaterialId (Text.unpack material))
-  expected ← case shape of
-    ShapeCorner corners → CornerSolid identifier <$> maskOf corners
+narrowingOf observed target = do
+  expected ← case observed of
+    TerrainExpected material (ShapeCorner corners) → do
+      identifier ← either (const (Left "the observed material is not a terrain material identifier")) Right (mkMaterialId (Text.unpack material))
+      CornerSolid identifier <$> maskOf corners
+    TerrainExpectedCorners corners → cellOfCorners corners
   corners ← maskOf target
   Right (expected, corners)
   where
     maskOf found = either (const (Left "a corner mask is not 0 .. 15")) Right (mkCornerMask (fromIntegral found))
 
--- | The native cell of an observed or final value: air or a corner solid. Whether the
+-- | The native cell of a uniform value: air or a corner solid. Whether the
 -- arena declares the material, and whether a corner mask of @0@ is a solid, are the service's to say.
 cellOfValue ∷ TerrainPatchValue → Either Text Cell
 cellOfValue = \case
@@ -1162,10 +1196,33 @@ cellOfValue = \case
     case shape of
       ShapeCorner corners → CornerSolid identifier <$> either (const (Left "a corner mask is not 0 .. 15")) Right (mkCornerMask (fromIntegral corners))
 
+-- | The native cell of an observed or final value of a replacement: a patch value's, or exact contents.
+cellOfEdit ∷ TerrainEditValue → Either Text Cell
+cellOfEdit = \case
+  EditUniform value → cellOfValue value
+  EditCorners corners → cellOfCorners corners
+
+-- | The native cell of these raised corners, in its one form: one material full at every raised corner is the ordinary solid, and only
+-- anything else is exact. The facade has checked every corner, so a refusal here is one the native constructor added.
+cellOfCorners ∷ [TerrainCorner] → Either Text Cell
+cellOfCorners corners = traverse assignment corners >>= either (const (Left "the corners are not exact contents")) Right . mkCornerCell
+  where
+    assignment (TerrainCorner bit material fill) = do
+      corner ← maybe (Left "a corner is not one of the four") Right (find ((== toInteger bit) . toInteger . cornerWeight) allCorners)
+      identifier ← either (const (Left "a corner's material is not a terrain material identifier")) Right (mkMaterialId (Text.unpack material))
+      Right (corner, identifier, case fill of TerrainFull → FullCorner; TerrainPartial code → PartialCorner (fromIntegral code))
+
+-- | The raised corners of exact contents, as the facade writes them.
+cornersOf ∷ CornerContents → [TerrainCorner]
+cornersOf contents =
+  [ TerrainCorner (fromIntegral (cornerWeight corner)) (materialText material) (case fill of FullCorner → TerrainFull; PartialCorner code → TerrainPartial (fromIntegral code))
+  | (corner, material, fill) ← contentsCorners contents
+  ]
+
 entriesOf ∷ TerrainReplacement → Either Text [ReceiptEntry]
 entriesOf = traverse entry . trChanges
   where
-    entry (TerrainChange cell observed final) = ReceiptEntry <$> tileOf cell <*> cellOfValue observed <*> cellOfValue final
+    entry (TerrainChange cell observed final) = ReceiptEntry <$> tileOf cell <*> cellOfEdit observed <*> cellOfEdit final
 
 -- | The operation and the exact request of a replacement: its observation is the record's or the pick's, never both.
 replacementOf ∷ Maybe Precondition → TerrainReplacement → Either Text (OperationId, ReceiptRequest)
@@ -1429,18 +1486,19 @@ revisionOf ceiling' (Revision w)
   | w <= min ceiling' (fromIntegral (maxBound ∷ Int64)) = Just (fromIntegral w)
   | otherwise = Nothing
 
--- | The fields of a cell. Air has no discriminator. A solid has @material@ and @corner_mask@ (its authored mask, @1..15@), so every solid keeps
--- three keys; no reply carries a @shape@ field. Exact corner contents have no Lua form yet: 'Nothing', which the reply refuses whole rather
--- than name one material for them.
-cellFields ∷ Cell → Maybe [(Text, Value)]
-cellFields = \case
-  Air → Just [("air", VBoolean True)]
-  CornerSolid material corners → Just [("air", VBoolean False), ("material", VText (materialText material)), cornerField corners]
-  CornerExact _ → Nothing
+-- | The fields of a cell. Air has no discriminator. A solid has its @corner_mask@ (@1..15@) and either the one @material@ of an ordinary
+-- solid or, for an exact one, the field this function makes of its contents, so every solid keeps three keys and no reply names one
+-- material for several; none carries a @shape@ field.
+cellFields ∷ (CornerContents → (Text, Value)) → Cell → [(Text, Value)]
+cellFields exactField = \case
+  Air → [("air", VBoolean True)]
+  CornerSolid material corners → [("air", VBoolean False), ("material", VText (materialText material)), cornerField corners]
+  CornerExact contents → [("air", VBoolean False), cornerField (contentsMask contents), exactField contents]
 
--- | The refusal of an answer holding exact corner contents, which Lua cannot be handed yet.
-exactRefused ∷ ProviderReply
-exactRefused = ProviderFailure "terrain: exact corner contents have no Lua form yet"
+-- | Exact contents as the table of a cell, a column's run and a surface, and as the compact text of a regional read's dense list.
+cornersField, cornerDataField ∷ CornerContents → (Text, Value)
+cornersField contents = ("corners", terrainCornersValue (cornersOf contents))
+cornerDataField contents = ("corner_data", VText (terrainCornersText (cornersOf contents)))
 
 -- | The discriminator field of a solid: @corner_mask@, its authored mask.
 cornerField ∷ CornerMask → (Text, Value)
@@ -1456,26 +1514,22 @@ materialText = Text.pack . materialIdString
 -- | The reply for an answer that is not a lease, or a defect for one that cannot be handed to Lua.
 answerReply ∷ Word64 → Answer → ProviderReply
 answerReply ceiling' = \case
-  ACell answer → case cellFields (cellValue answer) of
-    Nothing → exactRefused
-    Just fields → withRevision (cellRevision answer) $ \revision → VRecord (("revision", VInteger revision) : fields)
-  AColumn answer → case traverse (\(Run range cell) → (,) range <$> cellFields cell) (columnAnswerRuns answer) of
-    Nothing → exactRefused
-    Just runs → withRevision (columnRevision answer) $ \revision →
-      VRecord
-        [ ("revision", VInteger revision)
-        , ("runs", VList [VRecord ([("z_min", VInteger (fromIntegral (zRangeLo range))), ("z_max", VInteger (fromIntegral (zRangeHi range)))] <> fields) | (range, fields) ← runs])
-        ]
+  ACell answer → withRevision (cellRevision answer) $ \revision → VRecord (("revision", VInteger revision) : cellFields cornersField (cellValue answer))
+  AColumn answer → withRevision (columnRevision answer) $ \revision →
+    VRecord
+      [ ("revision", VInteger revision)
+      , ("runs", VList [VRecord ([("z_min", VInteger (fromIntegral (zRangeLo range))), ("z_max", VInteger (fromIntegral (zRangeHi range)))] <> cellFields cornersField cell) | Run range cell ← columnAnswerRuns answer])
+      ]
   ASurface answer → case surfaceTop answer of
     Nothing → withRevision (surfaceRevision answer) $ \revision → VRecord [("revision", VInteger revision), ("occupied", VBoolean False)]
-    Just top → case occupiedOccupant top of
-     PerCornerMaterials _ → exactRefused
-     UniformMaterial material → withRevision (surfaceRevision answer) $ \revision →
+    Just top → withRevision (surfaceRevision answer) $ \revision →
       VRecord
         ( [ ("revision", VInteger revision)
           , ("occupied", VBoolean True)
           , ("z", VInteger (axisValue (occupiedLevel top)))
-          , ("material", VText (materialText material))
+          , case occupiedOccupant top of
+              UniformMaterial material → ("material", VText (materialText material))
+              PerCornerMaterials contents → cornersField contents
           ]
             <> keyField (occupiedShape top)
         )
@@ -1510,10 +1564,9 @@ regionReply ceiling' snapshot = maybe (ProviderFailure "terrain: a regional snap
   tiles ← traverse (\(x, y, z) → either (const Nothing) Just (mkLocalCoord x y z >>= composeTile region)) locals
   terrain ← case regionChanges snapshot region of
     PartReady changes → case regionSnapshotGround snapshot of
-      -- exact corner contents have no Lua form yet, so a region holding any is refused whole
-      RegionRecipe source → readyPart <$> traverse (fmap VRecord . cellFields . cellAt source changes) tiles
+      RegionRecipe source → Just (readyPart (map (regionCell . cellAt source changes) tiles))
       -- over a function's ground every cell is in the copy's own chunks; one that were not would be the host's defect, never part of a reply
-      RegionHeld held → readyPart <$> traverse (either (const Nothing) (fmap VRecord . cellFields) . cellAt held changes) tiles
+      RegionHeld held → readyPart <$> traverse (either (const Nothing) (Just . regionCell) . cellAt held changes) tiles
     PartUnavailable → Just unavailablePart
     PartNotHeld → Nothing
   known ← case regionKnowledge snapshot region of
@@ -1527,6 +1580,8 @@ regionReply ceiling' snapshot = maybe (ProviderFailure "terrain: a regional snap
   where
     -- the zero-based local coordinates in the order of the Lua index: x fastest, then y, then z
     locals = [(x, y, z) | z ← [0 .. toInteger regionLevels - 1], y ← [0 .. 15], x ← [0 .. 15]]
+    -- a dense cell states exact contents as one text, so that a region of them has as many elements as any other
+    regionCell = VRecord . cellFields cornerDataField
     readyPart cells = VRecord [("state", VText "ready"), ("cells", VList cells)]
     unavailablePart = VRecord [("state", VText "unavailable")]
     solidText = \case
@@ -1572,7 +1627,8 @@ submit env submission = mask_ $ do
   -- The largest reply this ask can have must be one the host takes, or the request is refused here, before the service is handed it:
   -- a settlement the host rejects at the commit abandons the transaction and takes the whole service down with the host's defect
   -- unrecorded. The refusal is an ordinary error naming the range, decided by the host's own judgement of the reply.
-  forM_ (worstReply env (pdAsk found)) $ \reply →
+  exact ← maybe (pure Nothing) (exactOf env) (askedGround (pdAsk found))
+  forM_ (worstReply env (fromMaybe RefuseExactCorners exact) (pdAsk found)) $ \reply →
     unless (settlingJudge settling reply) $
       throwIO (DeclinedRefused "the VM's copied-value limits cannot carry the answer of this call: narrow the range")
   case pdAsk found of
@@ -1797,14 +1853,16 @@ widestShapeField = ("corner_mask", VInteger maxBound)
 
 -- | The largest answer a read or a removal can have, as the reply the host judges: a revision at the greatest integer, every field
 -- present, and for a column as many runs as the range has levels and the service returns (more is @too_large@, a failure that
--- carries no answer).
-largestReply ∷ Env → Largest → ProviderReply
-largestReply env = \case
+-- carries no answer). The solids are at their widest for the arena: exact contents, with four corners of the longest material, only where
+-- the arena accepts them, so that an ordinary arena's calls are bounded by what its cells can be. An exact solid is no smaller than an
+-- ordinary one in bytes, depth or elements, so it stands for both.
+largestReply ∷ Env → ExactCorners → Largest → ProviderReply
+largestReply env exact = \case
   LargestCell → ProviderResult (VRecord (("revision", greatest) : solid))
   LargestColumn levels →
     let runs = max 1 (min (limitReturnedRuns (configQueryLimits (tfConfig (envFacade env)))) levels)
      in ProviderResult (VRecord [("revision", greatest), ("runs", VList (replicate runs (VRecord ([("z_min", greatest), ("z_max", greatest)] <> solid))))])
-  LargestSurface → ProviderResult (VRecord [("revision", greatest), ("occupied", VBoolean True), ("z", greatest), ("material", longest), widestShapeField])
+  LargestSurface → ProviderResult (VRecord ([("revision", greatest), ("occupied", VBoolean True), ("z", greatest)] <> solidFields))
   LargestRemove → ProviderResult (VRecord [("changed", VBoolean True), ("revision", greatest)])
   LargestReplace → ProviderResult (VRecord [("operation", greatest), ("incarnation", greatest), ("revision", greatest), ("changed", VBoolean True)])
   LargestIncarnation → ProviderResult (VRecord [("incarnation", greatest)])
@@ -1818,7 +1876,7 @@ largestReply env = \case
           ]
       )
   LargestGrow → ProviderResult (VRecord [("changed", VBoolean True), ("reserved_bytes", greatest), ("storage", VRecord pausedFields)])
-  LargestRegion → largestRegionReply
+  LargestRegion → case exact of RefuseExactCorners → largestRegionReply; AcceptExactCorners → largestExactRegionReply
   LargestRetry →
     ProviderResult
       ( VRecord
@@ -1834,19 +1892,33 @@ largestReply env = \case
     pausedFields = [("state", VText "paused"), ("reason", VText "storage_integrity")]
     every = VList [VText (conditionCode c) | c ← [minBound .. maxBound]]
     greatest = VInteger maxBound
-    longest = VText (Text.replicate maxMaterialIdBytes "m")
-    solid = [("air", VBoolean False), ("material", longest), widestShapeField]
+    solid = ("air", VBoolean False) : solidFields
+    solidFields = case exact of
+      RefuseExactCorners → [("material", VText longestMaterial), widestShapeField]
+      AcceptExactCorners → [widestShapeField, ("corners", terrainCornersValue widestCorners)]
 
+-- | A material of the greatest length.
+longestMaterial ∷ Text
+longestMaterial = Text.replicate maxMaterialIdBytes "m"
+
+-- | Exact contents at their widest: four raised corners, each of a material of the greatest length. Every fill weighs the same.
+widestCorners ∷ [TerrainCorner]
+widestCorners = [TerrainCorner (fromIntegral (cornerWeight corner)) longestMaterial TerrainFull | corner ← allCorners]
 
 -- | The largest regional read: every cell of both parts present at its widest (a solid of the longest material and the greatest shape,
--- a known solid over an unknown void), and both revisions at the greatest integer. It depends on no configuration, so it is built once.
-largestRegionReply ∷ ProviderReply
-largestRegionReply =
+-- a known solid over an unknown void), and both revisions at the greatest integer. It depends on no configuration, so each is built once: the
+-- one of an ordinary arena, and the one of an arena that accepts exact contents, whose widest cell is the longest compact text (268 bytes).
+largestRegionReply, largestExactRegionReply ∷ ProviderReply
+largestRegionReply = largestRegionOf ("material", VText longestMaterial)
+largestExactRegionReply = largestRegionOf ("corner_data", VText (terrainCornersText widestCorners))
+
+largestRegionOf ∷ (Text, Value) → ProviderReply
+largestRegionOf contents =
   ProviderResult
     ( VRecord
         [ ("content_revision", VInteger maxBound)
         , ("knowledge_revision", VInteger maxBound)
-        , ("terrain", readyPart (VRecord [("air", VBoolean False), ("material", VText (Text.replicate maxMaterialIdBytes "m")), widestShapeField]))
+        , ("terrain", readyPart (VRecord [("air", VBoolean False), contents, widestShapeField]))
         , ("knowledge", readyPart (VRecord [("solid", VText "unknown"), ("void", VText "unknown")]))
         ]
     )
@@ -1854,20 +1926,29 @@ largestRegionReply =
     readyPart cell = VRecord [("state", VText "ready"), ("cells", VList (replicate terrainRegionCells cell))]
 
 -- | The largest answer of a request the host was handed, for the hand-off's own judgement (the check before the banks decided the same
--- thing already; this is the belt to that brace).
-worstReply ∷ Env → Ask → Maybe ProviderReply
-worstReply env = \case
-  AskCell {} → Just (largestReply env LargestCell)
-  AskColumn _ _ range → Just (largestReply env (LargestColumn (fromIntegral (toInteger (zRangeHi range) - toInteger (zRangeLo range)))))
-  AskSurface {} → Just (largestReply env LargestSurface)
-  AskRemove {} → Just (largestReply env LargestRemove)
-  AskNarrow {} → Just (largestReply env LargestRemove)
-  AskReplace {} → Just (largestReply env LargestReplace)
-  AskIncarnation {} → Just (largestReply env LargestIncarnation)
-  AskStatus {} → Just (largestReply env LargestStatus)
-  AskGrow {} → Just (largestReply env LargestGrow)
-  AskRetry {} → Just (largestReply env LargestRetry)
-  AskRegion {} → Just (largestReply env LargestRegion)
+-- thing already; this is the belt to that brace), given whether the arena it reads accepts exact contents ('askedGround').
+worstReply ∷ Env → ExactCorners → Ask → Maybe ProviderReply
+worstReply env exact = \case
+  AskCell {} → Just (largestReply env exact LargestCell)
+  AskColumn _ _ range → Just (largestReply env exact (LargestColumn (fromIntegral (toInteger (zRangeHi range) - toInteger (zRangeLo range)))))
+  AskSurface {} → Just (largestReply env exact LargestSurface)
+  AskRemove {} → Just (largestReply env exact LargestRemove)
+  AskNarrow {} → Just (largestReply env exact LargestRemove)
+  AskReplace {} → Just (largestReply env exact LargestReplace)
+  AskIncarnation {} → Just (largestReply env exact LargestIncarnation)
+  AskStatus {} → Just (largestReply env exact LargestStatus)
+  AskGrow {} → Just (largestReply env exact LargestGrow)
+  AskRetry {} → Just (largestReply env exact LargestRetry)
+  AskRegion {} → Just (largestReply env exact LargestRegion)
+  _ → Nothing
+
+-- | The arena a read asks, whose widest cell bounds its answer. No other request answers with a cell.
+askedGround ∷ Ask → Maybe ArenaLease
+askedGround = \case
+  AskCell lease _ → Just lease
+  AskColumn lease _ _ → Just lease
+  AskSurface lease _ → Just lease
+  AskRegion lease _ → Just lease
   _ → Nothing
 
 -- | The host has settled the request without the service's telling, and the offered lease (if any) was not adopted.

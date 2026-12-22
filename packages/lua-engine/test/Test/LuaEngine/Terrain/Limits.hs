@@ -6,9 +6,11 @@ module Test.LuaEngine.Terrain.Limits (spec) where
 
 import Control.Monad (when)
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
+import qualified Data.Text as Text
 import Hetoimasia.LuaEngine.Profile (fixedM1Profile)
+import Hetoimasia.Terrain.Cell (CornerFill (..), mkZRange)
 import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec)
-import Hetoimasia.Terrain.Query (QueryLimits (..), defaultQueryLimits)
+import Hetoimasia.Terrain.Query (QueryLimits (..), Run (..), defaultQueryLimits)
 import Hetoimasia.Terrain.Runtime (Answer (..), ColumnAnswer (..), Config (..), Point (..), Probe (..), defaultConfig)
 import System.IO.Unsafe (unsafePerformIO)
 import Hetoimasia.Scripting.Lua.Scheduled (AccountingWait (AccountingComplete), awaitScheduledAccounting)
@@ -125,6 +127,12 @@ countingRuns counter = \case
   AColumn answer → AColumn answer {columnAnswerRuns = map (ticked counter) (columnAnswerRuns answer)}
   other → other
 
+-- | A column answer of 1,024 runs, one a level from 0, each exact contents of the longest materials and one fill from its neighbours.
+widestRuns ∷ Answer → Answer
+widestRuns = \case
+  AColumn answer → AColumn answer {columnAnswerRuns = [Run (either (error . show) id (mkZRange z (z + 1))) (widestCell (PartialCorner (1 + fromInteger (z `mod` 2)))) | z ← [0 .. 1023]]}
+  other → other
+
 spec ∷ Spec
 spec = describe "Terrain limits" $ do
   it "answers a full request bank with exactly nil and the busy record, and a taken bank with room again" $
@@ -178,6 +186,28 @@ spec = describe "Terrain limits" $ do
           nothingLeft
           readIORef left `shouldReturn` []
           readIORef evaluated >>= (`shouldSatisfy` (>= 1024 + 100))
+
+  it "answers a column of 1,024 exact runs of the longest materials, and takes such contents in both cells of both sides of a pair" $
+    -- the production settlement of a column whose every level is such a run: the probe alone states the levels, which no edit wrote
+    withRigProbe (accepting defaultConfig) (ProbeWith (\_ → pure ()) id widestRuns) $ \rig → do
+      _ ← openAccepting rig (arenaName rig "modules-test" "main") (widestGround 1024)
+      let steps =
+            stepsScript
+              (attachNamed "main")
+              (exactPrelude <> ["local function bare(c, fill) local held = {} for k, v in pairs(c.corners) do held[k] = {material = v.material, fill = v.fill} end if fill then held.sw.fill = fill end return {corner_mask = c.corner_mask, corners = held} end", "local GROUND = {material = string.rep('m', 63) .. '0', corner_mask = 15}"])
+              [ Step "column" "return api.terrain.column(A, {x = 0, y = 0, z_min = 0, z_max = 1024})" "local least = 1000 for _, r in ipairs(v.runs) do least = math.min(least, #exact(r)) end return #v.runs .. ' ' .. least"
+              , Step "inc" "return api.terrain.incarnation(A)" "return ''"
+              , Step "pair" "local r = V.column.runs return api.terrain.replace(A, {operation = 1000, incarnation = V.inc.incarnation, revision = V.column.revision, cells = {{x = 0, y = 0, z = 0, observed = GROUND, final = bare(r[1])}, {x = 0, y = 0, z = 1, observed = GROUND, final = bare(r[2])}}})" "return tostring(v.changed)"
+              , Step "back" "local r = V.column.runs return api.terrain.replace(A, {operation = 1001, incarnation = V.inc.incarnation, revision = V.pair.revision, cells = {{x = 0, y = 0, z = 0, observed = bare(r[1]), final = bare(r[1], 7)}, {x = 0, y = 0, z = 1, observed = bare(r[2]), final = bare(r[2], 7)}}})" "return tostring(v.changed)"
+              ]
+      withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource steps)]) $ \world _ runtime →
+        withFvm world runtime (presentationOver rig) $ \fvm → do
+          spawned ← spawn world fvm "modules-test" mainPath
+          untilPrintedBy world spawned "done"
+          printed ← outLines world
+          -- four names of 64 bytes, each with its corner and fill
+          printed `shouldContain` ["column\tsuccess\t1024 " <> Text.pack (show (4 * (3 + 64) + 3 * 5 + 2 + 3 ∷ Int))]
+          printed `shouldContain` ["pair\tsuccess\ttrue", "back\tsuccess\ttrue"]
 
   it "refuses at composition a service configured above 1,024 returned runs, so that no column of more runs can be answered" $
     refusesComposition defaultConfig {configQueryLimits = defaultQueryLimits {limitReturnedRuns = 2048}} "limitReturnedRuns"
