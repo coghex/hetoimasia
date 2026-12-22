@@ -1063,7 +1063,7 @@ spec = describe "Terrain replacement" $ do
             printed `shouldContain` ["answer 1\tsuccess\t1 0 40 true", "answer 2\tsuccess\t2 0 40 false", "answer 3\tsuccess\t1 0 40 true"]
             void (awaitEnded control fvm)
             -- the host's own lease keeps the arena: the replacement that would have passed the ceiling changed nothing
-            nativeCell service lease 14 0 `shouldReturn` "soil:15"
+            mapM (uncurry (nativeCell service lease)) [(14, 0), (17, 1), (33, 1)] `shouldReturn` ["soil:15", "air", "air"]
             (fmap viewRevision <$> inspectArena service lease) `shouldReturn` Just (Revision 40)
     show (raised ∷ SomeException) `shouldSatisfy` Text.isInfixOf "ProviderDefect" . Text.pack
 
@@ -1193,6 +1193,10 @@ spec = describe "Terrain replacement" $ do
           printed `shouldSatisfy` any (\line → "over\tfalse\t" `Text.isPrefixOf` line && Text.pack why `Text.isInfixOf` line)
           nativeReplace service lease 2 (requestAt 0 native) >>= (`shouldSatisfy` either (why `isInfixOf`) (const False))
           slots service lease `shouldReturn` Just (0, 0)
+          -- each of the three cells, asked to stay what it was, does: another content would be a stale view (a bank this small has no room for
+          -- a cell's read, and the one-cell profile's extent does not reach the pair's second)
+          forM_ (zip [11 ..] (if length native == 3 then native else take 1 native)) $ \(n, (x, z, held, _)) →
+            nativeReplace service lease n (requestAt 0 [(x, z, held, held)]) `shouldReturn` Right (n, ArenaId 0, Revision 0, False)
           -- the edit that was only busy is a valid one, made of the view the refused one left
           nativeReplace service lease 1 (requestAt 0 [(0, 0, soil, Air)]) `shouldReturn` Right (1, ArenaId 0, Revision 1, True)
 
