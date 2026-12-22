@@ -581,6 +581,20 @@ spec = describe "discovery over a function source" $ do
       planRegionKnowledgeCells outside `shouldBe` Nothing
       planRegion (planRegionKnowledgeOf env outside Map.empty) `shouldBe` outside
       planTiles (planRegionKnowledgeOf env outside Map.empty) `shouldBe` []
+      -- by runs the same region needs its own chunk and the four beside it: the first one lacking is named, and with them supplied
+      -- the plan answers every cell as a query does
+      planRegionColumns env region Map.empty (regionColumns region) `shouldBe` Left (RegionCoord 1 (-1) 0)
+      let supplied = envsOf caves [c0, c1, (2, 0, 0), (1, -1, 0), (1, 1, 0)]
+          known = knowledge supplied fresh
+          cells = [tile x y z | x ← [16 .. 31], y ← [0 .. 15], z ← [0 .. 31]]
+          answered = do
+            planned ← either (Left . show) Right (planRegionColumns supplied region Map.empty (regionColumns region))
+            plan ← maybe (Left "no plan") Right (planOfColumns region planned)
+            answers ← either (Left . show) Right (mapM known (planTiles plan))
+            maybe (Left "the answers do not match the plan") Right (assembleRegionKnowledge plan answers)
+      case answered of
+        Left why → expectationFailure why
+        Right rk → [at | at ← cells, fmap Just (known at) /= Right (regionKnowledgeAt rk at)] `shouldBe` []
     it "plans no tile, through both planners, for a region whose levels overflow" $ do
       let high = RegionCoord 0 0 (2 ^ (59 ∷ Int))
       planTiles (planRegionKnowledgeOf env high Map.empty) `shouldBe` []

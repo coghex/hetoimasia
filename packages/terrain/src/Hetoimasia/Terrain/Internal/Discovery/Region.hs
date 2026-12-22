@@ -34,8 +34,31 @@
 -- 'assembleRegionKnowledge' coalesces each class's runs and keeps one copy of each distinct column: a
 -- region whose answer is uniform is one class of one run.
 --
--- Nothing here reads a record. The plan is arithmetic on the connectivity and the runs it is given;
--- its size grows with the lattice cuts, the edits and the parameterised boxes inside the region,
+-- = Over a function source
+--
+-- There is no lattice, and the void of an untouched cell is open sky or its chunk's pocket. 'planRegionKnowledgeOf' evaluates every
+-- level of every column there ('planRegionKnowledgeCells') and needs no chunk. 'planRegionColumns' plans by runs, from the chunks the
+-- environment was supplied, every column on its own: two columns of the same content may lie in different pockets, so no column
+-- shares an answer with another. A column's 32 levels are cut
+--
+-- * where its own ground changes, and that of the four columns beside it: at the ends of a chunk's runs, at the column's sky level
+--   (open sky is another space than covered air of the same content) and at the lowest and the highest stated level;
+-- * at the ends of the runs of edits of the five columns.
+--
+-- Inside such a piece the cell holds one content and lies in one space: air cells above one another in one chunk are one pocket, and
+-- a region is one chunk. Each of the four sides shows one content and one space, and the cells above and below hold the cell's own
+-- content at every level but the first and the last. So a piece is evaluated at its first cell, one interior cell and its last cell,
+-- which holds of a full block and of air. A piece where one of the five columns holds a slope is evaluated at every level, since two
+-- stacked slopes can be two pockets, and so is one inside a run of edits of any kind but air. Edits whose obligations are unfinished
+-- change none of this: what is known of a space is the same for every level that names it.
+--
+-- A column needs its own chunk and those of the columns beside it, on the region's level. One that was not supplied is named, never
+-- guessed ('Left'), so a caller can plan a region with a few chunks at a time; 'planOfColumns' makes the plan of all its columns.
+--
+-- = What a plan costs
+--
+-- Nothing here reads a record. The plan is arithmetic on the connectivity, or the supplied chunks, and the runs it is given;
+-- its size grows with the lattice cuts or the ground's runs, the edits and the parameterised boxes inside the region,
 -- never with its 8,192 cells otherwise. State, ownership and lifetime: none; every value is immutable.
 module Hetoimasia.Terrain.Internal.Discovery.Region
   ( -- * What a plan reads
@@ -48,6 +71,10 @@ module Hetoimasia.Terrain.Internal.Discovery.Region
   , planRegionKnowledge
   , planRegionKnowledgeOf
   , planRegionKnowledgeCells
+  , ColumnPieces
+  , planRegionColumns
+  , columnTiles
+  , planOfColumns
   , planRegion
   , planTiles
   , planClasses
@@ -66,6 +93,7 @@ module Hetoimasia.Terrain.Internal.Discovery.Region
   , regionKnowledgeUniform
   ) where
 
+import Control.Monad (guard)
 import Data.Bits (testBit, (.|.))
 import Data.Int (Int64)
 import qualified Data.IntMap.Strict as IntMap
@@ -78,8 +106,9 @@ import Hetoimasia.Terrain.Cell (Column (..))
 import Hetoimasia.Terrain.Changes (Replacement (..))
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord (..), axisFromInteger, axisMaxValue, axisMinValue, axisValue, columnSize, regionLevels)
 import Hetoimasia.Terrain.Internal.Connectivity.Index (Connectivity (..), Node (..), cutIndex, latticeSize)
-import Data.Maybe (fromMaybe)
-import Hetoimasia.Terrain.Internal.Discovery.Core (CellKnowledge (..), Env, Recipe (..), SolidKnowledge (..), VoidKnowledge (..), envRecipe)
+import Data.Maybe (catMaybes, fromMaybe)
+import Hetoimasia.Terrain.Internal.Discovery.Core (CellKnowledge (..), Env, Recipe (..), SolidKnowledge (..), VoidKnowledge (..), envRecipe, regionGround)
+import Hetoimasia.Terrain.Internal.Generated (regionSupported)
 import Hetoimasia.Terrain.Internal.Discovery.Records (RunBody (..), RunValue (..), plainRun)
 
 -- ---------------------------------------------------------------------------
@@ -168,7 +197,7 @@ planRegionKnowledge env region = planRegionKnowledgeOf env region . fmap (map (\
 -- its source cell and names its void. Inside any run but air each level has its own void, so its
 -- levels are evaluated one by one.
 --
--- Over a function source there is no lattice to read: the plan is 'planRegionKnowledgeCells''s, cell by
+-- Over a function source there is no lattice to read, and this function needs no chunk: the plan is 'planRegionKnowledgeCells''s, cell by
 -- cell, and for a region outside the supported coordinates one class with no piece: it evaluates no tile.
 planRegionKnowledgeOf ∷ Env → RegionCoord → Map Column [(Int64, Int64, RunValue)] → KnowledgePlan
 planRegionKnowledgeOf env region runs = case envRecipe env of
@@ -254,16 +283,73 @@ planRegionKnowledgeCells region
     supported (origin, extent) = origin >= axisMinValue && origin + extent - 1 <= axisMaxValue
     plan column = ClassPlan column [PerLevel (fromInteger z0) (fromInteger (z0 + levels))]
 
+-- | One column's pieces, planned by 'planRegionColumns', and the region they are for. The constructor is private. It is evaluated in
+-- full when it is made, so it keeps nothing of the chunks and runs it was planned from.
+data ColumnPieces = ColumnPieces !RegionCoord !Column ![Piece]
+  deriving stock (Eq, Show)
+
+-- | Plan the columns asked for, each on its own and by runs, from the ground the environment was supplied and the runs of edits that
+-- each column and the four beside it hold over 'regionReadLevels' (a column absent from the map holds none): their pieces, in the
+-- order asked, or the first chunk that was not supplied. The runs must be those of the committed version the answers will be
+-- evaluated against. The module's header says how a column is cut and why a piece needs so few evaluations.
+--
+-- In a region with a level between the stated ones a column needs its own chunk and the chunks that hold the columns west, east, at
+-- the lower and at the higher y, looked for in that order, all on the region's own level; a column outside the supported coordinates
+-- is no neighbour. Any other region needs none. Over a recipe every level of the columns asked is evaluated, as
+-- 'planRegionKnowledgeCells' does, and in a region outside the supported coordinates none is.
+planRegionColumns ∷ Env → RegionCoord → Map Column [(Int64, Int64, RunValue)] → [Column] → Either RegionCoord [ColumnPieces]
+planRegionColumns env region runs
+  | not (regionSupported region) = Right . map (\column → ColumnPieces region column [])
+  | otherwise = maybe (Right . map (\column → ColumnPieces region column [PerLevel z0 z1])) (traverse . planned) (regionGround env region)
+  where
+    (_, _, origin) = regionOrigin region
+    z0 = fromInteger origin
+    z1 = fromInteger (origin + levels)
+    planned groundOf column@(Column x y) = do
+      let at dx dy = columnAt (toInteger (axisValue x) + dx) (toInteger (axisValue y) + dy)
+          five = column : catMaybes [at (-1) 0, at 1 0, at 0 (-1), at 0 1]
+      grounds ← traverse groundOf five
+      let edits = concat [Map.findWithDefault [] c runs | c ← five]
+          ends = [end | (lo, hi, _) ← edits, end ← [lo, hi], end > z0, end < z1]
+          breaks = dedup (sort (z0 : z1 : ends <> concatMap fst grounds))
+          -- the runs of levels whose voids may differ from one level to the next
+          apart = [(lo, hi) | (lo, hi, RunValue body _) ← edits, body /= BodyAir] <> concatMap snd grounds
+          piece a b
+            | any (\(lo, hi) → lo <= a && b <= hi) apart = PerLevel a b
+            | otherwise = Span a b
+          pieces = zipWith piece breaks (drop 1 breaks)
+      pure $! foldr seq (ColumnPieces region column pieces) pieces
+
+-- | The tiles of a column to evaluate, ascending: those 'planTiles' lists for it in a plan it is part of.
+columnTiles ∷ ColumnPieces → [TileCoord]
+columnTiles (ColumnPieces _ column pieces) = classTiles (columnClass column pieces)
+
+-- | The plan of a region from the pieces of all its columns, given in any order: each column a class of its own. 'Nothing' unless
+-- each of the region's columns is there exactly once, planned for this region; so for a region outside the supported coordinates.
+planOfColumns ∷ RegionCoord → [ColumnPieces] → Maybe KnowledgePlan
+planOfColumns region given = do
+  guard (regionSupported region && length given == length columns && and [planned == region | ColumnPieces planned _ _ ← given])
+  classes ← traverse (\column → columnClass column <$> Map.lookup column held) columns
+  pure (KnowledgePlan region (zipWith const [0 ..] columns) classes)
+  where
+    columns = regionColumns region
+    held = Map.fromList [(column, pieces) | ColumnPieces _ column pieces ← given]
+
+columnClass ∷ Column → [Piece] → ClassPlan
+columnClass (Column x y) = ClassPlan (toInteger (axisValue x), toInteger (axisValue y))
+
 -- | The region the plan is for.
 planRegion ∷ KnowledgePlan → RegionCoord
 planRegion = kpRegion
 
 -- | The tiles to evaluate, in the order 'assembleRegionKnowledge' takes their answers.
 planTiles ∷ KnowledgePlan → [TileCoord]
-planTiles kp =
+planTiles = concatMap classTiles . kpClasses
+
+classTiles ∷ ClassPlan → [TileCoord]
+classTiles (ClassPlan (x, y) pieces) =
   [ tile
-  | ClassPlan (x, y) pieces ← kpClasses kp
-  , z ← concatMap pieceLevels pieces
+  | z ← concatMap pieceLevels pieces
   , Right tile ← [TileCoord <$> axisFromInteger x <*> axisFromInteger y <*> axisFromInteger (toInteger z)]
   ]
 
@@ -275,7 +361,7 @@ planClasses = length . kpClasses
 planPieces ∷ KnowledgePlan → Int
 planPieces kp = sum [length (cpPieces c) | c ← kpClasses kp]
 
--- | How many of 'planTiles' are evaluated because a box keeps the level as a component parameter.
+-- | How many of 'planTiles' are in a piece that is evaluated at every level.
 planPerLevelTiles ∷ KnowledgePlan → Int
 planPerLevelTiles kp = sum [fromIntegral (b - a) | c ← kpClasses kp, PerLevel a b ← cpPieces c]
 
