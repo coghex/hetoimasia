@@ -106,9 +106,14 @@ judgeRemoval limits source changes tile = removalVerdict (removeCell limits sour
 judgeRemovalOver ∷ ChangeLimits → HeldSource s → Changes → TileCoord → Either GroundFailure (Either String EditVerdict)
 judgeRemovalOver limits ground changes tile = removalVerdict <$> removeCell limits ground tile changes
 
--- | The verdict of the kernel's outcome, which is evaluated with it.
+-- | The verdict of the kernel's outcome, decided before it is returned: an answer in hand holds nothing of the outcome or its overlay,
+-- which the credits of the preparation cover only until its safe point.
 removalVerdict ∷ Either ChangeError RemoveOutcome → Either String EditVerdict
-removalVerdict = either (Left . show) (\outcome → Right (if removeChanged outcome then EditChanges else EditKeeps))
+removalVerdict = \case
+  Left refusal → Left (show refusal)
+  Right outcome
+    | removeChanged outcome → Right EditChanges
+    | otherwise → Right EditKeeps
 
 -- | Judge the narrowing of a cell the caller observed, from source plus changes. When the current cell is not the observed one (a
 -- duplicate, a changed or a removed cell) nothing changes ('EditKeeps'): the arbitration settles that request stale at the
@@ -125,7 +130,7 @@ judgeNarrowingOver ∷ ChangeLimits → HeldSource s → Changes → TileCoord �
 judgeNarrowingOver limits ground changes tile observed target =
   narrowingVerdict <$> maybe (Right (Left StaleObservation)) (\expected → narrowCell limits ground tile expected target changes) observed
 
--- | The verdict of the kernel's outcome, which is evaluated with it.
+-- | The verdict of the kernel's outcome, decided before it is returned as a removal's is ('removalVerdict').
 narrowingVerdict ∷ Either NarrowError Changes → Either String EditVerdict
 narrowingVerdict = \case
   Left StaleObservation → Right EditKeeps
