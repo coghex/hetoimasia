@@ -84,7 +84,7 @@ import Hetoimasia.Terrain.Runtime.Storage.Internal.Service (ReadMode (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Service (PreparedGrowth)
 import qualified Hetoimasia.Terrain.Runtime.Storage.Internal.Service as Storage
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (maxQueuedJobs)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Condition (..), GrowthDecision (..), GrowthView (..), TxnId, clearCondition, conditions, growthView, oldestPin, proposeGrowth, storeConfig, storeHeader, storeIdentity, storeRoots, storeVersion)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Condition (..), GrowthDecision (..), GrowthView (..), Store, TxnId, clearCondition, conditions, growthView, oldestPin, proposeGrowth, storeConfig, storeHeader, storeIdentity, storeRoots, storeVersion)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (ExactCorners (..), PageNo, StoreIdentity (siExactCorners))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (TxClass (..), availablePages)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (cfgAllowanceBytes, maxClaimPages)
@@ -2056,6 +2056,10 @@ commitWaits st open rid req offer
         (Just _, Nothing) → True
       OfferWork sg → workWaits st rid req sg
 
+-- | Whether a store has published its last revision or version: every transaction needs one more of each.
+historyEnded ∷ Store → Bool
+historyEnded store = D.authStore (D.hAuthority (storeHeader store)) == Revision maxBound || storeVersion store == maxBound
+
 -- | 'commitWaits' of staged work other than a read's answer.
 workWaits ∷ St → RequestId → Req → Staged → Bool
 workWaits st rid req sg = case (reqCmd req, stagedWork sg) of
@@ -2066,7 +2070,7 @@ workWaits st rid req sg = case (reqCmd req, stagedWork sg) of
     | otherwise → maybe True (\(aid, _, _, _, _) → not (openOrderAllows st aid)) (openReady st rid)
   (CAttach {}, StagedControl) → False
   (CAttachFrom {}, StagedControl) → False
-  -- an edit that changes content takes the slot; one of air commits here
+  -- an edit that changes content takes the slot, while its arena takes any more history; one of air commits here
   (CRemove {}, StagedEdit _) → takesSlot || not fresh
   (CNarrow {}, StagedEdit _) → takesSlot || not fresh
   (CReplace {}, StagedReplacement _ _) → takesSlot || not fresh
@@ -2075,7 +2079,8 @@ workWaits st rid req sg = case (reqCmd req, stagedWork sg) of
   -- a growth or a release takes the slot
   _ → True
   where
-    takesSlot = maybe False (\effect → effect == EditAdvances || takesBuild effect) (stagedEditEffectOf st rid req sg)
+    takesSlot = maybe False (\effect → effect == EditAdvances || takesBuild effect) (stagedEditEffectOf st rid req sg) && not ended
+    ended = maybe False (historyEnded . arenaStore) (stagedArena sg >>= \aid → Map.lookup aid (stateArenas st))
     fresh = case stagedArena sg >>= \aid → Map.lookup aid (stateArenas st) of
       Just arena → arenaRevision arena == stagedRevision sg && not (storeMoved rid arena (stagedWork sg)) && creatorFresh arena sg
       Nothing → False
@@ -2248,12 +2253,15 @@ commitPrepared svc st rid req sg = case (reqCmd req, stagedWork sg) of
       terminateWith False svc rid (Failed failure)
       pure CommitSettled
     commitEdit = withFresh $ \aid arena → case editEffect (reqCmd req) (stagedWork sg) aid arena of
-      Just EditAdvances → pure CommitWaiting
       Just EditStale → settleFailure StaleView
+      Just EditUnchanged → commitAir aid arena
+      -- no transaction of the arena can publish again, the maintenance this one may wait for included: it settles as its own plan
+      -- would be refused, and waits for nothing
+      Just _ | historyEnded (arenaStore arena) → settleFailure (Superseded "the arena's revisions are exhausted")
+      Just EditAdvances → pure CommitWaiting
       -- the store's build, of its closure or of three cells, takes the slot, step by step
       Just EditSeals → pure CommitWaiting
       Just EditBuilds → pure CommitWaiting
-      Just EditUnchanged → commitAir aid arena
       Nothing → pure CommitWaiting
     -- An edit that changes nothing (removing air, a replacement whose cells are already final) writes no history, no
     -- obligation and no revision; the reservations return and the result is kept until it is taken.
@@ -2503,7 +2511,8 @@ slotOver svc task done = do
     -- internal work that does not fit stays pending, offered again when the committed version moves
     (SlotDiscovery, Aborted HandleCapacity {}) → markIdle
     (SlotReclaim, Aborted HandleCapacity {}) → markIdle
-    (SlotRoom, Aborted HandleCapacity {}) → markIdle
+    -- a fold stages no discovery, whose limits alone answer so: were it idle for this, the request it makes room for would wait for nothing
+    (SlotRoom, Aborted HandleCapacity {}) → failWith svc (OwnerDefect "maintenance three cells wait for met a discovery limit") [("arena", Text.pack (show aid))]
     (SlotAbandon, Aborted HandleCapacity {}) → markIdle
     -- internal work stays permitted under the I/O pause its own failure brings: it is set aside on that pause's record
     -- ('faultSetAside'), never run again against the same fault
