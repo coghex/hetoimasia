@@ -873,8 +873,8 @@ data Preparation = Preparation
 -- | What a step does to the candidate. The first begins it for a request, and writes into the candidate the marks of the regions the
 -- request changes a cell of, so that the switch publishes them with its cells and writes no page.
 -- What a closure over a recipe makes has 'ordinaryCells', whatever the store takes; work over function ground has the store's, and takes the
--- marks of its regions as it takes its records.
-data CandidateStep = CandidateBegins ShortByteString ![RegionCoord] | CandidateKept | CandidateTakes RunCells [(RecordKey, Maybe Record)] ![RegionCoord] | CandidateFolds !Int
+-- marks of its regions as it takes its records, and what the roots then keep of the work in place of what they kept ('Building').
+data CandidateStep = CandidateBegins ShortByteString ![RegionCoord] | CandidateKept | CandidateTakes RunCells [(RecordKey, Maybe Record)] ![RegionCoord] !(Maybe ShortByteString) | CandidateFolds !Int
 
 -- | The roots a build adds to those a page must not be reachable from.
 privatePins ∷ Roots → [Pins]
@@ -929,7 +929,7 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
     Prepare p → case prepCandidate p of
       CandidateBegins _ _ → Right (roots0, edit0, (0, 0))
       CandidateKept → Right (roots0, edit0, (0, 0))
-      CandidateTakes made ws _ → canonicalWrites made ws >>= applyWrites made True edit0 roots0
+      CandidateTakes made ws _ _ → canonicalWrites made ws >>= applyWrites made True edit0 roots0
       CandidateFolds n → unfinished <$> foldPending n edit0 roots0
   -- the marks of the regions an explicit edit changes a cell of, in the transaction that changes it: the edit's own, or a sealing
   -- replacement's, written into its candidate when the build begins
@@ -1061,7 +1061,7 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
                 steps = editSteps edit1 + editSteps releasedEdit
                 -- what a build's step stages beside a delta's writes: the outputs its candidate takes
                 taken = case prepCandidate <$> preparation of
-                  Just (CandidateTakes _ ws _) → length ws
+                  Just (CandidateTakes _ ws _ _) → length ws
                   _ → 0
             ram ← chargeFor bounds windowN (windowBytes win + windowProbesBytes win + editHeldFactBytes releasedEdit) (editFreshBytes edit1 + editFreshBytes releasedEdit) written (length writes + taken + markWrites + length entries) (length replacedAll + length replBk) m (windowReadFactBytes win)
             let measure =
@@ -1104,7 +1104,7 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
     marking = case staging of
       ApplyWrites marks → marks
       Prepare Preparation {prepCandidate = CandidateBegins _ marks} → marks
-      Prepare Preparation {prepCandidate = CandidateTakes _ _ marks} → marks
+      Prepare Preparation {prepCandidate = CandidateTakes _ _ marks _} → marks
       _ → []
     changesOrder = case staging of FoldPending _ → True; _ → False
     candidate = case (preparation, rPrivate roots) of
@@ -1129,7 +1129,7 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
           (Nothing, _) → NoBuild
           -- a build begins pinned to the committed roots, with the marks its first step wrote into the candidate
           (_, NoBuild) → Building (case prepCandidate p of CandidateBegins request _ → request; _ → mempty) (pinsWith (refOf encoded) recRoots (pinsFrom roots)) Nothing
-          (_, Building request next taken) → Building request (pinsWith (refOf encoded) recRoots next) {pinFinished = finished'} (maybe taken (Just . counting) (prepTaken p))
+          (_, Building request next taken) → Building (case prepCandidate p of CandidateTakes _ _ _ (Just kept) → kept; _ → request) (pinsWith (refOf encoded) recRoots next) {pinFinished = finished'} (maybe taken (Just . counting) (prepTaken p))
           (_, ended) → ended
       }
       where

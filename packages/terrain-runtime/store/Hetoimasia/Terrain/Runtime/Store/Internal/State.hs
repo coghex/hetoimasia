@@ -801,8 +801,8 @@ data Private
     NoBuild
   | -- | A closure is prepared: the header it is pinned to with the candidate's record roots, and, once its records are complete, what
     -- the candidate has taken of them. Only the committed roots are read; a publication that changes a record tree ends the build.
-    -- The request is the one the build began with, and for work over function ground the checksum of the work follows it: the build's own records
-    -- cannot change either.
+    -- The request is the one the build began with. For work over function ground the checksum of the work as it stands follows it, replaced by the
+    -- transaction of each step. The build's own records cannot change either.
     Building !ShortByteString !Pins !(Maybe Taking)
   | -- | The build ended without a switch. Maintenance frees the pages it made and deletes its records.
     Discarded

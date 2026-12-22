@@ -92,6 +92,8 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Model
   , buildLive
   , buildReady
   , planReplacementWith
+  , stagedOver
+  , prepare
   , planDiscovery
   , planDiscoveryWith
   , planChunk
@@ -609,11 +611,25 @@ planReplacement = planReplacementWith standardBounds
 
 -- | 'planReplacement' under given bounds.
 planReplacementWith ∷ Bounds → Env → Store → Window → [CellReplacement] → Placed
-planReplacementWith bounds env s win0 entries = inPhase s win0 $ \phase@(_, _, prov) →
-  -- the staging of a function source takes three cells; the bounds of a transaction are a pair's
-  if not (null (drop maxPlannedCells entries)) then PlacedInvalid else case stageReplacementTraced env (rHeader (sRoots s)) prov (readCapped bounds (editAllowance env)) entries of
-    (Left refusal, _) → PlacedBy (Refused (refusalOf refusal))
-    (Right outcome, rs) → placed bounds s phase rs outcome
+-- the staging of a function source takes three cells; the bounds of a transaction are a pair's
+planReplacementWith bounds env s win0 entries = case stagedOver maxPlannedCells bounds env s win0 entries of
+  Left answer → answer
+  Right ((fp, win), rs, cand) → PlacedBy (settleReads bounds fp win rs (planEditWith bounds s win cand))
+
+-- | The candidate staging answers for a request of so many cells at most over the store's committed records, with the read phase that gave it. Any
+-- other answer is the plan's own.
+stagedOver ∷ Int → Bounds → Env → Store → Window → [CellReplacement] → Either Placed ((Fingerprint, Window), ReadSet, Candidate)
+stagedOver most bounds env s win0 entries = case withWindow s win0 (const NoWork) of
+  NoWork
+    -- counted before it is walked
+    | not (null (drop most entries)) → Left PlacedInvalid
+    | otherwise → case stageReplacementTraced env (rHeader (sRoots s)) prov (readCapped bounds (editAllowance env)) entries of
+        (Left refusal, _) → Left (PlacedBy (Refused (refusalOf refusal)))
+        (Right (Discovery.PlaceStaged cand), rs) → Right ((fp, win), rs, cand)
+        (Right outcome, rs) → Left (placed bounds s phase rs outcome)
+  refused → Left (PlacedBy refused)
+  where
+    phase@(fp, win, prov) = readPhase s win0
 
 -- | Answer from the store's read phase, if the window is one of the store's.
 inPhase ∷ Store → Window → ((Fingerprint, Window, Provider) → Placed) → Placed
@@ -759,7 +775,7 @@ planBuildStepThrough throughWork throughRecords bounds env s win0 = case rPrivat
         short acc at = \case
           ClosureUnsupplied _ | not (null acc), windowFull bounds win → taking acc at
           why → unfinished why
-        taking acc t = smaller (prepare bounds s win (Preparation (CandidateTakes (ordinaryCells (siPalette (sIdent s))) (reverse acc) []) [] (Just t) []))
+        taking acc t = smaller (prepare bounds s win (Preparation (CandidateTakes (ordinaryCells (siPalette (sIdent s))) (reverse acc) [] Nothing) [] (Just t) []))
     unfinished = \case
       ClosureUnsupplied key → waiting bounds fp win noReads (missingWork (below s win) roots key)
       _ → contradiction
