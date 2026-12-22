@@ -40,7 +40,7 @@ module Hetoimasia.Terrain.Runtime.Backed.Gather
   , Chunks
   , chunkList
   , GatherRefusal (..)
-  , pinOrdinary
+  , pinCommitted
   , startGather
   , startGatherWith
   , startGatherCapped
@@ -117,7 +117,7 @@ import Hetoimasia.Terrain.Runtime.Storage.Internal.Service
   )
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (StorageFailure (BackingClosed))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (readerPinnedCacheBytes)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Format (ExactCorners (..), PageNo, StoreIdentity (..), TreeId (..))
+import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo, TreeId (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
   ( Condition (..)
   , ReadOutcome (..)
@@ -131,10 +131,9 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Model
   , readerWindow
   , releaseReader
   , storeConfig
-  , storeIdentity
   )
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (IntegrityWhy, RangeStart (..))
-import Hetoimasia.Terrain.Runtime.Store.Internal.Records (encodeKey)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Records (cellOfLanes, cornerLanes, encodeKey)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (StoreConfig, cfgTotalPages, windowPageBytes)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Protocol (Supply (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (Window, windowInsert, windowPalette, windowSize)
@@ -288,22 +287,16 @@ data GatherRefusal
     NoPin !ReaderRefusal
   | -- | The pin the store had just handed out was refused by its own window: a defect.
     PinRefused
-  | -- | The store's runs may hold exact corner contents ('AcceptExactCorners'), which no gather, load, query or regional copy takes:
-    -- nothing was pinned or read.
-    ExactCornersUnread
   deriving stock (Eq, Show)
 
--- | Pin the committed version for an ordinary read, with its window and its version. EVERY READ OF THE LIVE SIDE BEGINS HERE (a gather, a
--- load, a query, a regional build), so a store that accepts exact corner contents is refused before one of them can reach a reader that
--- has no form for them.
-pinOrdinary ∷ Store → Either GatherRefusal (ReaderToken, Store, Window, Word64)
-pinOrdinary store
-  | siExactCorners (storeIdentity store) == AcceptExactCorners = Left ExactCornersUnread
-  | otherwise = case acquireReader store of
-      Left refusal → Left (NoPin refusal)
-      Right (token, pinned) → case (readerWindow pinned token, readerVersion pinned token) of
-        (Right window, Right version) → Right (token, pinned, window, version)
-        _ → Left PinRefused
+-- | Pin the committed version for a read, with its window and its version. Every read of the live side begins here (a gather, a load, a
+-- query, a regional build). A store that accepts exact corner contents is read as any other: each of them has a form for the four lanes.
+pinCommitted ∷ Store → Either GatherRefusal (ReaderToken, Store, Window, Word64)
+pinCommitted store = case acquireReader store of
+  Left refusal → Left (NoPin refusal)
+  Right (token, pinned) → case (readerWindow pinned token, readerVersion pinned token) of
+    (Right window, Right version) → Right (token, pinned, window, version)
+    _ → Left PinRefused
 
 -- | Pin the committed version and begin reading the runs of the columns that meet their ranges.
 startGather ∷ Store → [(Column, Int64, Int64)] → Either GatherRefusal (Store, Gather)
@@ -371,7 +364,7 @@ startGatherWhere floored pin cap store columns = startGatherOf floored pin cap s
 -- | Pin the committed version for a gather of this demand, keeping @asked@ as what it was asked to read.
 startGatherOf ∷ Bool → Int → Int → Store → Demand → [(Column, Int64, Int64)] → Either GatherRefusal (Store, Gather)
 startGatherOf floored pin cap store demand asked = do
-  (token, pinned, window, version) ← pinOrdinary store
+  (token, pinned, window, version) ← pinCommitted store
   Right (pinned, Gather token window demand Nothing pin maxRangeRecords 0 0 [] Nothing cap 0 asked Nothing version False Map.empty floored (pure ()))
 
 -- | A gather on a pin its caller already holds and keeps (a regional build's one committed version):
@@ -613,10 +606,14 @@ supplied closing cfg page window outcome = case reactTo closing JkRead outcome o
   where
     mismatch = Left (HandleDefect "a read job answered with another kind of outcome")
 
--- | The runs of a finished gather, as the bytes it kept them in: 24 a run (two ends and a payload word whose top byte is the kind: 0 air, 1 a mask, 2 an exact
--- cell, 3 a run that only names a void, and whose low bits are the mask or the arena palette's packed cell), in chunks of at most 'chunkRuns' runs of one
+-- | The runs of a finished gather, as the bytes it kept them in: 24 a run (two ends and a payload word), in chunks of at most 'chunkRuns' runs of one
 -- column. It is a value a consumer reads as many times as it needs, each read decoding afresh and holding no list: 'packedRunList' is consumed by ONE fold,
 -- and two folds are two decodings, never one retained list.
+--
+-- THE PAYLOAD WORD of exact corner contents is their four lanes as the store writes them ('cornerLanes'): 16 bits a corner, the north-west
+-- one lowest, each its material's index with its fill above it. Every other kind is told by its lowest 16 bits, which no lane can be, for
+-- each has a fill and the index 0: 'maskKind', 'packedKind' and 'voidKind', with the mask or the arena palette's packed cell from bit 16
+-- up. Air is the word 0. So no bit of a lane is ever read as a kind, and two words are equal exactly when the runs' values are.
 data PackedRuns = PackedRuns !Palette ![(Column, Chunks)]
 
 -- | A column's chunks, newest first: a strict list whose cell holds its chunk's array itself, so that a chunk takes its cell
@@ -684,19 +681,22 @@ unpackRun palette chunk off0 = fromMaybe (error "a gathered run does not unpack:
   where
     unpackAt off =
       let payload = wordAt chunk (off + 16)
-          kind = payload `shiftR` 56
-          low = payload .&. 0x00FFFFFFFFFFFFFF
+          kind = payload .&. 0xFFFF
+          low = payload `shiftR` 16
           !lo = fromIntegral (wordAt chunk off) ∷ Int64
           !hi = fromIntegral (wordAt chunk (off + 8)) ∷ Int64
-       in (\ !body → (lo, hi, body)) <$> case kind of
-            0 → Just BodyAir
-            1 → BodyMask <$> either (const Nothing) Just (mkCornerMask (fromIntegral low))
-            2 → do
-              packed ← either (const Nothing) Just (mkPackedBits (fromIntegral low))
-              cell ← either (const Nothing) Just (unpackCell palette packed)
-              if cell == Air then Nothing else Just (BodyExact cell)
-            3 → Just BodySource
-            _ → Nothing
+       in (\ !body → (lo, hi, body)) <$> bodyOf payload kind low
+    bodyOf payload kind low
+      | payload == 0 = Just BodyAir
+      | kind == maskKind = BodyMask <$> either (const Nothing) Just (mkCornerMask (fromIntegral low))
+      | kind == packedKind = do
+          packed ← either (const Nothing) Just (mkPackedBits (fromIntegral low))
+          cell ← either (const Nothing) Just (unpackCell palette packed)
+          if cell == Air then Nothing else Just (BodyExact cell)
+      | payload == voidKind = Just BodySource
+      | otherwise = do
+          !cell ← cellOfLanes palette payload
+          Just (BodyExact cell)
     wordAt bytes at = foldl' (\acc i → (acc `shiftL` 8) .|. fromIntegral (SBS.index bytes (at + i))) (0 ∷ Word64) [0 .. 7]
 
 -- | How many runs there are, from the sizes of the chunks.
@@ -721,14 +721,13 @@ packedRunKinds (PackedRuns _ kept) = foldl' column (0, 0) kept
     chunk state bytes = foldl' (record bytes) state [0, 24 .. SBS.length bytes - 24]
     -- @before@ is the last run of the column counted or joined: its end and its payload word
     record bytes (counts@(!air, !others), before) off
-      | kind == 3 = (counts, before)
+      | payload == voidKind = (counts, before)
       | before == Just (wordAt off, payload) = (counts, next)
-      | kind == 0 = ((air + 1, others), next)
+      | payload == 0 = ((air + 1, others), next)
       | otherwise = ((air, others + 1), next)
       where
         wordAt at = foldl' (\acc i → (acc `shiftL` 8) .|. fromIntegral (SBS.index bytes (at + i))) (0 ∷ Word64) [0 .. 7]
         payload = wordAt (off + 16)
-        kind = payload `shiftR` 56
         !next = let !end = wordAt (off + 8) in Just (end, payload)
 
 -- | A value of runs from a list of them, for a caller with no gather (a test, a fixture): 'Nothing' for a run that has no packed form.
@@ -774,18 +773,25 @@ keepRuns palette runs kept = go runs kept
       let !chunk = packTriples triples
       Just chunk
 
--- | One run's three words: its lower and upper ends and its kind and payload.
+-- | One run's three words: its lower and upper ends and its payload ('PackedRuns').
 runWords ∷ Palette → Int64 → Int64 → RunBody → Maybe (Word64, Word64, Word64)
 runWords palette lo hi body = (\payload → (fromIntegral lo, fromIntegral hi, payload)) <$> payloadOf
   where
     payloadOf = case body of
       BodyAir → Just 0
-      BodyMask mask → Just ((1 `shiftL` 56) .|. fromIntegral (cornerMaskValue mask))
+      BodyMask mask → Just (maskKind .|. (fromIntegral (cornerMaskValue mask) `shiftL` 16))
+      BodyExact (CornerExact contents) → cornerLanes palette contents
       BodyExact cell → case (cell, packCell palette cell) of
         (Air, _) → Nothing
-        (_, Right packed) → Just ((2 `shiftL` 56) .|. fromIntegral (packedBits packed))
+        (_, Right packed) → Just (packedKind .|. (fromIntegral (packedBits packed) `shiftL` 16))
         (_, Left _) → Nothing
-      BodySource → Just (3 `shiftL` 56)
+      BodySource → Just voidKind
+
+-- | The lowest 16 bits of the payload word of a run that is neither air nor exact corner contents ('PackedRuns').
+maskKind, packedKind, voidKind ∷ Word64
+maskKind = 0x1000
+packedKind = 0x2000
+voidKind = 0x3000
 
 -- | The bytes of up to 'chunkRuns' runs, evaluated.
 packTriples ∷ [(Word64, Word64, Word64)] → ShortByteString

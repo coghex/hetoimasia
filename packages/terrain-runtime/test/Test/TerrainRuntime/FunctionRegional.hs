@@ -6,9 +6,15 @@
 module Test.TerrainRuntime.FunctionRegional
   ( family
   , settledCopies
+  , exactCopies
   , building
   , settledLimits
   , interrupted
+
+    -- * Shared with the other reads of a function arena
+  , exactConfig
+  , pressingWorld
+  , forgetWhole
   ) where
 
 import Control.Concurrent.STM
@@ -20,22 +26,24 @@ import qualified Data.Set as Set
 import Data.Word (Word64)
 import GHC.Clock (getMonotonicTime)
 import Hetoimasia.Terrain.Cell (Cell (..))
-import Hetoimasia.Terrain.Changes (CellReplacement (..))
+import Hetoimasia.Terrain.Changes (CellReplacement (..), ChangeRun (..))
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..))
 import Hetoimasia.Terrain.Discovery (regionKnowledgeAt)
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..), heldChunk, heldRegions, packedChunkBytes)
 import qualified Hetoimasia.Terrain.Query as Q
-import Hetoimasia.Terrain.Residency (Limits, LimitsSpec (..), Revision (..), mkLimits, modelRegions, modelRequests, regionChunkBytes, regionCoord)
+import Hetoimasia.Terrain.Residency (Limits, LimitsSpec (..), Model, Revision (..), fundExactCorners, mkLimits, modelRegions, modelRequests, regionChunkBytes, regionCoord)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Backed.Reads
-import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (RegionCopy (..), RegionSnapshot (..))
+import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (RegionCopy (..), RegionSnapshot (..), generatedReservation)
 import Hetoimasia.Terrain.Runtime.Backed.Port (StoragePort (..))
 import Hetoimasia.Terrain.Runtime.Settlement
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (NativeOp (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (Errno (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (EditBankSpec (..), defaultEditBankSpec)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Format (ExactCorners (..))
 import Test.Hspec hiding (after, before)
+import Test.TerrainRuntime.ExactCells (fourCorners, fundedPort, marker, placeCells, withMore)
 import Test.TerrainRuntime.Fixtures
 import Test.TerrainRuntime.FunctionArena.Rig
 import Test.TerrainRuntime.FunctionEdits (block)
@@ -97,6 +105,63 @@ settledCopies = do
       restIdle svc lease
       forM_ regions $ \r → wrong snapshot r edited `shouldBe` []
       (map (\(x, y, z) → regionCellKnowledge snapshot (tile x y z)) (concatMap cellsOf regions) == before) `shouldBe` True
+      settleChecks svc
+
+-- | Copies of an arena whose cells may hold exact corner contents, and what they are charged.
+exactCopies ∷ Spec
+exactCopies = do
+  it "copies cells of four materials whole, as terrain, as changes over the held ground and cell by cell, and a change of one fill alone is in the next copy and not in the one before it" $ do
+    rig ← newRig
+    withRigServicePort rig exactConfig noProbe fundedPort $ \svc → guarded svc $ \taken → do
+      client ← okOf (registerClient svc)
+      lease ← okOf (openGeneratedArena svc client "main" (withMore (generatorOver rig pressingWorld))) >>= await svc >>= expectSuccess
+      placeCells svc lease 1 [((0, 0, 35), block "dirt", marker 1), ((1, 0, 50), Air, marker 2)]
+      let regions = [region 0 0 0, region 0 0 1]
+          edited top at = case at of
+            (0, 0, 35) → materialOf (fourCorners top)
+            (1, 0, 50) → materialOf (fourCorners 2)
+            _ → untouched at
+          holds snapshot top = do
+            regionTerrain snapshot (region 0 0 0) `shouldBe` PartReady []
+            regionTerrain snapshot (region 0 0 1) `shouldBe` PartReady [(column 0 0, range 35 36, Exact (fourCorners top)), (column 1 0, range 50 51, Exact (fourCorners 2))]
+            forM_ regions $ \r → do
+              wrong snapshot r (edited top) `shouldBe` []
+              overGround snapshot r (edited top) `shouldBe` []
+          placements = [CellReplacement (tile 0 0 35) (block "dirt") (fourCorners 1), CellReplacement (tile 1 0 50) Air (fourCorners 2)]
+      snapshot ← regionBorrowSnapshot <$> warmCopy taken lease regions
+      holds snapshot 1
+      knownAsKernel rig [placements] snapshot
+      knownAsService svc lease snapshot
+      let known = concatMap (knownAt snapshot) regions
+      placeCells svc lease 2 [((0, 0, 35), marker 1, marker 3)]
+      restIdle svc lease
+      later ← regionBorrowSnapshot <$> warmCopy taken lease regions
+      holds later 3
+      (concatMap (knownAt later) regions == known) `shouldBe` True
+      -- the two copies are charged what each holds, and the older answers as it was taken once its chunks have left memory
+      charges ← chargesOf svc
+      Set.fromList charges `shouldBe` Set.fromList (map regionSnapshotFootprint [snapshot, later])
+      charges `shouldSatisfy` all (<= generatedReservation AcceptExactCorners 2)
+      forget svc lease regions
+      holds snapshot 1
+      settleChecks svc
+
+  it "reserves a region's 8,192 runs at eleven bytes, admits a copy its bank funds to the byte and refuses it one byte short, holding nothing" $ do
+    -- a region, its largest chunk and one region's build scratch, beside an ordinary arena's
+    (generatedReservation AcceptExactCorners 1, generatedRegionSnapshotReservation 1) `shouldBe` (3459144, 3418184)
+    let idleOf svc rig = openGenerated svc rig "main" >>= \(_, lease) → restIdle svc lease >> pure lease
+        serving config body = newRig >>= \rig → withRigServicePort rig config noProbe fundedPort (\svc → guarded svc (\taken → idleOf svc rig >>= body svc taken))
+        need = pendingRecord + generatedReservation AcceptExactCorners 2
+        regions = [region 0 0 0, region 0 0 1]
+    base ← serving defaultConfig (\svc _ _ → retained svc)
+    serving defaultConfig {configRetainedBytes = base + need} $ \svc taken lease → do
+      snapshot ← regionBorrowSnapshot <$> borrowOf taken lease regions
+      regionSnapshotRegions snapshot `shouldBe` regions
+      settleChecks svc
+    serving defaultConfig {configRetainedBytes = base + need - 1} $ \svc _ lease → do
+      held ← accountsOf svc
+      refusedWith <$> requestRegionSnapshot svc lease regions `shouldReturn` Just (RefusedBusy BusyRetained)
+      accountsOf svc `shouldReturn` held
       settleChecks svc
 
 -- | Copies while they build: their threads, charges, shared hand, failed and cancelled calls.
@@ -489,13 +554,22 @@ openPressing svc rig = do
 -- | Read cells of chunks far away, each chunk once and each as large as a chunk can be ('pressingWorld'), until none of the given ones is in
 -- memory. Their number bounds the wait.
 forget ∷ Service → ArenaLease → [RegionCoord] → IO ()
-forget svc lease regions = go [tile (16 * (farFrom + x)) (16 * (farFrom + y)) 4 | y ← [0 .. 31], x ← [0 .. 63]]
+forget svc lease = pressUntil svc lease . chunksGone
+  where
+    chunksGone regions m = null [() | i ← modelRegions m, regionCoord i `elem` regions, regionChunkBytes i /= Nothing]
+
+-- | The same until nothing of the given regions is resident: neither a chunk nor detail.
+forgetWhole ∷ Service → ArenaLease → [RegionCoord] → IO ()
+forgetWhole svc lease regions = pressUntil svc lease (null . filter ((`elem` regions) . regionCoord) . modelRegions)
+
+pressUntil ∷ Service → ArenaLease → (Model → Bool) → IO ()
+pressUntil svc lease gone = go [tile (16 * (farFrom + x)) (16 * (farFrom + y)) 4 | y ← [0 .. 31], x ← [0 .. 63]]
   where
     go = \case
       [] → expectationFailure "the chunks did not leave memory"
       far : rest → do
         m ← inspectModel svc
-        if null [() | i ← modelRegions m, regionCoord i `elem` regions, regionChunkBytes i /= Nothing]
+        if gone m
           then pure ()
           else readCellPatient svc lease far >> go rest
 
@@ -559,6 +633,14 @@ evictingConfig = defaultConfig {configLimits = limitsOf (over (smallest + 8 * ch
   where
     over bytes = regionalSpec {specResidentBytes = bytes}
     smallest = until (\bytes → either (const False) (const True) (mkLimits (over bytes))) (+ 100) 1000
+
+-- | 'evictingConfig' for a service that funds exact corner contents, with the command slots and the room beside its smallest bank that
+-- the batches of 'answersOf' take.
+exactConfig ∷ Config
+exactConfig = defaultConfig {configLimits = limitsOf (over (smallest + 64 * chunkFigure))}
+  where
+    over bytes = regionalSpec {specResidentBytes = bytes, specQueuedCommands = 128}
+    smallest = until (\bytes → either (const False) (const True) (mkLimits (over bytes) >>= fundExactCorners)) (+ 100) 1000
 
 -- | The default configuration with this many reader pins an arena.
 readersConfig ∷ Integer → Config

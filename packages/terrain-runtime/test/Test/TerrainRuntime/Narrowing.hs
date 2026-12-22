@@ -28,7 +28,7 @@ import Hetoimasia.Terrain.Palette (emptyPalette, internMaterial)
 import Hetoimasia.Terrain.Query (Occupied, Run (..), mkOccupied, occupiedLevel)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..), modelJobs, modelRegions, regionCoord)
 import Hetoimasia.Terrain.Runtime
-import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (packTerrain, regionEntryBytes, shortBytes, terrainRunBytes, unpackTerrain, worstRegionBytes)
+import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (packTerrain, regionEntryBytes, shortBytes, terrainRunBytes, unpackTerrain, worstExactRegionBytes, worstRegionBytes)
 import Hetoimasia.Terrain.Runtime.Settlement
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (NativeOp (..))
 import Hetoimasia.Terrain.Shape (Corner (..), CornerMask, mkCornerMask)
@@ -520,6 +520,23 @@ taggedRuns = do
       unpackTerrain pal held (SBS.pack [0, 1, 5, 5, 0]) `shouldBe` Nothing
       unpackTerrain pal held (SBS.pack [0, 1, 31, 33, 0]) `shouldBe` Nothing
       fmap length (unpackTerrain pal held (SBS.pack [0, 1, 31, 32, 0])) `shouldBe` Just 1
+    it "carries exact corner contents under a tag of their own, eight bytes of four lanes, and refuses every malformed one" $ do
+      let held = region 0 0 0
+          names = ["slab", "ash", "clay", "slate"]
+          material' name = either (error . show) id (mkMaterialId name)
+          wide = foldl' (\p name → either (error . show) snd (internMaterial (material' name) p)) emptyPalette names
+          corners fill = either (error . show) id (mkCornerCell [(NorthWest, material' "ash", FullCorner), (NorthEast, material' "clay", PartialCorner fill), (SouthEast, material' "slate", PartialCorner 15)])
+          runs = [(column 1 2, z, z + 1, D.BodyExact (corners (1 + fromInteger z `mod` 15))) | z ← [0 .. 31]]
+          packed = packTerrain wide held [(c, fromInteger lo, fromInteger hi, body) | (c, lo, hi, body) ← runs]
+          packedRun lanes = unpackTerrain wide held (SBS.pack ([0, 1, 4, 5, 17] <> lanes))
+      -- each is a run of its own, whichever corner's fill it differs in, in eleven bytes
+      fmap SBS.length packed `shouldBe` Just (2 + 32 * 11)
+      fmap (unpackTerrain wide held) packed `shouldBe` Just (Just [(c, range lo hi, fromMaybe (error "changes a cell") (D.bodyRetained body)) | (c, lo, hi, body) ← runs])
+      -- the lanes SW, SE, NE, NW, high byte first: an index in the low 12 bits and a fill above them, zero of both an open corner
+      fmap (map (\(_, _, run) → run)) (packedRun [0x00, 0x00, 0xf0, 0x04, 0x50, 0x03, 0x00, 0x02]) `shouldBe` Just [fromMaybe (error "changes a cell") (D.bodyRetained (D.BodyExact (corners 5)))]
+      -- no corner, a fill of no material, a material the palette does not assign, one full material (an ordinary cell's), and a cut cell
+      forM_ [replicate 8 0, [0, 0, 0, 0, 0x50, 0, 0, 2], [0, 0, 0, 0, 0, 5, 0, 2], [0, 0, 0, 0, 0x0f, 0xff, 0, 2], [0, 0, 0, 0, 0, 2, 0, 2], [0, 0xf0, 4, 0x50, 3, 0, 2]] $ \lanes →
+        (lanes, packedRun lanes) `shouldBe` (lanes, Nothing)
     it "has no packed form for an exact cell of a material the palette does not assign" $ do
       let iceCell = CornerSolid (either (error . show) id (mkMaterialId "ice")) (mask 9)
       packTerrain pal (region 0 0 0) [(column 0 0, 0, 1, D.BodyExact iceCell)] `shouldBe` Nothing
@@ -536,6 +553,12 @@ taggedRuns = do
           packedWidest = fromMaybe (error "a widest region packs") (packTerrain pal held [(c, fromInteger lo, fromInteger hi, body) | (c, lo, hi, body) ← widest])
       SBS.length packedWidest `shouldBe` 256 * (2 + terrainRunBytes * 32)
       regionEntryBytes + shortBytes (SBS.length packedWidest) + knowledgeWorst `shouldBe` worstRegionBytes
+      -- where cells may hold exact corner contents, every level may hold some
+      let mixed = either (error . show) id (mkCornerCell [(NorthWest, either (error . show) id (mkMaterialId "slab"), PartialCorner 3)])
+          packedMixed = fromMaybe (error "a widest region packs") (packTerrain pal held [(c, fromInteger lo, fromInteger hi, D.BodyExact mixed) | (c, lo, hi, _) ← widest])
+      SBS.length packedMixed `shouldBe` 256 * (2 + 11 * 32)
+      regionEntryBytes + shortBytes (SBS.length packedMixed) + knowledgeWorst `shouldBe` worstExactRegionBytes
+      worstExactRegionBytes `shouldBe` 107792
 
 -- | A client with a named arena over 'slopedGround'.
 openSloped ∷ Service → IO (Client, ArenaLease)

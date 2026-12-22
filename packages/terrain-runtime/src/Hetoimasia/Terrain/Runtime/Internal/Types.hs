@@ -1,4 +1,5 @@
 {-# LANGUAGE PatternSynonyms #-}
+{-# LANGUAGE ViewPatterns #-}
 
 -- | The service's types: authorities, requests, the settlement seam, the
 -- configuration and the one state record the transactions share.
@@ -66,7 +67,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Types
   , Service (..)
 
     -- * Commands and requests
-  , Cmd (..)
+  , Cmd (.., CColumn)
   , Staged (..)
   , CreatorBasis (..)
   , creatorBasisOf
@@ -82,6 +83,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Types
   , readRecordBytes
   , columnRunsCharged
   , columnRecordBytes
+  , columnRunBytes
   , ReqPhase (..)
   , StagedRead (..)
   , stagedReadOf
@@ -145,6 +147,8 @@ module Hetoimasia.Terrain.Runtime.Internal.Types
   , ArenaGround (..)
   , arenaRecipe
   , arenaGenerator
+  , arenaExactCorners
+  , keepCredit
   , Generator (..)
   , GenChunks (..)
   , noGenChunks
@@ -220,7 +224,7 @@ import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord, axisValue)
 import Hetoimasia.Terrain.Generated (ChunkFailure, Chunks, GeneratedError, GeneratedSource, PackedChunk, noChunks)
 import Hetoimasia.Terrain.Palette (Palette, PaletteError)
-import Hetoimasia.Terrain.Query (Occupied, occupiedLevel, QueryError, QueryLimits (limitReturnedRuns), Run, returnedRunBytes)
+import Hetoimasia.Terrain.Query (Occupied, occupiedLevel, QueryError, QueryLimits (limitReturnedRuns), Run, returnedExactRunBytes, returnedRunBytes)
 import Hetoimasia.Terrain.Shape (CornerMask)
 import Hetoimasia.Terrain.Residency
   ( ArenaId (..)
@@ -256,8 +260,9 @@ import Hetoimasia.Terrain.Runtime.Internal.Receipts (PackedRequest, ReceiptTable
 import Hetoimasia.Terrain.Runtime.Receipt (OperationId)
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Service (Backing, StorageService, Ticket)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (Admission, EditBankError, EditBankSpec, Grant)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo, StoreIdentity)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Condition, GrowthProposal, GrowthView, Store, growthView, storeConfig, storeHeader)
+import Hetoimasia.Terrain.Runtime.Backed.Port (ExactPort)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Format (ExactCorners (..), PageNo, StoreIdentity (siExactCorners))
+import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Condition, GrowthProposal, GrowthView, Store, growthView, storeConfig, storeIdentity, storeHeader)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (CapacityWhy)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (StoreConfig, StoreSpec)
 import qualified Hetoimasia.Terrain.Runtime.Store.Internal.State as StoreState
@@ -822,6 +827,8 @@ data Service = Service
     serviceCompileBank ∷ !Word64
   , -- | The port's test refusal of a build step ('Hetoimasia.Terrain.Runtime.Backed.Port.spBuildRefusal').
     serviceBuildRefusal ∷ !(STM (Maybe CapacityWhy))
+  , -- | The port's setting for exact corner contents ('Hetoimasia.Terrain.Runtime.Backed.Port.spExact').
+    serviceExact ∷ !ExactPort
   }
 
 -- ---------------------------------------------------------------------------
@@ -831,7 +838,7 @@ data Service = Service
 data Cmd
   = -- | An open: the name, the validated source, the creating client, and the allowance of the arena's store
     -- (the service's own, or the one the open named, validated by the same rules at admission).
-    COpen !Text !ArenaGround !Word64 !StoreConfig
+    COpen !Text !ArenaGround !ExactCorners !Word64 !StoreConfig
   | -- | An attach by name for this client.
     CAttach !Text !Word64
   | -- | An attach through a live creator lease (its identity) rather than a name, for this client: it issues a nonowner lease.
@@ -839,8 +846,11 @@ data Cmd
   | -- | A cell read, with its column's sky level when it was asked (a read over a function arena that meets the stated levels). The
     -- tile and the sky level are unpacked into the command, so a staged read's record keeps its bound ('ReadSky').
     CCell {-# UNPACK #-} !TileCoord {-# UNPACK #-} !ReadSky
-  | -- | A column read, with its column's sky level as a cell read keeps it, its range and sky level unpacked as a cell read's are.
-    CColumn !Column {-# UNPACK #-} !ZRange {-# UNPACK #-} !ReadSky
+  | -- | A column read ('CColumn'), with its column's sky level as a cell read keeps it, its range and sky level unpacked as a cell
+    -- read's are. Which of the two constructors it has tells whether its arena's cells may hold exact corner contents, which its
+    -- record's charge follows ('columnRecordBytes'): a field for it would be a word more in the record of every column read.
+    COrdinaryColumn !Column {-# UNPACK #-} !ZRange {-# UNPACK #-} !ReadSky
+  | CExactColumn !Column {-# UNPACK #-} !ZRange {-# UNPACK #-} !ReadSky
   | CSurface !Column
   | -- | A surface read over a function arena: its column, the levels @[lo, hi)@ its answer can lie in, which are its whole demand
     -- (from the level under the stated lowest, or the stated lowest where the column has none, up to its column's sky level; empty
@@ -895,6 +905,22 @@ data Cmd
   | -- | An identity conflict, fixed at its admission.
     CConflicted
 
+-- | A column read: its column, range and sky level, and whether its arena's cells may hold exact corner contents.
+pattern CColumn ∷ Column → ZRange → ReadSky → ExactCorners → Cmd
+pattern CColumn column range sky exact ← (columnRead → Just (column, range, sky, exact))
+  where
+    CColumn column range sky = \case
+      RefuseExactCorners → COrdinaryColumn column range sky
+      AcceptExactCorners → CExactColumn column range sky
+
+{-# COMPLETE COpen, CAttach, CAttachFrom, CCell, CGeneratedSurface, CNarrow, CReplace, CSettledReplace, CSettledRead, COvertaken, CAnswered, CKnowledge, CGeneratedKnowledge, CRegions, CEdited, CEditedRead, CEditedSettled, CGrow, CRetry, CReplayed, CConflicted, CSurface, CRemove, CColumn #-}
+
+columnRead ∷ Cmd → Maybe (Column, ZRange, ReadSky, ExactCorners)
+columnRead = \case
+  COrdinaryColumn column range sky → Just (column, range, sky, RefuseExactCorners)
+  CExactColumn column range sky → Just (column, range, sky, AcceptExactCorners)
+  _ → Nothing
+
 -- | The accounted bytes the service's own record of a request holds, charged to the retained bank until it is taken, discarded
 -- or cancelled: a read's record ('readRecordBytes') for a cell, surface, knowledge or regional snapshot read until its answer is
 -- settled, a column read's, which also covers the runs its answer can hold ('columnRecordBytes', under the service's query
@@ -906,7 +932,7 @@ data Cmd
 recordBytesOf ∷ QueryLimits → Cmd → Word64
 recordBytesOf limits = \case
   CCell {} → readRecordBytes
-  CColumn _ range _ → columnRecordBytes limits range
+  CColumn _ range _ exact → columnRecordBytes exact limits range
   CSurface {} → readRecordBytes
   CGeneratedSurface {} → readRecordBytes
   CKnowledge {} → readRecordBytes
@@ -960,11 +986,18 @@ columnRunsCharged ∷ QueryLimits → ZRange → Int
 columnRunsCharged limits range = fromInteger (min (zRangeLevels range) (toInteger (max 0 (limitReturnedRuns limits))))
 
 -- | The record of a column read, from its admission until its answer is settled: a read's record ('readRecordBytes') and
--- 'returnedRunBytes' for each run it is charged for ('columnRunsCharged'). It is the same in every state the read passes through,
+-- 'returnedRunBytes' for each run it is charged for ('columnRunsCharged'), or 'returnedExactRunBytes' over an arena whose cells may hold
+-- exact corner contents, whose answer keeps them compactly in every run. It is the same in every state the read passes through,
 -- staged with its grant withheld and read again when stale included, so a column never asks the retained bank for more after it is
 -- admitted.
-columnRecordBytes ∷ QueryLimits → ZRange → Word64
-columnRecordBytes limits range = readRecordBytes + fromIntegral returnedRunBytes * fromIntegral (columnRunsCharged limits range)
+columnRecordBytes ∷ ExactCorners → QueryLimits → ZRange → Word64
+columnRecordBytes exact limits range = readRecordBytes + fromIntegral (columnRunBytes exact) * fromIntegral (columnRunsCharged limits range)
+
+-- | The most bytes one run of a column's answer holds, by whether the arena's cells may hold exact corner contents.
+columnRunBytes ∷ ExactCorners → Int
+columnRunBytes = \case
+  RefuseExactCorners → returnedRunBytes
+  AcceptExactCorners → returnedExactRunBytes
 
 -- | Prepared work, tagged with the incarnation and revision it was built for. A read's staged answer is not kept here: it is kept in
 -- its request's phase ('ReqPhase').
@@ -1329,9 +1362,10 @@ data RequestCensus = RequestCensus !Int !Bool !Bool !Bool !Bool !Int !RecordKind
 -- | What kind of record the service holds for a request: about a replacement (pending, overtaken or settled), a receipt's
 -- replay or an identity conflict still waiting, a delivered replay not yet taken, a read of whether regions were edited (the
 -- regions it is charged for, and whether its host prepares its settlement: its charge's inputs), a column read not yet settled
--- (the runs it is charged for, 'columnRunsCharged'), a cell, surface, knowledge or regional snapshot read (pending, staged or
+-- (the runs it is charged for, 'columnRunsCharged'; one over an arena whose cells may hold exact corner contents apart, for its runs
+-- are charged more), a cell, surface, knowledge or regional snapshot read (pending, staged or
 -- settled) or a settled column, or any other.
-data RecordKind = RecordOther | RecordReplacement | RecordReplay | RecordConflict | RecordDelivered | RecordEdited !Int !Bool | RecordRead | RecordColumn !Int
+data RecordKind = RecordOther | RecordReplacement | RecordReplay | RecordConflict | RecordDelivered | RecordEdited !Int !Bool | RecordRead | RecordColumn !Int | RecordExactColumn !Int
   deriving stock (Eq, Show)
 
 censusRegions ∷ RequestCensus → Int
@@ -1396,8 +1430,8 @@ data Arena = Arena
     arenaGround ∷ !ArenaGround
   , arenaPalette ∷ !Palette
   , arenaResident ∷ !Resident
-  , -- | For each resident region edits have shrunk, the bytes its model charge has beyond its detail ('chargeEdit'): written
-    -- by the publication decision of an edit, dropped with the region's detail.
+  , -- | For each resident region edits have shrunk, or loads that may keep exact corner contents, the bytes its model charge has beyond
+    -- its detail ('chargeEdit'): written by the publication decision of an edit and a load's completion ('keepCredit'), dropped with the region's detail.
     arenaShrunk ∷ !(Map RegionCoord Word64)
   , -- | The committed store: roots, header (the authority), reader pins, the one
     -- active transaction's claim and the pause conditions. Written by the owner only:
@@ -1435,6 +1469,14 @@ arenaRecipe ∷ Arena → Maybe Source
 arenaRecipe arena = case arenaGround arena of
   RecipeSource source → Just source
   FunctionSource _ → Nothing
+
+-- | Whether an arena's cells may hold exact corner contents: what its store's identity says, fixed at its open.
+arenaExactCorners ∷ Arena → ExactCorners
+arenaExactCorners = siExactCorners . storeIdentity . arenaStore
+
+-- | A region's credit as 'arenaShrunk' holds it: none is no entry.
+keepCredit ∷ RegionCoord → Word64 → Map RegionCoord Word64 → Map RegionCoord Word64
+keepCredit region credit = if credit == 0 then Map.delete region else Map.insert region credit
 
 -- | The generator of an arena over a function.
 arenaGenerator ∷ Arena → Maybe Generator
@@ -1775,6 +1817,8 @@ newtype PressureMark = PressureMark [Word64]
 -- reservation is asked for, so the reserved file's pages carry it) and its phase.
 data OpenTask = OpenTask
   { openGround ∷ !ArenaGround
+  , -- | Whether its cells may hold exact corner contents: what its store's identity is made with.
+    openExact ∷ !ExactCorners
   , -- | The arena's store configuration: what its reservation asks for and its first store is built with.
     openStore ∷ !StoreConfig
   , openPhase ∷ !OpenPhase

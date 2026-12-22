@@ -58,7 +58,7 @@
 -- function; 'chunkGround' reads every column from its held chunk and the stated levels alone, with no sky level of the caller's.
 -- 'materializeReusing' materializes over such a source and keeps the detail already resident as it is, reading the
 -- source only for the levels no segment holds, so a load needs no chunk its own levels do not; 'materializeReusingOrdinary' is
--- the same for a service whose reservations cover ordinary cells only, and refuses exact corner contents. 'dropChunk' stops holding one
+-- the same for an arena whose reservations cover ordinary cells only, and refuses exact corner contents. 'dropChunk' stops holding one
 -- chunk. None of them changes an answer the reads above give.
 --
 -- == Ground held outside the source's continuation

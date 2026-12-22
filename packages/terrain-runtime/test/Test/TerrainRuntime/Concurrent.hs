@@ -242,6 +242,7 @@ entries =
       "delivered copies compared with the settled service, and requests refused before admission"
       [ Within FunctionRegional.family
           [ FirstPassOnly FunctionRegional.settledCopies
+          , FirstPassOnly FunctionRegional.exactCopies
           , Repeated FunctionRegional.building
           , FirstPassOnly FunctionRegional.settledLimits
           , Repeated FunctionRegional.interrupted
@@ -281,6 +282,7 @@ entries =
           , Repeated Regional.buildingSpec
           , Within Regional.retentionFamily
               [ Repeated Regional.betweenRegionsSpec
+              , FirstPassOnly Regional.fullExactSpec
               , FirstPassOnly Regional.deliveredFootprintSpec
               , Repeated Regional.replacedWindowSpec
               ]

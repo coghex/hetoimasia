@@ -14,11 +14,12 @@ module Test.TerrainRuntime.FunctionGround
 
 import Control.Concurrent (ThreadId, myThreadId)
 import Control.Concurrent.STM
+import Control.DeepSeq (NFData)
 import Control.Monad (forM_, void)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Word (Word64)
-import Hetoimasia.Terrain.Cell (Column, Occupant (..), contentsCorners, materialIdString)
+import Hetoimasia.Terrain.Cell (Cell (..), Column, Occupant (..), cellOccupant, contentsCorners, materialIdString, zRangeHi, zRangeLo)
 import Hetoimasia.Terrain.Changes (emptyChanges)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), axisMinValue, axisValue)
 import qualified Hetoimasia.Terrain.Generated as G
@@ -49,8 +50,12 @@ import Hetoimasia.Terrain.Residency
   )
 import Hetoimasia.Terrain.Runtime
 import Test.Hspec
+import Test.TerrainRuntime.ExactCells (fourCorners, fundedPort, marker, placeCells, withMore)
 import Test.TerrainRuntime.Fixtures
 import Test.TerrainRuntime.FunctionArena.Rig
+import Test.TerrainRuntime.FunctionEdits (block, readColumn, readKnowledge)
+import Test.TerrainRuntime.FunctionRegional (exactConfig, forgetWhole, pressingWorld)
+import Test.TerrainRuntime.RevealChain (restIdle)
 import Test.TerrainRuntime.Usage (usageDisagreements)
 
 -- | The group every example of this module is in; "Test.TerrainRuntime.Concurrent" composes the fragments below in it.
@@ -400,7 +405,7 @@ views = do
 -- Snapshots
 
 snapshots ∷ Spec
-snapshots =
+snapshots = do
   it "gives a snapshot's loaded cells; under a full bank a pinned region's chunk is dropped alone, the snapshot still gives them and the detail stays charged, and a later read generates the chunk again" $ do
     rig ← newRig
     withRigService rig (generatedConfig 1 (smallestResident 1)) $ \svc → do
@@ -421,11 +426,65 @@ snapshots =
       chunkCallsOf rig droppedRegion `shouldReturn` calls + 1
       settleChecks svc
 
+  it "answers cells of four materials whole in every read, over the generator's ground and in the air above it, tells one from another of the same shape by a fill alone, keeps a held snapshot's, and answers them again once their region has left memory" $ do
+    rig ← newRig
+    withRigServicePort rig exactConfig noProbe fundedPort $ \svc → do
+      (_, lease) ← openGeneratedWith svc (withMore (generatorOver rig pressingWorld))
+      let home = region 0 0 1
+          dirt = block "dirt"
+          readsAs replacedAt33 = do
+            forM_ [(33, fourCorners replacedAt33), (34, dirt), (45, fourCorners 2), (44, Air), (46, Air)] $ \(z, expected) →
+              (z,) . cellValue <$> readCell svc lease (tile 0 0 z) `shouldReturn` (z, expected)
+            runs ← columnAnswerRuns <$> readColumn svc lease (column 0 0) (range 30 48)
+            [(zRangeLo (Q.runRange r), zRangeHi (Q.runRange r), Q.runCell r) | r ← runs]
+              `shouldBe` [(30, 33, dirt), (33, 34, fourCorners replacedAt33), (34, 36, dirt), (36, 45, Air), (45, 46, fourCorners 2), (46, 48, Air)]
+            top ← surfaceTop <$> (okOf (surfaceAt svc lease (column 0 0)) >>= await svc >>= expectSuccess)
+            fmap (\o → (toInteger (axisValue (Q.occupiedLevel o)), Just (Q.occupiedOccupant o))) top `shouldBe` Just (45, fst <$> cellOccupant (fourCorners 2))
+          known = mapM (readKnowledge svc lease . tile 0 0) [32 .. 46]
+      placeCells svc lease 1 [((0, 0, 33), dirt, marker 1), ((0, 0, 45), Air, marker 2)]
+      readsAs 1
+      restIdle svc lease
+      knownBefore ← known
+      okOf . withSnapshot svc lease [home] $ \snapshot → do
+        [snapshotCell snapshot (tile 0 0 z) | z ← [33, 45]] `shouldBe` map (Known . fourCorners) [1, 2]
+        -- one corner's fill alone changes: every live read tells it, the held snapshot answers as it was taken
+        placeCells svc lease 2 [((0, 0, 33), marker 1, marker 3)]
+        readsAs 3
+        [snapshotCell snapshot (tile 0 0 z) | z ← [33, 45]] `shouldBe` map (Known . fourCorners) [1, 2]
+      restIdle svc lease
+      -- and no opening moved: what is known of the cells around them is what it was
+      known `shouldReturn` knownBefore
+      forgetWhole svc lease [home]
+      readsAs 3
+      -- equal complete cells join, and only those
+      placeCells svc lease 3 [((0, 0, 34), dirt, marker 3)]
+      joined ← columnAnswerRuns <$> readColumn svc lease (column 0 0) (range 33 36)
+      [(zRangeLo (Q.runRange r), zRangeHi (Q.runRange r), Q.runCell r) | r ← joined] `shouldBe` [(33, 35, fourCorners 3), (35, 36, dirt)]
+      settleChecks svc
+
+  it "charges a region whose cells of four materials were loaded apart and then joined no more than it has held, through a later replacement and removal" $ do
+    rig ← newRig
+    let limits = either (error . show) id (mkLimits (generatedSpec 4 (256 * 1024 * 1024)) {specExtentX = 1, specExtentY = 1, specExtentZ = 3})
+        ground z = maybe Air block (expectedCell 0 0 z)
+    withRigServicePort rig defaultConfig {configLimits = limits} noProbe fundedPort $ \svc → do
+      (_, lease) ← openGeneratedWith svc (withMore (generatorOver rig uniformWorld))
+      let place n z = placeCells svc lease n [((0, 0, z), ground z, marker (fromIntegral n))]
+          charged = restIdle svc lease >> (\m → [regionBytes i | i ← modelRegions m, regionCoord i == region 0 0 0]) <$> inspectModel svc
+      place 1 0
+      place 2 2
+      apart ← charged
+      place 3 1
+      charged `shouldReturn` apart
+      void (removeCell' svc lease (tile 0 0 1))
+      charged `shouldReturn` apart
+      forM_ [(0, fourCorners 1), (1, Air), (2, fourCorners 2)] $ \(z, expected) → cellValue <$> readCell svc lease (tile 0 0 z) `shouldReturn` expected
+      settleChecks svc
+
 -- ---------------------------------------------------------------------------
 -- Helpers
 
 -- | A client with an arena named "main" over the given generator.
-openGeneratedWith ∷ Service → GeneratorSpec Mat → IO (Client, ArenaLease)
+openGeneratedWith ∷ (Bounded m, Enum m, NFData m) ⇒ Service → GeneratorSpec m → IO (Client, ArenaLease)
 openGeneratedWith svc spec' = do
   client ← okOf (registerClient svc)
   lease ← okOf (openGeneratedArena svc client "main" spec') >>= await svc >>= expectSuccess

@@ -30,14 +30,16 @@ import Data.List (sort)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Word (Word64)
-import Hetoimasia.Terrain.Cell (zRangeHi, zRangeLo)
+import Hetoimasia.Terrain.Cell (Cell (CornerSolid), cellOccupant, mkMaterialId, zRangeHi, zRangeLo)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..))
 import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..))
-import Hetoimasia.Terrain.Query (Run (..))
+import Hetoimasia.Terrain.Query (Run (..), occupiedOccupant)
 import Hetoimasia.Terrain.Residency (RequestInfo (..), commandRecordBytes, limitHoldRegions, modelRequests)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Settlement
+import Hetoimasia.Terrain.Shape (mkCornerMask)
 import Test.Hspec
+import Test.TerrainRuntime.ExactCells (fourCorners, fundedPort, marker, placeCells, withMore)
 import Test.TerrainRuntime.Fixtures
 import Test.TerrainRuntime.Heap (Retained (..), retainedDataBeside)
 import Test.TerrainRuntime.Output (printLine)
@@ -63,7 +65,14 @@ data Case = Case
   , caseRunsCharged ∷ Word64
   -- ^ The runs the service's record is charged for: for a column the levels its range asks for, at most the returned-run limit;
   -- none for another read.
+  , caseWritten ∷ [((Integer, Integer, Integer), Int)]
+  -- ^ The cells of four materials written before the read, by number ('fourCorners'), in place of solid soil: with any, the
+  -- service funds exact corner contents and the arena may hold them.
   }
+
+-- | A case of an ordinary arena, over which nothing is written.
+ordinary ∷ String → GeneratorSpec Ground → (Service → Endpoint → ArenaLease → IO (Either Refused Request)) → Int → Int → [(String, Int)] → (Answer → Expectation) → Word64 → Word64 → Case
+ordinary name source submit demanded regions answer reached bound runs = Case name source submit demanded regions answer reached bound runs []
 
 spec ∷ Spec
 spec = describe "A staged read's record, waiting for its host's grant" $
@@ -77,14 +86,18 @@ spec = describe "A staged read's record, waiting for its host's grant" $
 -- and of 'manyRegions', a sample and not the most one can name. A cell, a surface and what is known of a cell have one size.
 cases ∷ [Case]
 cases =
-  [ Case "a cell" groundSpec (\svc ep lease → cellWith svc ep lease (tile 3 3 0)) 1 0 [("ACell", 1), ("CornerSolid", 1)] (\case ACell _ → pure (); other → unexpected other) 256 0
-  , Case "a surface" groundSpec (\svc ep lease → surfaceWith svc ep lease (column 3 3)) 1 0 [("ASurface", 1)] (\case ASurface _ → pure (); other → unexpected other) 312 0
-  , Case "what is known of a cell" groundSpec (\svc ep lease → knowledgeWith svc ep lease (tile 3 3 1)) 1 0 [("AKnowledge", 1)] (\case AKnowledge _ → pure (); other → unexpected other) 296 0
-  , Case "a column of one level" groundSpec (\svc ep lease → columnWith svc ep lease (column 3 3) (range 0 1)) 1 0 [("AColumn", 1), ("Run", 1)] (columnReached (0, 1) 1) (columnBound 1) 1
-  , Case "a column of 8,192 levels over 257 regions answering 1,024 runs" alternating (\svc ep lease → columnWith svc ep lease (column 0 0) (range 16 8208)) 257 0 [("AColumn", 1), ("Run", 1024)] (columnReached (16, 8208) 1024) (columnBound 1024) 1024
+  [ ordinary "a cell" groundSpec (\svc ep lease → cellWith svc ep lease (tile 3 3 0)) 1 0 [("ACell", 1), ("CornerSolid", 1)] (\case ACell _ → pure (); other → unexpected other) 256 0
+  , ordinary "a surface" groundSpec (\svc ep lease → surfaceWith svc ep lease (column 3 3)) 1 0 [("ASurface", 1)] (\case ASurface _ → pure (); other → unexpected other) 312 0
+  , ordinary "what is known of a cell" groundSpec (\svc ep lease → knowledgeWith svc ep lease (tile 3 3 1)) 1 0 [("AKnowledge", 1)] (\case AKnowledge _ → pure (); other → unexpected other) 296 0
+  , ordinary "a column of one level" groundSpec (\svc ep lease → columnWith svc ep lease (column 3 3) (range 0 1)) 1 0 [("AColumn", 1), ("Run", 1)] (columnReached (0, 1) 1) (columnBound 1) 1
+  , ordinary "a column of 8,192 levels over 257 regions answering 1,024 runs" alternating (\svc ep lease → columnWith svc ep lease (column 0 0) (range 16 8208)) 257 0 [("AColumn", 1), ("Run", 1024)] (columnReached (16, 8208) 1024) (columnBound 1024) 1024
   , snapshot [region 0 0 0]
   , -- wholly below the lowest level the ground states, and their face neighbours too: no copy of them asks for a chunk
     snapshot (regions manyRegions)
+  , -- the same reads where each cell holds four materials at four fills, nothing of one shared with another
+    (ordinary "a cell of four materials" groundSpec (\svc ep lease → cellWith svc ep lease (tile 3 3 0)) 1 0 [("ACell", 1), ("CornerExact", 1)] (\case ACell a → cellValue a `shouldBe` fourCorners 1; other → unexpected other) 280 0) {caseWritten = [((3, 3, 0), 1)]}
+  , (ordinary "a surface of four materials" groundSpec (\svc ep lease → surfaceWith svc ep lease (column 3 3)) 1 0 [("ASurface", 1)] (\case ASurface a → fmap occupiedOccupant (surfaceTop a) `shouldBe` fmap fst (cellOccupant (fourCorners 2)); other → unexpected other) 336 0) {caseWritten = [((3, 3, 39), 2)]}
+  , (ordinary "a column of 16 runs of four materials each" groundSpec (\svc ep lease → columnWith svc ep lease (column 3 3) (range 0 16)) 1 0 [("AColumn", 1), ("Run", 16), ("CornerExact", 16)] (columnReached (0, 16) 16) (256 + 120 * 16) 16) {caseWritten = [((3, 3, z), 1 + fromInteger z `mod` 2) | z ← [0 .. 15]]}
   ]
   where
     regions n = [region (toInteger i) 0 (-3) | i ← [0 .. n - 1]] ∷ [RegionCoord]
@@ -114,7 +127,7 @@ cases =
       other → unexpected other
     -- a snapshot of these regions: granted, it holds every region named and no other
     snapshot named =
-      Case
+      ordinary
         ("a regional snapshot of " <> show (length named) <> (if length named == 1 then " region" else " regions"))
         groundSpec
         (\svc ep lease → regionsWith svc ep lease named)
@@ -136,16 +149,16 @@ manyRegions ∷ Int
 manyRegions = 16
 
 -- | The service's record of a read, reserved in the retained bank until its answer is settled: 128 bytes and two 128-byte units,
--- and 96 for each run a column's is charged for ('caseRunsCharged').
+-- and for each run a column's is charged for ('caseRunsCharged') 96, or 120 in an arena whose cells may hold exact corner contents.
 serviceRecordBytes ∷ Case → Word64
-serviceRecordBytes c = 128 + 2 * 128 + 96 * caseRunsCharged c
+serviceRecordBytes c = 128 + 2 * 128 + (if null (caseWritten c) then 96 else 120) * caseRunsCharged c
 
 -- | What a walk of a waiting record leaves out: the endpoint, the constants every record shares (a nullary constructor is one static
 -- closure, an air cell's and what is known of a cell's included), and a regional snapshot's backing, which its own reservation covers.
 skipped ∷ [String]
 skipped =
   ["Endpoint", "Done", "False", "True", "[]", "Nothing", "GeneratedSnapshot", "Air"]
-    <> ["NoSolid", "SolidKnown", "SolidUnknown", "NoVoidHere", "VoidKnown", "VoidUnknown"]
+    <> ["NoSolid", "SolidKnown", "SolidUnknown", "NoVoidHere", "VoidKnown", "VoidUnknown", "RefuseExactCorners", "AcceptExactCorners"]
 
 -- | A string's characters: a material's name is the palette's, and the walk of a record that reaches none counts no name bytes.
 nameBytes ∷ [String]
@@ -166,9 +179,12 @@ boundFor preparing c
 -- | Sample the waiting record with the answer it keeps alive, print its bytes against the bytes that state is charged, then grant
 -- the read and take its answer.
 measured ∷ Bool → Case → IO ()
-measured preparing c = withServiceUsing config alwaysAdmitting noProbe $ \svc → do
+measured preparing c = withServicePort quiet config alwaysAdmitting noProbe (if null (caseWritten c) then id else fundedPort) $ \svc → do
   client ← okOf (registerClient svc)
-  lease ← okOf (openGeneratedArena svc client "main" (caseGround c)) >>= await svc >>= expectSuccess
+  lease ← okOf (if null (caseWritten c) then openGeneratedArena svc client "main" (caseGround c) else openGeneratedArena svc client "main" (withMore (caseGround c))) >>= await svc >>= expectSuccess
+  placeCells svc lease 1 [(at, soil, marker n) | (at, n) ← caseWritten c]
+  -- the pages those edits left to reclaim and what they gave to discover are done with: the read is the service's only work
+  waitDrain (backedQuiescentSTM svc >>= check)
   host ← newHost False
   counter ← newIORef 0
   runs ← newTVarIO 0
@@ -241,8 +257,11 @@ measured preparing c = withServiceUsing config alwaysAdmitting noProbe $ \svc �
     other → expectationFailure (caseName c <> " settled as " <> show other)
   settleChecks svc
   where
+    soil = CornerSolid (either (error . show) id (mkMaterialId "soil")) (either (error . show) id (mkCornerMask 15))
     cap = fromIntegral (limitHoldRegions (configLimits defaultConfig))
-    config = if caseSnapshot c == manyRegions then fundedWith generatedRegionSnapshotReservation else fundedWith regionSnapshotReservation
+    config
+      | not (null (caseWritten c)) = defaultConfig
+      | otherwise = if caseSnapshot c == manyRegions then fundedWith generatedRegionSnapshotReservation else fundedWith regionSnapshotReservation
     -- the larger snapshot's bank could reserve a copy of the default cap's regions, more than the case names. Beside that half the
     -- default allowance, which leaves the staging bank what the service's own reservations need
     fundedWith reservation = defaultConfig {configRetainedBytes = configRetainedBytes defaultConfig `div` 2 + reservation cap}

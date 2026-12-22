@@ -63,8 +63,8 @@ surfaceStepDown found lo runs = case found of
 -- | The highest solid cell of a surface's column as its read knows it: the packed runs of its window (and the nearest run below it) over the source, read
 -- from the highest run down by 'Q.highestOccupiedOf', so no overlay and no list of runs is built, and the runs below the one that settles the answer are never
 -- decoded. @Just ceiling@ is the window's top, above which every window already read held no occupied cell (the levels no run covers there are air); 'Nothing' is
--- the first read, which reads the source at every level. The runs are one column's, and one that only names a void changes no cell. Runs decoded
--- from packed bytes never hold exact corner contents, so 'Q.ExactCornersInRuns' is a defect of the store.
+-- the first read, which reads the source at every level. The runs are one column's, and one that only names a void changes no cell. A recipe's
+-- store takes no exact corner contents, so 'Q.ExactCornersInRuns' is a defect of the store.
 surfaceHighest ∷ Source → Column → Maybe Int64 → PackedRuns → Either Q.QueryError (Maybe Q.Occupied)
 surfaceHighest source column ceiling' packed = Q.highestOccupiedOf source column ceiling' (columnRunsGatheredDescending packed)
 

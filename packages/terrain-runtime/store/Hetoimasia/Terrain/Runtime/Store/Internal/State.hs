@@ -317,11 +317,10 @@ activeRecordBytes = 512 + maxTxnPages * pageStateEntryBytes
 
 -- | What one typed record write retains while a plan holds it: the candidate's list, the map the planner builds to put the writes
 -- in key order and its canonical list, all alive at once, each holding the key and the record as Haskell values. The largest
--- valid pairing is a run key and a run of exact corner contents, all four corners partial, that names a pocket; in a store that refuses
--- such contents it is a source-node key and a source-node child with ALL THREE optional coordinates populated in each (a key of
--- 21 words and a child of the same). The suite measures every pairing a plan accepts. MEASURED: 576 bytes at the largest (560 for the
--- source nodes, 272 with no optional coordinate, the figure a fixture without them gave), held to 640. The 130 bytes of an encoded entry
--- were the figure reasoned first.
+-- valid pairing is a source-node key and a source-node child with ALL THREE optional coordinates populated in each (a key of
+-- 21 words and a child of the same); a run of exact corner contents that names a pocket is smaller. The suite measures every pairing a
+-- plan accepts. MEASURED: 560 bytes at the largest (272 with no optional coordinate, the figure a fixture without them gave), held to
+-- 640. The 130 bytes of an encoded entry were the figure reasoned first.
 writeRetainedBytes ∷ Int
 writeRetainedBytes = 640
 
@@ -543,9 +542,9 @@ writtenPageBytes ∷ Int
 writtenPageBytes = 4288
 
 -- | What one typed read of a discovery or removal retains while the read phase runs: the record read (a key and a record as Haskell values, the
--- largest a floor answer that found one level of exact corner contents, all four corners partial, naming a pocket, in the floor map and as its
--- record), the map the core keeps it in and the ascending list it is handed over as, alive together. MEASURED (the suite's @Memory@
--- regression): 745 bytes (672 for the largest a store that refuses such contents holds), held to 768.
+-- largest a floor answer that found one level of an exact cell naming a source node, in the floor map and as its record), the map the core
+-- keeps it in and the ascending list it is handed over as, alive together. MEASURED (the suite's @Memory@ regression): 665 bytes (577 for
+-- exact corner contents naming a pocket), held to 768.
 typedReadBytes ∷ Int
 typedReadBytes = 768
 

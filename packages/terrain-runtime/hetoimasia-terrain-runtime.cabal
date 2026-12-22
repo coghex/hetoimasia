@@ -295,6 +295,7 @@ test-suite terrain-runtime-tests
         Test.TerrainRuntime.Store.Reference
         Test.TerrainRuntime.Store.Replay
         Test.TerrainRuntime.Store.Placement
+        Test.TerrainRuntime.ExactCells
         Test.TerrainRuntime.ExactRegional
         Test.TerrainRuntime.OverlayMemory
         Test.TerrainRuntime.Store.Tagged
@@ -398,6 +399,8 @@ test-suite terrain-runtime-full-depth-tests
         Test.TerrainRuntime.Runner
         Test.TerrainRuntime.Backed.Loop
         Test.TerrainRuntime.Backed.Pause
+        Test.TerrainRuntime.ExactCells
+        Test.TerrainRuntime.ExactRegional
         Test.TerrainRuntime.Fixtures
         Test.TerrainRuntime.Heap
         Test.TerrainRuntime.Regional

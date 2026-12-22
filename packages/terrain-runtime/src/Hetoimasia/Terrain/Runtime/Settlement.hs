@@ -63,6 +63,7 @@ import Data.Maybe (isJust)
 import Data.Text (Text)
 import Hetoimasia.Terrain.Cell (Cell, Column (..), ZRange)
 import Hetoimasia.Terrain.Coordinate (RegionCoord)
+import Hetoimasia.Terrain.Runtime.Backed.Port (ExactPort (exactArena))
 import Hetoimasia.Terrain.Runtime.Internal.Core
 import Hetoimasia.Terrain.Runtime.Internal.Types
 import Hetoimasia.Terrain.Runtime.Receipt (OperationId, ReceiptRequest)
@@ -76,6 +77,7 @@ import Hetoimasia.Terrain.Generated (GeneratedSource, GeneratorSpec (..), genera
 import qualified Hetoimasia.Terrain.Residency as R
 import Hetoimasia.Terrain.Runtime.Internal.Generation (logThrown, tryNonAsync)
 import qualified Data.Text as Text
+import Hetoimasia.Terrain.Runtime.Store.Internal.Format (ExactCorners (RefuseExactCorners))
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (StoreConfig, StoreSpec (..), mkStoreConfig)
 
 -- | The ordinary endpoint: always eligible, and settled into a box the caller
@@ -102,7 +104,7 @@ openArenaWithOptions svc ep client name spec options = case openStoreConfig svc 
     atomically . admit svc ep $
       case mkSource (configSourceLimits (serviceConfig svc)) spec of
         Left err → SubOpenInvalid client (Definition err)
-        Right source → SubOpen client name (RecipeSource source) store
+        Right source → SubOpen client name (RecipeSource source) RefuseExactCorners store
 
 openGeneratedArenaWith ∷ (Bounded m, Enum m, NFData m) ⇒ Service → Endpoint → Client → Text → GeneratorSpec m → IO (Either Refused Request)
 openGeneratedArenaWith svc ep client name spec = openGeneratedArenaWithOptions svc ep client name spec defaultOpenOptions
@@ -133,7 +135,7 @@ openGeneratedArenaWithOptions svc ep client name spec options = case openStoreCo
             where
               limit = limitDefinitionBytes (configSourceLimits (serviceConfig svc))
               total = toInteger definitionHeaderBytes + sum [toInteger (materialRecordBytes + materialIdBytes m) | m ← generatedMaterials source]
-        atomically . admit svc ep $ either (SubOpenInvalid client) (\g → SubOpen client name g store) ground
+        atomically . admit svc ep $ either (SubOpenInvalid client) (\g → SubOpen client name g (exactArena (serviceExact svc) name) store) ground
   where
     -- every value of the specification the open uses is evaluated here, so none is first evaluated later elsewhere
     forced source = do

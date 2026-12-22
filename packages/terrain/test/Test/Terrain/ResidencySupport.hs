@@ -87,6 +87,11 @@ removalReserve = 24 + 48
 removalStaging ∷ Word
 removalStaging = 576
 
+-- | The same of an arena whose cells may hold exact corner contents: 80 bytes more for each of a segment's 32 levels, and a 4-byte map,
+-- 8 for each of those levels and 16 of metadata in the rebuilt copy.
+exactRemovalStaging ∷ Word
+exactRemovalStaging = 576 + 80 * 32 + 4 + 8 * 32 + 16
+
 -- | What a data layer reports for one stored cell.
 oneCellCost ∷ Cost
 oneCellCost = Cost {costColumns = 1, costSegments = 1, costPayloadBytes = 2}
@@ -193,11 +198,13 @@ independentLedgers m =
             + sum [64 * w (length rs) | (_, _, _, rs) ← modelHolds m]
             + sum [128 + 64 * w (length (viewDemand v)) | v ← modelViews m]
             + sum [w d | r ← modelRegions m, Just d ← [regionHandoff r]]
-        , sum [w (jobScratch j) | j ← modelJobs m] + removalStaging * editCells
+        , sum [w (jobScratch j) | j ← modelJobs m] + sum [stagingIn (requestArena r) * cellsOf r | r ← modelRequests m]
         )
     }
   where
-    editCells = sum [w (coverageCells c) | r ← modelRequests m, (_, c) ← requestEditCells r]
+    editCells = sum (map cellsOf (modelRequests m))
+    cellsOf r = sum [w (coverageCells c) | (_, c) ← requestEditCells r]
+    stagingIn a = if or [arenaMayHoldExact x | x ← modelArenas m, arenaId x == a] then exactRemovalStaging else removalStaging
 
 ledgersOf ∷ Model → Ledgers
 ledgersOf m = Ledgers (pair ResidentBank) (pair EditBank) (pair StagingBank)

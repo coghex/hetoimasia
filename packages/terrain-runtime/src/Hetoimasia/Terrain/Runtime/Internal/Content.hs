@@ -43,14 +43,14 @@ import Hetoimasia.Terrain.Changes
 import Hetoimasia.Terrain.Coordinate
 import Hetoimasia.Terrain.Discovery (replacementSeals)
 import qualified Hetoimasia.Terrain.Query as Q
-import Hetoimasia.Terrain.Palette (Palette, internCell)
+import Hetoimasia.Terrain.Palette (Palette)
 import Hetoimasia.Terrain.Residency
 import Hetoimasia.Terrain.Resident
 import Hetoimasia.Terrain.Segment (segmentMetadataBytes, segmentPayloadBytes)
 import Hetoimasia.Terrain.Shape (CornerMask, cornerMaskValue)
 import Hetoimasia.Terrain.Source (Source)
 import Hetoimasia.Terrain.Generated (GroundFailure, HeldSource)
-import Hetoimasia.Terrain.Runtime.Backed.LoadJob (checkPieces, columnsSegmentStats, regionLevelsInteger, runJob)
+import Hetoimasia.Terrain.Runtime.Backed.LoadJob (chargeEdit, checkPieces, columnsSegmentStats, regionLevelsInteger, runJob)
 
 -- | The demand of one cell: its region and the one-cell coverage inside it.
 tileDemand ∷ TileCoord → RegionDemand
@@ -210,7 +210,7 @@ judgeReplacementOver ground changes entries = Q.readingGround ground $ \cellOf �
 
 -- | THE RESIDENT DETAIL OF AN EDITED CELL IS PATCHED, NEVER RE-DERIVED: the segment holding the cell
 -- keeps every other cell as it was and the cell becomes the one the edit left (air for a removal, the
--- corner solid of a narrowing: 'replaceResidentCell'), over the residency as it is now. A re-derivation
+-- corner solid of a narrowing, a replacement's final cell: 'patchResidentCell'), over the residency as it is now. A re-derivation
 -- would rebuild the whole segment from the runs the edit read, which are only those around its cell.
 -- An edit adds no material: the palette holds the cell's material already, and interning it changes
 -- nothing. Measures the accounted bytes of that one segment before and after, which is all the edit changes. Bounded and pure.
@@ -219,18 +219,8 @@ rebuildCell palette0 resident tile cell = do
   let TileCoord x y z = tile
       column = Column x y
       bytesOf r = maybe 0 (\s → fromIntegral (segmentPayloadBytes s + segmentMetadataBytes s)) (residentSegmentAt r column (axisValue z))
-  (packed, palette) ← either (Left . show) Right (internCell cell palette0)
-  resident' ← either (Left . show) Right (replaceResidentCell resident column (axisValue z) packed)
+  (palette, resident') ← either (Left . show) Right (patchResidentCell palette0 resident column (axisValue z) cell)
   Right (palette, resident', bytesOf resident, bytesOf resident')
-
--- | What an edit that took a region's detail from @was@ to @now@ accounted bytes adds to the region's charge, and the room its
--- charge then has beyond the detail. A region's charge is never lowered: what an edit shrinks is credited, and a later growth
--- spends the credit first, so a cell changed back and forth accumulates nothing. The charge added is never more than the
--- edit grew the region.
-chargeEdit ∷ Word64 → Word64 → Word64 → (Word64, Word64)
-chargeEdit credit was now
-  | now >= was = let grown = now - was; spent = min grown credit in (grown - spent, credit - spent)
-  | otherwise = (0, credit + (was - now))
 
 -- | Keep only the resident detail inside the given regions. The result shares no
 -- unaccounted detail with the original: a snapshot built from it holds exactly

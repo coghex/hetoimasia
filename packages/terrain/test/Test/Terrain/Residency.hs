@@ -213,6 +213,52 @@ limitSpec = describe "validated limits" $ do
     -- A held region is charged at its stored maximum, so the largest hold, 256 regions,
     -- adds 76,611,584 to the resident minimum: 266,575,704 of 268,435,456.
     minimumBytes defaultSpec ResidentBank `shouldBe` 257 * (299264 + 421888 + 18008) + 256 * 299264
+    -- Funded for exact corner contents: a region and its largest job hold no more than the ordinary worst, so the resident figures
+    -- stand; a load's scratch adds 4 for each of its 8,192 cells and 80 for each level of the segment being rebuilt, 35,328,
+    -- for each region of a query and for the camera's unit.
+    funded ← either (fail . show) pure (fundExactCorners l)
+    (limitsFundExactCorners l, limitsFundExactCorners funded) `shouldBe` (False, True)
+    (limitRegionStoredBytes funded, limitExactRegionStoredBytes funded, limitExplicitResidentBytes funded) `shouldBe` (299264, 299264, 189964120)
+    limitExplicitStagingBytes funded `shouldBe` 66826296 + 257 * 35328
+    let short bytes = mkLimits defaultSpec {specStagingBytes = bytes} >>= fundExactCorners
+    (limitsFundExactCorners <$> short 76201104, limitsFundExactCorners <$> short 76201103) `shouldBe` (Right True, Left (BankBelowMinimum StagingBank 76201104 76201103))
+    -- A column of one level can hold more with them than without: a funded service sets aside the larger of the two.
+    let level = defaultSpec {specExtentZ = 1}
+    ordinary ← either (fail . show) pure (mkLimits level)
+    either (fail . show) (pure . limitExactRegionStoredBytes) (fundExactCorners ordinary) `shouldReturn` 256 + 256 * (48 + 63)
+    limitRegionStoredBytes ordinary `shouldBe` 256 + 256 * (48 + 35)
+  it "opens an arena whose cells may hold exact corner contents only under limits that fund it, and reserves an ordinary arena beside it what it always did" $ do
+    stepRefused (newModel defaultLimits) (OpenExactArena a1 rev0) `shouldReturn` Invalid (ExactCornersUnfunded a1)
+    funded ← either (fail . show) pure (fundExactCorners defaultLimits)
+    let reservedFor limits open = do
+          m0 ← fst <$> stepOk (newModel limits) (open a1 rev0)
+          m1 ← fst <$> stepOk m0 (q 1 (reg 0 0 0) (cell 0 0 0))
+          pure (ledgerReserved (bankLedger m1 ResidentBank), ledgerReserved (bankLedger m1 StagingBank))
+    plain ← reservedFor defaultLimits OpenArena
+    reservedFor funded OpenArena `shouldReturn` plain
+    -- a one-cell load: 28 bytes more of detail (16 of metadata, a 4-byte map and the cell's 8), and the scratch of one segment
+    reservedFor funded OpenExactArena `shouldReturn` (fst plain + 28, snd plain + 4 * 32 + 80 * 32)
+    -- an edit's cell: beside its load, the levels and lanes of the segment it rebuilds, 80 bytes for each of 32, and in the copy a
+    -- map, 32 cells' lanes and 16 of metadata, 276
+    let stagingOfRemoval limits open = do
+          m0 ← fst <$> stepOk (newModel limits) (open a1 rev0)
+          m1 ← fst <$> stepOk m0 (SubmitRemoval (RequestId 1) a1 rev0 (tileAt 0 0 0) False)
+          pure (ledgerReserved (bankLedger m1 StagingBank))
+    plainRemoval ← stagingOfRemoval defaultLimits OpenArena
+    stagingOfRemoval funded OpenArena `shouldReturn` plainRemoval
+    stagingOfRemoval funded OpenExactArena `shouldReturn` plainRemoval + (4 * 32 + 80 * 32) + (80 * 32 + 276)
+    -- the cells an edit may write are the arena's own as well: these limits hold two of an ordinary arena, funded or not, and one of an
+    -- arena that may hold exact corner contents, open beside it
+    let narrow = defaultSpec {specQueryRegions = 1, specExtentX = 1, specExtentY = 4, specExtentZ = 20, specChunkBytes = 0}
+        pair = [(tileAt 0 0 0, False), (tileAt 0 1 0, False)]
+    unfunded ← either (fail . show) pure (mkLimits narrow)
+    both ← either (fail . show) pure (fundExactCorners unfunded)
+    (limitEditCells unfunded, limitEditCells both, limitExactEditCells both) `shouldBe` (2, 2, 1)
+    -- the default limits hold two in either, with their chunks or without
+    [f funded | f ← [limitEditCells, limitEditChunkCells, limitExactEditCells, limitExactEditChunkCells]] `shouldBe` [2, 2, 2, 2]
+    beside ← fst <$> (stepOk (newModel both) (OpenArena a1 rev0) >>= \(m, _) → stepOk m (OpenExactArena (ArenaId 2) rev0))
+    _ ← stepOk beside (SubmitReplacement (RequestId 1) a1 rev0 pair)
+    stepRefused beside (SubmitReplacement (RequestId 1) (ArenaId 2) rev0 pair) `shouldReturn` Invalid (EditTooLarge 2 1)
     minimumBytes defaultSpec EditBank `shouldBe` 72
   it "refuses a zero, negative or unrepresentable limit by field, without clamping" $ do
     let spec0 = baseSpec
@@ -2036,6 +2082,10 @@ contractSpec = describe "checked arithmetic and identity boundaries" $ do
     -- 256 columns, 256 intervals of one segment each, and the payload bound of 68
     -- bytes per interval.
     reserveCost whole `shouldBe` Cost 256 256 (68 * 256)
+    -- With exact corner contents the figure is all payload: an interval's 100, 16 of metadata, a 4-byte map and 8 for each cell, and
+    -- never more for a column than it can hold, 1,024 over 32 levels.
+    exactReserveCost 32 whole `shouldBe` Cost 256 0 (256 * (100 + 20 + 8 * 32))
+    exactReserveCost 32 (foldr1 coverageUnion [box 0 1 0 1 z (z + 1) | z ← [0, 2 .. 30]]) `shouldBe` Cost 1 0 1024
     costBytes (Cost 256 256 32768) `shouldBe` Just (256 * 48 + 256 * 32 + 32768)
     costBytes (Cost maxBound 1 0) `shouldBe` Nothing
     costBytes (Cost 0 0 maxBound) `shouldBe` Just maxBound

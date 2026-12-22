@@ -13,12 +13,13 @@ import Control.Monad (foldM, forM, forM_)
 import Data.Int (Int64)
 import Data.Word (Word64)
 import qualified Data.Map.Strict as Map
-import Hetoimasia.Terrain.Cell (Cell (..), Column, mkColumn, mkMaterialId)
+import Hetoimasia.Terrain.Cell (Cell (..), Column, CornerFill (..), mkColumn, mkCornerCell, mkMaterialId)
 import Hetoimasia.Terrain.Residency (Revision (..))
 import Hetoimasia.Terrain.Changes (CellReplacement (..), ChangeLimits (..), Changes, ChangeRun (..), changesFromRuns)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, decomposeTile, tileCoord)
 import qualified Hetoimasia.Terrain.Discovery as D
-import Hetoimasia.Terrain.Shape (mkCornerMask)
+import Hetoimasia.Terrain.Palette (emptyPalette, internMaterial)
+import Hetoimasia.Terrain.Shape (Corner (..), mkCornerMask)
 import Hetoimasia.Terrain.Runtime.Backed.Backend (Closing (..))
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (RegionCopy (..), unpackKnowledge, unpackTerrain)
 import Hetoimasia.Terrain.Runtime.Backed.Gather (GProgress (..), PackedRuns (..), chunkRuns, gatherPinLimit, chunkList, keepRuns, packedRunCount, packedRunList, startGatherChanges, startGatherFloored, stepGather)
@@ -335,6 +336,20 @@ chunkSpec = describe "the chunks a gather keeps its runs in" $
         -- at most ceiling (n / 64) chunks for a column, none above 64 runs (1,536 bytes), and none empty
         length chunks `shouldSatisfy` (<= (n + chunkRuns - 1) `div` chunkRuns)
         map SBS.length chunks `shouldSatisfy` all (\bytes → bytes > 0 && bytes <= 24 * chunkRuns)
+    -- exact corner contents of a full palette, in the same 24 bytes: every corner comes back with its material, to the last index a
+    -- palette assigns, and its fill, beside runs of every other kind. The lane a corner takes, and the fill in it, set every bit another
+    -- kind of run is told by
+    let names = [either (error . show) id (mkMaterialId ("material-" <> show i)) | i ← [1 .. 4095 ∷ Int]]
+        full = foldl' (\p name → either (error . show) snd (internMaterial name p)) emptyPalette names
+        at i = names !! (i - 1)
+        fills = FullCorner : map PartialCorner [1 .. 15]
+        raised = [(NorthWest, 4095), (NorthEast, 4094), (SouthEast, 1), (SouthWest, 4093)]
+        contents = [either (error . show) id (mkCornerCell [(corner, at i, fill) | (corner, i) ← take corners (drop skip (raised <> raised))]) | fill ← drop 1 fills, corners ← [1 .. 4], skip ← [0 .. 3]]
+        others = [D.BodyAir, D.BodyMask (either (error . show) id (mkCornerMask 1)), D.BodySource, D.BodyExact (CornerSolid (at 4095) (either (error . show) id (mkCornerMask 15)))]
+        mixedRuns = [(c, z, z + 1, body) | c ← columns, (z, body) ← zip [0 ..] (others <> map D.BodyExact contents <> others)]
+    kept ← either fail pure (foldM (\acc batch → maybe (Left ("a run has no packed form" ∷ String)) Right (keepRuns full batch acc)) [] (batchesOf 7 mixedRuns))
+    packedRunList (PackedRuns full kept) `shouldBe` mixedRuns
+    [SBS.length chunk | (_, chunks) ← map (fmap chunkList) kept, chunk ← chunks] `shouldSatisfy` all (<= 24 * chunkRuns)
 
 -- | A step decodes one record at a time, and its figure ('gatheredStepBytes') holds that one record at 1,024 bytes: the widest run record, an exact cell
 -- that names a source component of three parameters, as the codec decodes it, is within it.

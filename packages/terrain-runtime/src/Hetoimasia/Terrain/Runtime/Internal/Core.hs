@@ -80,6 +80,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , readAnswer
   , columnAnswer
   , generatedAnswer
+  , generatedColumnAnswer
   , skyLevelOf
   , demandsOf
   , functionArena
@@ -110,6 +111,8 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , stagedEditEffectOf
   , isDone
   , editTarget
+  , requestedCells
+  , heldCells
   , EditTarget (..)
   , editDemands
 
@@ -205,7 +208,6 @@ import Data.Word (Word64)
 import Hetoimasia.Foundation.Failure (catchSTMRestarting)
 import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Changes (CellReplacement (..), ChangeRun, Changes, changeColumnBytes, emptyChanges, narrowedCell, replacementRunBytes, replacementRunsMeetingLevels, resolveReplacements, resolveReplacementsOver)
-import Hetoimasia.Terrain.Palette (Palette)
 import Hetoimasia.Terrain.Shape (CornerMask)
 import Hetoimasia.Terrain.Coordinate
 import qualified Hetoimasia.Terrain.Connectivity as C
@@ -225,12 +227,15 @@ import Hetoimasia.Terrain.Runtime.Internal.Types
 import qualified Hetoimasia.Terrain.Runtime.Backed.Txn as Txn
 import Hetoimasia.Terrain.Runtime.Backed.Fault (StorageFault)
 import Hetoimasia.Terrain.Runtime.Backed.Surface (surfaceProbe)
+import Hetoimasia.Terrain.Palette (Palette)
+import Hetoimasia.Terrain.Runtime.Backed.Port (ExactPort (..))
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (generatedReservation, regionReservation)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Format (ExactCorners (..))
 import Hetoimasia.Terrain.Runtime.Backed.Regional (Build, buildAsk, buildChunks, buildInHand, buildProbing)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Condition (..), GrowthDecision (..), buildLive, conditions, proposeGrowth, storeVersion)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (StoreConfig, maxReaders)
 import Hetoimasia.Terrain.Source (Source)
-import Hetoimasia.Terrain.Generated (Chunks, GeneratedSource, askedChunks, dropChunk, generatedHighest, generatedLowest, generatedMaterials, holding, readsSky, withSkyLevel)
+import Hetoimasia.Terrain.Generated (GroundFailure, Chunks, GeneratedSource, askedChunks, dropChunk, generatedHighest, generatedLowest, generatedMaterials, holding, readsSky, withSkyLevel)
 
 -- ---------------------------------------------------------------------------
 -- State access
@@ -626,7 +631,7 @@ registerClientSTM svc =
 -- | What a caller asks to admit.
 data Submission
   = -- | An open, with the store configuration of its arena (validated before admission).
-    SubOpen !Client !Text !ArenaGround !StoreConfig
+    SubOpen !Client !Text !ArenaGround !ExactCorners !StoreConfig
   | -- | An open whose definition was refused before admission: it settles with this failure once its client is checked.
     SubOpenInvalid !Client !Failure
   | -- | An attach by name.
@@ -737,7 +742,7 @@ busyWhy refusal = case refusal of
 demandFor ∷ Source → Changes → Cmd → Either String [RegionDemand]
 demandFor source changes cmd = case cmd of
   CCell tile _ → Right [tileDemand tile]
-  CColumn column range _ → columnDemands column range
+  CColumn column range _ _ → columnDemands column range
   CSurface column → demandAt column (Q.highestOccupied source changes column)
   CRemove tile _ → Right [tileDemand tile]
   CNarrow tile _ _ _ → Right [tileDemand tile]
@@ -757,7 +762,7 @@ demandsOf ground cmd = case ground of
 functionDemands ∷ GeneratedSource s → Cmd → Either String [RegionDemand]
 functionDemands source = \case
   CCell tile@(TileCoord x y z) sky → withChunks (asked sky (Column x y) (axisValue z) (axisValue z + 1)) [tileDemand tile]
-  CColumn column range sky → columnDemands column range >>= withChunks (asked sky column (fromInteger (zRangeLo range)) (fromInteger (zRangeHi range)))
+  CColumn column range sky _ → columnDemands column range >>= withChunks (asked sky column (fromInteger (zRangeLo range)) (fromInteger (zRangeHi range)))
   -- a surface read's whole demand: a column read's of the levels its answer can lie in, nothing where they are empty
   CGeneratedSurface column lo hi sky
     | lo >= hi → Right []
@@ -885,7 +890,7 @@ noteJobSkies svc cmd report = case (skyOf cmd, R.reportDecision report) of
   where
     skyOf = \case
       CCell _ sky → sky
-      CColumn _ _ sky → sky
+      CColumn _ _ sky _ → sky
       CGeneratedSurface _ _ _ sky → sky
       -- the jobs that load no cell ask no level of it
       CGeneratedKnowledge _ (KnowledgeSkies own _ _ _ _) _ | own /= minBound → SkyAt own
@@ -977,7 +982,7 @@ leaveCall svc jid = do
 commandRanges ∷ Maybe (Int64, Int64) → Cmd → [(Column, Int64, Int64)]
 commandRanges surfaceWindow = \case
   CCell (TileCoord x y z) _ → [(Column x y, axisValue z, axisValue z + 1)]
-  CColumn column range _ → [(column, fromInteger (zRangeLo range), fromInteger (zRangeHi range))]
+  CColumn column range _ _ → [(column, fromInteger (zRangeLo range), fromInteger (zRangeHi range))]
   CSurface column → [(column, lo, hi)] where (lo, hi) = fromMaybe surfaceProbe surfaceWindow
   -- the whole of a walk's levels; its preparation reads one step of them at a time instead
   CGeneratedSurface column lo hi _ → [(column, lo, hi) | lo < hi]
@@ -1085,31 +1090,41 @@ readAnswer aid rev source changes cmd = case cmd of
 -- resident. The answer is built before this returns and keeps nothing of the runs.
 columnAnswer ∷ Config → ArenaId → Revision → Source → Column → ZRange → [(ZRange, ChangeRun)] → Either Failure (Answer, [RegionDemand])
 columnAnswer config aid rev source column range retained = case Q.columnRunsOf (configQueryLimits config) source column range retained of
-  -- runs decoded from packed bytes never hold exact corner contents: one that did is the store's defect
+  -- a recipe's store takes no exact corner contents: a run that held them is the store's defect
   Left Q.ExactCornersInRuns → Left (HostFailure "the runs a column read gathered hold exact corner contents")
   Left err → Left (TooLarge err)
   Right !runs → do
       demands <- either (Left . SourceFailure . Text.pack) Right (columnDemands column range)
       Right (AColumn (ColumnAnswer aid rev runs), demands)
 
--- | A cell's or a column's answer over a function arena: the kernel's read over the chunks the arena holds, with the read's own
+-- | A cell's answer over a function arena: the kernel's read over the chunks the arena holds, with the read's own
 -- column's sky level as its caller asked it, so no function of the game is called; and the demand it was admitted with. A read is
 -- answered once every chunk it named is held, and its interest keeps them, so a chunk it lacks is the service's defect.
-generatedAnswer ∷ Config → ArenaId → Revision → GeneratedSource s → Chunks s → Changes → Cmd → Either Failure (Answer, [RegionDemand])
-generatedAnswer config aid rev source held changes cmd = do
+generatedAnswer ∷ ArenaId → Revision → GeneratedSource s → Chunks s → Changes → Cmd → Either Failure (Answer, [RegionDemand])
+generatedAnswer aid rev source held changes cmd = do
   demands ← either (Left . SourceFailure . Text.pack) Right (functionDemands source cmd)
   let over sky = withSkyLevel (skyLevelOf source sky) (holding source held)
   case cmd of
     CCell tile sky → case Q.cellAt (over sky) changes tile of
       Left failure → Left (lacking failure)
       Right !value → Right (ACell (CellAnswer aid rev value), demands)
-    CColumn column range sky → case Q.columnRuns (configQueryLimits config) (over sky) changes column range of
-      Left failure → Left (lacking failure)
-      Right (Left err) → Left (TooLarge err)
-      Right (Right !runs) → Right (AColumn (ColumnAnswer aid rev runs), demands)
     _ → Left (HostFailure "not a read over a function")
   where
-    lacking failure = HostFailure (Text.pack ("a read over a function arena lacked what it named: " <> show failure))
+    lacking = lackedChunk
+
+-- | A column's answer over a function arena, folded from the packed runs its read gathered as a recipe's is ('columnAnswer'): no overlay
+-- is built, so its delivery holds the runs, the fold and the answer, which is what the reader's credit is checked to cover.
+generatedColumnAnswer ∷ Config → ArenaId → Revision → GeneratedSource s → Chunks s → Column → ZRange → ReadSky → [(ZRange, ChangeRun)] → Cmd → Either Failure (Answer, [RegionDemand])
+generatedColumnAnswer config aid rev source held column range sky retained cmd = do
+  demands ← either (Left . SourceFailure . Text.pack) Right (functionDemands source cmd)
+  case Q.columnRunsOf (configQueryLimits config) (withSkyLevel (skyLevelOf source sky) (holding source held)) column range retained of
+    Left failure → Left (lackedChunk failure)
+    Right (Left err) → Left (TooLarge err)
+    Right (Right !runs) → Right (AColumn (ColumnAnswer aid rev runs), demands)
+
+-- | A read of held ground that lacked a chunk it named: the service's defect.
+lackedChunk ∷ GroundFailure → Failure
+lackedChunk failure = HostFailure (Text.pack ("a read over a function arena lacked what it named: " <> show failure))
 
 -- | The sky level the owner reads a column with: the one the read's caller asked; for a read that asked none (it meets no stated
 -- level, so no level it reads depends on the sky level), the lowest level, so that no function of the game is ever called here.
@@ -1247,6 +1262,19 @@ editTarget palette = \case
   CNarrow tile _ target _ → Just (TargetNarrow tile target)
   CReplace request → Just (TargetReplace (packedReplacements palette request))
   _ → Nothing
+
+-- | The cells a replacement's request names, as its arena holds them. Of an arena whose cells may hold exact corner contents each is the
+-- cell the port says the entry stands for ('exactCell'), itself in production.
+requestedCells ∷ Service → Arena → PackedRequest → [CellReplacement]
+requestedCells svc arena = heldCells svc arena . packedReplacements (arenaPalette arena)
+
+-- | 'requestedCells' of entries already read from their request.
+heldCells ∷ Service → Arena → [CellReplacement] → [CellReplacement]
+heldCells svc arena entries = case arenaExactCorners arena of
+  RefuseExactCorners → entries
+  AcceptExactCorners → [CellReplacement tile (stands tile observed) (stands tile final) | CellReplacement tile observed final ← entries]
+  where
+    stands = exactCell (serviceExact svc)
 
 isDone ∷ Req → Bool
 isDone req = case reqPhase req of Done → True; _ → False
@@ -1545,7 +1573,7 @@ stagedReadReq phase req =
 readRegions ∷ Cmd → Maybe Int
 readRegions = \case
   CCell {} → Just 1
-  CColumn _ range _ → Just (columnRegionCount range)
+  CColumn _ range _ _ → Just (columnRegionCount range)
   CSurface {} → Just 1
   -- over a function, the regions of the levels it holds: its whole demand, or its answer's tile once its walk found one
   CGeneratedSurface _ lo hi _
@@ -1661,10 +1689,12 @@ admitRead svc ep sub =
 -- 'replacementRefusalSTM' a step that is not kept, so that the one decision serves both and writes nothing there.
 decide ∷ (R.Event → STM (Either R.Refusal R.Report)) → Service → St → RequestId → Submission → STM (Either Short Insertion)
 decide editStep svc st rid = \case
-  SubOpen client name source store → pure $ do
+  SubOpen client name source exact store → pure $ do
     cid <- first' ShortRefused (clientOf svc client st)
     checkName name
     when (Map.member name (stateNames st)) (Left (ShortFailed NameInUse))
+    -- an arena whose cells may hold exact corner contents is opened only by a service that set aside what they take
+    when (exact == AcceptExactCorners && not (R.limitsFundExactCorners (R.modelLimits (stateModel st)))) (Left (ShortRefused (RefusedInvalid "the service sets nothing aside for exact corner contents")))
     when (arenaUse st >= configMaxArenas config) (Left (ShortRefused (RefusedBusy BusyArenas)))
     when (leaseUse >= configMaxLeases config) (Left (ShortRefused (RefusedBusy BusyLeases)))
     forM_ (capacityRefusal config st True) (Left . busyWhy)
@@ -1676,7 +1706,7 @@ decide editStep svc st rid = \case
           | any ((> 0) . slotsHeld . arenaReceipts) (Map.elems (stateArenas st)) = replacementRecordBytes
           | otherwise = resultRecordBytes
     when (retainedBankUse config st + spare + receiptTableBytes > configRetainedBytes config) (Left (ShortRefused (RefusedBusy BusyRetained)))
-    Right (Insertion (COpen name source cid store) Nothing cid Nothing False [] (Just name))
+    Right (Insertion (COpen name source exact cid store) Nothing cid Nothing False [] (Just name))
   SubOpenInvalid client failure → pure $ do
     _ <- first' ShortRefused (clientOf svc client st)
     Left (ShortFailed failure)
@@ -1707,7 +1737,7 @@ decide editStep svc st rid = \case
     -- constant time, however many levels it names.
     | zRangeLevels range > toInteger (Q.limitRangeLevels (configQueryLimits config)) →
         pure (Left (ShortRefused (RefusedInvalid "column range exceeds the level limit")))
-    | otherwise → readCommand lease asked (CColumn column range) (zRangeLo range) (zRangeHi range) (Q.limitReturnedRuns (configQueryLimits config) <= 0)
+    | otherwise → readCommand lease asked (\sky → CColumn column range sky (either (const RefuseExactCorners) (\(_, _, _, arena) → arenaExactCorners arena) (liveArena lease))) (zRangeLo range) (zRangeHi range) (Q.limitReturnedRuns (configQueryLimits config) <= 0)
   SubReadFailed lease failure → pure $ case liveArena lease of
     Left short → Left short
     Right _ → Left (ShortFailed failure)
@@ -1763,7 +1793,7 @@ decide editStep svc st rid = \case
                         }
                     pure (Right (Insertion (CRegions regions (HoldId hid)) (Just lid) (leaseClient ls) (Just aid) False [] Nothing))
       where
-        reservation = (if functionArena arena then generatedReservation else regionReservation) (length regions)
+        reservation = (if functionArena arena then generatedReservation (arenaExactCorners arena) else regionReservation) (length regions)
   SubRemove lease tile precondition → editCommand lease tile precondition (CRemove tile precondition)
   -- A REPLACEMENT: the arena's table decides first (a retained receipt for this very request answers at once, whatever the content
   -- is now and with the table full; the identity held for another request conflicts; one still in flight is refused), then the
@@ -1814,7 +1844,7 @@ decide editStep svc st rid = \case
   -- A NARROWING is refused before admission when the pair is no narrowing (air, a corner solid of
   -- mask 0, a target that equals or adds to the observed corners): no request, credit or reservation. A well-formed pair is
   -- admitted like a removal, and whether the cell is still the observed one is decided where the content is read. EXACT CORNER
-  -- CONTENTS ARE REFUSED HERE BY THEIR OWN GUARD, over every ground: 'narrowedCell' takes them, and no live arena holds them, so
+  -- CONTENTS ARE REFUSED HERE BY THEIR OWN GUARD, over every ground, in an arena that may hold them too: 'narrowedCell' takes them, and
   -- nothing of the service is sized for such an edit.
   SubNarrow lease tile expected target precondition → case liveArena lease of
     Left short → pure (Left short)
@@ -2033,7 +2063,7 @@ releaseReq svc rid req = do
       , stateSurfaceWindow = Map.delete rid (stateSurfaceWindow st)
       , stateWriteProbed = Map.delete rid (stateWriteProbed st)
       , stateNames = case reqCmd req of
-          COpen name _ _ _ | Just (ClaimPending claimed) <- Map.lookup name (stateNames st), claimed == rid → Map.delete name (stateNames st)
+          COpen name _ _ _ _ | Just (ClaimPending claimed) <- Map.lookup name (stateNames st), claimed == rid → Map.delete name (stateNames st)
           _ → stateNames st
       }
   endReadHand svc rid
@@ -2172,14 +2202,15 @@ retireArenaRecord svc aid = do
 -- under and, for a removal, the resident growth, staging and retained-edit bytes its
 -- buffers and its result can hold (a segment's worst case, 'maxSegmentPayloadBytes': a dense
 -- segment of 32 cells, two bytes and a tag bit each). Recorded for inspection only.
-preparationWorkOf ∷ RequestId → Req → PreparationWork
-preparationWorkOf rid req = case reqCmd req of
+preparationWorkOf ∷ ExactCorners → RequestId → Req → PreparationWork
+preparationWorkOf exact rid req = case reqCmd req of
   CRemove {} → editWork 1
   CNarrow {} → editWork 1
   CReplace request → editWork (fromIntegral (length (packedTiles request)))
   _ → PreparationWork rid (reqArena req) False recordBytes 0 0 0
   where
-    editWork cells = PreparationWork rid (reqArena req) True recordBytes (cells * (fromIntegral maxSegmentPayloadBytes - 2)) (cells * R.removalStagingBytes) (cells * R.removalRetainedBytes)
+    editWork cells = PreparationWork rid (reqArena req) True recordBytes (cells * (fromIntegral maxSegmentPayloadBytes - 2)) (cells * staging) (cells * R.removalRetainedBytes)
+    staging = case exact of RefuseExactCorners → R.removalStagingBytes; AcceptExactCorners → R.exactRemovalStagingBytes
     recordBytes = R.commandRecordBytes (fromIntegral (Set.size (Set.fromList (map R.demandRegion (reqDemand req)))))
 
 -- | Keep the record of accepted load jobs in step with the jobs the model holds, in the
@@ -2243,7 +2274,7 @@ beginRunning svc rid = do
   case Map.lookup rid (stateRequests st) of
     Nothing → pure False
     Just req → do
-      modifySt svc (\s → s {stateRunning = Just (rid, reqArena req), stateWork = (stateWork s) {rwPreparation = Just (preparationWorkOf rid req)}})
+      modifySt svc (\s → s {stateRunning = Just (rid, reqArena req), stateWork = (stateWork s) {rwPreparation = Just (preparationWorkOf (maybe RefuseExactCorners arenaExactCorners (reqArena req >>= \aid → Map.lookup aid (stateArenas st))) rid req)}})
       pure True
 
 -- | The owner's safe point: no preparation is running, so what was deferred is
@@ -2866,8 +2897,11 @@ compileBankChecked arenas limits
 
 -- | The accounting model's limits, checked: the compile account must leave the resident
 -- bank something, and the model's own minimum budgets must hold.
-modelLimitsChecked ∷ Config → Either ConfigError R.Limits
-modelLimitsChecked config = either (Left . ConfigError) Right (modelLimitsFor config)
+--
+-- A service that funds exact corner contents sets aside what arenas that hold them take as well ('R.fundExactCorners'), and one whose
+-- banks cannot is refused here, before anything starts.
+modelLimitsChecked ∷ ExactPort → Config → Either ConfigError R.Limits
+modelLimitsChecked exact config = either (Left . ConfigError) Right (modelLimitsFor config >>= if exactFunded exact then R.fundExactCorners else Right)
 
 -- | The accounting model's limits: the configured profile with the snapshot bank taken out
 -- of its staging bank and the compile account (every arena's compiled connectivity and the
