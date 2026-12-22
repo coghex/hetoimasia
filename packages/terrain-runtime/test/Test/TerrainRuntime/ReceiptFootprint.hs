@@ -177,7 +177,7 @@ spec = describe "An arena's full receipt table, measured" $ do
             let asked = either (error . show) id (mkReceiptRequest (viewIncarnation arena) (viewRevision arena) [ReceiptEntry (tile x y z) soil Air | (x, y, z) ← tiles])
              in replaceWith svc endpoint lease (fromMaybe (error "identity") (mkOperationId n)) asked
           one = (1, 0, 5)
-          -- whether to read it staged too: the examples above read the others so
+          -- whether to read it staged too: another example reads the others so, and three cells in two regions only with two in a column
           edits =
             [ ("removal", ofRemoval, False, removal)
             , ("narrowing", ofNarrowing, False, narrowing)
@@ -185,7 +185,7 @@ spec = describe "An arena's full receipt table, measured" $ do
             , ("replacement, 2 cells, 1 region", ofReplacement 2 1, True, replacement [one, (2, 1, 9)])
             , ("replacement, 2 cells, 2 regions", ofReplacement 2 2, False, replacement [one, (16, 0, 5)])
             , ("replacement, 3 cells, 1 region", ofReplacement 3 1, True, replacement [one, (2, 1, 9), (3, 2, 13)])
-            , ("replacement, 3 cells, 2 regions", ofReplacement 3 2, False, replacement [one, (2, 1, 9), (16, 0, 5)])
+            , ("replacement, 3 cells, 2 regions", ofReplacement 3 2, True, replacement [one, (2, 1, 9), (16, 0, 5)])
             , ("replacement, 3 cells, 3 regions", ofReplacement 3 3, True, replacement [one, (16, 0, 5), (0, 16, 5)])
             ]
       forM_ (zip [100, 102 ..] edits) $ \(n, (label, stated, andStaged, ask ∷ Integer → Endpoint → ArenaView → IO (Either Refused Request))) → do
