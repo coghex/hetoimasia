@@ -1901,16 +1901,18 @@ or I/O pause is not cleared by a larger allowance.
 
 ### Memory is measured, not reasoned
 
-Every constant that says how many bytes something retains is checked by the suite's `Memory` examples against the live heap, on the LARGEST valid
-instance of what it stands for: a row measures every variant of its type (each constructor; each optional field populated and not; each list at its
-cap; numbers near 2^62, so no small `Int` box is shared), asserts that every variant is within its accounted figure, and asserts that the variant it
-names as the largest is the largest measured. No field is an unbounded integer: every coordinate, level and counter is 64 bits and range-checked by
+Every constant that says how many bytes something retains is checked by the suite's `Memory` examples against what the LARGEST valid instance of
+what it stands for really retains: a row measures every variant of its type (each constructor; each optional field populated and not; each list at
+its cap; numbers near 2^62, so no small `Int` box is shared), asserts that every variant is within its accounted figure, and asserts that the variant
+it names as the largest is the largest measured. No field is an unbounded integer: every coordinate, level and counter is 64 bits and range-checked by
 the codec (`axisFromInteger`).
 
-The method: build the structure inside the measured step from plain numbers, force it all the way down, hold it, take two major collections and read
-`gcdetails_live_bytes` before and after, and divide. The inputs are kept alive to the end, so a buffer copied into the structure is counted and not
-netted out against its own dying input. A value whose retention a reading must attribute is measured by walking it exactly (every closure reachable
-from it, each once), not from the live heap. A margin is accounted over every maximum; the thin ones are named in the table.
+The method: force the inputs, build the structure from them, force it all the way down, and walk it after a major collection. The walk counts every
+closure reachable from the structure, each once; the same walk of the structure of no elements is subtracted, and the rest divided by the number of
+elements. An input the structure keeps, such as a page buffer, is counted whole, and nothing else in the process is counted. A structure that still
+holds an unevaluated closure is refused. The hot-node row alone leaves something out: the window's page buffers its nodes share, which `ramDecodedCopies`
+charges. Only the range read is judged by the live heap of the process, because it is sampled while it runs. A margin is accounted over every maximum;
+the thin ones are named in the table.
 
 | Constant | Largest valid instance | Measured B | Accounted B |
 | --- | --- | --- | --- |
