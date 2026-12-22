@@ -630,18 +630,21 @@ functionSpec = describe "certified replacements through the page-resident store:
     (work, _) ← stagedWork run entries
     begun ← must (committing (runH run) (beginning standardBounds (runH run) work))
     complete ← last <$> must (stepsOf (runEnv run) begun)
-    forM_ [("begun" ∷ String, begun), ("complete", complete)] $ \(what, h) → do
+    -- ended with its candidate, and without it
+    switched ← must (committing complete (taking (runEnv run) standardBounds complete))
+    discarded ← must (committing begun ((\(p, _, _) → p) <$> fillWith begun (planAbandon (hStore begun))))
+    forM_ [("no build" ∷ String, runH run), ("begun", begun), ("complete", complete), ("switched", switched), ("discarded", discarded)] $ \(what, h) → do
       let roots = storeRoots (hStore h)
           take' bounds = stepOf (runEnv run) bounds h
           other = (hIdent h) {siSource = siSource (hIdent h) + 1}
           later = rVersion roots + 1
       (what, take' standardBounds (emptyWindow other (rVersion roots))) `shouldBe` (what, Refused (Stale Plan.ForeignWindow))
       (what, take' standardBounds (emptyWindow (hIdent h) later)) `shouldBe` (what, Refused (Stale (Plan.StaleWindow later (rVersion roots))))
-    -- a window that holds the work's pages, planned under fewer than it holds
-    (_, win, _) ← must (fillWith complete (stepOf (runEnv run) standardBounds complete))
-    let held = windowSize win
-    held `shouldSatisfy` (> 0)
-    stepOf (runEnv run) standardBounds {Plan.bdWindowPages = held - 1} complete win `shouldBe` Refused (Capacity (Plan.WindowExceeded held (held - 1)))
+      -- a window that holds a page, planned under none
+      page ← maybe (fail "no runs") pure (rRuns roots)
+      bytes ← maybe (fail "no page") pure (diskRead (hDisk h) page)
+      win ← must (either (Left . show) Right (windowInsert (cfgUsablePages (hCfg h)) page bytes (storeWindow (hStore h))))
+      (what, take' standardBounds {Plan.bdWindowPages = 0} win) `shouldBe` (what, Refused (Capacity (Plan.WindowExceeded 1 0)))
   it "makes work of every kind of answer staging gives, and carries each to the reference's records" $ do
     let over = foldM (\r (t, final) → placed r [entry yardGround (overlayOfRef (runRef r)) t final]) (openRun yardGround)
     (stacks, _) ← threeStacks

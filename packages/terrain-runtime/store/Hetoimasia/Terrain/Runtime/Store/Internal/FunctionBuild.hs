@@ -247,7 +247,7 @@ planFunctionWith bounds env s win asked = case functionWorkRead bounds env s win
 
 -- | Plan the next step of the live build: an output, or, once the candidate has them all, the switch to it. One the backing has no room for ends the
 -- build ('BuildExhausted'), and that is the final answer to its request: whoever began it does not begin it again by itself, or a full arena would
--- begin and discard for ever.
+-- begin and discard for ever. A window that is not this version's is refused before the build is looked at, and 'BuildEnded' answers any other.
 planFunctionStep ∷ Env → Store → Window → BuildStep
 planFunctionStep = planFunctionStepWith standardBounds
 
@@ -255,7 +255,8 @@ planFunctionStep = planFunctionStepWith standardBounds
 planFunctionStepWith ∷ Bounds → Env → Store → Window → BuildStep
 planFunctionStepWith bounds env s win = case rPrivate (storeRoots s) of
   Building {} → exhausting bounds s win (advancing (planFunctionSwitch bounds env s win) bounds s win)
-  _ → BuildEnded
+  -- a window that is not this version's says nothing of its build
+  _ → either BuildBy (const BuildEnded) (planReading bounds (storeIdentity s) (storeRoots s) (pinnedRoots s) win (pure ()))
 
 -- | Plan the switch to the candidate of a work that is complete, once the work is all the request makes and the candidate is what the work says.
 --
