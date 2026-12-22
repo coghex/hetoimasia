@@ -2081,24 +2081,6 @@ The routine suite counts the known segments and cells of four demands as far
 as 2^60 levels apart: each makes its own segment, and no cell between them is
 materialized.
 
-### Measurement
-
-`terrain-measure` is a benchmark component, outside every required group:
-
-```sh
-cabal bench --project-file cabal.project.cpu hetoimasia-terrain:terrain-measure
-```
-
-For flat, layered, hollow and fragmented fixtures over a 16 × 16 block of columns,
-with a top-only and a 128-level demand, it prints segments, known cells, the
-encoding mix, payload bytes, accounted metadata, accounted source bytes, the
-heap the detail actually retains (the change in live bytes across major
-collections) and the bytes allocated building it, then lookup (coherent and
-scattered), bulk-scan, edit and encoding-transition costs in nanoseconds per
-operation. These are one run on one machine; they make no speedup, universal
-ratio or threshold claim, and the retained-heap figure is larger than the payload
-because it includes object headers and the indexing maps.
-
 ## Residency and admission
 
 `Hetoimasia.Terrain.Residency` (TRA-3) decides which regions may be admitted, shared,
