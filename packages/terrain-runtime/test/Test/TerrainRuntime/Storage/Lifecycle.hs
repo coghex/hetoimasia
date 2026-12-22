@@ -296,7 +296,7 @@ spec = describe "Storage backend: the lifecycle matrix" $ do
                 Just (Opened b _) -> putMVar handoff (svc, b) >> takeMVar finish
                 other -> fail (show other)
       withWorkerGroup $ \group ->
-        withOwnedThread (myThreadId >>= putMVar serviceThread >> runService group >> putMVar serviceDone ()) $ \_ waitService -> do
+        withOwnedThreadOpening (openAllGates probe) (myThreadId >>= putMVar serviceThread >> runService group >> putMVar serviceDone ()) $ \_ waitService -> do
           (svc, b) <- takeMVar handoff
           g <- addGate probe (== OpCloseFile)
           -- a failure must be a failure, never a hang: the gate is let go by the thread's own release
@@ -357,7 +357,7 @@ spec = describe "Storage backend: the lifecycle matrix" $ do
                 Just (Opened b _) -> putMVar handoff (svc, b) >> takeMVar finish
                 other -> fail (show other)
       withWorkerGroup $ \group ->
-        withOwnedThread (myThreadId >>= putMVar serviceThread >> runService group >>= putMVar result) $ \_ waitService -> do
+        withOwnedThreadOpening (openAllGates probe) (myThreadId >>= putMVar serviceThread >> runService group >>= putMVar result) $ \_ waitService -> do
           (svc, b) <- takeMVar handoff
           g <- addGate probe (== OpCloseFile)
           withOwnedThreadOpening (openGate g) (void (closeBacking svc b)) $ \_ waitCloser -> do
@@ -1397,7 +1397,7 @@ submitKind env b token kind = case kind of
 -- is then let go.
 closeAndRelease :: Env -> Backing -> Phase -> [(Gate, Ticket)] -> Maybe Gate -> IO ()
 closeAndRelease env b phase holders held =
-  withOwnedThread (void (closeBacking (envSvc env) b)) $ \closer waitClose -> do
+  withOwnedThreadOpening release (void (closeBacking (envSvc env) b)) $ \closer waitClose -> do
     bounded (atomically (backingView (envSvc env) b >>= \v -> check (maybe True bvClosing v)))
     -- with work held the close is OBSERVED waiting for it, and a queued job has been withdrawn at once
     when (phase `elem` [PhQueued, PhRunning]) $ do
@@ -1406,9 +1406,10 @@ closeAndRelease env b phase holders held =
       when (phase == PhQueued) (snQueued sn `shouldBe` 0)
       snRunning sn `shouldSatisfy` (>= 1)
       checkInvariants env
-    forM_ holders (openGate . fst)
-    forM_ held openGate
+    release
     waitClose
+  where
+    release = forM_ holders (openGate . fst) >> forM_ held openGate
 
 prepared :: Env -> Backing -> IO PreparedGrowth
 prepared env b = do
