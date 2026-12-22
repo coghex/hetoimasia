@@ -63,7 +63,7 @@ receipt. This resolves Q-3 (LZ).
 
 The owner chose MG on 2026-12-21. Het-manager relayed the decision in
 `#het-ws-materials` (message `5685jk2tx7bgari7puqk7t9z6a`).
-[World generation D-8](world_generation_split_design.md#d-8-function-plus-changes-is-the-system-the-recipe-is-frozen-legacy)
+[Foundation D-9](../engine_foundation_design.md#d-9-make-terrain-from-a-games-function-and-stored-edits)
 stands. For gameplay, predefined playtest layouts and a future testing arena,
 a function supplies the starting ground and the game replays ordinary edits.
 
