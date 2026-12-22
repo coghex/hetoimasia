@@ -29,6 +29,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Receipts
   , acknowledgeSlot
   , slotsHeld
   , slotsReserved
+  , slotReservedBy
   , slotsWide
   , slotWidths
   ) where
@@ -248,6 +249,10 @@ slotsReserved (ReceiptTable slots) = Map.size (Map.filter reserved slots)
     reserved = \case
       Reserved _ _ → True
       Settled {} → False
+
+-- | Whether a slot is still reserved under a request.
+slotReservedBy ∷ RequestId → ReceiptTable → Bool
+slotReservedBy (RequestId rid) (ReceiptTable slots) = or [holder == rid | Reserved holder _ ← Map.elems slots]
 
 -- | The slots, reserved or settled, that hold a request charged beside the table ('packedWide').
 slotsWide ∷ ReceiptTable → Int

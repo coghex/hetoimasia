@@ -165,7 +165,8 @@ receiptSlotEntries ∷ Int
 receiptSlotEntries = 2
 
 -- | What a held request of three entries is charged in the retained bank beside its arena's table, from the reservation of its slot until
--- the slot is free again (an acknowledgment, a failure's release or the arena's close): the third entry's 48 bytes and a pointer. A full
+-- the slot is free again (an acknowledgment, a failure's release or the arena's close), and until the owner's safe point where the request
+-- ended while its preparation ran: the third entry's 48 bytes and a pointer. A full
 -- table of them is charged 448 more, 2,496 in all.
 receiptExtensionBytes ∷ Word64
 receiptExtensionBytes = 56

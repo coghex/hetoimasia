@@ -442,6 +442,29 @@ threeInterrupted = do
       cellsAt svc lease strikeAt `shouldReturn` map leftBy strike
       settleChecks svc
 
+  it "keeps the 56 bytes of three cells cancelled while they are staged until the owner is done with them, so another three are refused for them meanwhile and admitted after, under the same identity" $ do
+    gate ← newDisarmedGate
+    rig ← newRig
+    -- one byte short of two triples, a record and an extension each
+    withRigServiceUsing rig threeConfig {configRetainedBytes = receiptTableBytes + 2 * (192 + receiptExtensionBytes) - 1} (gatedProbe (\case PointStaging _ → True; _ → False) gate) $ \svc → (`finally` openGate gate) $ do
+      lease ← openStrike svc rig
+      let charged = fst <$> inspectRetainedChargesSTM svc
+      armGate gate
+      host ← newHost True
+      request ← okOf (replaceWith svc (hostEndpoint svc Nothing host) lease (op 1) (asking 0 strike))
+      bounded (awaitReached gate)
+      cancel svc request `shouldReturn` CancelWon
+      slotsOf svc lease `shouldReturn` Just (0, 0)
+      refusedWith <$> replaceAt svc lease (op 1) (asking 0 strike) `shouldReturn` Just (RefusedBusy BusyRetained)
+      atomically charged `shouldReturn` receiptTableBytes + 192 + receiptExtensionBytes
+      atomically (usageSTM svc) `shouldReturn` []
+      filter (\limit → limitRowCounted limit /= limitRowHeld limit) <$> inspectLimits svc `shouldReturn` []
+      disarmGate gate
+      openGate gate
+      waitFor (charged >>= check . (== receiptTableBytes))
+      replaced svc lease 1 (asking 0 strike) >>= (`shouldBe` Right (answer 1 1 True))
+      settleChecks svc
+
   it "gives up three cells cancelled between two of their steps: no cell, revision or receipt is left, the chunk another edit asked for stays and the others may go, and a cancellation after the commit is too late" $ do
     rig ← newRig
     betweenSteps rig id $ \svc lease host request → do

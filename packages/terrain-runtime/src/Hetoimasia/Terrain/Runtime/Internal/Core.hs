@@ -223,7 +223,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (Admission, Grant)
 import qualified Hetoimasia.Terrain.Residency as R
 import Hetoimasia.Terrain.Residency (ArenaId (..), HoldId (..), RegionDemand, RequestId (..), Revision (..), ViewId (..))
 import Hetoimasia.Terrain.Runtime.Internal.Content
-import Hetoimasia.Terrain.Runtime.Internal.Receipts (Claim (..), Standing (..), acknowledgeSlot, cellTaken, emptyReceiptTable, observedCell, packRequest, packedPrecondition, packedReplacements, packedTiles, packedWide, releaseHeld, releaseSlot, reserveSlot, slotWidths, slotsHeld, slotsWide, standingOf, PackedRequest, packedUnchanging)
+import Hetoimasia.Terrain.Runtime.Internal.Receipts (Claim (..), Standing (..), acknowledgeSlot, cellTaken, emptyReceiptTable, observedCell, packRequest, packedPrecondition, packedReplacements, packedTiles, packedWide, releaseHeld, releaseSlot, reserveSlot, slotReservedBy, slotWidths, slotsHeld, slotsWide, standingOf, PackedRequest, packedUnchanging)
 import Hetoimasia.Terrain.Runtime.Receipt (Acknowledgment (..), EditReceipt (..), OperationId, ReceiptEntry (..), ReceiptRequest, maxReceiptEntries, receiptExtensionBytes, receiptSlotEntries, receiptTableBytes, requestEntries)
 import Hetoimasia.Terrain.Runtime.Internal.Snapshot
 import Hetoimasia.Terrain.Resident (ResidentStats (..), columnIndexBytes, discardRegion, residentStats)
@@ -1320,11 +1320,19 @@ resultRecordBytes = 160
 retainedBankUse ∷ Config → St → Word64
 retainedBankUse config st = sum (Map.elems (stateSnapshots st)) + sum (map regionalCharge (Map.elems (stateRegional st))) + sum (Map.elems (stateEditedHeld st)) + retainedRecordBytes config st + receiptTableBytes * fromIntegral (receiptTables st) + receiptExtensions st
 
--- | What the held requests of three entries are charged beside their tables ('receiptExtensionBytes' each). It is read from the live tables
--- themselves, so it is taken by the transaction that reserves such a slot and returned by the one that frees it, whichever that is, and
--- by the close of the arena, whose table goes with it.
+-- | What the held requests of three entries are charged beside their tables ('receiptExtensionBytes' each). It is read from their holders
+-- themselves, the slots of the live tables and the requests withdrawn behind a running preparation ('ghostReplacements'), so it is taken by
+-- the transaction that reserves such a slot and returned by the one that frees it or closes its arena, or at the owner's safe point where
+-- the request's preparation runs until then (R1).
 receiptExtensions ∷ St → Word64
-receiptExtensions st = receiptExtensionBytes * fromIntegral (sum (map (slotsWide . arenaReceipts) (Map.elems (stateArenas st))))
+receiptExtensions st = receiptExtensionBytes * fromIntegral (sum (map (slotsWide . arenaReceipts) (Map.elems (stateArenas st))) + length (filter packedWide (ghostReplacements st)))
+
+-- | The replacements withdrawn behind a running preparation whose entries no reservation holds any more. One whose slot is still
+-- reserved under it is that slot's, so a request is charged for its entries once, whatever withdrew it.
+ghostReplacements ∷ St → [PackedRequest]
+ghostReplacements st = [request | (rid, req) ← Map.toList (stateGhosts st), CReplace request ← [reqCmd req], not (reserved rid req)]
+  where
+    reserved rid req = maybe False (slotReservedBy rid . arenaReceipts) (reqArena req >>= \aid → Map.lookup aid (stateArenas st))
 
 -- | The receipt tables the service holds, each charged 'receiptTableBytes' in the retained bank from the admission of the open that
 -- creates its arena until the arena closes: every live arena, every pending open and every open that ended while its task still
@@ -1450,10 +1458,10 @@ limitRows config st =
       | otherwise = 0
     recordOf = requestRecordBytes (configQueryLimits config)
     -- the receipt tables, enumerated from the holders: each live arena's table, and the table each pending or orphaned open is
-    -- to create; and an extension for each request a table holds of more entries than its slot covers
+    -- to create; and an extension for each request of more entries than a slot covers, that a table holds or a ghost whose slot is gone
     receiptHeld =
       receiptTableBytes * (w (Map.size (stateArenas st)) + w (length [() | ClaimPending _ ← Map.elems (stateNames st)]) + w (orphanOpens st))
-        + sum [receiptExtensionBytes | arena ← Map.elems (stateArenas st), width ← slotWidths (arenaReceipts arena), width > receiptSlotEntries]
+        + sum [receiptExtensionBytes | width ← concatMap (slotWidths . arenaReceipts) (Map.elems (stateArenas st)) <> map (length . packedTiles) (ghostReplacements st), width > receiptSlotEntries]
 
 -- | Why one more request cannot be admitted for want of command slots or retained
 -- bytes, if it cannot. Every admission consults this, so no kind bypasses it.
