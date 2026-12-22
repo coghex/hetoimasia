@@ -593,12 +593,32 @@ take, discard or cancellation:
   becomes at settlement. It keeps no demand: the regions it is charged for are counted from its command.
 * In a recipe arena a stale surface read is admitted again for the tile its answer found; in a [function arena](#function-arenas) the owner discards
   the narrowed demand, restores the original range and starts the walk again from the top.
-* **While an edit is staged**, the service's whole record of it (its request, its command and what was staged) is held to the sum of what the edit is
-  charged for its records, not to its retained charge alone: the retained record, the 128 + 32 × R of its command record and 64 × R of interests, R
-  being the regions it writes in. That is 384 bytes for a removal or a narrowing, and for a replacement 416 in one region, 512 in two and 608 in
-  three. A replacement's packed request and operation identity are its receipt slot's, which the table is charged for, and are not counted again.
-  **The sum does not show that every byte is charged once**: the command and interest charges are the accounting model's, for its own records of the
-  edit, which keep a copy of the demand and are not measured here.
+* **What an edit is charged for its records is a figure for admission**, fixed by its kind and its regions, not a reading of the heap. It is the
+  retained record of the table above, a command record of 128 + 32 × R and interests of 64 × R, R being the regions it writes in: 384 bytes for a
+  removal or a narrowing, and for a replacement 416 in one region, 512 in two and 608 in three. Under it a waiting edit is held twice: by the service
+  (its request, its command and what was staged) and by the accounting model (its request with the edit's demand, and its interest in each region).
+  **Together they keep more than the charge.** Measured, in bytes, with each cell of a replacement in a column of its own:
+
+  | Edit | Charged | Admitted | Staged | Cancelled, its preparation running | Map nodes and keys, on top |
+  | --- | --- | --- | --- | --- | --- |
+  | Removal | 384 | 568 | 680 | 568 | 192 |
+  | Narrowing | 384 | 600 | 712 | 600 | 192 |
+  | Replacement, 1 cell | 416 | 520 | 640 | 584 | 192 |
+  | 2 cells in 1 region | 416 | 640 | 760 | 744 | 192 |
+  | 2 cells in 2 regions | 512 | 760 | 880 | 864 | 240 |
+  | 3 cells in 1 region | 416 | 760 | 880 | 904 | 192 |
+  | 3 cells in 2 regions | 512 | 880 | 1,000 | 1,024 | 240 |
+  | 3 cells in 3 regions | 608 | 1,000 | 1,120 | 1,144 | 288 |
+
+  * The two records are 104 to 536 bytes over the charge. With 256 accepted commands, the default, each at the largest row and its map nodes and keys
+    counted, that is about 0.2 MiB, beside a staging bank of 128 MiB.
+  * An edit whose resident growth waits for evictions keeps 136 bytes more for each victim it awaits. No figure above counts them.
+  * A replacement's packed request and operation identity are its receipt slot's, which the table is charged for, and are not counted. One cancelled
+    while its preparation runs has given the slot back and keeps them until the owner's safe point: 64, 104 or 144 bytes for one, two or three cells,
+    counted in its column. Of three cells, its entries also stay charged 56 bytes until then, which the charged column leaves out. An edit cancelled
+    with no preparation running leaves nothing in either record.
+  * Not counted, because another charge pays for them: the regions' own records, load jobs, and what the preparation decodes and builds.
+  * These are readings of these cases, not a bound on others.
 * The registered clients are bounded too (`configMaxClients`, 256).
 
 **What each edit answers.** Removing air is a no-op: `changed = false` and the unchanged revision. A removal whose staged revision was superseded is
