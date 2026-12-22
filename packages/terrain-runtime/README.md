@@ -525,7 +525,8 @@ A refusal leaves no slot, charge or demand behind.
   without the hand. Either way the resident detail of its regions is patched from the final cells over the segments resident there, never from ground.
 * **Discovery passes it once.** A reveal-chain batch may end its build, or lift the held boundary changes above what a build may begin over (102;
   the request has them folded and begins). From that batch on the arena's discovery waits until the request has ended, as long as its host is
-  eligible and it waits for no reader.
+  eligible and the first request in the arena's order, this one or another, does not wait for a reader's release: nothing of the arena
+  could move until then.
 * **An arena whose revisions have run out** settles an admitted edit that would change it, of any width, `Superseded`, also while it waits
   for maintenance: that could never be published either. An edit already stale is `StaleView` first, and one that changes nothing still succeeds.
   Three cells end so earlier, as a closure's build does: a private step always leaves as many revisions as the arena's allowance has pages.
