@@ -2547,8 +2547,9 @@ therefore rebuilt so that it does not depend on that cause (round 10, `Memory.hs
   zero, and the rule caught it).
 * **No row passes vacuously**: a measured value of zero or below fails (`max 0` and the least-of-N are gone), and a signal below
   `neededSignal` fails a standalone row; both are shown on values (`rulesSpec`). A row read in the service fails at its own lower bound
-  (above), which a measurement of zero is under. The majority rule is shown on values at a fixed floor (`quietFloor`, 16), so what those examples
-  say does not depend on the floor the process measured.
+  (above), which a measurement of zero is under. The majority rule is shown on values at fixed floors (`quietFloor`, 16, and `noisyFloor`, 12,368,
+  where the same samples are shown to agree that are UNSTABLE at 16), so what those examples say does not depend on the floor the process
+  measured.
 * **The retention rows** (a directory, a filesystem name, the names of a configuration: views of 2 MiB buffers copied, K held at once)
   are bounded by the service's own limits and have a signal BELOW `neededSignal` (about 21,700, 3,400, 8,700 and 11,400 bytes at K = 24, 8, 24
   and 24, against 40,000). Their power is not their signal but the control: with the copy undone the service retains megabytes a job,
