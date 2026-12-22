@@ -1253,6 +1253,7 @@ stagedEditEffect svc (Request tag rid)
                 EditUnchanged → StagedUnchanged
                 EditStale → StagedStale
                 EditSeals → StagedAdvances
+                EditBuilds → StagedAdvances
         _ → Nothing
 
 -- | Whether the edit this request has staged would advance the arena's revision: @Just True@ for a staged removal that changes a cell

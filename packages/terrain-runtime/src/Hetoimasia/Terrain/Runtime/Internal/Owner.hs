@@ -494,6 +494,7 @@ backedTasks st = [t | Just t ← tasks]
       SlotWriteProbe rid → alive rid
       SlotDiscovery → True
       SlotReclaim → True
+      SlotRoom → True
       SlotAbandon → True
 
 -- | THE LINE OF READS (requirement 6 of #905, "Reads start first come, first served"): its books, kept in the transactions that
@@ -599,6 +600,7 @@ readsYieldToGrant host st adm sn = do
       ContendRemoval _ a _ → Just a
       ContendDiscovery a → Just a
       ContendReclaim a → Just a
+      ContendRoom a → Just a
       ContendAbandon a → Just a
       ContendWriteProbe _ a _ → Just a
       ContendGrowth {} → Nothing
@@ -621,6 +623,7 @@ grantStuck host st adm sn
       ContendRemoval _ a _ → Just a
       ContendDiscovery a → Just a
       ContendReclaim a → Just a
+      ContendRoom a → Just a
       ContendAbandon a → Just a
       ContendWriteProbe _ a _ → Just a
       ContendGrowth {} → Nothing
@@ -650,6 +653,7 @@ grantable host st adm = do
       ContendRemoval _ a _ → txnFits a
       ContendDiscovery a → txnFits a
       ContendReclaim a → txnFits a
+      ContendRoom a → txnFits a
       ContendAbandon a → txnFits a
       ContendWriteProbe _ a _ → txnFits a
     txnFits a = either (const False) (const True) (A.reserve A.Foreground (A.transactionCredits a A.worstTransactionCharge) adm)
@@ -801,7 +805,7 @@ requestReadNeed _ st _ rid req = case reqCmd req of
 -- | Whether an edit's next step is a step in hand ('handStepSTM'): to take the hand, to have one of its chunks analysed, or to settle
 -- a failed analysis.
 editHandStep ∷ St → RequestId → Req → Bool
-editHandStep st rid req = not (null (editChunksOf st req)) && handNeed st rid req == HandStep
+editHandStep st rid req = not (null (editGroundOf st rid req)) && handNeed st rid req == HandStep
 
 -- | Whether a request's preparation is ready, @started@ saying whether it has not started yet.
 requestPreparesWith ∷ Service → St → (RequestId → Req → Bool) → (RequestId, Req) → Bool
@@ -949,6 +953,7 @@ perform svc = \case
       ContendRelease rid aid → PointGranted (Just rid) aid
       ContendDiscovery aid → PointGranted Nothing aid
       ContendReclaim aid → PointGranted Nothing aid
+      ContendRoom aid → PointGranted Nothing aid
       ContendAbandon aid → PointGranted Nothing aid
       ContendWriteProbe rid aid _ → PointGranted (Just rid) aid
     case contender of
@@ -2070,7 +2075,7 @@ workWaits st rid req sg = case (reqCmd req, stagedWork sg) of
   -- a growth or a release takes the slot
   _ → True
   where
-    takesSlot = stagedEditEffectOf st rid req sg `elem` [Just EditAdvances, Just EditSeals]
+    takesSlot = maybe False (\effect → effect == EditAdvances || takesBuild effect) (stagedEditEffectOf st rid req sg)
     fresh = case stagedArena sg >>= \aid → Map.lookup aid (stateArenas st) of
       Just arena → arenaRevision arena == stagedRevision sg && not (storeMoved rid arena (stagedWork sg)) && creatorFresh arena sg
       Nothing → False
@@ -2184,6 +2189,7 @@ commitPrepared svc st rid req sg = case (reqCmd req, stagedWork sg) of
                         , arenaLeases = Set.singleton lid
                         , arenaReceipts = emptyReceiptTable
                         , arenaClosure = Nothing
+                        , arenaPassed = Set.empty
                         }
                 modifySt svc $ \s →
                   s
@@ -2244,8 +2250,9 @@ commitPrepared svc st rid req sg = case (reqCmd req, stagedWork sg) of
     commitEdit = withFresh $ \aid arena → case editEffect (reqCmd req) (stagedWork sg) aid arena of
       Just EditAdvances → pure CommitWaiting
       Just EditStale → settleFailure StaleView
-      -- the store's build of its closure takes the slot, step by step
+      -- the store's build, of its closure or of three cells, takes the slot, step by step
       Just EditSeals → pure CommitWaiting
+      Just EditBuilds → pure CommitWaiting
       Just EditUnchanged → commitAir aid arena
       Nothing → pure CommitWaiting
     -- An edit that changes nothing (removing air, a replacement whose cells are already final) writes no history, no
@@ -2334,6 +2341,7 @@ publishSlot svc task tid plan = do
       for <- case slotWork task of
         SlotDiscovery → pure (Just ForBatch)
         SlotReclaim → pure (Just ForBatch)
+        SlotRoom → pure (Just ForBatch)
         SlotAbandon → pure (Just ForBatch)
         SlotGrowth _ → failWith svc (OwnerDefect "a growth reached a store transaction's publication") []
         SlotRelease _ → failWith svc (OwnerDefect "a release reached a store transaction's publication") []
@@ -2345,8 +2353,8 @@ publishSlot svc task tid plan = do
             , Just effect <- stagedEditEffectOf st rid req sg →
               if not (effTerrain (plEffects plan))
                 then
-                  if effect == EditSeals
-                    -- a step of the closure's build: records no reader sees
+                  if takesBuild effect
+                    -- a step of the store's build, of a closure or of three cells: records no reader sees
                     then pure (Just (ForPrivate rid))
                     else failWith svc (OwnerDefect "an edit staged as a change planned no change of terrain") []
                 else do
@@ -2417,6 +2425,7 @@ publishSlot svc task tid plan = do
       SlotWriteProbe _ → Nothing
       SlotDiscovery → Nothing
       SlotReclaim → Nothing
+      SlotRoom → Nothing
       SlotAbandon → Nothing
     -- the holder gives the slot up: its transaction is aborted with no write by the next steps,
     -- and a request whose staging moved is staged again
@@ -2466,13 +2475,20 @@ slotOver svc task done = do
             Aborted (HandleRetryLater _) → notePressure svc
             Aborted (HandleWaitReclaim _ _) → markMaintenance
             Aborted HandleExhausted → modifySt svc $ \s → case Map.lookup aid (stateArenas s) of
-              Just arena → s {stateInternalIdle = foldr (\k → Map.insert (aid, k) (storeVersion (arenaStore arena), oldestPin (arenaStore arena))) (stateInternalIdle s) [SlotDiscovery, SlotReclaim, SlotAbandon]}
+              Just arena → s {stateInternalIdle = foldr (\k → Map.insert (aid, k) (storeVersion (arenaStore arena), oldestPin (arenaStore arena))) (stateInternalIdle s) [SlotDiscovery, SlotReclaim, SlotRoom, SlotAbandon]}
               Nothing → s
             -- the others record nothing for work that is not a removal
             _ → pure ()
           markMaintenance = modifySt svc (\s → s {stateNeedsMaintenance = Set.insert aid (stateNeedsMaintenance s)})
       atomically (chainSlotOver svc aid (slotBasis task) recordCause done) >>= either (\why → failWith svc (OwnerDefect why) [("arena", Text.pack (show aid))]) pure
-    -- AN EDIT'S PLAN THAT NAMED A CHUNK it was not given (over a function arena; a recipe's names none) is the service's defect:
+    -- A STEP OF THREE CELLS' BUILD THAT WAS GIVEN NO GROUND AND NAMED A CHUNK ITS REQUEST ASKED FOR: the build stays as it is, and its
+    -- request waits for the hand, to have the step planned again in a fresh driver with every chunk it asked for ('editGroundOf'). Nothing
+    -- where the request has ended or its build is gone.
+    (SlotRemoval rid, NeedsChunk region)
+      | region `elem` slotUngrounded task →
+          atomically . modifySt svc $ \s →
+            s {stateArenas = Map.adjust (\a → if ownsBuild rid a then a {arenaClosure = fmap (\c → c {closureGround = True}) (arenaClosure a)} else a) aid (stateArenas s)}
+    -- ANY OTHER EDIT'S PLAN THAT NAMED A CHUNK it was not given (over a function arena; a recipe's names none) is the service's defect:
     -- the edit settles with it, nothing is published, and the defect is recorded
     (SlotRemoval rid, NeedsChunk region) → do
           let why = Text.pack ("an edit's plan named a chunk it was not given: " <> show region)
@@ -2487,6 +2503,7 @@ slotOver svc task done = do
     -- internal work that does not fit stays pending, offered again when the committed version moves
     (SlotDiscovery, Aborted HandleCapacity {}) → markIdle
     (SlotReclaim, Aborted HandleCapacity {}) → markIdle
+    (SlotRoom, Aborted HandleCapacity {}) → markIdle
     (SlotAbandon, Aborted HandleCapacity {}) → markIdle
     -- internal work stays permitted under the I/O pause its own failure brings: it is set aside on that pause's record
     -- ('faultSetAside'), never run again against the same fault
@@ -2521,6 +2538,10 @@ slotOver svc task done = do
         then failWith svc (OwnerDefect "maintenance another transaction needs first had nothing to do") [("arena", Text.pack (show aid))]
         else markIdle
     (SlotReclaim, ReaderBlocks _ _) → markIdle
+    -- it is granted only while the store is not ready for three cells, which something of the store's own keeps so: nothing to do about
+    -- it is the same contradiction
+    (SlotRoom, NothingToDo) → failWith svc (OwnerDefect "maintenance three cells wait for had nothing to do") [("arena", Text.pack (show aid))]
+    (SlotRoom, ReaderBlocks _ _) → markIdle
   where
     aborted aid work = \case
       HandlePause condition fault → atomically (pauseArena svc aid condition fault)
@@ -2550,7 +2571,7 @@ slotOver svc task done = do
       HandleExhausted → case removalOf work of
         Just rid → atomically (terminate svc rid (Failed (Superseded "the arena's revisions are exhausted")))
         Nothing → atomically $ modifySt svc $ \s → case Map.lookup aid (stateArenas s) of
-          Just arena → s {stateInternalIdle = foldr (\k → Map.insert (aid, k) (storeVersion (arenaStore arena), oldestPin (arenaStore arena))) (stateInternalIdle s) [SlotDiscovery, SlotReclaim, SlotAbandon]}
+          Just arena → s {stateInternalIdle = foldr (\k → Map.insert (aid, k) (storeVersion (arenaStore arena), oldestPin (arenaStore arena))) (stateInternalIdle s) [SlotDiscovery, SlotReclaim, SlotRoom, SlotAbandon]}
           Nothing → s
       HandleSerialize → failWith svc (OwnerDefect "the slot's transaction was refused for another transaction") []
       HandleDefect why → failWith svc (OwnerDefect why) []
@@ -2560,6 +2581,7 @@ slotOver svc task done = do
       SlotRelease rid → Just rid
       SlotDiscovery → Nothing
       SlotReclaim → Nothing
+      SlotRoom → Nothing
       SlotAbandon → Nothing
       SlotWriteProbe _ → Nothing
 

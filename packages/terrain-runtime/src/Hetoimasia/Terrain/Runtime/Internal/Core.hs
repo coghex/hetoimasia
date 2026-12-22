@@ -74,6 +74,9 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , followCopySTM
   , copyAskWaits
   , editChunksOf
+  , editGroundOf
+  , threeCells
+  , takesBuild
   , editAsksChunk
   , restartSurfaceSTM
   , replacementRefusalSTM
@@ -233,7 +236,7 @@ import Hetoimasia.Terrain.Palette (Palette)
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (generatedReservation, regionReservation)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (ExactCorners (..))
 import Hetoimasia.Terrain.Runtime.Backed.Regional (Build, buildAsk, buildChunks, buildInHand, buildProbing)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Condition (..), GrowthDecision (..), buildLive, conditions, proposeGrowth, storeVersion)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Condition (..), GrowthDecision (..), buildLive, conditions, functionReady, proposeGrowth, storeVersion)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (StoreConfig, maxReaders)
 import Hetoimasia.Terrain.Source (Source)
 import Hetoimasia.Terrain.Generated (GroundFailure, Chunks, GeneratedSource, askedChunks, dropChunk, generatedHighest, generatedLowest, generatedMaterials, holding, readsSky, withSkyLevel)
@@ -675,6 +678,8 @@ permittedWhilePaused work arena = case conditions (arenaStore arena) of
     SlotRelease _ → True
     SlotReclaim → CondIntegrity `notElem` conds
     SlotAbandon → CondIntegrity `notElem` conds
+    -- the request it makes room for is settled by the pause
+    SlotRoom → False
     -- a write probe is a maintenance-class transaction: it re-tests what paused the arena for I/O
     SlotWriteProbe _ → CondIntegrity `notElem` conds
     SlotRemoval _ → False
@@ -864,6 +869,23 @@ editChunksOf st req = case reqArena req >>= \aid → Map.lookup aid (stateArenas
       CNarrow tile _ _ _ → [tile]
       CReplace request → packedTiles request
       _ → []
+
+-- | Whether a command is a replacement of three cells.
+threeCells ∷ Cmd → Bool
+threeCells = \case
+  CReplace request → packedWide request
+  _ → False
+
+-- | THE CHUNKS AN EDIT NEEDS ANALYSED IN HAND FOR ITS NEXT TRANSACTION: every one it asked for, or none. One or two cells need theirs for
+-- their one plan. Three need them to begin their build, once the store is ready for it ('functionReady'), and for the step of their own
+-- live build that has named one ('closureGround'); while they wait for room, for the end of another's build or for a step that reads no
+-- ground they need none, and hold no hand.
+editGroundOf ∷ St → RequestId → Req → [RegionCoord]
+editGroundOf st rid req = if wanted then editChunksOf st req else []
+  where
+    wanted = case (reqCmd req, reqArena req >>= \aid → Map.lookup aid (stateArenas st)) of
+      (cmd, Just arena) | threeCells cmd → if ownsBuild rid arena then maybe False closureGround (arenaClosure arena) else functionReady (arenaStore arena)
+      _ → True
 
 -- | A SURFACE READ THAT A COMMIT SUPERSEDES STARTS OVER, before it is admitted again ('readmitSTM'): over a function arena its
 -- command names again the whole of the levels of its first admission ('surfaceLevels'), whatever one tile an earlier walk found,
@@ -1211,10 +1233,14 @@ preconditionStale aid arena = \case
 -- differ from what publication will do: an edit whose precondition the arena has moved past settles @stale_view@ whatever its cell is
 -- now; otherwise one that changes a cell advances the revision; a narrowing that changes nothing is stale (its observed cell is not
 -- the cell now), as is a replacement whose observation differs; a replacement the detour test does not certify seals: it advances
--- the revision too, through the store's build of its closure; any other edit changes nothing and commits unchanged. Nothing for
--- work that is no edit.
-data EditEffect = EditAdvances | EditUnchanged | EditStale | EditSeals
+-- the revision too, through the store's build of its closure; one of three cells that changes any advances it through a build of its own
+-- ('EditBuilds'); any other edit changes nothing and commits unchanged. Nothing for work that is no edit.
+data EditEffect = EditAdvances | EditUnchanged | EditStale | EditSeals | EditBuilds
   deriving stock (Eq, Show)
+
+-- | Whether an edit advances the revision by the store's build, a transaction a step, rather than in one transaction.
+takesBuild ∷ EditEffect → Bool
+takesBuild effect = effect == EditSeals || effect == EditBuilds
 
 editEffect ∷ Cmd → StagedWork → ArenaId → Arena → Maybe EditEffect
 editEffect cmd work aid arena = case work of
@@ -1232,7 +1258,9 @@ editEffect cmd work aid arena = case work of
       ReplaceStale → EditStale
       ReplaceUnchanged → EditUnchanged
       ReplaceSeals → EditSeals
-      ReplaceAdvances → EditAdvances
+      ReplaceAdvances
+        | threeCells cmd → EditBuilds
+        | otherwise → EditAdvances
     precondition = case cmd of
       CRemove _ p → p
       CNarrow _ _ _ p → p
@@ -1257,6 +1285,10 @@ data EditTarget
     TargetClose ![CellReplacement]
   | -- | The next step of the request's own live build: private records, or the switch.
     TargetBuild
+  | -- | The first step of a replacement of three cells of function ground: it begins their build.
+    TargetFunction ![CellReplacement]
+  | -- | The next step of the request's own live build of three cells: private records, or the switch.
+    TargetFunctionBuild
   deriving stock (Eq, Show)
 
 editTarget ∷ Palette → Cmd → Maybe EditTarget
