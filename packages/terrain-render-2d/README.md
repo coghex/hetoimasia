@@ -10,8 +10,7 @@ settings and the **terrain material** that lights and depth-shades the quads
 (TRA-17), and the offline cutout and normal-map generator (TRA-14). The per-face
 planner, analytic picker and polygon-mask material that preceded the cell-quad
 path were removed by TRA-17 after the device proof; nothing here describes them
-as current behaviour (the retained `docs/evidence/terrain/tra8/` captures are
-labelled history of that model).
+as current behaviour.
 
 It plans; it does not draw. The Vulkan half is
 [`hetoimasia-terrain-render-2d-vulkan`](../terrain-render-2d-vulkan/README.md).
@@ -318,14 +317,14 @@ The pure half of the material lives in `terrain-material`.
 
 Unshadowed preview lighting only: no cast shadows or occlusion, and no claim of
 Synarchy lighting parity (Synarchy's face-weight lighting and its multiplicative
-blue depth tint are reference behaviour; see the evidence).
+blue depth tint are reference behaviour).
 
 ### Evidence
 
 The device proof is the `tra17-terrain` scenario of `vulkan-native-tests` (the
 complete Q-13 matrix, run directly) and its bounded required selection
-`tra17-terrain-ci`; the retained records, captures and the measured verdict are
-under `docs/evidence/terrain/tra17/`. Live view ownership, streaming and
+`tra17-terrain-ci`; the measured verdict is in
+[removed records](../../docs/removed_records.md). Live view ownership, streaming and
 visual acceptance of a whole game view are the consumer's.
 
 ## The canonical cutout and normal-map assets (TRA-14)
@@ -658,7 +657,7 @@ No thread, process, lease, cache, global or I/O.
 ### What remains
 
 The device's raster edges, depth keys, region sampling, lighting and depth effects
-were qualified by TRA-17 (`docs/evidence/terrain/tra17/`); the retained resources
+were qualified by TRA-17 ([removed records](../../docs/removed_records.md)); the retained resources
 and their interests under a live view, live discovery, adoption and the Lua pick
 result belong to the consumer; a counterexample found there is a Q-13 stop, not
 a reason to change an order, threshold or rule here. The reproducible CPU evidence
