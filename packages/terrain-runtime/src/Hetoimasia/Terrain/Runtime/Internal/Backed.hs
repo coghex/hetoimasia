@@ -868,8 +868,8 @@ deliveryBytesI exact cap columns returned =
 -- | The query limits leave every read kind the pages one read step needs beside what it keeps, and what it holds through its delivery fits the credit: each
 -- kind over the range limit (a column query, 'rangeKeep' of it with the returned-run limit's answer; a surface's window, one run more) is refused at
 -- construction otherwise. Of a service that funds exact corner contents the answer's runs are counted as such an arena's.
-queryKeepChecked ∷ Bool → Config → Either ConfigError ()
-queryKeepChecked funded config
+queryKeepChecked ∷ Config → Either ConfigError ()
+queryKeepChecked config
   | kept > allowed = Left (ConfigQueryKeep kept allowed)
   | delivered > toInteger A.readerPinnedCacheBytes = Left (ConfigQueryKeep delivered (toInteger A.readerPinnedCacheBytes))
   | otherwise = Right ()
@@ -880,7 +880,7 @@ queryKeepChecked funded config
     -- each kind of read for what it holds: a surface's window keeps one run more than its levels (the nearest run below it) while it reads; a column
     -- query holds through its delivery its runs and the answer it returns
     kept = keptRunsBytesI (levels + 1) 1
-    delivered = deliveryBytesI (if funded then AcceptExactCorners else RefuseExactCorners) levels 1 (toInteger (Q.limitReturnedRuns (configQueryLimits config)))
+    delivered = deliveryBytesI (if configFundExactCorners config then AcceptExactCorners else RefuseExactCorners) levels 1 (toInteger (Q.limitReturnedRuns (configQueryLimits config)))
     allowed = toInteger A.readerPinnedCacheBytes - toInteger readStepPages * toInteger windowPageBytes
 
 -- | What a copy's build that waits ('BWaits') waits for: that its one decision says anything else.
@@ -1409,7 +1409,7 @@ grantSlot svc host st adm contender = if not (hostOpen host) then pure False els
         Just env → txn aid arena (SlotRemoval rid) $ case target of
           TargetRemove tile → removalPlanner env (arenaStore arena) tile
           TargetNarrow tile mask → narrowingPlanner env (arenaStore arena) tile mask
-          TargetReplace entries → replacementPlanner env (arenaStore arena) (heldCells svc arena entries)
+          TargetReplace entries → replacementPlanner env (arenaStore arena) entries
           TargetClose entries → closurePlanner (arenaEnv arena) (arenaStore arena) entries
           TargetBuild → buildPlanner (maybe id (\why _ → BuildExhausted why NoWork) refusal) (arenaEnv arena) (arenaStore arena)
     ContendAbandon aid → live aid $ \arena → txn aid arena SlotAbandon (abandonPlanner (arenaStore arena))

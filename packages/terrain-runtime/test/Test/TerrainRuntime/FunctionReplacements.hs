@@ -15,17 +15,19 @@ import Control.Concurrent.STM
 import Control.Exception (finally)
 import Control.Monad (forM_, void)
 import qualified Data.Set as Set
+import qualified Data.Text as Text
 import Hetoimasia.Terrain.Cell (Cell (..))
 import Hetoimasia.Terrain.Changes (CellReplacement (..))
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, axisMaxValue, axisMinValue)
 import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..))
-import Hetoimasia.Terrain.Residency (ArenaId (..), LimitsSpec (..), Revision (..))
+import Hetoimasia.Terrain.Residency (ArenaId (..), LimitsSpec (..), Revision (..), fundExactCorners, limitExactEditChunkCells)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Backed.Port (StoragePort (..))
 import Hetoimasia.Terrain.Runtime.Settlement
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (NativeOp (..))
 import Test.Hspec
 import Test.Support.Bounded (bounded)
+import Test.TerrainRuntime.ExactCells (accepting, fourCorners, openAccepting, withMore)
 import Test.TerrainRuntime.Fixtures
 import Test.TerrainRuntime.FunctionArena.Rig
 import Test.TerrainRuntime.FunctionEdits (analysed, block, configOf, editConfig, knownTile, onThread, onThreads, openOver, readColumn, readKnowledge, runsOf, smallConfig, surfaceOf)
@@ -70,6 +72,27 @@ settledPlacements = do
       replaced svc lease 1 (asking 0 [((0, 0, 39), Air, block "rock")]) >>= (`shouldBe` Right (answer 1 1 True))
       cellValue <$> readCell svc lease (tile 0 0 39) `shouldReturn` block "rock"
       settleChecks svc
+
+  it "admits a pair of cells of several materials in two regions with both its chunks up to the largest chunk figure whose reserve holds it, and one byte past it refuses the pair whole and still takes either cell" $
+    -- a query's one region, 299,264 stored, a job of 421,888 and the chunk, against two regions at 299,264 with a column's 48, an
+    -- interval's 128, 94 of growth and a chunk each
+    forM_ [(122084, 2), (122085, 1)] $ \(figure, most) → do
+      let config = accepting (configOf ((generatedSpec 2 0) {specQueryRegions = 1, specExtentX = 16, specExtentY = 16, specChunkBytes = figure}) (16 * 1024 * 1024))
+          pair = [((0, 0, 20), block "dirt", fourCorners 1), ((16, 0, 20), block "dirt", fourCorners 2)]
+      either (error . show) limitExactEditChunkCells (fundExactCorners (configLimits config)) `shouldBe` most
+      rig ← newRig
+      withRigService rig config $ \svc → do
+        (_, lease) ← openAccepting svc "main" (withMore (generator rig))
+        if most == 2
+          then replaced svc lease 1 (asking 0 pair) >>= (`shouldBe` Right (answer 1 1 True))
+          else do
+            refusedWith <$> replaceAt svc lease (op 1) (asking 0 pair) >>= (`shouldSatisfy` \case Just (RefusedInvalid why) → "EditTooLarge 2 1" `Text.isInfixOf` why; _ → False)
+            atomically (inspectReceiptsSTM svc lease) `shouldReturn` Just (0, 0)
+            censusRequests <$> atomically (inspectCensusSTM svc) >>= (`shouldSatisfy` null)
+            chunkCalls rig `shouldReturn` []
+            forM_ (zip [1 ..] pair) $ \(n, one) → replaced svc lease n (asking (fromIntegral n - 1) [one]) >>= (`shouldBe` Right (answer n (fromIntegral n) True))
+        map cellValue <$> mapM (readCell svc lease) [tile 0 0 20, tile 16 0 20] `shouldReturn` [fourCorners 1, fourCorners 2]
+        settleChecks svc
 
   it "answers what was built from a column's sky level up and above the highest stated level by cell, column and surface reads" $ do
     rig ← newRig

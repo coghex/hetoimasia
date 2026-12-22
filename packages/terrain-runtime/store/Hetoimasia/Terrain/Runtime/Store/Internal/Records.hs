@@ -93,6 +93,8 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Records
   , encodeValue
   , storableRecord
   , cornerLanes
+  , cellLanes
+  , laneCell
   , cellOfLanes
   , decodeKey
   , processedTag
@@ -159,7 +161,7 @@ import qualified Data.ByteString as BS hiding (head, index, last, uncons, unpack
 import Data.Int (Int32, Int64)
 import Data.Maybe (catMaybes, isJust)
 import Data.Word (Word16, Word32, Word64, Word8)
-import Hetoimasia.Terrain.Cell (Cell (..), Column (..), CornerContents, CornerFill (..), contentsCorners, mkColumn, mkCornerCell)
+import Hetoimasia.Terrain.Cell (Cell (..), Column (..), CornerContents, CornerFill (..), MaterialId, cellCorners, contentsCorners, mkColumn, mkCornerCell)
 import Hetoimasia.Terrain.Connectivity (Axis (..), keyOrigin, keyParameters, mkComponentKey)
 import Hetoimasia.Terrain.Coordinate (AxisCoord, RegionCoord (..), TileCoord (..), axisFromInteger, axisValue, decomposeTile, tileCoord)
 import Hetoimasia.Terrain.Discovery (Boundary (..), ChunkTodo (..), Link (..), chunkTodoPlausible, Node (..), Own (..), Record (..), RecordKey (..), Ring (..), Root (..), RunBody (..), RunValue (..), Todo (..), askDown, askUp, linkRecord, pocketNameValid, runRecord, validRun)
@@ -449,7 +451,18 @@ laneCorners = zip [0, 16 ..] [NorthWest, NorthEast, SouthEast, SouthWest]
 
 -- | The four lanes of exact corner contents, or 'Nothing' for a material the palette does not assign.
 cornerLanes ∷ Palette → CornerContents → Maybe Word64
-cornerLanes palette contents = foldM raise 0 [(at, material, fill) | (at, corner) ← laneCorners, (raised, material, fill) ← contentsCorners contents, raised == corner]
+cornerLanes palette = lanesOf palette . contentsCorners
+
+-- | The four lanes of any cell: zero for air, and for a corner solid its one material full at each raised corner. Every cell has one
+-- word and no two cells share one, since a cell has one form. 'Nothing' for a material the palette does not assign, and for a corner
+-- solid that raises no corner, which is no cell.
+cellLanes ∷ Palette → Cell → Maybe Word64
+cellLanes palette cell = case (cell, cellCorners cell) of
+  (CornerSolid _ _, []) → Nothing
+  (_, corners) → lanesOf palette corners
+
+lanesOf ∷ Palette → [(Corner, MaterialId, CornerFill)] → Maybe Word64
+lanesOf palette corners = foldM raise 0 [(at, material, fill) | (at, corner) ← laneCorners, (raised, material, fill) ← corners, raised == corner]
   where
     raise lanes (at, material, fill) = (\index → lanes .|. ((fromIntegral index .|. codeOf fill `shiftL` 12) `shiftL` at)) <$> paletteIndex palette material
     codeOf = \case
@@ -459,11 +472,13 @@ cornerLanes palette contents = foldM raise 0 [(at, material, fill) | (at, corner
 -- | The cell four lanes hold: 'Nothing' for a raised corner that names no material the palette assigns (a fill with no index is one), and
 -- for lanes of a cell that has another form (none raised, or one material full at each).
 cellOfLanes ∷ Palette → Word64 → Maybe Cell
-cellOfLanes palette lanes = do
-  raised ← traverse corner laneCorners
-  case mkCornerCell (catMaybes raised) of
-    Right cell@(CornerExact _) → Just cell
-    _ → Nothing
+cellOfLanes palette lanes = case laneCell palette lanes of
+  Just cell@(CornerExact _) → Just cell
+  _ → Nothing
+
+-- | The cell of a word of 'cellLanes', whatever its form: 'Nothing' for a raised corner that names no material the palette assigns.
+laneCell ∷ Palette → Word64 → Maybe Cell
+laneCell palette lanes = traverse corner laneCorners >>= either (const Nothing) Just . mkCornerCell . catMaybes
   where
     corner (at, raised) = case (lanes `shiftR` at) .&. 0xFFFF of
       0 → Just Nothing

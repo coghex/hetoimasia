@@ -31,6 +31,8 @@ module Hetoimasia.Terrain.Runtime.Settlement
   , openArenaWithOptions
   , openGeneratedArenaWith
   , openGeneratedArenaWithOptions
+  , ExactCorners (..)
+  , openGeneratedArenaWithCorners
   , attachArenaWith
   , attachArenaFromWith
   , cellWith
@@ -63,7 +65,6 @@ import Data.Maybe (isJust)
 import Data.Text (Text)
 import Hetoimasia.Terrain.Cell (Cell, Column (..), ZRange)
 import Hetoimasia.Terrain.Coordinate (RegionCoord)
-import Hetoimasia.Terrain.Runtime.Backed.Port (ExactPort (exactArena))
 import Hetoimasia.Terrain.Runtime.Internal.Core
 import Hetoimasia.Terrain.Runtime.Internal.Types
 import Hetoimasia.Terrain.Runtime.Receipt (OperationId, ReceiptRequest)
@@ -77,7 +78,7 @@ import Hetoimasia.Terrain.Generated (GeneratedSource, GeneratorSpec (..), genera
 import qualified Hetoimasia.Terrain.Residency as R
 import Hetoimasia.Terrain.Runtime.Internal.Generation (logThrown, tryNonAsync)
 import qualified Data.Text as Text
-import Hetoimasia.Terrain.Runtime.Store.Internal.Format (ExactCorners (RefuseExactCorners))
+import Hetoimasia.Terrain.Runtime.Store.Internal.Format (ExactCorners (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (StoreConfig, StoreSpec (..), mkStoreConfig)
 
 -- | The ordinary endpoint: always eligible, and settled into a box the caller
@@ -117,7 +118,15 @@ openGeneratedArenaWith svc ep client name spec = openGeneratedArenaWithOptions s
 -- over the bytes is admitted to settle with its failure once its client is checked; a valid one is admitted as a recipe's open.
 -- An exception of the 'SomeAsyncException' hierarchy propagates, and nothing is admitted.
 openGeneratedArenaWithOptions ∷ (Bounded m, Enum m, NFData m) ⇒ Service → Endpoint → Client → Text → GeneratorSpec m → OpenOptions → IO (Either Refused Request)
-openGeneratedArenaWithOptions svc ep client name spec options = case openStoreConfig svc options of
+openGeneratedArenaWithOptions svc ep client name spec = openGeneratedArenaWithCorners svc ep client name spec RefuseExactCorners
+
+-- | 'openGeneratedArenaWithOptions', saying whether edits of the arena may name exact corner contents
+-- ('Hetoimasia.Terrain.Cell.CornerExact'). An arena opened with 'AcceptExactCorners' takes them in a replacement's cells and a
+-- narrowing's observation, through every lease on it and for as long as it is open; any other refuses such a request whole. A service
+-- that does not fund them ('configFundExactCorners') refuses the accepting open ('RefusedInvalid'), and no request exists. Only a
+-- function arena has the choice: a recipe's never accepts them.
+openGeneratedArenaWithCorners ∷ (Bounded m, Enum m, NFData m) ⇒ Service → Endpoint → Client → Text → GeneratorSpec m → ExactCorners → OpenOptions → IO (Either Refused Request)
+openGeneratedArenaWithCorners svc ep client name spec exact options = case openStoreConfig svc options of
   Left why → pure (Left (RefusedInvalid why))
   Right store
     | R.limitChunkBytes (configLimits (serviceConfig svc)) < fromIntegral maxPackedChunkBytes →
@@ -135,7 +144,7 @@ openGeneratedArenaWithOptions svc ep client name spec options = case openStoreCo
             where
               limit = limitDefinitionBytes (configSourceLimits (serviceConfig svc))
               total = toInteger definitionHeaderBytes + sum [toInteger (materialRecordBytes + materialIdBytes m) | m ← generatedMaterials source]
-        atomically . admit svc ep $ either (SubOpenInvalid client) (\g → SubOpen client name g (exactArena (serviceExact svc) name) store) ground
+        atomically . admit svc ep $ either (SubOpenInvalid client) (\g → SubOpen client name g exact store) ground
   where
     -- every value of the specification the open uses is evaluated here, so none is first evaluated later elsewhere
     forced source = do
@@ -218,8 +227,10 @@ removeWith svc ep lease tile precondition = atomically (admit svc ep (SubRemove 
 -- | The conditional corner edit: clear corners of the solid the caller observed at a tile, while that cell is still current. Any live
 -- lease of the arena, creator or attached, may submit it, with the authority and lifecycle outcomes of 'removeWith'. A pair that is no
 -- narrowing (air, a corner solid of mask 0, a target that equals or adds to the observed corners) is
--- refused ('RefusedInvalid') before anything is admitted; a well-formed pair whose cell is no longer the observed one, or whose
--- precondition is stale, settles 'StaleView' with nothing changed.
+-- refused ('RefusedInvalid') before anything is admitted, as is an observation of exact corner contents in an arena not opened to accept
+-- them; a well-formed pair whose cell is no longer the observed one in shape, material or fill, or whose precondition is stale, settles
+-- 'StaleView' with nothing changed. So does an observation naming a material the arena does not hold: no cell of the arena is that one.
+-- What is left keeps the material and fill of every corner the target keeps.
 narrowWith ∷ Service → Endpoint → ArenaLease → TileCoord → Cell → CornerMask → Maybe Precondition → IO (Either Refused Request)
 narrowWith svc ep lease tile expected target precondition = atomically (admit svc ep (SubNarrow lease tile expected target precondition))
 
@@ -228,7 +239,8 @@ narrowWith svc ep lease tile expected target precondition = atomically (admit sv
 -- once. The arena's receipt table decides first: the receipt of this very request is delivered again, whatever has been edited
 -- since; the identity held for another request settles 'IdentityConflict'; a request still in flight, and a fresh identity with
 -- no free slot, are refused ('BusyReceipts'). A fresh request is refused if it is malformed, settles 'StaleView' unless its
--- incarnation, revision and every observed cell are the arena's now. One that adds solid and that the local detour test does
+-- incarnation, revision and every observed cell are the arena's now. Its cells may hold exact corner contents where the arena was opened
+-- to accept them ('openGeneratedArenaWithCorners'); elsewhere such a request is refused whole, never answered with one material. One that adds solid and that the local detour test does
 -- not certify is prepared through the store's build of its closure, over as many publications as that takes, and then commits
 -- like any other. Only a success keeps a receipt.
 replaceWith ∷ Service → Endpoint → ArenaLease → OperationId → ReceiptRequest → IO (Either Refused Request)

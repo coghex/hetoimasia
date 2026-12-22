@@ -22,7 +22,7 @@ import Hetoimasia.Terrain.Residency (Bank (..), BusyReason (BankFull), Ledger (.
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Settlement
 import Test.Hspec
-import Test.TerrainRuntime.ExactCells (fundedOnly, permitting)
+import Test.TerrainRuntime.ExactCells (accepting, openAccepting)
 import Test.TerrainRuntime.Fixtures
 import Test.TerrainRuntime.Preparation (preparedHost)
 import Test.TerrainRuntime.Usage (usageSTM)
@@ -354,8 +354,8 @@ spec = describe "A column read's charge" $ do
 
   forM_ [False, True] $ \preparing →
     it ("charges 120 bytes a run in an arena whose cells may hold exact corner contents, through a retry and to its settlement or cancellation, and 96 in an ordinary arena of the same service: " <> hostOf preparing) $
-      withServicePort quiet defaultConfig alwaysAdmitting noProbe (permitting (== "main")) $ \svc → do
-        (_, holding) ← openGround svc "main"
+      withService (accepting defaultConfig) $ \svc → do
+        (_, holding) ← openAccepting svc "main" groundSpec
         (_, plain) ← openGround svc "plain"
         (base, _) ← charged svc
         let asked = from 64
@@ -384,15 +384,6 @@ spec = describe "A column read's charge" $ do
           drained svc
           charged svc >>= (`shouldBe` (base, []))
         settleChecks svc
-
-  it "refuses to open an arena whose cells may hold exact corner contents where the service sets nothing aside for them, holding nothing of it" $
-    withServicePort quiet defaultConfig alwaysAdmitting noProbe (fundedOnly False) $ \svc → do
-      client ← okOf (registerClient svc)
-      atStart ← held svc
-      refused ← openGeneratedArena svc client "main" groundSpec
-      refusedWith refused `shouldBe` Just (RefusedInvalid "the service sets nothing aside for exact corner contents")
-      held svc >>= (`shouldBe` atStart)
-      settleChecks svc
 
   it "refuses a range past the range limit before admission, charging nothing" $
     withService defaultConfig $ \svc → do

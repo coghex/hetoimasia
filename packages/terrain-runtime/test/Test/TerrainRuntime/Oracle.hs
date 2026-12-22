@@ -31,6 +31,7 @@ import Hetoimasia.Terrain.Residency
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Settlement
 import Test.Hspec
+import Test.TerrainRuntime.ExactCells (accepting, openAccepting)
 import Test.TerrainRuntime.Fixtures
 import Test.TerrainRuntime.Usage
 
@@ -202,10 +203,11 @@ spec = describe "The accounting oracle and its controls" $ do
   -- A preparation: the owner stages a removal; the request's record and reservations must
   -- be in the model for as long as it runs.
   describe "a running preparation" $ do
-    let atStaging act = do
+    let atStaging = atStagingOver defaultConfig (`openGround` "main")
+        atStagingOver config open act = do
           gate <- newDisarmedGate
-          withGatedService defaultConfig alwaysAdmitting (\p → case p of PointStaging _ → True; _ → False) gate $ \svc → (\a → a `finally` openGate gate) $ do
-            (_, lease) <- openGround svc "main"
+          withGatedService config alwaysAdmitting (\p → case p of PointStaging _ → True; _ → False) gate $ \svc → (\a → a `finally` openGate gate) $ do
+            (_, lease) <- open svc
             _ <- readCell svc lease (deep 1)
             armGate gate
             host <- newHost True
@@ -215,13 +217,14 @@ spec = describe "The accounting oracle and its controls" $ do
             openGate gate
             waitDrain (inspectCensusSTM svc >>= \census → check (isNothing (runningPreparation (censusRunning census))))
             void (waitFor (settledSTM host))
-    it "is recorded from the command it runs, and the honest model holds the request" $
-      atStaging $ \svc → do
+    forM_ [("", atStaging, 66, 576), (", an arena's that accepts exact corner contents at its own figures", atStagingOver (accepting defaultConfig) (\svc → openAccepting svc "main" groundSpec), 94, 3412)] $ \(label, staging, growth, scratch) →
+     it ("is recorded from the command it runs, and the honest model holds the request" <> label) $
+      staging $ \svc → do
         (_, census) <- snap svc
         case runningPreparation (censusRunning census) of
           Nothing → expectationFailure "the owner is preparing a removal but recorded none"
           Just p → do
-            (preparationRemoval p, preparationResident p, preparationStaging p, preparationEdit p) `shouldBe` (True, 66, 576, 72)
+            (preparationRemoval p, preparationResident p, preparationStaging p, preparationEdit p) `shouldBe` (True, growth, scratch, 72)
             preparationRecordBytes p `shouldBe` 160
         usageOf svc `shouldReturn` []
     it "fails the comparison when the model forgot the request being prepared, or reserves no growth for it" $

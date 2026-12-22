@@ -22,11 +22,11 @@ module Hetoimasia.Terrain.Runtime.Testing
 
 import Data.ByteString (ByteString)
 import Hetoimasia.Foundation.Worker (WorkerGroup)
-import Hetoimasia.Terrain.Runtime.Backed.Port (StoragePort (..), noExactCorners)
+import Hetoimasia.Terrain.Runtime.Backed.Port (StoragePort (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (Fd, Native (..), NativeFs (..), NativeOp (..), NativeStat (..), Seam (..), posixNative, productionSeam)
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (Errno (..), StorageConfig)
 
 -- | 'Hetoimasia.Terrain.Runtime.storagePort' with this seam in place of the platform's own: the worker group the storage
 -- backend's two workers start in, its validated configuration, the directory the arenas' files are created in, and the seam.
 storagePortWithSeam ∷ WorkerGroup → StorageConfig → ByteString → Seam → StoragePort
-storagePortWithSeam group config directory seam = StoragePort group config directory seam (pure Nothing) noExactCorners
+storagePortWithSeam group config directory seam = StoragePort group config directory seam (pure Nothing)

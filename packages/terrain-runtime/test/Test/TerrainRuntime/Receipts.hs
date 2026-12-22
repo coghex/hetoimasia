@@ -24,6 +24,7 @@ import Hetoimasia.Terrain.Runtime.Settlement
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (NativeOp (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (Errno (..))
 import Test.Hspec
+import Test.TerrainRuntime.ExactCells (accepting, fourCorners, openAccepting, withMore)
 import Test.TerrainRuntime.Fixtures
 import qualified Test.TerrainRuntime.Storage.Harness as H
 
@@ -51,9 +52,13 @@ materialOf = either (error . show) id . mkMaterialId
 unknownSolid ∷ Cell
 unknownSolid = CornerSolid (either (error . show) id (mkMaterialId "granite")) (either (error . show) id (mkCornerMask 15))
 
--- | Exact corner contents of two materials the arena declares, which no public request may name.
+-- | Exact corner contents of two materials the arena declares, which it takes only where it was opened to accept them.
 exactSolid ∷ Cell
 exactSolid = either (error . show) id (mkCornerCell [(NorthWest, materialOf "stone", FullCorner), (SouthEast, materialOf "soil", PartialCorner 3)])
+
+-- | Exact corner contents of one material the arenas of 'withMore' declare and one they do not.
+unknownCorner ∷ Cell
+unknownCorner = either (error . show) id (mkCornerCell [(NorthWest, materialOf "ash", PartialCorner 1), (SouthEast, materialOf "granite", PartialCorner 3)])
 
 -- | The entry that removes the cell the caller observed.
 removing ∷ At → Cell → ReceiptEntry
@@ -152,6 +157,51 @@ spec = describe "An arena's edit receipts" $ do
       -- a conflict is a refusal of the later request: the original receipt stands and no slot changed
       replaced svc lease 1 asked >>= (`shouldBe` Right firstRemoval)
       slots svc lease >>= (`shouldBe` Just (1, 0))
+      settleChecks svc
+
+  it "tells one operation's exact corner contents from another's by a fill alone, pending or settled, and replays them through another lease, reversed, after a later edit and with the table full" $ do
+    gate ← newDisarmedGate
+    withGatedService (accepting defaultConfig) alwaysAdmitting (\case PointStaging _ → True; _ → False) gate $ \svc → do
+      (_, lease) ← openAccepting svc "main" (withMore groundSpec)
+      other ← okOf (registerClient svc)
+      attached ← okOf (attachArena svc other "main") >>= await svc >>= expectSuccess
+      soil ← cellNow svc lease solidAt
+      let entry at = ReceiptEntry (tileOf at)
+          first = [entry solidAt soil (fourCorners 1), entry airAt Air (fourCorners 2)]
+          second = [entry solidAt (fourCorners 1) (fourCorners 3), entry airAt (fourCorners 2) Air]
+          -- one fill of a final cell, one of an observed cell, and a material the arena does not hold in one corner
+          conflicting =
+            [ (1, requestOf 0 [entry solidAt soil (fourCorners 1), entry airAt Air (fourCorners 3)])
+            , (2, requestOf 1 [entry solidAt (fourCorners 4) (fourCorners 3), entry airAt (fourCorners 2) Air])
+            , (2, requestOf 1 [entry solidAt (fourCorners 1) unknownCorner, entry airAt (fourCorners 2) Air])
+            ]
+      armGate gate
+      held ← okOf (replaceAt svc lease (op 1) (requestOf 0 first))
+      awaitReached gate
+      replaceAt svc attached (op 1) (requestOf 0 (reverse first)) <&> refusedWith >>= (`shouldBe` Just (RefusedBusy BusyReceipts))
+      conflict ← okOf (replaceAt svc attached (op 1) (requestOf 0 [entry solidAt soil (fourCorners 1), entry airAt Air (fourCorners 3)]))
+      acknowledgeReceipt svc lease (op 1) >>= (`shouldBe` Right NotSettled)
+      disarmGate gate
+      openGate gate
+      await svc held >>= (`shouldBe` Right (answer 1 1 True))
+      await svc conflict >>= (`shouldBe` Left (Failed IdentityConflict))
+      replaced svc lease 2 (requestOf 1 second) >>= (`shouldBe` Right (answer 2 2 True))
+      let same = [entry solidAt (fourCorners 3) (fourCorners 3)]
+      forM_ [3 .. fromIntegral receiptSlots] $ \n → replaced svc lease n (requestOf 2 same) >>= (`shouldBe` Right (answer n 2 False))
+      slots svc lease >>= (`shouldBe` Just (receiptSlots, 0))
+      let extra = fromIntegral receiptSlots + 1
+          replays = do
+            replaced svc attached 1 (requestOf 0 (reverse first)) >>= (`shouldBe` Right (answer 1 1 True))
+            replaced svc attached 2 (requestOf 1 (reverse second)) >>= (`shouldBe` Right (answer 2 2 True))
+      replays
+      forM_ conflicting $ \(n, asked) → replaced svc attached n asked >>= (`shouldBe` Left (Failed IdentityConflict))
+      replays
+      replaceAt svc lease (op extra) (requestOf 2 same) <&> refusedWith >>= (`shouldBe` Just (RefusedBusy BusyReceipts))
+      -- no replay made its edit again
+      mapM (cellNow svc lease) [solidAt, airAt] >>= (`shouldBe` [fourCorners 3, Air])
+      revisionOf svc lease >>= (`shouldBe` Revision 2)
+      acknowledgeReceipt svc attached (op 2) >>= (`shouldBe` Right Acknowledged)
+      replaced svc lease 2 (requestOf 2 [entry solidAt (fourCorners 3) (fourCorners 4)]) >>= (`shouldBe` Right (answer 2 3 True))
       settleChecks svc
 
   it "refuses a fresh identity when the table is full, and still replays and acknowledges" $

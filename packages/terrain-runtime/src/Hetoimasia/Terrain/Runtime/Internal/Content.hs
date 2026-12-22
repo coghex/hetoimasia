@@ -139,14 +139,17 @@ removedOf limits changes tile removed = do
 -- | Narrow a cell the caller observed, from source plus changes. When the current cell is not the observed one (a duplicate, a
 -- changed or a removed cell) nothing changes ('preparedChanged' is false): the arbitration settles that request stale at the
 -- revision it finds, in admission order, as a removal of air commits unchanged. A pair that is no narrowing or a result over the
--- run limit is a typed refusal; nothing partial is built. A success always changes the cell.
-prepareNarrowing ∷ ChangeLimits → Source → Changes → TileCoord → Cell → CornerMask → Either String Prepared
-prepareNarrowing limits source changes tile expected target = narrowedOf limits changes tile target (narrowCell limits source tile expected target changes)
+-- run limit is a typed refusal; nothing partial is built. A success always changes the cell. 'Nothing' observed is a cell the arena
+-- cannot hold: no cell is that one, so nothing changes either.
+prepareNarrowing ∷ ChangeLimits → Source → Changes → TileCoord → Maybe Cell → CornerMask → Either String Prepared
+prepareNarrowing limits source changes tile observed target =
+  narrowedOf limits changes tile target (maybe (Left StaleObservation) (\expected → narrowCell limits source tile expected target changes) observed)
 
 -- | 'prepareNarrowing' over a function source held with its chunks, read by the kernel's narrowing over function ground: the
 -- 'GroundFailure' a read of the tile meets, or the prepared narrowing.
-prepareNarrowingOver ∷ ChangeLimits → HeldSource s → Changes → TileCoord → Cell → CornerMask → Either GroundFailure (Either String Prepared)
-prepareNarrowingOver limits ground changes tile expected target = narrowedOf limits changes tile target <$> narrowCell limits ground tile expected target changes
+prepareNarrowingOver ∷ ChangeLimits → HeldSource s → Changes → TileCoord → Maybe Cell → CornerMask → Either GroundFailure (Either String Prepared)
+prepareNarrowingOver limits ground changes tile observed target =
+  narrowedOf limits changes tile target <$> maybe (Right (Left StaleObservation)) (\expected → narrowCell limits ground tile expected target changes) observed
 
 -- | A narrowing prepared from the kernel's outcome.
 narrowedOf ∷ ChangeLimits → Changes → TileCoord → CornerMask → Either NarrowError Changes → Either String Prepared

@@ -11,7 +11,7 @@ import Control.Monad (forM_, void)
 import Data.Maybe (fromMaybe)
 import Data.Word (Word64)
 import qualified Data.Map.Strict as Map
-import Hetoimasia.Terrain.Cell (Cell (..), MaterialId, mkMaterialId)
+import Hetoimasia.Terrain.Cell (Cell (..), CornerFill (..), MaterialId, mkCornerCell, mkMaterialId)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..))
 import Hetoimasia.Terrain.Residency (Bank (StagingBank), BusyReason (BankFull), LimitsSpec (..), Revision (..), modelJobs, modelRegions, regionCoord, regionGeneration, regionLastUse)
 import Hetoimasia.Terrain.Runtime
@@ -19,8 +19,9 @@ import Hetoimasia.Terrain.Runtime.Receipt
 import Hetoimasia.Terrain.Runtime.Settlement
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (NativeOp (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (Errno (..))
-import Hetoimasia.Terrain.Shape (mkCornerMask)
+import Hetoimasia.Terrain.Shape (Corner (..), mkCornerMask)
 import Test.Hspec
+import Test.TerrainRuntime.ExactCells (accepting, openAccepting)
 import Test.TerrainRuntime.Fixtures
 import Test.TerrainRuntime.Usage (usageSTM)
 import Test.TerrainRuntime.Heap (Retained (..), retainedBy, retainedData, retainedEach, walkOf)
@@ -149,21 +150,27 @@ unedited =
 edits ∷ Spec
 edits = describe "after an explicit edit" $ do
   forM_
-    [ ("a removal", \svc lease → removed svc lease inside, [Just True, Just False, Just False])
-    , ("a narrowing", \svc lease → narrowed svc lease inside, [Just True, Just False, Just False])
-    , ("a replacement", \svc lease → replaced svc lease 1 inside soilCell stoneCell, [Just True, Just False, Just False])
-    , ("a placement in the source's air", \svc lease → replaced svc lease 1 inAir Air soilCell, [Just False, Just True, Just False])
+    [ ("a removal", ordinary, \svc lease → removed svc lease inside, [Just True, Just False, Just False])
+    , ("a narrowing", ordinary, \svc lease → narrowed svc lease inside, [Just True, Just False, Just False])
+    , ("a replacement", ordinary, \svc lease → replaced svc lease 1 inside soilCell stoneCell, [Just True, Just False, Just False])
+    , ("a placement in the source's air", ordinary, \svc lease → replaced svc lease 1 inAir Air soilCell, [Just False, Just True, Just False])
+    , -- its shape is the ground's, and one corner is another material
+      ("a change of one corner's material alone", True, \svc lease → replaced svc lease 1 inside soilCell oneCornerStone, [Just True, Just False, Just False])
     ]
-    $ \(name, edit, expected) →
+    $ \(name, exact, edit, expected) →
       it ("answers yes for the region of " <> name <> ", and no for its neighbour and a region apart") $
-        withService defaultConfig $ \svc → do
-          (_, lease) ← openGround svc "main"
+        withService (if exact then accepting defaultConfig else defaultConfig) $ \svc → do
+          (_, lease) ← if exact then openAccepting svc "main" groundSpec else openGround svc "main"
           edit svc lease
           view ← inspectArena svc lease >>= maybe (fail "the arena is gone") pure
           answer ← ask svc lease [edited', above, apart]
           says answer [edited', above, apart] `shouldBe` expected
           editedContent answer `shouldBe` viewRevision view
           settleChecks svc
+
+  where
+    ordinary = False
+    oneCornerStone = either (error . show) id (mkCornerCell ((NorthWest, material "stone", FullCorner) : [(corner, material "soil", FullCorner) | corner ← [NorthEast, SouthEast, SouthWest]]))
 
 -- | A region is 32 levels: the cells of one column on either side of a floor belong to two regions.
 boundary ∷ Spec

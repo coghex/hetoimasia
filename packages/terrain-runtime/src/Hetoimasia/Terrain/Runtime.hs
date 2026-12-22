@@ -81,6 +81,9 @@ module Hetoimasia.Terrain.Runtime
   , openArenaOptions
   , openGeneratedArena
   , openGeneratedArenaOptions
+  , ExactCorners (..)
+  , openGeneratedArenaCorners
+  , exactCornersSTM
   , attachArena
   , attachArenaFrom
   , creatorLeaseSTM
@@ -303,11 +306,10 @@ import Hetoimasia.Terrain.Runtime.Internal.Receipts (ReceiptTable, packedTiles, 
 import Hetoimasia.Terrain.Runtime.Receipt (Acknowledgment, OperationId, ReceiptRequest, receiptTableBytes)
 import Hetoimasia.Terrain.Runtime.Internal.Snapshot
 import Hetoimasia.Terrain.Runtime.Internal.Types
-import Hetoimasia.Terrain.Runtime.Store.Internal.Format (ExactCorners (..))
 import Hetoimasia.Terrain.Runtime.Settlement
 import Hetoimasia.Terrain.Generated (GeneratorSpec, heldRegions)
 import Control.DeepSeq (NFData)
-import Hetoimasia.Terrain.Runtime.Backed.Port (ExactPort (..), StoragePort (..), storagePort)
+import Hetoimasia.Terrain.Runtime.Backed.Port (StoragePort (..), storagePort)
 import Hetoimasia.Terrain.Runtime.Backed.Fault (FullWhy (..), IntegritySource (..), StorageFault (..), faultCode)
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy
   ( RegionGround (..)
@@ -367,6 +369,7 @@ defaultConfig =
     , configConnectivity = defaultConnectivityLimits
     , configDiscovery = defaultDiscoveryLimits
     , configGenerationWorkers = 2
+    , configFundExactCorners = False
     }
 
 -- | What the service borrows. Each is narrow: the parent session's admission as
@@ -417,8 +420,8 @@ withTerrainService config ports body = do
   storeConfig <- either (throwIO . ConfigStore) pure (mkStoreConfig (configStore config))
   editBank <- either throwIO pure (editBankChecked (configEditBank config) {ebsArenas = toInteger (configMaxArenas config)})
   either throwIO pure removalStagingChecked
-  either throwIO pure (queryKeepChecked (exactFunded (spExact sp)) config)
-  limits <- either throwIO pure (modelLimitsChecked (spExact sp) config)
+  either throwIO pure (queryKeepChecked config)
+  limits <- either throwIO pure (modelLimitsChecked config)
   when (configGenerationWorkers config < 1) (throwIO (ConfigGenerationWorkers (configGenerationWorkers config)))
   compileBank <- either throwIO pure (compileBankChecked (configMaxArenas config) (configConnectivity config))
   bank <- newTVarIO (newAdmission editBank)
@@ -455,7 +458,7 @@ withTerrainService config ports body = do
     acquire limits storage bank storeConfig compileBank = do
       tag <- newUnique
       var <- newTVarIO (initialState config limits)
-      pure (Service tag var config (portAdmission ports) (portLogger ports) (portProbe ports) storage bank (spDirectory sp) storeConfig compileBank (spBuildRefusal sp) (spExact sp))
+      pure (Service tag var config (portAdmission ports) (portLogger ports) (portProbe ports) storage bank (spDirectory sp) storeConfig compileBank (spBuildRefusal sp))
     -- Close admission, ask the owner to stop, and wait for both proofs: the
     -- owner's worker has published its terminal outcome, and no borrower is
     -- outstanding. There is no deadline and no detach. Any exception received
@@ -570,6 +573,22 @@ openGeneratedArena svc client name spec = arrival (\case AOpened lease → Just 
 -- | 'openGeneratedArena' with options, as 'openArenaOptions'.
 openGeneratedArenaOptions ∷ (Bounded m, Enum m, NFData m) ⇒ Service → Client → Text → GeneratorSpec m → OpenOptions → IO (Either Refused (Pending ArenaLease))
 openGeneratedArenaOptions svc client name spec options = arrival (\case AOpened lease → Just lease; _ → Nothing) (\ep → openGeneratedArenaWithOptions svc ep client name spec options)
+
+-- | 'openGeneratedArenaOptions', saying whether edits of the arena may name exact corner contents ('openGeneratedArenaWithCorners').
+openGeneratedArenaCorners ∷ (Bounded m, Enum m, NFData m) ⇒ Service → Client → Text → GeneratorSpec m → ExactCorners → OpenOptions → IO (Either Refused (Pending ArenaLease))
+openGeneratedArenaCorners svc client name spec exact options = arrival (\case AOpened lease → Just lease; _ → Nothing) (\ep → openGeneratedArenaWithCorners svc ep client name spec exact options)
+
+-- | Whether the arena of a live lease, a creator's or an attached one, was opened to accept exact corner contents
+-- ('RefusedAuthority' for any other lease). It is fixed for the arena's incarnation, reads the service's state alone, and makes no
+-- request and no reservation.
+exactCornersSTM ∷ Service → ArenaLease → STM (Either Refused ExactCorners)
+exactCornersSTM svc lease = do
+  st ← readSt svc
+  pure $ case leaseOf svc lease st of
+    Left refused → Left refused
+    Right (_, ls)
+      | leaseLive ls, Just arena ← Map.lookup (leaseArena ls) (stateArenas st) → Right (arenaExactCorners arena)
+      | otherwise → Left RefusedAuthority
 
 attachArena ∷ Service → Client → Text → IO (Either Refused (Pending ArenaLease))
 attachArena svc client name = arrival (\case AAttached lease → Just lease; _ → Nothing) (\ep → attachArenaWith svc ep client name)

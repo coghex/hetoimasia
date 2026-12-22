@@ -54,7 +54,9 @@ opening =
     rig ← newRig
     withRigService rig defaultConfig $ \svc → do
       client ← okOf (registerClient svc)
-      _ ← okOf (openGeneratedArena svc client "main" (generator rig)) >>= await svc >>= expectSuccess
+      opened ← okOf (openGeneratedArena svc client "main" (generator rig)) >>= await svc >>= expectSuccess
+      -- the plain open accepts no exact corner contents
+      atomically (exactCornersSTM svc opened) `shouldReturn` Right RefuseExactCorners
       chunkCalls rig `shouldReturn` []
       skyCalls rig `shouldReturn` []
       -- 4,096 materials: refused, and the name is free

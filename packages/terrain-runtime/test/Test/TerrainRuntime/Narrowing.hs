@@ -33,6 +33,7 @@ import Hetoimasia.Terrain.Runtime.Settlement
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (NativeOp (..))
 import Hetoimasia.Terrain.Shape (Corner (..), CornerMask, mkCornerMask)
 import Test.Hspec
+import Test.TerrainRuntime.ExactCells (accepting, fourCorners, openAccepting, placeCells, withMore)
 import Test.TerrainRuntime.Fixtures
 import Test.TerrainRuntime.RevealChain (restIdle)
 import qualified Test.TerrainRuntime.Storage.Harness as H
@@ -220,8 +221,8 @@ settledEdits = do
       agree unchanged 1 full
       narrow svc lease (0, 0, 4) full 14 (Just (Precondition (ArenaId 0) (Revision 1))) >>= (`shouldBe` Right (RemoveAnswer (ArenaId 0) (Revision 2) True))
       -- what is no narrowing is refused before anything is admitted: air, a corner solid of
-      -- mask 0, a target that equals the observed corners and one that adds a corner; and exact corner contents, which no
-      -- live arena holds, though the target is a strict subset of theirs
+      -- mask 0, a target that equals the observed corners and one that adds a corner; and exact corner contents in an
+      -- arena not opened to accept them, though the target is a strict subset of theirs
       let material = case full of
             CornerSolid m _ → m
             other → error ("not a corner solid: " <> show other)
@@ -236,6 +237,35 @@ settledEdits = do
       -- the refusals and the stale settlements changed nothing
       final ← views svc lease (0, 0, 2)
       agree final 3 (left full 8)
+      settleChecks svc
+
+  it "keeps the material and fill of every corner a narrowing leaves in an arena that accepts exact corner contents, down to air, and settles any other observation stale" $
+    withService (accepting defaultConfig) $ \svc → do
+      (_, lease) ← openAccepting svc "main" (withMore groundSpec)
+      let named name = either (error . show) id (mkMaterialId name)
+          cornersOf = either (error . show) id . mkCornerCell
+          (here, beside) = ((0, 0, 3), (0, 0, 4))
+          narrowed revision = Right (RemoveAnswer (ArenaId 0) (Revision revision) True)
+          stale = Left (Failed StaleView)
+          three = cornersOf [(NorthWest, named "ash", PartialCorner 1), (NorthEast, named "clay", PartialCorner 5), (SouthEast, named "slate", PartialCorner 9)]
+      soil ← cellNow svc lease here
+      placeCells svc lease 1 [(here, soil, fourCorners 1), (beside, soil, fourCorners 2)]
+      -- one corner's fill, the ordinary cell it replaced, and a material the arena does not hold in one corner
+      forM_ [fourCorners 2, soil, cornersOf [(NorthWest, named "ash", PartialCorner 1), (NorthEast, named "granite", PartialCorner 5)]] $ \observed →
+        narrow svc lease here observed 1 Nothing >>= (`shouldBe` stale)
+      narrow svc lease here (fourCorners 1) 7 (Just (Precondition (ArenaId 0) (Revision 0))) >>= (`shouldBe` stale)
+      refusedWith <$> narrowAt svc lease (tileOf here) (fourCorners 1) (mask 15) Nothing >>= (`shouldSatisfy` \case Just (RefusedInvalid _) → True; _ → False)
+      narrow svc lease here (fourCorners 1) 7 (Just (Precondition (ArenaId 0) (Revision 1))) >>= (`shouldBe` narrowed 2)
+      views svc lease here >>= \found → agree found 2 three
+      -- a narrowing of what is left compares that; the last corner cleared, and a whole cell removed, leave air
+      narrow svc lease here (fourCorners 1) 1 Nothing >>= (`shouldBe` stale)
+      narrow svc lease here three 4 Nothing >>= (`shouldBe` narrowed 3)
+      cellNow svc lease here >>= (`shouldBe` cornersOf [(SouthEast, named "slate", PartialCorner 9)])
+      narrow svc lease here (cornersOf [(SouthEast, named "slate", PartialCorner 9)]) 0 Nothing >>= (`shouldBe` narrowed 4)
+      void (removeCell' svc lease (tileOf beside))
+      mapM (cellNow svc lease) [here, beside] >>= (`shouldBe` [Air, Air])
+      -- the one receipt is the replacement's
+      atomically (inspectReceiptsSTM svc lease) >>= (`shouldBe` Just (1, 0))
       settleChecks svc
 
 -- | Edits overtaken, staged together, withheld by their host, cancelled against their commit, or read beside held copies.

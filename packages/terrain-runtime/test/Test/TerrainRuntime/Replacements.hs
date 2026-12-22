@@ -26,7 +26,7 @@ import Data.List (nub)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
 import Data.Word (Word64)
-import Hetoimasia.Terrain.Cell (Cell (..), mkMaterialId)
+import Hetoimasia.Terrain.Cell (Cell (..), CornerFill (..), MaterialId, mkCornerCell, mkMaterialId)
 import Hetoimasia.Terrain.Coordinate (TileCoord, axisValue, decomposeTile)
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Query (Run (..), occupiedLevel)
@@ -37,8 +37,9 @@ import Hetoimasia.Terrain.Runtime.Settlement
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (NativeOp (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (Errno (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo (..), pageSizeW)
-import Hetoimasia.Terrain.Shape (mkCornerMask)
+import Hetoimasia.Terrain.Shape (Corner (..), mkCornerMask)
 import Test.Hspec
+import Test.TerrainRuntime.ExactCells (accepting, fourCorners, openAccepting, withMore)
 import Test.TerrainRuntime.Fixtures
 import Test.TerrainRuntime.RevealChain (restIdle)
 import Test.TerrainRuntime.StagedReads (gallery)
@@ -56,6 +57,17 @@ tileOf (x, y, z) = tile x y z
 soil, fraction ∷ Cell
 soil = CornerSolid (either (error . show) id (mkMaterialId "soil")) (either (error . show) id (mkCornerMask 15))
 fraction = CornerSolid (either (error . show) id (mkMaterialId "soil")) (either (error . show) id (mkCornerMask 14))
+
+-- | One corner, partly filled; and four materials of which the last corner's is one no arena here holds.
+oneCorner, undeclaredCorner ∷ Cell
+oneCorner = cornersOf [(NorthWest, "soil", PartialCorner 3)]
+undeclaredCorner = cornersOf [(NorthWest, "ash", FullCorner), (NorthEast, "clay", FullCorner), (SouthEast, "slate", FullCorner), (SouthWest, "gravel", PartialCorner 2)]
+
+cornersOf ∷ [(Corner, String, CornerFill)] → Cell
+cornersOf corners = either (error . show) id (mkCornerCell [(corner, named name, fill) | (corner, name, fill) ← corners])
+  where
+    named ∷ String → MaterialId
+    named = either (error . show) id . mkMaterialId
 
 -- | Soil fills every column up to level 40 ('groundSpec'): 'source' is the top soil cell on one side of a
 -- region seam, and 'yard' the air above the flat surface on the other.
@@ -322,9 +334,38 @@ besideHeldRead =
       topOf svc lease yard >>= (`shouldBe` Just 40)
       settleChecks svc
 
--- | Stale observations and revisions, read once settled.
+-- | Stale observations and revisions, and cells of several materials and fills, read once settled.
 settledStale ∷ Spec
-settledStale =
+settledStale = do
+  it "exchanges cells of several materials and fills in an arena that accepts them, two of one column and two across a region seam, compares the whole of both, and keeps no detail of a cell topped up to one full material" $
+    withService (accepting defaultConfig) $ \svc → do
+      (_, lease) ← openAccepting svc "main" (withMore groundSpec)
+      let (deep, over) = ((3, 0, 20), (3, 0, 21))
+          every = [deep, over, source, yard]
+          seen = views svc lease every
+      replaced svc lease 1 (asking 0 [(deep, soil, fourCorners 1), (over, soil, oneCorner)]) >>= (`shouldBe` Right (answer 1 1 True))
+      replaced svc lease 2 (asking 1 [(source, soil, fourCorners 2), (yard, Air, fourCorners 1)]) >>= (`shouldBe` Right (answer 2 2 True))
+      earlier ← seen
+      seenContent earlier `shouldBe` (Revision 2, [fourCorners 1, oneCorner, fourCorners 2, fourCorners 1])
+      -- one corner's fill alone: the content advances once, and what is known of every cell stands
+      replaced svc lease 3 (asking 2 [(source, fourCorners 2, fourCorners 3), (yard, fourCorners 1, fourCorners 1)]) >>= (`shouldBe` Right (answer 3 3 True))
+      later ← seen
+      seenContent later `shouldBe` (Revision 3, [fourCorners 1, oneCorner, fourCorners 3, fourCorners 1])
+      seenKnowledge later `shouldBe` seenKnowledge earlier
+      -- an exchange of equal cells is a receipt at the revision it found
+      replaced svc lease 4 (asking 3 [(source, fourCorners 3, fourCorners 3), (deep, fourCorners 1, fourCorners 1)]) >>= (`shouldBe` Right (answer 4 3 False))
+      -- one fill of either cell not the arena's leaves both as they were, and so does a material it does not hold in the last corner
+      forM_ [[(source, fourCorners 3, Air), (yard, fourCorners 4, soil)], [(source, fourCorners 2, Air), (yard, fourCorners 1, soil)]] $ \edits →
+        replaced svc lease 5 (asking 3 edits) >>= (`shouldBe` Left (Failed StaleView))
+      (refusedWith <$> replaceAt svc lease (op 5) (asking 3 [(source, fourCorners 3, Air), (yard, fourCorners 1, undeclaredCorner)])) >>= (`shouldSatisfy` \case Just (RefusedInvalid _) → True; _ → False)
+      slots svc lease >>= (`shouldBe` Just (4, 0))
+      cellsNow svc lease every >>= (`shouldBe` snd (seenContent later))
+      -- topped up to one material in full, a cell is that material's block again and joins the ground around it
+      replaced svc lease 5 (asking 3 [(deep, fourCorners 1, cornersOf [(corner, "soil", FullCorner) | corner ← [minBound .. maxBound]]), (over, oneCorner, soil)]) >>= (`shouldBe` Right (answer 5 4 True))
+      runs ← okOf (columnAt svc lease (column 3 0) (range 10 30)) >>= await svc >>= expectSuccess
+      [cell | Run _ cell ← columnAnswerRuns runs] `shouldBe` [soil]
+      settleChecks svc
+
   it "settles a stale view for a stale destination beside a valid source, for an old revision, and for a request both stale and sealing" $
     withService defaultConfig $ \svc → do
       (_, lease) ← openGround svc "main"
@@ -519,6 +560,22 @@ contending = do
       taken svc lease 3 (asking 9 intoYard)
       taken svc lease 4 (asking 0 intoYard)
       settleChecks svc
+    -- exact corner contents: whole where the arena accepts them, not at all where it does not, whatever the service funds
+    withService (accepting defaultConfig) $ \svc → do
+      (client, lease) ← openAccepting svc "main" (withMore groundSpec)
+      taken svc lease 1 (asking 0 [(source, soil, fourCorners 1), (yard, Air, oneCorner)])
+      taken svc lease 1 (asking 0 [(source, soil, undeclaredCorner), (yard, Air, oneCorner)])
+      invalid svc lease 2 (asking 1 [(yard, oneCorner, oneCorner), (source, fourCorners 1, undeclaredCorner)])
+      invalid svc lease 2 (asking 1 [(source, undeclaredCorner, Air)])
+      taken svc lease 2 (asking 1 [(source, fourCorners 1, soil)])
+      plain ← okOf (openGeneratedArena svc client "plain" (withMore groundSpec)) >>= await svc >>= expectSuccess
+      incarnation ← maybe (error "the arena is gone") viewIncarnation <$> inspectArena svc plain
+      let ofPlain = requestIn incarnation (Revision 0)
+      invalid svc plain 1 (ofPlain [(source, soil, fourCorners 1)])
+      invalid svc plain 1 (ofPlain [(yard, Air, soil), (source, fourCorners 1, Air)])
+      slots svc plain >>= (`shouldBe` Just (0, 0))
+      taken svc plain 1 (ofPlain intoYard)
+      settleChecks svc
     withService (groundConfigWith (\limits → limits {specExtentX = 1, specExtentY = 1, specExtentZ = 1})) $ \svc → do
       (_, lease) ← openGround svc "main"
       let inside = (0, 0, 0)
@@ -614,17 +671,18 @@ contending = do
       revisionOf svc lease >>= (`shouldBe` Revision 0)
       settleChecks svc
 
-  it "leaves both cells, the revision and the committed receipts when storage fails" $ do
+  forM_ [("", False), (", its cells holding exact corner contents", True)] $ \(label, exact) →
+   it ("leaves both cells, the revision and the committed receipts when storage fails" <> label) $ do
     storage ← H.newProbe
-    withServiceSeam quiet defaultConfig alwaysAdmitting noProbe (H.seamFor storage) $ \svc → do
-      (_, lease) ← openGround svc "main"
+    withServiceSeam quiet (if exact then accepting defaultConfig else defaultConfig) alwaysAdmitting noProbe (H.seamFor storage) $ \svc → do
+      (_, lease) ← if exact then openAccepting svc "main" (withMore groundSpec) else openGround svc "main"
       let nothing = asking 0 [(yard, Air, Air)]
       replaced svc lease 1 nothing >>= (`shouldBe` Right (answer 1 0 False))
       -- both cells' regions and the chunk are in and staged, so the next write is the replacement's own
       cellsNow svc lease [source, yard] >>= (`shouldBe` [soil, Air])
       drained svc lease
       H.addRule storage 1 (\case OpWriteAt {} → True; _ → False) (H.FailWith (Errno 5))
-      replaced svc lease 2 (asking 0 intoYard) >>= (`shouldSatisfy` \case Left (Failed (StorageFailed _)) → True; _ → False)
+      replaced svc lease 2 (asking 0 (if exact then [(source, soil, fourCorners 1), (yard, Air, oneCorner)] else intoYard)) >>= (`shouldSatisfy` \case Left (Failed (StorageFailed _)) → True; _ → False)
       cellsNow svc lease [source, yard] >>= (`shouldBe` [soil, Air])
       revisionOf svc lease >>= (`shouldBe` Revision 0)
       slots svc lease >>= (`shouldBe` Just (1, 0))
@@ -663,14 +721,23 @@ contending = do
       cellsNow svc lease [source, yard, doorway] >>= (`shouldBe` [soil, Air, Air])
       settleChecks svc
 
-  it "keeps the receipt and both versions through held reads, eviction and reload" $
-    withService (tightGroundConfig (2, 1, 2) 2 4096) $ \svc → do
-      (_, lease) ← openGround svc "main"
+  forM_
+    [ ("", tightGroundConfig (2, 1, 2) 2 4096, (`openGround` "main"), [(Air, soil)])
+    , -- the last of the three changes one corner's fill alone, in each cell
+      (", cells of several materials and fills included", accepting (tightGroundConfig (2, 1, 8) 2 4096), \svc → openAccepting svc "main" (withMore groundSpec), [(fourCorners 1, fourCorners 2), (fourCorners 3, fourCorners 4)])
+    ]
+   $ \(label, config, open, contents) →
+   it ("keeps the receipt and both versions through held reads, eviction and reload" <> label) $
+    withService config $ \svc → do
+      (_, lease) ← open svc
       let low = (1, 0, 1)
           high = (16, 0, 64)
           pair = [low, high]
           held = map (fst . decomposeTile . tileOf) pair
-          asked = asking 0 [(low, soil, Air), (high, Air, soil)]
+          exchanges = [(n, asking (fromIntegral n - 1) [(low, lowWas, lowNow), (high, highWas, highNow)]) | (n, (lowWas, highWas), (lowNow, highNow)) ← zip3 [1 ..] ((soil, Air) : contents) contents]
+          commitAll = forM_ exchanges $ \(n, asked) → replaced svc lease n asked >>= (`shouldBe` Right (answer n (fromIntegral n) True))
+          final = Revision (fromIntegral (length contents))
+          (lowLast, highLast) = last contents
           -- each in a region of its own between the stated levels, so each holds its chunk: with the pair's they overfill the bank
           others = [(x, y, z) | z ← [-32, 32, 0], y ← [0, 16, -16], x ← [0, 32, -16, 48, -32, 64], (x, y, z) /= (0, 0, 0)]
           resident = any ((`elem` held) . regionCoord) . modelRegions <$> inspectModel svc
@@ -682,15 +749,17 @@ contending = do
       -- a borrow holds resident regions: read both first
       mapM_ (readCellPatient svc lease . tileOf) pair
       outcome ← withSnapshot svc lease held $ \snapshot → do
-        replaced svc lease 1 asked >>= (`shouldBe` Right (answer 1 1 True))
+        commitAll
         (snapshotRevision snapshot, map (snapshotCell snapshot . tileOf) pair) `shouldBe` (Revision 0, [Known soil, Known Air])
       outcome `shouldBe` Right ()
       press others
       found ← forM pair (readCellPatient svc lease . tileOf)
-      [(cellRevision c, cellValue c) | c ← found] `shouldBe` [(Revision 1, Air), (Revision 1, soil)]
+      [(cellRevision c, cellValue c) | c ← found] `shouldBe` [(final, lowLast), (final, highLast)]
       reloaded ← withSnapshot svc lease held (\snapshot → pure (snapshotRevision snapshot, map (snapshotCell snapshot . tileOf) pair))
-      reloaded `shouldBe` Right (Revision 1, [Known Air, Known soil])
-      replaced svc lease 1 asked >>= (`shouldBe` Right (answer 1 1 True))
+      reloaded `shouldBe` Right (final, [Known lowLast, Known highLast])
+      -- each is replayed from its receipt, the content being where the last left it
+      commitAll
+      revisionOf svc lease >>= (`shouldBe` final)
       settleChecks svc
 
   it "lets an application rebuild from its own log across arena lifetimes: each committed operation credited once, a failed comparison never" $
