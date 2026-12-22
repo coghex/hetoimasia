@@ -13,7 +13,6 @@ module Test.TerrainRuntime.FunctionReplacements
   , threeInterrupted
   ) where
 
-import Control.Concurrent (forkIO)
 import Control.Concurrent.STM
 import Control.Exception (finally)
 import Control.Monad (forM, forM_, unless, void)
@@ -35,6 +34,7 @@ import Hetoimasia.Terrain.Shape (Corner (..))
 import Hetoimasia.Terrain.Source (LayerSpec (..), SourceSpec (..))
 import Test.Hspec
 import Test.Support.Bounded (bounded)
+import Test.Support.Owned (withOwnedThread)
 import Test.TerrainRuntime.ExactCells (accepting, fourCorners, openAccepting, withMore)
 import Test.TerrainRuntime.Fixtures
 import Test.TerrainRuntime.FunctionArena.Rig
@@ -579,35 +579,37 @@ threeInterrupted = do
         void (okOf (replaceWith svc (hostEndpoint svc Nothing waiting) lease (op 3) (asking 2 (row 0 Air))))
         behind ← newHost True
         last' ← okOf (replaceWith svc (hostEndpoint svc Nothing behind) lease (op 4) (asking 2 (row 48 (granite 15))))
-        -- each chunk loaded has a pocket the chain publishes, the second past both requests as the first was
-        [_, first, second] ← forM [Nothing, Just 0, Just 16] $ \loaded → do
-          forM_ loaded $ \x → readCell svc lease (tile x 64 0)
-          void (waitFor (stagedEditEffect svc last' >>= check . (== Just StagedUnchanged)))
-          void (waitFor (heldStatusSTM svc lease >>= check . (== DiscoveryIdle) . statusDiscovery))
-          fmap viewStoreRevision <$> inspectArena svc lease
-        second `shouldSatisfy` (> first)
+        -- each chunk read has a pocket the chain publishes, the second past both requests as the first was; the reads themselves settle
+        -- in their turn, after the requests before them
+        later ← forM [0, 16] $ \x → do
+          void $ waitFor (stagedEditEffect svc last' >>= check . (== Just StagedUnchanged) >> heldStatusSTM svc lease >>= check . (== DiscoveryIdle) . statusDiscovery)
+          published ← fmap viewStoreRevision <$> inspectArena svc lease
+          asked ← okOf (cellAt svc lease (tile x 64 0))
+          void (waitFor (inspectArenaSTM svc lease >>= check . (> published) . fmap viewStoreRevision))
+          pure asked
         ((,) <$> settledOf waiting <*> settledOf behind) `shouldReturn` ([], [])
         H.openGate firstRead
         void (await svc reading >>= expectSuccess)
         settlesAs waiting [Succeeded (AReplaced (answer 3 3 True))]
         settlesAs behind [Failed StaleView]
+        forM_ later $ \asked → (cellValue <$> (await svc asked >>= expectSuccess)) `shouldReturn` granite 15
       settleChecks svc
 
   it "commits three cells while the reveal chain always has another chunk to work on, and the chain goes on after them" $ do
     rig ← newRig
     stop ← newTVarIO False
-    stopped ← newTVarIO False
     withRigService rig threeConfig $ \svc → do
       lease ← openStrike svc rig
       -- another caller keeps loading chunks nobody read, each with a pocket the chain publishes, until the three have committed
       let load n = do
             over ← readTVarIO stop
             unless over (cellAt svc lease (tile (16 * (n `mod` 20)) (64 + 16 * (n `div` 20)) 0) >>= either (const (pure ())) (void . await svc) >> load (n + 1))
-      void (forkIO (load (0 ∷ Integer) `finally` atomically (writeTVar stopped True)))
-      flip finally (atomically (writeTVar stop True) >> waitFor (readTVar stopped >>= check)) $
+      withOwnedThread (load (0 ∷ Integer)) $ \_ ended → do
         forM_ [1 .. 4] $ \n → do
           let there = [((x, 0, 0), if odd n then granite 15 else Air, if odd n then Air else granite 15) | x ← [0, 16, 32]]
           replaced svc lease n (asking (fromIntegral n - 1) there) >>= (`shouldBe` Right (answer n (fromIntegral n) True))
+        atomically (writeTVar stop True)
+        bounded ended
       restIdle svc lease
       settleChecks svc
 
@@ -642,12 +644,13 @@ settlesAs host expected = do
 -- Worlds and cells
 
 -- | Granite up to level 1 in the columns of region @(0, 0)@ and up to level 0 elsewhere, open sky above: the ground of the strike. From
--- the region 4 north, up to level 2, with one hidden pocket of air at level 1 in each. From the region 20 east, 32 levels of granite
+-- the region 4 north, up to level 2, with one hidden pocket of air at level 1 in each, open on its east face,
+-- so that staging the chunk is published. From the region 20 east, 32 levels of granite
 -- and gravel in turn, whose chunks are large: a few dozen fill the bank ('leaveMemory').
 strikeWorld ∷ World
 strikeWorld = World (\c → if axisValue (columnX c) >= 320 then 32 else if inFirst c then 2 else if axisValue (columnY c) >= 64 then 3 else 1) $ \(RegionCoord x y z) lx ly → case z of
   0 | x >= 20 → concat (replicate 16 [SolidStretch 1 Rock FullBlock, SolidStretch 1 Dirt FullBlock])
-  0 | y >= 4 → if (lx, ly) == (8, 8) then [SolidStretch 1 Rock FullBlock, AirStretch 1, SolidStretch 1 Rock FullBlock] else [SolidStretch 3 Rock FullBlock]
+  0 | y >= 4 → if (lx, ly) == (15, 8) then [SolidStretch 1 Rock FullBlock, AirStretch 1, SolidStretch 1 Rock FullBlock] else [SolidStretch 3 Rock FullBlock]
   0 → [SolidStretch (if (x, y) == (0, 0) then 2 else 1) Rock FullBlock]
   _ → []
   where
