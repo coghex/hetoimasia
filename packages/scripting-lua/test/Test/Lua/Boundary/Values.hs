@@ -83,6 +83,8 @@ spec = describe "values and schemas" $ do
             , (SBytes, VBytes (ByteString.pack [0, 255, 10]))
             , (SText, VText "h\233llo \128512")
             , (SText, VText "")
+            , (STextOrInteger, VText "3")
+            , (STextOrInteger, VInteger 3)
             , (SList SInteger, VList [])
             , (SList SNumber, VList [VInteger 1, VFloat 2.5])
             , (SRecord [("a", SInteger), ("b", SOptional SText)], VRecord [("a", VInteger 1), ("b", VNil)])
@@ -97,13 +99,17 @@ spec = describe "values and schemas" $ do
       crossed SNumber (VFloat 3) `shouldBe` Right (VFloat 3)
       crossed SInteger (VFloat 3) `shouldSatisfy` isLeft
       crossed SFloat (VInteger 3) `shouldSatisfy` isLeft
+      crossed STextOrInteger (VFloat 3) `shouldSatisfy` isLeft
+      crossed STextOrInteger (VBoolean True) `shouldSatisfy` isLeft
 
     it "keeps byte strings and text apart, refusing invalid UTF-8 where text is declared" $ do
       let encoded value = either (error . show) id (encodeValues context limits [value])
           invalid = ByteString.pack [0xff, 0xfe]
       crossed SBytes (VBytes invalid) `shouldBe` Right (VBytes invalid)
       case decodeValues 1 (encoded (VBytes invalid)) of
-        Right [raw] → conformRaw context SText raw `shouldBe` Left ([], RuleInvalidUtf8)
+        Right [raw] → do
+          conformRaw context SText raw `shouldBe` Left ([], RuleInvalidUtf8)
+          conformRaw context STextOrInteger raw `shouldBe` Left ([], RuleInvalidUtf8)
         other → expectationFailure ("not one value: " <> show other)
 
     it "rejects an encoding that is malformed rather than trusting it" $ do

@@ -1,7 +1,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | @api.terrain.open@, @attach@, @cell@, @column@, @surface@, @remove@, @narrow@, @replace@, @incarnation@, @acknowledge@, @status@,
--- @grow_storage@, @retry_storage@, @region@ and @release@: the terrain calls of the M1 facade (TRA-5, TRA-23), bound over the terrain operations a composition injects
+-- @grow_storage@, @retry_storage@, @region@, @decode_corners@ and @release@: the terrain calls of the M1 facade (TRA-5, TRA-23), bound over the terrain operations a composition injects
 -- ('TerrainServices').
 --
 -- = What this module decides, and what it leaves to the service
@@ -31,7 +31,9 @@
 -- distinct cells, an acknowledged operation identity below @1@, a @corner_mask@ without a @material@, an air patch
 -- value that carries a @material@ or @corner_mask@, an open's
 -- options that are not @nil@ or a record of at most @storage_bytes@, an allowance (@storage_bytes@, @grow_storage@'s @new_bytes@)
--- below 64 MiB or not a whole number of MiB, and a copy over the bounds of 'argumentLimits'. What is left to the terrain validator, and is the expected @definition@ failure when it
+-- below 64 MiB or not a whole number of MiB, exact corner contents (a @corners@ table in either cell of a replacement entry or in a narrowing's
+-- observed solid) that are not exactly the raised corners of a @corner_mask@ of @1..15@, each a terrain material identifier and a fill of
+-- @"full"@ or @1..15@, or that stand beside a @material@ or @air@, a compact text @decode_corners@ cannot read, and a copy over the bounds of 'argumentLimits'. What is left to the terrain validator, and is the expected @definition@ failure when it
 -- refuses a definition that decoded completely: an empty or inverted interval, overlapping or unordered layers, overlapping
 -- patches, a material no layer declares (a zero corner mask's included: it is air only once its material, interval and overlaps have
 -- been checked), a duplicate material identifier, a material identifier with a control character, and a
@@ -57,6 +59,7 @@ import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
 import Hetoimasia.LuaEngine.Facade.Bindings
 import Hetoimasia.LuaEngine.Facade.Caller (Caller (..), Stage (..), requireInstance, whoIsCalling)
+import Hetoimasia.LuaEngine.Facade.Corners (cornersOfText, cornersOfValue, terrainCornersValue)
 import Hetoimasia.LuaEngine.Facade.Types
 import Hetoimasia.LuaEngine.Request (m1HandleType, m1StartResults, m1StartSchemas)
 import Hetoimasia.Scripting.Lua.Provider (RequestEndpoint (endpointName))
@@ -137,7 +140,7 @@ replaceSchema =
     , ("cells", SList (SRecord [("x", SInteger), ("y", SInteger), ("z", SInteger), ("observed", valueSchema), ("final", valueSchema)]))
     ]
   where
-    valueSchema = SRecord [("air", SOptional SBoolean), ("material", SOptional SText), ("corner_mask", SOptional SInteger)]
+    valueSchema = SRecord [("air", SOptional SBoolean), ("material", SOptional SText), ("corner_mask", SOptional SInteger), ("corners", SOptional terrainCornersSchema)]
 
 cellSchema, columnSchema, surfaceSchema, regionSchema ∷ Schema
 regionSchema = SRecord [("x", SInteger), ("y", SInteger), ("z", SInteger)]
@@ -145,10 +148,10 @@ cellSchema = SRecord [("x", SInteger), ("y", SInteger), ("z", SInteger)]
 columnSchema = SRecord [("x", SInteger), ("y", SInteger), ("z_min", SInteger), ("z_max", SInteger)]
 surfaceSchema = SRecord [("x", SInteger), ("y", SInteger)]
 
--- | The solid a narrowing's caller observed: its material and its corner mask. A cell read's value carries more fields (@revision@,
--- @air@) and is refused like any record with a field its schema lacks.
+-- | The solid a narrowing's caller observed: its corner mask and its material, or the corners of exact contents. A cell read's value
+-- carries more fields (@revision@, @air@) and is refused like any record with a field its schema lacks.
 expectedSchema ∷ Schema
-expectedSchema = SRecord [("material", SText), ("corner_mask", SOptional SInteger)]
+expectedSchema = SRecord [("material", SOptional SText), ("corner_mask", SOptional SInteger), ("corners", SOptional terrainCornersSchema)]
 
 -- The decode -------------------------------------------------------------------------------------------
 
@@ -296,6 +299,23 @@ decodeValue what materialName = \case
           _ → Left (what <> " is {air = true} or {material = TEXT, corner_mask = INTEGER}")
   _ → Left (what <> " must be a table")
 
+-- | A cell as an entry of a replacement states it: 'decodeValue', or exact contents when the record has @corners@.
+decodeEditValue ∷ (Text → Bool) → Text → Text → Value → Either Text TerrainEditValue
+decodeEditValue valid what materialName value =
+  exactContents valid what value >>= maybe (EditUniform <$> decodeValue what materialName value) (Right . EditCorners . snd)
+
+-- | The mask and the raised corners of a record that has @corners@, and nothing for one that has none. Exact contents stand beside their
+-- @corner_mask@ and nothing else.
+exactContents ∷ (Text → Bool) → Text → Value → Either Text (Maybe (Int64, [TerrainCorner]))
+exactContents valid what = \case
+  VRecord fields | Just corners ← optionalField "corners" fields → do
+    if isJust (optionalField "material" fields) || isJust (optionalField "air" fields)
+      then Left (what <> " with corners carries no material and no air of its own")
+      else Right ()
+    mask ← requiredField "corner_mask" fields >>= integer (what <> "'s corner_mask")
+    Just . (,) mask <$> cornersOfValue valid what mask corners
+  _ → Right Nothing
+
 -- | An operation identity: a Lua integer of at least 1, which is the whole of the native range.
 operationId ∷ Value → Either Text Int64
 operationId value = do
@@ -304,8 +324,8 @@ operationId value = do
 
 -- | A replacement and whether it carries a pick. The observation is the record's @incarnation@ and @revision@, or the pick's, never
 -- both and never neither.
-decodeReplacement ∷ Bool → Value → Either Text TerrainReplacement
-decodeReplacement picked = \case
+decodeReplacement ∷ (Text → Bool) → Bool → Value → Either Text TerrainReplacement
+decodeReplacement valid picked = \case
   VRecord fields → do
     operation ← requiredField "operation" fields >>= operationId
     observed ← case (picked, optionalField "incarnation" fields, optionalField "revision" fields) of
@@ -329,8 +349,8 @@ decodeReplacement picked = \case
     decodeChange = \case
       VRecord fields → do
         cell ← decodeCell (VRecord fields)
-        observed ← requiredField "observed" fields >>= decodeValue "an observed cell" "an observed material"
-        final ← requiredField "final" fields >>= decodeValue "a final cell" "a final material"
+        observed ← requiredField "observed" fields >>= decodeEditValue valid "an observed cell" "an observed material"
+        final ← requiredField "final" fields >>= decodeEditValue valid "a final cell" "a final material"
         Right (TerrainChange cell observed final)
       _ → Left "an entry of cells must be a table with x, y, z, observed and final"
 
@@ -344,11 +364,13 @@ decodeCell = \case
     Right (TerrainCell x y z)
   _ → Left "a cell must be a table with x, y and z"
 
--- | A narrowing's observed solid and its target mask. The solid is a corner mask @1..15@ of a material; the target is @0..15@ and a
--- strict subset of the observed high corners. Every failure is a permanent fact of the call, decided before any service is asked.
-decodeNarrowing ∷ Value → Value → Either Text (TerrainExpected, Int64)
-decodeNarrowing expected target = do
+-- | A narrowing's observed solid and its target mask. The solid is a corner mask @1..15@ of a material or of exact contents; the target is
+-- @0..15@ and a strict subset of the observed high corners. Every failure is a permanent fact of the call, decided before any service is asked.
+decodeNarrowing ∷ (Text → Bool) → Value → Value → Either Text (TerrainExpected, Int64)
+decodeNarrowing valid expected target = do
+  exact ← exactContents valid "the observed solid" expected
   (observed, corners) ← case expected of
+    _ | Just (mask, raised) ← exact → Right (TerrainExpectedCorners raised, mask)
     VRecord fields → do
       material ← requiredField "material" fields >>= materialId "the observed material"
       case optionalField "corner_mask" fields of
@@ -408,7 +430,7 @@ decodeSurface = \case
 -- The bindings ------------------------------------------------------------------------------------------
 
 -- | The bindings of the hidden namespace, in their own spellings: @terrain_open@, @terrain_attach@, @terrain_attach_host@, @terrain_cell@,
--- @terrain_column@, @terrain_surface@, @terrain_remove@ and @terrain_release@. The initial chunk wraps each in the facade's
+-- @terrain_column@, @terrain_surface@, @terrain_remove@, @terrain_release@ and the rest. The initial chunk wraps each in the facade's
 -- own closure. The services' own extra bindings (a test fixture's) follow.
 terrainBindings ∷ Facade → TerrainServices → [Binding]
 terrainBindings facade services =
@@ -440,6 +462,10 @@ terrainBindings facade services =
       asynchronousNativeRequestIn "terrain_replace" [arena, replaceSchema, SOptional (SCapability terrainPickType)] (m1StartSchemas terrainReplaceRequestType) replaceAct
   , withArgumentCheck incarnationCheck $
       asynchronousNativeRequestIn "terrain_incarnation" [arena] (m1StartSchemas terrainIncarnationRequestType) incarnationAct
+  , -- The decode of a regional read's compact corners: a pure function of its two arguments, so an instance may call it in any hook and
+    -- after a stop, and no lease, request or service is involved.
+    withArgumentCheck decodeCornersCheck $
+      asynchronousNativeRequestIn "terrain_decode_corners" [SInteger, SText] [terrainCornersSchema] decodeCornersAct
   , -- An acknowledgment is no request: one non-waiting transaction answered at once, so nothing can cancel it half done and it takes
     -- no place of any request bank.
     withArgumentCheck acknowledgeCheck $
@@ -566,7 +592,7 @@ terrainBindings facade services =
     narrowTarget = \case
       [VCapability handle, cell, expected, target, pick] → do
         found ← decodeCell cell
-        (observed, wanted) ← decodeNarrowing expected target
+        (observed, wanted) ← decodeNarrowing (tsMaterialValid services) expected target
         authority ← case pick of
           VNil → Right Nothing
           VCapability token → Right (Just (capabilityKey token))
@@ -583,7 +609,7 @@ terrainBindings facade services =
           VNil → Right Nothing
           VCapability token → Right (Just (capabilityKey token))
           _ → Left "the pick must be a pick authority"
-        replacement ← decodeReplacement (isJust authority) record
+        replacement ← decodeReplacement (tsMaterialValid services) (isJust authority) record
         Right (capabilityKey handle, replacement, authority)
       _ → Left "an arena, a replacement and an optional pick are required"
     replaceCheck = checked "a terrain replacement" replaceTarget $ \caller (key, replacement, pick) → tsReplaceCheck services (identityOf caller) key replacement pick
@@ -630,6 +656,15 @@ terrainBindings facade services =
       _ → Left "an arena and a region are required"
     regionCheck = checked "a terrain region read" regionTarget $ \caller (key, region) → tsRegionCheck services (identityOf caller) key region
     regionAct = starting "a terrain region read" terrainRegionRequestType regionTarget $ \caller (key, region) → tsRegionStart services (identityOf caller) key region
+
+    -- decode_corners ------------------------------------------------------------------------------------
+    decodeCornersTarget = \case
+      [VInteger mask, VText text] → cornersOfText (tsMaterialValid services) mask text
+      _ → Left "a corner_mask and a corner_data are required"
+    decodeCornersCheck = instanceArgumentCheck facade $ \_ values → pure (either refuseText (const Nothing) (decodeCornersTarget values))
+    decodeCornersAct _ values = case decodeCornersTarget values of
+      Left why → failEngine facade ("a corner_data was valid at its check and is not at its action: " <> why)
+      Right corners → pure [terrainCornersValue corners]
 
     -- release -------------------------------------------------------------------------------------------
     -- Another instance's handle and a handle of another kind are ordinary errors before any service is asked; a handle that

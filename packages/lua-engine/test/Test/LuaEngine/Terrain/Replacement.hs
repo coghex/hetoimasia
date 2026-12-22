@@ -17,7 +17,7 @@ import Data.Text (Text)
 import qualified Data.Text as Text
 import Hetoimasia.LuaEngine.Profile (CountLimit (LuaIntegerMaximum, RequestsPerInstance, RequestsPerVm), fixedM1Profile)
 import Hetoimasia.LuaEngine.Terrain
-import Hetoimasia.Terrain.Cell (Cell (..), cellShapeKey, contentsCorners, materialIdString, mkColumn, mkMaterialId)
+import Hetoimasia.Terrain.Cell (Cell (..), CornerFill (..), cellShapeKey, materialIdString, mkColumn, mkMaterialId)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, axisValue, tileCoord)
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Generated (GeneratedShape (FullBlock), GeneratorSpec, maxPackedChunkBytes)
@@ -28,7 +28,7 @@ import Hetoimasia.Terrain.Residency
   , modelRegions )
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Receipt
-import Hetoimasia.Terrain.Shape (cornerMaskValue, mkCornerMask)
+import Hetoimasia.Terrain.Shape (Corner (..), cornerMaskValue, mkCornerMask)
 import Test.Hspec
 import Test.LuaEngine.Facade.Support
 import Test.LuaEngine.Request.Profiles (counts)
@@ -52,14 +52,16 @@ doorwayGround =
 -- cell, and the application's ledger, which records an operation's credit once.
 replacementPrelude ∷ [Text]
 replacementPrelude =
+  exactPrelude <>
   [ "local AIR = {air = true}"
   , "local SOIL = {material = 'soil', corner_mask = 15}"
   , "local SLOPE = {material = 'soil', corner_mask = 12}"
   , "local BANK = {material = 'soil', corner_mask = 1}"
+  , "local function MIXED(fill) return {corner_mask = 15, corners = {nw = {material = 'soil', fill = 'full'}, ne = {material = 'stone', fill = 'full'}, se = {material = 'soil', fill = fill}, sw = {material = 'stone', fill = 9}}} end"
   , "local function entry(x, z, observed, final) return {x = x, y = 0, z = z, observed = observed, final = final} end"
   , "local function asking(op, revision, cells) return {operation = op, incarnation = V.inc.incarnation, revision = revision, cells = cells} end"
   , "local function rtext(v) return v.operation .. ' ' .. v.incarnation .. ' ' .. v.revision .. ' ' .. tostring(v.changed) end"
-  , "local function key(v) if v.air then return 'air' end if v.shape ~= nil then return 'shape' end return v.material .. ':' .. v.corner_mask end"
+  , "local function key(v) if v.air then return 'air' end if v.shape ~= nil then return 'shape' end return exact(v) or v.material .. ':' .. v.corner_mask end"
   , "local CREDIT, TOTAL = {}, 0"
   , "local function credit(v) if not CREDIT[v.operation] then CREDIT[v.operation] = true TOTAL = TOTAL + 10 end return rtext(v) end"
   -- the two cells of both regions the pairs touch, as a regional read has them: terrain and knowledge, by their dense index
@@ -92,14 +94,22 @@ number = Text.pack . show
 
 -- | The host opens an arena under a name of its own and publishes it to the instances' content root.
 publish ∷ Rig → GeneratorSpec Ground → IO (ArenaLease, TerrainInjection)
-publish rig ground = do
-  host ← openHostAs rig "host/native" ground
-  (hostLease host,) <$> publishTo rig "modules-test" host
+publish rig ground = openHostAs rig "host/native" ground >>= publishHost rig
+
+publishHost ∷ Rig → Host → IO (ArenaLease, TerrainInjection)
+publishHost rig host = (hostLease host,) <$> publishTo rig "modules-test" host
 
 -- | A published arena and one instance of its root running these steps, for the body: given the host's lease and the world.
 withShared ∷ Rig → GeneratorSpec Ground → [Step] → [Text] → (ArenaLease → World → IO a) → IO a
-withShared rig ground steps held body = do
-  (lease, injection) ← publish rig ground
+withShared rig ground = withSharedHost rig (openHostAs rig "host/native" ground)
+
+-- | 'withShared' over an arena opened to accept exact corner contents.
+withSharedExact ∷ Rig → GeneratorSpec Ground → [Step] → [Text] → (ArenaLease → World → IO a) → IO a
+withSharedExact rig ground = withSharedHost rig (openAccepting rig "host/native" ground)
+
+withSharedHost ∷ Rig → IO Host → [Step] → [Text] → (ArenaLease → World → IO a) → IO a
+withSharedHost rig open steps held body = do
+  (lease, injection) ← open >>= publishHost rig
   withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource (hostScript steps))]) $ \world _ runtime →
     withFvm world runtime (published rig injection (presentationOver rig)) $ \fvm →
       (`finally` mapM_ (signalRig rig) held) $ do
@@ -125,6 +135,10 @@ slope = CornerSolid (either (error . show) id (mkMaterialId "soil")) (either (er
 -- | The soil corner solid of mask 1: the bank of one high corner.
 bank ∷ Cell
 bank = CornerSolid (either (error . show) id (mkMaterialId "soil")) (either (error . show) id (mkCornerMask 1))
+
+-- | The native cell of the scripts' @MIXED(fill)@.
+mixed ∷ Int → Cell
+mixed fill = exactCell [(NorthWest, "soil", FullCorner), (NorthEast, "stone", FullCorner), (SouthEast, "soil", PartialCorner fill), (SouthWest, "stone", PartialCorner 9)]
 
 -- | An entry of a native request: where, what was observed and what is asked.
 type Edit = (Integer, Integer, Cell, Cell)
@@ -158,7 +172,7 @@ cellText ∷ Cell → Text
 cellText = \case
   Air → "air"
   CornerSolid material corners → Text.pack (materialIdString material) <> ":" <> number (toInteger (cornerMaskValue corners))
-  CornerExact contents → Text.pack (show (contentsCorners contents))
+  CornerExact contents → exactText contents
 
 -- | What is known of a cell, in the words the script's @region@ prints after the cell.
 knownText ∷ D.CellKnowledge → Text
@@ -287,6 +301,59 @@ observeDoorway service lease = do
       answer ← await service asked >>= either (fail . show) pure
       pure (cell <> "/" <> knownText (knowledgeValue answer))
 
+-- Exact corner contents --------------------------------------------------------------------------------------
+
+-- | A pair of exact cells in two regions, retried, conflicting, acknowledged and reused, between a script and the native client.
+exactSteps ∷ [Step]
+exactSteps =
+  [ replacing "placed" "asking(1, 0, {entry(15, 0, SOIL, MIXED(4)), entry(16, 1, AIR, MIXED(5))})"
+  , replacing "stale fill" "asking(2, 1, {entry(15, 0, MIXED(5), AIR), entry(16, 1, MIXED(5), AIR)})"
+  , cellStep "source kept" 15 0
+  , cellStep "yard kept" 16 1
+  , -- the reply is lost
+    Step "sent" ("V.sent = api.terrain.replace(A, " <> lost "MIXED(4)" "MIXED(6)" <> ") TEST_AWAIT_SETTLED() return nil") "return ''"
+  , now "discarded" "api.request.cancel(V.sent)"
+  , hold "native replayed"
+  , replacing "again" (lost "MIXED(4)" "MIXED(6)")
+  , replacing "another observed fill" (lost "MIXED(5)" "MIXED(6)")
+  , replacing "another final fill" (lost "MIXED(4)" "MIXED(7)")
+  , replacing "a material the arena does not hold" (lost "MIXED(4)" ghost)
+  , now "malformed under a held identity" ("pcall(api.terrain.replace, A, " <> lost "MIXED(4)" "MIXED(16)" <> ")")
+  , now "that material under a free identity" ("pcall(api.terrain.replace, A, asking(9, 3, {entry(13, 0, SOIL, " <> ghost <> ")}))")
+  , replacing "lua replays native" "asking(4, 2, {entry(12, 0, SOIL, MIXED(7))})"
+  , now "acknowledged" "api.terrain.acknowledge(A, 3)"
+  , replacing "reused" "asking(3, 3, {entry(14, 0, SOIL, MIXED(1))})"
+  ]
+    <> [replacing ("kept " <> number n) ("asking(" <> number n <> ", 4, {entry(13, 0, SOIL, SOIL)})") | n ← [11 .. 15]]
+    <> [ replacing "full table" "asking(20, 4, {entry(13, 0, SOIL, MIXED(1))})"
+       , now "malformed at a full table" "pcall(api.terrain.replace, A, asking(20, 4, {entry(13, 0, SOIL, MIXED(0))}))"
+       ]
+  where
+    lost observed final = "asking(3, 1, {entry(15, 0, " <> observed <> ", AIR), entry(16, 1, MIXED(5), " <> final <> ")})"
+    ghost = "{corner_mask = 2, corners = {ne = {material = 'ghost', fill = 1}}}"
+
+-- | Exact contents asked of ground that takes none, over the generator and over a recipe, and the ordinary solid stated by its corners.
+unsupportedSteps ∷ [Step]
+unsupportedSteps =
+  [ Step "recipe" "return api.terrain.open('recipe', {materials = {'soil', 'stone'}, layers = {{z_max = 1, material = 'soil', corner_mask = 15}}})" "return 'ok'"
+  , Step "inc" "return api.terrain.incarnation(A)" "return ''"
+  , Step "other" "return api.terrain.incarnation(V.recipe)" "return ''"
+  ]
+    <> concat
+      [ [ now (name <> " pair") (asked "entry(14, 0, SOIL, AIR), entry(15, 0, SOIL, MIXED(4))")
+        , now (name <> " observed") (asked "entry(15, 0, MIXED(4), AIR), entry(14, 0, SOIL, AIR)")
+        , now (name <> " narrow") ("pcall(api.terrain.narrow, " <> arena <> ", {x = 15, y = 0, z = 0}, MIXED(4), 1)")
+        , Step (name <> " first") ("return api.terrain.cell(" <> arena <> ", {x = 14, y = 0, z = 0})") "return key(v) .. ' ' .. v.revision"
+        , Step (name <> " second") ("return api.terrain.cell(" <> arena <> ", {x = 15, y = 0, z = 0})") "return key(v) .. ' ' .. v.revision"
+        , Step (name <> " ordinary") ("return api.terrain.replace(" <> arena <> ", " <> request "entry(15, 0, {corner_mask = 15, corners = ALL}, {corner_mask = 12, corners = {se = ALL.se, sw = ALL.sw}})" <> ")") "return credit(v)"
+        , Step (name <> " narrowed") ("return api.terrain.narrow(" <> arena <> ", {x = 15, y = 0, z = 0}, {corner_mask = 12, corners = {se = ALL.se, sw = ALL.sw}}, 4)") "return tostring(v.changed)"
+        , Step (name <> " after") ("return api.terrain.cell(" <> arena <> ", {x = 15, y = 0, z = 0})") "return key(v) .. ' ' .. v.revision"
+        ]
+      | (name, arena, incarnation) ← [("function", "A", "V.inc"), ("recipe", "V.recipe", "V.other")]
+      , let request cells = "{operation = 1, incarnation = " <> incarnation <> ".incarnation, revision = 0, cells = {" <> cells <> "}}"
+            asked cells = "pcall(api.terrain.replace, " <> arena <> ", " <> request cells <> ")"
+      ]
+
 -- Staleness, identities and tags ----------------------------------------------------------------------------
 
 staleSteps ∷ [Step]
@@ -408,7 +475,7 @@ flightSteps =
   , replacing "asked again" flightPair
   ]
   where
-    flightPair = "asking(7, 0, {entry(15, 0, SOIL, AIR), entry(16, 1, AIR, SOIL)})"
+    flightPair = "asking(7, 0, {entry(15, 0, SOIL, AIR), entry(16, 1, AIR, MIXED(4))})"
 
 -- | A write that fails, and the same pair once the host, whose lease alone may, has retried: the first arena of a fresh service is
 -- incarnation 0.
@@ -627,6 +694,43 @@ spec = describe "Terrain replacement" $ do
         nativeCell service lease 16 1 `shouldReturn` "soil:15"
         nativeCell service lease 13 0 `shouldReturn` "soil:14"
 
+  it "commits a pair of exact cells across regions, changes neither for a stale fill, replays a lost reply natively and in Lua, conflicts on one fill either side, and reuses an acknowledged identity" $
+    withRigConfig (accepting defaultConfig) $ \rig → do
+      let service = rgService rig
+      withSharedExact rig yardGround exactSteps ["native replayed"] $ \lease world → do
+        entered rig world "native replayed"
+        nativeReplace service lease 3 (requestAt 1 [(16, 1, mixed 5, mixed 6), (15, 0, mixed 4, Air)]) `shouldReturn` Right (3, ArenaId 0, Revision 2, True)
+        nativeReplace service lease 4 (requestAt 2 [(12, 0, soil, mixed 7)]) `shouldReturn` Right (4, ArenaId 0, Revision 3, True)
+        signalRig rig "native replayed"
+        printed ← finished world
+        printed `shouldContain` ["placed\tsuccess\t1 0 1 true", "stale fill\tfailure\tstale_view"]
+        printed `shouldContain` ["source kept\tsuccess\t" <> cellText (mixed 4) <> " 1", "yard kept\tsuccess\t" <> cellText (mixed 5) <> " 1"]
+        printed `shouldContain` ["discarded\talready_settled"]
+        printed `shouldContain` ["again\tsuccess\t3 0 2 true", "another observed fill\tfailure\tidentity_conflict", "another final fill\tfailure\tidentity_conflict", "a material the arena does not hold\tfailure\tidentity_conflict"]
+        let refused label why = printed `shouldSatisfy` any (\line → (label <> "\tfalse\t") `Text.isPrefixOf` line && why `Text.isInfixOf` line)
+        refused "malformed under a held identity" "se fill must be"
+        refused "that material under a free identity" "material the arena does not hold"
+        printed `shouldContain` ["lua replays native\tsuccess\t4 0 3 true", "acknowledged\tacknowledged", "reused\tsuccess\t3 0 4 true"]
+        printed `shouldContain` ["full table\tfailure\treceipt_capacity"]
+        refused "malformed at a full table" "se fill must be"
+        mapM (uncurry (nativeCell service lease)) [(15, 0), (16, 1), (14, 0), (13, 0), (12, 0)] `shouldReturn` map cellText [Air, mixed 6, mixed 1, soil, mixed 7]
+        slots service lease `shouldReturn` Just (8, 0)
+
+  it "refuses exact contents whole on function ground that takes none and on a recipe, leaving both cells of a pair, and takes the ordinary solid stated by its corners" $
+    withRig $ \rig → do
+      _ ← openHost rig "main" yardGround
+      let all' = "local ALL = {nw = {material = 'soil', fill = 'full'}, ne = {material = 'soil', fill = 'full'}, se = {material = 'soil', fill = 'full'}, sw = {material = 'soil', fill = 'full'}}"
+      withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource (stepsScript (attachNamed "main") (replacementPrelude <> [all']) unsupportedSteps))]) $ \world _ runtime →
+        withFvm world runtime (presentationOver rig) $ \fvm → do
+          _ ← spawn world fvm "modules-test" mainPath
+          printed ← finished world
+          forM_ ["function", "recipe"] $ \name → do
+            forM_ [" pair", " observed", " narrow"] $ \call →
+              printed `shouldSatisfy` any (\line → (name <> call <> "\tfalse\t") `Text.isPrefixOf` line && "exact corner contents" `Text.isInfixOf` line)
+            printed `shouldContain` [name <> " first\tsuccess\tsoil:15 0", name <> " second\tsuccess\tsoil:15 0"]
+            printed `shouldSatisfy` any ((name <> " ordinary\tsuccess\t1 ") `Text.isPrefixOf`)
+            printed `shouldContain` [name <> " narrowed\tsuccess\ttrue", name <> " after\tsuccess\tsoil:4 2"]
+
   it "commits the exchange into a sole doorway as the native client reads it, and recovers its lost reply natively after a later edit, crediting it once" $
     withRig $ \rig → do
       let service = rgService rig
@@ -739,9 +843,9 @@ spec = describe "Terrain replacement" $ do
 
   it "answers not_settled and receipt_capacity for an operation in flight, and a cancellation that wins keeps neither cell nor receipt" $ do
     gate ← newGate
-    withRigProbe defaultConfigForRaces (gatedProbe (\p → case p of PointStaging _ → True; _ → False) gate) $ \rig → do
+    withRigProbe (accepting defaultConfigForRaces) (gatedProbe (\p → case p of PointStaging _ → True; _ → False) gate) $ \rig → do
       let service = rgService rig
-      withShared rig yardGround flightSteps ["in flight", "released"] $ \lease world → (`finally` openGate gate) $ do
+      withSharedExact rig yardGround flightSteps ["in flight", "released"] $ \lease world → (`finally` openGate gate) $ do
         entered rig world "in flight"
         awaitReached gate
         signalRig rig "in flight"
@@ -860,6 +964,10 @@ spec = describe "Terrain replacement" $ do
                   <> asked "oversized" ("asking(2, 0, " <> two <> ")")
                   <> asked "unheld material" "asking(3, 0, {entry(15, 0, SOIL, {material = 'ghost', corner_mask = 15})})"
                   <> asked "no corner" "asking(4, 0, {entry(15, 0, SOIL, {material = 'soil', corner_mask = 0})})"
+                  <> asked "unsupported" "asking(6, 0, {entry(15, 0, SOIL, MIXED(4))})"
+                  <> "print('unsupported narrowing', pcall(api.terrain.narrow, A, {x = 15, y = 0, z = 0}, MIXED(4), 1)) "
+                  <> asked "held and malformed" "asking(5, 0, {entry(15, 0, SOIL, MIXED(0))})"
+                  <> busy "held and exact" "asking(5, 0, {entry(14, 0, SOIL, MIXED(4))})"
                   <> busy "held" ("asking(5, 0, " <> two <> ")")
                   <> busy "held unheld material" "asking(5, 0, {entry(15, 0, SOIL, {material = 'ghost', corner_mask = 15})})"
                   <> "return nil"
@@ -875,8 +983,12 @@ spec = describe "Terrain replacement" $ do
           refused "oversized" "EditTooLarge"
           refused "unheld material" "material the arena does not hold"
           refused "no corner" "no corner"
+          -- exact contents this arena does not take are refused for good, before any bank; a malformed corner is no request of any identity
+          refused "unsupported" "exact corner contents"
+          refused "unsupported narrowing" "does not accept exact corner contents"
+          refused "held and malformed" "se fill must be"
           -- a held identity is no permanent refusal: its conflict is an ordinary request, which the full bank has no place for
-          printed `shouldContain` ["held\tbusy"]
+          printed `shouldContain` ["held and exact\tbusy", "held\tbusy"]
           printed `shouldContain` ["held unheld material\tbusy"]
           slots service lease `shouldReturn` Just (1, 0)
 

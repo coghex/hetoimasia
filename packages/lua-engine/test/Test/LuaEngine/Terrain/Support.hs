@@ -36,6 +36,14 @@ module Test.LuaEngine.Terrain.Support
   , openHost
   , openHostAs
   , openWith
+  , accepting
+  , openAccepting
+  , exactCell
+  , exactText
+  , exactPrelude
+  , widestGround
+  , widestNames
+  , widestCell
   , publishTo
   , closeHost
   , retryHost
@@ -99,12 +107,13 @@ import Hetoimasia.Scripting.Lua.Registration (Binding, asynchronousNativeRequest
 import qualified Data.Map.Strict as Map
 import Hetoimasia.Scripting.Lua.Value (Schema (SCapability, SInteger, SText), Value (VInteger, VText))
 import Hetoimasia.LuaEngine.Terrain
-import Hetoimasia.Terrain.Cell (Cell (..), columnX, columnY, contentsCorners, materialIdString)
+import Hetoimasia.Terrain.Cell (Cell (..), CornerContents, CornerFill (..), columnX, columnY, contentsCorners, materialIdString, mkCornerCell, mkMaterialId)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), axisValue, tileCoord)
 import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..), maxPackedChunkBytes)
 import Hetoimasia.Terrain.Residency (Bank (StagingBank), LimitsSpec (..), Revision (..), limitBytes, mkLimits, modelJobs, RequestId)
 import Data.Maybe (fromMaybe, listToMaybe)
 import Hetoimasia.Terrain.Runtime
+import Hetoimasia.Terrain.Shape (Corner (..))
 import Test.Hspec (Expectation, expectationFailure, shouldBe, shouldThrow)
 import Hetoimasia.Scripting.Lua.Instance (InstanceFailure (failureMessage))
 import qualified Hetoimasia.Scripting.Lua.Instance as Instance
@@ -318,6 +327,67 @@ openWith rig client name ground = do
   lease ← await service opening >>= either (\settled → fail ("the host's open settled " <> show settled)) pure
   pure (Host client lease)
 
+-- | A service that sets aside what arenas opened to accept exact corner contents take.
+accepting ∷ Config → Config
+accepting config = config {configFundExactCorners = True}
+
+-- | 'openHostAs' for an arena opened to accept exact corner contents, by a service that funds them ('accepting').
+openAccepting ∷ (Bounded m, Enum m, NFData m) ⇒ Rig → Text → GeneratorSpec m → IO Host
+openAccepting rig name ground = do
+  let service = rgService rig
+  client ← registerClient service >>= either (\refused → fail ("the host's client was refused: " <> show refused)) pure
+  opening ← openGeneratedArenaCorners service client name ground AcceptExactCorners defaultOpenOptions >>= either (\refused → fail ("the host's open was refused: " <> show refused)) pure
+  lease ← await service opening >>= either (\settled → fail ("the host's open settled " <> show settled)) pure
+  pure (Host client lease)
+
+-- | The native cell of these raised corners.
+exactCell ∷ [(Corner, String, CornerFill)] → Cell
+exactCell corners = either (error . show) id (mkCornerCell [(corner, either (error . show) id (mkMaterialId material), fill) | (corner, material, fill) ← corners])
+
+-- | Exact contents in the words the scripts print of a @corners@ table ('exactPrelude').
+exactText ∷ CornerContents → Text
+exactText contents = Text.intercalate "," [name corner <> "=" <> Text.pack (materialIdString material) <> ":" <> amount fill | (corner, material, fill) ← contentsCorners contents]
+  where
+    name = \case NorthWest → "nw"; NorthEast → "ne"; SouthEast → "se"; SouthWest → "sw"
+    amount = \case FullCorner → "full"; PartialCorner code → Text.pack (show code)
+
+-- | The Lua that says a cell's exact contents: @exact(c)@ is the words of the corners a cell, a run, a surface or a regional cell has (the
+-- compact text of the last decoded), or nothing for a cell of one material. @API@ is the script's facade ('stepsScript').
+exactPrelude ∷ [Text]
+exactPrelude =
+  [ "local function exact(c)"
+  , "  local held = c.corners or (c.corner_data and API.terrain.decode_corners(c.corner_mask, c.corner_data))"
+  , "  if not held then return nil end"
+  , "  local out, mask, n = {}, 0, 0"
+  , "  for i, name in ipairs({'nw', 'ne', 'se', 'sw'}) do"
+  , "    local corner = held[name]"
+  , "    if corner then out[#out + 1] = name .. '=' .. corner.material .. ':' .. corner.fill mask = mask + (1 << (i - 1)) end"
+  , "  end"
+  , "  for _ in pairs(held) do n = n + 1 end"
+  , "  if c.material ~= nil or c.air or mask ~= c.corner_mask or n ~= #out then return 'malformed' end"
+  , "  return table.concat(out, ',')"
+  , "end"
+  ]
+
+-- | Four materials whose names have the greatest length.
+data Widest = WidestA | WidestB | WidestC | WidestD
+  deriving stock (Bounded, Enum, Eq, Generic)
+  deriving anyclass (NFData)
+
+widestName ∷ Widest → String
+widestName material = replicate 63 'm' <> show (fromEnum material)
+
+widestNames ∷ [Text]
+widestNames = map (Text.pack . widestName) [minBound .. maxBound]
+
+-- | The first of those materials from level 0 up to this one, under open air.
+widestGround ∷ Integer → GeneratorSpec Widest
+widestGround top = cellGround widestName WidestA (0, top) (\_ _ → top) (\_ _ _ → Just (WidestA, FullBlock))
+
+-- | Exact contents of all four materials, the last corner filled like this.
+widestCell ∷ CornerFill → Cell
+widestCell fill = exactCell (zipWith3 (,,) [minBound .. maxBound] (map widestName [minBound .. maxBound]) [FullCorner, FullCorner, FullCorner, fill])
+
 -- | The host publishes its arena to this content root: the injection a session is composed with.
 publishTo ∷ Rig → Text → Host → IO TerrainInjection
 publishTo rig root host = do
@@ -370,7 +440,7 @@ stepsScript attach prelude list =
   script
     { scPrelude =
         terrainPrelude
-          <> ["local V = {}"]
+          <> ["local V, API = {}, nil"]
           <> prelude
           <> ["local STEPS = {"]
           <> [ "  { " <> Text.pack (show (Text.unpack (stLabel step))) <> ", function(A, api) " <> stStart step <> " end, function(v) " <> stShow step <> " end },"
@@ -383,7 +453,7 @@ stepsScript attach prelude list =
         , "  local t = settle(api, self.q)"
         , "  if t then"
         , "    print('attach', t.status, t.error and t.error.code)"
-        , "    self.q = nil"
+        , "    self.q = nil API = api"
         , "    if t.status == 'success' then self.arena = t.value self.s = 1 else print('done') self.s = 2 end"
         , "  end"
         , "elseif self.s == 1 then"

@@ -73,6 +73,10 @@ module Hetoimasia.LuaEngine.Facade.Types
   , TerrainExpected (..)
   , TerrainReplacement (..)
   , TerrainChange (..)
+  , TerrainEditValue (..)
+  , TerrainCorner (..)
+  , TerrainFill (..)
+  , terrainCornersSchema
   , terrainArenaType
   , terrainPickType
   , terrainArenaRequestType
@@ -156,7 +160,7 @@ import Hetoimasia.Scripting.Lua.Lending (Lending)
 import Hetoimasia.Scripting.Lua.Owner (ModulePhase)
 import Hetoimasia.Scripting.Lua.Provider (RequestEndpoint)
 import Hetoimasia.Scripting.Lua.Registration (ArgumentCheck, Binding, CapabilityType, RequestContext)
-import Hetoimasia.Scripting.Lua.Value (Schema (SBoolean, SCapability, SInteger, SList, SOptional, SRecord, SText))
+import Hetoimasia.Scripting.Lua.Value (Schema (SBoolean, SCapability, SInteger, SList, SOptional, SRecord, SText, STextOrInteger))
 
 -- Services injected from outside -------------------------------------------------------------------
 
@@ -528,27 +532,34 @@ terrainRegionRequestType = "terrain_region_request"
 terrainArenaValueSchema ∷ Schema
 terrainArenaValueSchema = SCapability terrainArenaType
 
+-- | The contents of the raised corners of an exact cell, one record for each raised corner and no other:
+-- @{nw = CORNER?, ne = CORNER?, se = CORNER?, sw = CORNER?}@, where a @CORNER@ is @{material = TEXT, fill = "full" | INTEGER}@ and a partial
+-- fill is @1..15@. A script sends and is handed the same table.
+terrainCornersSchema ∷ Schema
+terrainCornersSchema = SRecord [(name, SOptional (SRecord [("material", SText), ("fill", STextOrInteger)])) | name ← ["nw", "ne", "se", "sw"]]
+
 -- | A cell: the content revision it was read at, and air or an authored material with its corner mask.
--- @{revision = INTEGER, air = BOOLEAN, material = TEXT?, corner_mask = INTEGER?}@; the material and the @corner_mask@ (@1..15@) are
--- present exactly when @air@ is false. Air carries neither. No reply has a @shape@ field.
+-- @{revision = INTEGER, air = BOOLEAN, material = TEXT?, corner_mask = INTEGER?, corners = CORNERS?}@; the @corner_mask@ (@1..15@) is
+-- present exactly when @air@ is false, beside either the one @material@ of an ordinary solid or the @corners@ of an exact one
+-- ('terrainCornersSchema'), never both. Air carries none of them. No reply has a @shape@ field.
 terrainCellValueSchema ∷ Schema
-terrainCellValueSchema = SRecord [("revision", SInteger), ("air", SBoolean), ("material", SOptional SText), ("corner_mask", SOptional SInteger)]
+terrainCellValueSchema = SRecord [("revision", SInteger), ("air", SBoolean), ("material", SOptional SText), ("corner_mask", SOptional SInteger), ("corners", SOptional terrainCornersSchema)]
 
 -- | A column: the revision and the complete coalesced runs of the half-open range, air included, in ascending order.
--- @{revision = INTEGER, runs = LIST of {z_min = INTEGER, z_max = INTEGER, air = BOOLEAN, material = TEXT?, corner_mask = INTEGER?}}@; a
--- run's fields are those of a cell.
+-- @{revision = INTEGER, runs = LIST of {z_min = INTEGER, z_max = INTEGER, air = BOOLEAN, material = TEXT?, corner_mask = INTEGER?,
+-- corners = CORNERS?}}@; a run's fields are those of a cell.
 terrainColumnValueSchema ∷ Schema
 terrainColumnValueSchema =
   SRecord
     [ ("revision", SInteger)
-    , ("runs", SList (SRecord [("z_min", SInteger), ("z_max", SInteger), ("air", SBoolean), ("material", SOptional SText), ("corner_mask", SOptional SInteger)]))
+    , ("runs", SList (SRecord [("z_min", SInteger), ("z_max", SInteger), ("air", SBoolean), ("material", SOptional SText), ("corner_mask", SOptional SInteger), ("corners", SOptional terrainCornersSchema)]))
     ]
 
 -- | A surface: the revision, and the highest occupied cell, explicitly absent for an empty column.
--- @{revision = INTEGER, occupied = BOOLEAN, z = INTEGER?, material = TEXT?, corner_mask = INTEGER?}@; an occupied surface carries its
--- @corner_mask@, as a cell does.
+-- @{revision = INTEGER, occupied = BOOLEAN, z = INTEGER?, material = TEXT?, corner_mask = INTEGER?, corners = CORNERS?}@; an occupied surface
+-- carries its @corner_mask@ and its @material@ or @corners@, as a cell does.
 terrainSurfaceValueSchema ∷ Schema
-terrainSurfaceValueSchema = SRecord [("revision", SInteger), ("occupied", SBoolean), ("z", SOptional SInteger), ("material", SOptional SText), ("corner_mask", SOptional SInteger)]
+terrainSurfaceValueSchema = SRecord [("revision", SInteger), ("occupied", SBoolean), ("z", SOptional SInteger), ("material", SOptional SText), ("corner_mask", SOptional SInteger), ("corners", SOptional terrainCornersSchema)]
 
 -- | A removal: whether anything changed and the committed content revision. @{changed = BOOLEAN, revision = INTEGER}@.
 terrainRemoveValueSchema ∷ Schema
@@ -613,14 +624,15 @@ terrainRetryValueSchema =
 -- @{content_revision = INTEGER, knowledge_revision = INTEGER, terrain = PART, knowledge = PART}@, where a part is
 -- @{state = "ready", cells = LIST}@ or @{state = "unavailable"}@. A list has 'terrainRegionCells' entries, in the order
 -- @1 + x + 16 * y + 256 * z@ of the zero-based local coordinates. A terrain cell is the stock cell without its revision,
--- @{air = BOOLEAN, material = TEXT?, corner_mask = INTEGER?}@ (the material and the corner mask present exactly when @air@ is false); a
+-- @{air = BOOLEAN, material = TEXT?, corner_mask = INTEGER?, corner_data = TEXT?}@: a solid has its corner mask and either the one material or,
+-- for an exact cell, the compact text of its raised corners ("Hetoimasia.LuaEngine.Facade.Corners"), so every solid has three fields; a
 -- knowledge cell is @{solid = KNOWN, void = KNOWN}@ with each of the two @"none"@, @"known"@ or @"unknown"@.
 terrainRegionValueSchema ∷ Schema
 terrainRegionValueSchema =
   SRecord
     [ ("content_revision", SInteger)
     , ("knowledge_revision", SInteger)
-    , ("terrain", part (SRecord [("air", SBoolean), ("material", SOptional SText), ("corner_mask", SOptional SInteger)]))
+    , ("terrain", part (SRecord [("air", SBoolean), ("material", SOptional SText), ("corner_mask", SOptional SInteger), ("corner_data", SOptional SText)]))
     , ("knowledge", part (SRecord [("solid", SText), ("void", SText)]))
     ]
   where
@@ -708,8 +720,20 @@ data TerrainShape
 
 -- | The solid @api.terrain.narrow@'s caller observed: its material and its corner mask, as the facade decoded them. The decode has
 -- checked the material's length, that the mask is @1..15@ ('ShapeCorner'), and that the target mask is a strict subset of the observed
--- high corners. Whether the material is a valid terrain identifier is the service's permanent fact.
-data TerrainExpected = TerrainExpected !Text !TerrainShape
+-- high corners. Whether the material is a valid terrain identifier is the service's permanent fact. Exact contents are the raised
+-- corners, as 'EditCorners' holds them.
+data TerrainExpected
+  = TerrainExpected !Text !TerrainShape
+  | TerrainExpectedCorners ![TerrainCorner]
+  deriving (Eq, Show)
+
+-- | One raised corner of exact contents, as a script stated it: the corner's bit (NW = 1, NE = 2, SE = 4, SW = 8), a material the
+-- native identifier rule accepts ('tsMaterialValid') and its fill.
+data TerrainCorner = TerrainCorner !Int64 !Text !TerrainFill
+  deriving (Eq, Show)
+
+-- | How much of a raised corner its material fills: all of it (@"full"@) or a partial code from 1 to 15.
+data TerrainFill = TerrainFull | TerrainPartial !Int64
   deriving (Eq, Show)
 
 -- | A replacement as the facade decoded it: an operation identity of at least 1, the observation it was made under (the arena's
@@ -722,9 +746,17 @@ data TerrainReplacement = TerrainReplacement
   }
   deriving (Eq, Show)
 
--- | One entry of a replacement: the cell, what the caller observed there and what it asks for, each air or a solid of either shape
--- family. Side @0@ and corner mask @15@ stay different values. What a material or a corner mask may be is the service's to say.
-data TerrainChange = TerrainChange !TerrainCell !TerrainPatchValue !TerrainPatchValue
+-- | One entry of a replacement: the cell, what the caller observed there and what it asks for. What a material or a corner mask may be,
+-- and whether the arena takes exact contents, is the service's to say.
+data TerrainChange = TerrainChange !TerrainCell !TerrainEditValue !TerrainEditValue
+  deriving (Eq, Show)
+
+-- | A cell as an entry of a replacement observes or asks for it: air or a solid of one material, as a patch states it, or the raised
+-- corners of exact contents, at least one, in the order NW, NE, SE, SW. The list is what the script wrote: the native constructor makes
+-- its one form of it, the ordinary solid when every raised corner is full of one material.
+data TerrainEditValue
+  = EditUniform !TerrainPatchValue
+  | EditCorners ![TerrainCorner]
   deriving (Eq, Show)
 
 -- | A bounded per-column override of the base.
@@ -737,8 +769,7 @@ data TerrainPatch = TerrainPatch
   }
   deriving (Eq, Show)
 
--- | What a patch overrides with, and what an entry of a replacement observes and asks for: air, or a material and its shape
--- selection.
+-- | What a patch overrides with: air, or a material and its shape selection. A patch has no exact form.
 data TerrainPatchValue
   = PatchAir
   | PatchSolid !Text !TerrainShape
@@ -818,10 +849,13 @@ data TerrainServices = TerrainServices
   , tsRemoveCheck ∷ Text → Word64 → TerrainCell → Maybe Word64 → ArgumentCheck
   -- ^ Instance, arena handle key, cell, the optional pick authority's key.
   , tsRemoveStart ∷ Text → Word64 → TerrainCell → Maybe Word64 → RequestContext → IO TerrainStart
+  , tsMaterialValid ∷ Text → Bool
+  -- ^ The native rule of a terrain material identifier (its bytes and its characters), pure: what the corners of exact contents and
+  -- @api.terrain.decode_corners@ are judged by. The facade imports no terrain package, so the composition supplies it.
   , tsNarrowCheck ∷ Text → Word64 → TerrainCell → TerrainExpected → Int64 → Maybe Word64 → ArgumentCheck
   -- ^ Instance, arena handle key, cell, the observed solid, the target mask (a strict subset of the observed corners, which the facade
   -- has checked) and the optional pick authority's key: whether the narrowing is refused for good, as removal's check is, and also for
-  -- an observed material that cannot be a terrain material identifier.
+  -- an observed material that cannot be a terrain material identifier, and exact contents observed in an arena that does not accept them.
   , tsNarrowStart ∷ Text → Word64 → TerrainCell → TerrainExpected → Int64 → Maybe Word64 → RequestContext → IO TerrainStart
   , tsReplaceCheck ∷ Text → Word64 → TerrainReplacement → Maybe Word64 → ArgumentCheck
   -- ^ Instance, arena handle key, the replacement, the optional pick authority's key: whether the replacement is refused for good, as

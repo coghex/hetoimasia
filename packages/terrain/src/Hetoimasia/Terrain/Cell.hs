@@ -22,8 +22,9 @@
 -- and "Hetoimasia.Terrain.Query", and discovery, take exact contents over a function
 -- source. A recipe takes none: its edits, supplied runs and discovery records refuse
 -- them. Resident detail ("Hetoimasia.Terrain.Resident") stores them whole over a function
--- source and refuses them over a recipe. Sources, generation, the 17-bit packed cell, the live
--- service and Lua accept only air and 'CornerSolid', and refuse 'CornerExact'
+-- source and refuses them over a recipe. The live service and Lua take them for a
+-- function arena opened to accept them. Every other arena, sources, generation and the
+-- 17-bit packed cell accept only air and 'CornerSolid', and refuse 'CornerExact'
 -- explicitly rather than reducing it.
 --
 -- A 'MaterialId' is an authored identifier: nonempty validated text of at most

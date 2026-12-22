@@ -117,6 +117,11 @@ module Hetoimasia.LuaEngine.Facade
   , TerrainExpected (..)
   , TerrainReplacement (..)
   , TerrainChange (..)
+  , TerrainEditValue (..)
+  , TerrainCorner (..)
+  , TerrainFill (..)
+  , terrainCornersValue
+  , terrainCornersText
   , terrainArenaType
   , terrainPickType
   , terrainArenaRequestType
@@ -261,6 +266,7 @@ import Hetoimasia.LuaEngine.Facade.Caller
 import Hetoimasia.LuaEngine.Facade.Graphics (graphicsBindings, graphicsHandleTypes)
 import Hetoimasia.LuaEngine.Facade.Input (inputBindings, packetSchema, pollMaximum)
 import Hetoimasia.LuaEngine.Facade.Content (contentBindings, dataHandleName, lexicalResolver, moduleHandleName, validRootId)
+import Hetoimasia.LuaEngine.Facade.Corners (terrainCornersText, terrainCornersValue)
 import Hetoimasia.LuaEngine.Facade.Output
 import Hetoimasia.LuaEngine.Facade.Request (requestBindings)
 import Hetoimasia.LuaEngine.Facade.Terrain (terrainBindings, terrainHandleTypes)
