@@ -7,7 +7,7 @@ import Data.Word (Word64)
 import Control.Concurrent.STM
 import Control.Exception (evaluate)
 import Control.Monad (forM, forM_, void, unless, when)
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import Hetoimasia.Terrain.Cell (Cell (..), CornerFill (..), MaterialId, mkCornerCell, mkMaterialId)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Runtime
@@ -17,7 +17,7 @@ import Hetoimasia.Terrain.Shape (Corner (..), mkCornerMask)
 import Test.Hspec
 import Test.TerrainRuntime.ExactCells (Many (..), accepting, fourCorners, manyMaterials, manyName, openAccepting, placeCells, withMore)
 import Test.TerrainRuntime.Fixtures
-import Test.TerrainRuntime.Heap (Retained (..), retainedBy)
+import Test.TerrainRuntime.Heap (Retained (..), retainedBy, retainedDataBeside)
 import Test.TerrainRuntime.Usage (chargedOf, disagreements, heldOf, usageSTM, withRetained)
 
 spec ∷ Spec
@@ -78,6 +78,8 @@ spec = describe "An arena's full receipt table, measured" $ do
         (command, _) ← atomically (inspectRequestSTM svc request) >>= maybe (fail "no request") pure
         kept ← evaluate command >>= retainedBy [] []
         (retThunks kept, retBytes kept <= 192) `shouldBe` (0, True)
+      -- and, once each is staged, its whole record: its cells, two or three, lie in two regions
+      forM_ waiting $ \request → measureStaged svc lease request (192 + modelCharge 2)
       forM_ waiting $ \request → cancel svc request >>= (`shouldBe` CancelWon)
       atomically (inspectReceiptsSTM svc lease) >>= (`shouldBe` Just (0, 0))
       -- and every slot settled
@@ -98,26 +100,31 @@ spec = describe "An arena's full receipt table, measured" $ do
       putStrLn ("      receipt table: " <> show reserved <> " bytes reserved, " <> show settled <> " settled, of " <> show charged <> " charged")
       settleChecks svc
 
-  it "keeps no more on the heap than its record is charged for the command of a narrowing of exact corner contents waiting for its host, and for its whole record untaken, of a cell the arena holds or cannot hold" $
+  it "keeps no more on the heap than its record is charged for the command of a removal or a narrowing of exact corner contents waiting for its host, than the edit is charged for its records for its whole staged record, and than its record is charged untaken, of a cell the arena holds or cannot hold" $
     withService (accepting defaultConfig) $ \svc → do
       (_, lease) ← openAccepting svc "main" (withMore groundSpec)
       soil ← cellValue <$> readCell svc lease (tile 0 0 5)
       placeCells svc lease 1 [((0, 0, 5), soil, fourCorners 1)]
-      forM_ [(unheld, StagedStale), (fourCorners 1, StagedAdvances)] $ \(observed, effect) → do
+      let narrowing observed endpoint = narrowWith svc endpoint lease (tile 0 0 5) observed (either (error . show) id (mkCornerMask 1))
+          removal endpoint = removeWith svc endpoint lease (tile 0 0 6)
+      forM_ [(narrowing unheld, StagedStale), (narrowing (fourCorners 1), StagedAdvances), (removal, StagedAdvances)] $ \(ask, effect) → do
         host ← newHost False
-        request ← okOf (narrowWith svc (hostEndpoint svc Nothing host) lease (tile 0 0 5) observed (either (error . show) id (mkCornerMask 1)) Nothing)
+        -- each with a precondition, which its command keeps: the larger record
+        arena ← inspectArena svc lease >>= maybe (fail "the arena is not live") pure
+        request ← okOf (ask (hostEndpoint svc Nothing host) (Just (Precondition (viewIncarnation arena) (viewRevision arena))))
         waitFor (stagedEditEffect svc request >>= check . (== Just effect))
-        -- while it waits, its command: the demand and staging frame every staged edit keeps for its readmission are not counted here
+        -- while it waits: its command within its record, and its whole record within what the edit is charged for its records
         (command, _) ← atomically (inspectRequestSTM svc request) >>= maybe (fail "no request") pure
         kept ← evaluate command >>= retainedBy [] []
         (retThunks kept, retBytes kept <= 160) `shouldBe` (0, True)
+        measureStaged svc lease request (160 + modelCharge 1)
         grant host
         waitFor (readTVar (hostSettled host) >>= check . not . null)
         when (effect == StagedAdvances) $ measureWhole svc request 160 >> retire svc request
       settleChecks svc
 
   forM_ [("a pair that changes two regions", True, True), ("an unchanged pair", False, True), ("one changed cell", True, False)] $ \(label, changes, pair) →
-   it ("keeps no more on the heap for a replacement's record than it is charged, pending and untaken after its receipt is acknowledged, for " <> label) $
+   it ("keeps no more on the heap for a replacement's record than it is charged, its command pending and its whole record untaken after its receipt is acknowledged, and for its whole staged record than the edit is charged for its records, for " <> label) $
     withService defaultConfig $ \svc → do
       (_, lease) ← openGround svc "main"
       solid ← cellValue <$> readCell svc lease (tile 0 0 5)
@@ -136,6 +143,7 @@ spec = describe "An arena's full receipt table, measured" $ do
       host ← newHost False
       request ← okOf (replaceWith svc (hostEndpoint svc Nothing host) lease identity asked)
       record request >>= \(command, _) → evaluate command >>= measure []
+      measureStaged svc lease request (charged + modelCharge (if pair then 2 else 1))
       grant host
       waitFor (readTVar (hostSettled host) >>= check . not . null)
       acknowledgeReceipt svc lease identity >>= (`shouldBe` Right Acknowledged)
@@ -216,5 +224,23 @@ measureWhole ∷ Service → Request → Int → IO ()
 measureWhole svc request charged = do
   (_, whole) ← atomically (inspectRequestSTM svc request) >>= maybe (fail "no request") pure
   measured ← evaluate whole >>= retainedBy shared []
+  retThunks measured `shouldBe` 0
+  retBytes measured `shouldSatisfy` (<= charged)
+
+-- | What the accounting model charges an edit of this many regions for its records, beside the service's own record of it: a command
+-- record and an interest in each region.
+modelCharge ∷ Int → Int
+modelCharge regions = 128 + 32 * regions + 64 * regions
+
+-- | The service's whole record of an edit that is staged is within this. Its packed request and operation identity are its receipt
+-- slot's, which the table is charged for, and are not counted again. Read with the edit staged, never while it is prepared again.
+measureStaged ∷ Service → ArenaLease → Request → Int → IO ()
+measureStaged svc lease request charged = do
+  (whole, table) ← waitFor $ do
+    stagedEditEffect svc request >>= check . isJust
+    (,) <$> (inspectRequestSTM svc request >>= maybe retry (pure . snd)) <*> (inspectReceiptTableSTM svc lease >>= maybe retry pure)
+  record ← evaluate whole
+  (measured, _) ← retainedDataBeside shared [] table record
+  putStrLn ("      staged edit: " <> show (retBytes measured) <> " bytes, of " <> show charged <> " charged for its records")
   retThunks measured `shouldBe` 0
   retBytes measured `shouldSatisfy` (<= charged)

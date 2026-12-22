@@ -858,7 +858,8 @@ requestPreparesWith _ st notStarted = needsPrepare
             Nothing → False
       cmd →
         reqModel req
-          && maybe False (\aid → all (regionOk aid) (reqDemand req)) (reqArena req)
+          -- an edit's demand is made from its command, since its record keeps none; one that cannot be made is not met
+          && fromMaybe False ((\aid → all (regionOk aid)) <$> reqArena req <*> awaitedDemand st req)
           && case cmd of
             CRemove {} → maybe False ((== 0) . R.requestResidentDeferred) (Map.lookup rid reqInfo)
             CNarrow {} → maybe False ((== 0) . R.requestResidentDeferred) (Map.lookup rid reqInfo)
