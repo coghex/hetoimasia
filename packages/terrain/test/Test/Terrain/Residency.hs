@@ -1810,10 +1810,10 @@ editSpec = describe "retained edits" $ do
     -- What its record keeps for the victim it awaits, on the heap: the same record before the release and after it.
     [awaited] ← pure (admissionVictims (admission waiting))
     m7 ← fst <$> stepOk m6 (uncurry VictimReleased awaited)
-    [before, after] ← forM [m6, m7] $ \m → do
+    [held, released] ← forM [m6, m7] $ \m → do
       [record] ← mapM evaluate (Map.elems (fst (modelRequestRecord (RequestId 3) m)))
       reachBeside () record
-    putStrLn ("      a removal's model request: " <> show (reachBytes before) <> " bytes awaiting one victim, " <> show (reachBytes after) <> " once it is released; unevaluated " <> show (reachUnevaluated before, reachUnevaluated after))
+    putStrLn ("      a removal's model request: " <> show (reachBytes held) <> " bytes awaiting one victim, " <> show (reachBytes released) <> " once it is released; unevaluated " <> show (reachUnevaluated held, reachUnevaluated released))
   it "admits a replacement across two regions as one request and commits both at one revision" $ do
     m0 ← opened defaultLimits
     (m1, accepted) ← stepOk m0 (SubmitReplacement (RequestId 1) a1 rev0 [(tileAt 15 0 0, False), (tileAt 16 0 0, False)])
