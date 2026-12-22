@@ -451,6 +451,8 @@ data FakeTimer = FakeTimer
   , ftArmed ∷ !(TVar Int)
   , ftVms ∷ !(TVar [TimerVm])
   -- ^ The VMs 'withFvm' made, for 'explainSteps' alone.
+  , ftBeside ∷ !(TVar [(Text, IORef (Maybe ThreadId))])
+  -- ^ The threads the VMs' shapes name beside them ('shBeside'), once each, for 'explainSteps' alone.
   }
 
 -- | One registration an owner armed.
@@ -464,7 +466,7 @@ data Registration = Registration
   }
 
 newFakeTimer ∷ IO FakeTimer
-newFakeTimer = FakeTimer <$> newTVarIO [] <*> newTVarIO 0 <*> newTVarIO []
+newFakeTimer = FakeTimer <$> newTVarIO [] <*> newTVarIO 0 <*> newTVarIO [] <*> newTVarIO []
 
 -- | The backend an owner is configured with: each registration is armed as this VM's (or no VM's), at that VM's reading of the
 -- clock plus its length.
@@ -617,7 +619,7 @@ tickNext fvm stop = do
 
 -- | Tick until the stop condition holds ('tickNext'): one bound over the whole operation.
 tickUntil ∷ Fvm → STM Bool → IO ()
-tickUntil fvm stop = bounded loop
+tickUntil fvm stop = bounded loop `onException` explainSteps (fvWorld fvm)
   where
     loop = tickNext fvm stop >>= \stopped → unless stopped loop
 
@@ -654,7 +656,8 @@ tickAndStepUntil fvm world stop = bounded (loop True) `onException` explainSteps
         Just (Right next) → wakeClaimed world next >> loop True
 
 -- | What the step was waiting for, when a pumping operation did not end: the world's clock and the live registrations, each with
--- its VM, its length, its deadline on that VM's clock and how far ahead of the world that clock is.
+-- its VM, its length, its deadline on that VM's clock and how far ahead of the world that clock is; the thread of each VM's owner; and the
+-- threads beside them that a VM waits on ('shBeside'), running, blocked and on what, finished or died.
 explainSteps ∷ World → IO ()
 explainSteps world = do
   now ← readIORef (wClock world)
@@ -674,6 +677,10 @@ explainSteps world = do
       ( "  VM " <> Text.unpack (tvLabel vm) <> ": clock ahead " <> show extra <> " ns; owner thread " <> show status
           <> maybe "" (\d → "; segments completed " <> show (diagCompleted d) <> ", yielded " <> show (diagYielded d) <> ", waiting " <> show (diagWaiting d) <> ", failed " <> show (diagFailed d) <> ", overruns " <> show (diagOverruns d)) counts
       )
+  beside ← readTVarIO (ftBeside (wTimer world))
+  forM_ beside $ \(name, held) → do
+    status ← readIORef held >>= traverse threadStatus
+    putStrLn ("  " <> Text.unpack name <> ": thread " <> maybe "not started" show status)
 
 -- | Fire the live registrations until the condition holds. Firing is idempotent for the owner, which
 -- looks at its clock at each wake, so how often it happens is not what an example depends on. It never moves a clock: an example
@@ -705,15 +712,17 @@ data VmShape = VmShape
   , shTerrain ∷ !(Maybe (TerrainInjection, Unique))
   -- ^ The terrain a composition injects into the VM, if any (TRA-5), with the identity of the session it belongs to: the
   -- same for every VM of one session, so that both roles share a namespace and a second session does not.
+  , shBeside ∷ ![(Text, IORef (Maybe ThreadId))]
+  -- ^ The threads outside the VM that its requests wait on, by name, each noted when it starts: 'explainSteps' says where they are.
   }
 
 -- | A gameplay VM whose tick is a millisecond, enabling the session's root.
 gameplayShape ∷ VmShape
-gameplayShape = VmShape Gameplay 1000000 ["modules-test"] Nothing (pure True) [] Nothing
+gameplayShape = VmShape Gameplay 1000000 ["modules-test"] Nothing (pure True) [] Nothing []
 
 -- | A presentation VM enabling the session's root.
 presentationShape ∷ VmShape
-presentationShape = VmShape Presentation 0 ["modules-test"] Nothing (pure True) [] Nothing
+presentationShape = VmShape Presentation 0 ["modules-test"] Nothing (pure True) [] Nothing []
 
 -- | One VM: its owner, coordinator, facade and loader endpoint.
 data Fvm = Fvm
@@ -724,6 +733,8 @@ data Fvm = Fvm
   , fvRole ∷ !Role
   , fvClock ∷ !VmClock
   -- ^ How far the step has moved this VM's clock ahead of the world's ('vmAhead').
+  , fvWorld ∷ !World
+  -- ^ The world it was made in, for what 'tickUntil' prints.
   }
 
 requiredPolicy ∷ WorkerPolicy
@@ -856,9 +867,10 @@ withFvmRefusing world runtime shape body = do
     writeIORef tickRef (atomically (scheduledTick (scheduledEndpoint owner)))
     vmThread ← newIORef Nothing
     atomically (modifyTVar' (ftVms (wTimer world)) (<> [TimerVm vmLabel vmClock vmThread (Just (scheduledEndpoint owner))]))
+    atomically (modifyTVar' (ftBeside (wTimer world)) (\known → known <> [new | new ← shBeside shape, snd new `notElem` map snd known]))
     -- The owner stops before the coordinator and the output close: a hook that runs while it retires
     -- (a @shutdown@ that prints) still finds both.
-    body (Fvm owner coordinator facade endpoint (shRole shape) vmClock) `finally` retireAndAwait (wControl world) owner
+    body (Fvm owner coordinator facade endpoint (shRole shape) vmClock world) `finally` retireAndAwait (wControl world) owner
   where
     session = wSession world
     profile = wProfile world

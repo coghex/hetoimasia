@@ -14,14 +14,15 @@ import Hetoimasia.Scripting.Lua.Admission
 import Hetoimasia.Scripting.Lua.Instance
 import Hetoimasia.Scripting.Lua.Lease (Ownership (..))
 import Hetoimasia.Scripting.Lua.Provider
-import Hetoimasia.Scripting.Lua.Scheduled (grantScheduledStep, scheduledEndpoint)
+import Hetoimasia.Scripting.Lua.Owner (ModuleSource)
+import Hetoimasia.Scripting.Lua.Scheduled (AccountingWait (AccountingComplete), awaitScheduledAccounting, grantScheduledStep, scheduledEndpoint, ServiceClass (OrdinaryClass))
 import Hetoimasia.Scripting.Lua.Value (Value (VInteger, VText))
 import Test.Hspec (Spec, describe, it, shouldBe, shouldSatisfy)
 import Test.LuaRuntime.Admission.Support
-import Test.LuaRuntime.Instance.Support (awaitSettled, expectControl, failureOf', grantOne)
-import Test.LuaRuntime.Request.Support (awaitDiagnostic, diagnostics, finishWork, onSubmit, submissions)
-import Test.LuaRuntime.Scheduled.Support (awaitScheduledTerminal)
-import Test.LuaRuntime.Scheduler.Support (nanoseconds)
+import Test.LuaRuntime.Instance.Support (admitWith, awaitPhase, awaitSettled, expectControl, failureOf', grantOne, hooksModule, moduleNamed, sf)
+import Test.LuaRuntime.Request.Support (awaitDiagnostic, diagnostics, finishWork, onSubmit, readingAcross, submissions)
+import Test.LuaRuntime.Scheduled.Support (SFixture (sfTimer), awaitRegistrations, awaitScheduledTerminal, setClock)
+import Test.LuaRuntime.Scheduler.Support (fireReg, liveRegs, nanoseconds)
 import Test.LuaRuntime.Support (bounded, expectFatal, requiredPolicy, withBoundary)
 
 -- | The seam of the request the provider was last handed.
@@ -48,6 +49,10 @@ watchJudging fixture = do
   noted ← newIORef []
   setPolicy fixture (\held → held {polFramed = readIORef context >>= \now → modifyIORef' noted (now :)})
   pure (context, readIORef noted, writeIORef noted [])
+
+-- | A periodic instance whose update asks nothing of the request service.
+refresher ∷ ModuleSource
+refresher = hooksModule "refresher" ["function update(self, dt) fx.record('refreshed') end"]
 
 spec ∷ Spec
 spec = describe "the settlement seam and the declining hand-off" $ do
@@ -93,6 +98,36 @@ spec = describe "the settlement seam and the declining hand-off" $ do
       awaitNote fixture "cmd cancel b cancelled"
       atomically (settlingEligible second) >>= (`shouldBe` False)
       submissions (afFake fixture) >>= (`shouldBe` 2)
+
+  it "keeps a transaction that read a pending request's eligibility valid across an owner boundary that changes nothing" $ bounded $ do
+    fixture ← newAFix 4
+    withBoundary $ \control runtime → settleAll fixture $ do
+      owner ← startAdmitting fixture runtime "undisturbed" [admitter, refresher] aConfig (admissionGrant fixture 8 SettleOnArrival) requiredPolicy
+      admitAdmitter fixture owner "i" "admitter"
+      _ ← admitWith (afBase fixture) owner "u" (InstanceRequest (moduleNamed "refresher") (Periodic (ElapsedEvery (nanoseconds 100))) (Just "u") OrdinaryClass [])
+      awaitPhase (afBase fixture) owner "u" Active
+      awaitRegistrations (sf (afBase fixture)) 1
+      seam ← newIORef Nothing
+      onSubmit (afFake fixture) (captured seam)
+      acommand fixture owner "i" "start" "a"
+      awaitNote fixture "cmd start a started"
+      Just settling ← readIORef seam
+      -- The acknowledgement is written at the end of a boundary that found nothing more to do, begun after it was asked for.
+      let boundaryEnds = awaitScheduledAccounting control owner >>= (`shouldBe` AccountingComplete)
+      boundaryEnds
+      -- An update that asks for nothing runs, and a boundary after it: the reading is committed as it was made.
+      readingAcross (settlingEligible settling) (do
+        setClock (sf (afBase fixture)) 100
+        liveRegs (sfTimer (sf (afBase fixture))) >>= mapM_ fireReg
+        awaitNote fixture "refreshed"
+        boundaryEnds)
+        >>= (`shouldBe` (True, 1))
+      -- A cancel changes the answer: the transaction is run again and finds the request not eligible.
+      (eligible, runs) ← readingAcross (settlingEligible settling) $ do
+        acommand fixture owner "i" "cancel" "a"
+        awaitNote fixture "cmd cancel a cancelled"
+      eligible `shouldBe` False
+      runs `shouldSatisfy` (> 1)
 
   it "judges a reply as its settlement would, without writing anything, so a provider can refuse before it commits" $ bounded $ do
     fixture ← newAFix 4

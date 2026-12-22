@@ -48,6 +48,7 @@ module Test.LuaRuntime.Request.Support
   , startRequester
   , startRequesterWith
   , diagnostics
+  , readingAcross
   , taskOf
   , smallLimits
 
@@ -72,13 +73,16 @@ module Test.LuaRuntime.Request.Support
   ) where
 
 import Control.Concurrent (yield)
-import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVar, newTVarIO, readTVar, retry, writeTVar)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar, takeMVar, tryPutMVar)
+import Control.Concurrent.STM (STM, TVar, atomically, modifyTVar', newTVar, newTVarIO, readTVar, retry, writeTVar)
 import Control.Exception (SomeException, finally, throwIO)
+import Control.Monad (void)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.Word (Word64)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
+import GHC.Conc (unsafeIOToSTM)
 import Hetoimasia.Runtime.Supervision (RuntimeControl, WorkerPolicy)
 import Hetoimasia.Scripting.Lua.Instance
 import Hetoimasia.Scripting.Lua.Owner
@@ -90,7 +94,7 @@ import Hetoimasia.Scripting.Lua.Scheduled hiding (Policy (..))
 import Hetoimasia.Scripting.Lua.Value
 import Test.LuaRuntime.Instance.Support
 import Test.LuaRuntime.Scheduled.Support (SFixture (..), blockOn, defaultSchedulerBounds, scheduled, schedRegistration, startScheduled)
-import Test.LuaRuntime.Support (Broken (Broken), failExample)
+import Test.LuaRuntime.Support (Broken (Broken), failExample, withProducer)
 import Test.LuaRuntime.Scheduler.Support (nanoseconds)
 
 -- The fake provider --------------------------------------------------------------------
@@ -449,6 +453,7 @@ taskAsker =
         , "  fx.record('task started ' .. n)"
         , "  return n"
         , "end"
+        , "function ask_nothing(n) return n end"
         , "function wait_other(n) local h = rq.start('path', n) req.wait(h) return n end"
         , "function wait_only(endpoint, n)"
         , "  local h = rq.start(endpoint, n)"
@@ -480,7 +485,7 @@ taskAsker =
         , "end"
         ]
     )
-    [EntryPoint "ask" Required [SText, SInteger] [SInteger], EntryPoint "start_only" Required [SText, SInteger] [SInteger], EntryPoint "wait_other" Required [SInteger] [SInteger], EntryPoint "close_ask" Required [SText, SInteger] [SInteger], EntryPoint "close_block" Required [SText, SInteger] [SInteger], EntryPoint "wait_only" Required [SText, SInteger] [SInteger]]
+    [EntryPoint "ask" Required [SText, SInteger] [SInteger], EntryPoint "start_only" Required [SText, SInteger] [SInteger], EntryPoint "ask_nothing" Required [SInteger] [SInteger], EntryPoint "wait_other" Required [SInteger] [SInteger], EntryPoint "close_ask" Required [SText, SInteger] [SInteger], EntryPoint "close_block" Required [SText, SInteger] [SInteger], EntryPoint "wait_only" Required [SText, SInteger] [SInteger]]
 
 -- Owners ----------------------------------------------------------------------------------
 
@@ -522,6 +527,27 @@ diagnostics ∷ ScheduledOwner → IO ProviderDiagnostics
 diagnostics owner = do
   found ← atomically (requestDiagnostics (scheduledEndpoint owner))
   maybe (failExample "the owner has no request service") pure found
+
+-- | Make this reading in a transaction of another thread that is held at a gate after it, do this in
+-- between, then open the gate: what the transaction committed, and how many times it was run. It is
+-- run again exactly when something it read was written in between. The gate opens however the
+-- action ends, and the counting and the holding are the only effects made inside the transaction.
+readingAcross ∷ STM a → IO () → IO (a, Int)
+readingAcross reading between = do
+  runs ← newIORef 0
+  reached ← newEmptyMVar
+  gate ← newEmptyMVar
+  let held = atomically $ do
+        found ← reading
+        unsafeIOToSTM $ do
+          atomicModifyIORef' runs (\n → (n + 1, ()))
+          void (tryPutMVar reached ())
+          readMVar gate
+        pure found
+  found ← withProducer held $ \committed → do
+    (takeMVar reached >> between) `finally` putMVar gate ()
+    takeMVar committed
+  (,) found <$> readIORef runs
 
 -- Commanding ---------------------------------------------------------------------------------
 

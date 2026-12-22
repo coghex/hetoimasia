@@ -563,7 +563,7 @@ newtype EventsServed = EventsServed
 -- where an ordered event is refused for want of a place, or replaceable state coalesces, so the
 -- decision follows the logical sequence and nothing about how fast the owner served. An ordered
 -- event that cannot be admitted here is an authoritative event lost after its provider was told
--- it was accepted, so it is surfaced as the delivery failure it is.
+-- it was accepted, so it is surfaced as the delivery failure it is. A tick with none due writes nothing.
 serveEvents ∷ ProviderState → Word64 → STM EventsServed
 serveEvents service tick = do
   st ← readTVar (psVar service)
@@ -579,7 +579,7 @@ serveEvents service tick = do
               | subPolicy sub == OrderedEvents → (next, subInstance sub : touched, (stagedSubscription held, "an ordered event held for a tick could not be admitted at its boundary: the queue was full") : lost)
             _ → (next, touched, lost)
   (served, touched, lost) ← foldM step (st {pStaged = later}, [], []) (Map.toAscList due)
-  writeTVar (psVar service) served
+  unless (Map.null due) $ writeTVar (psVar service) served
   forM_ (reverse lost) (uncurry (failDelivery service))
   pure . EventsServed . Set.toAscList . Set.fromList $
     touched <> [subInstance sub | (identity, _) ← lost, Just sub ← [Map.lookup identity (pSubs served)]]
