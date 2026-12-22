@@ -650,11 +650,13 @@ data ArenaInfo = ArenaInfo
   , arenaPhase ∷ !ArenaPhase
   , arenaRevision ∷ !Revision
   , arenaRetainedBytes ∷ !Word64
+  , -- | Whether its cells may hold exact corner contents ('OpenExactArena').
+    arenaMayHoldExact ∷ !Bool
   }
   deriving stock (Eq, Show)
 
 modelArenas ∷ Model → [ArenaInfo]
-modelArenas m = [ArenaInfo a (arPhase x) (arRevision x) (arRetained x) | (a, x) ← Map.toAscList (mArenas m)]
+modelArenas m = [ArenaInfo a (arPhase x) (arRevision x) (arRetained x) (arExact x) | (a, x) ← Map.toAscList (mArenas m)]
 
 data RegionInfo = RegionInfo
   { regionArena ∷ !ArenaId
