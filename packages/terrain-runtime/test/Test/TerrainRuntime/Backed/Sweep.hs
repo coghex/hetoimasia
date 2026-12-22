@@ -194,7 +194,7 @@ openCase step exit = do
 sweepCase ∷ Step → Exit → IO ()
 sweepCase step exit = do
   probe ← H.newProbe
-  withServiceSeam quiet defaultConfig alwaysAdmitting noProbe (H.seamFor probe) $ \svc → do
+  withServiceSeam quiet defaultConfig alwaysAdmitting noProbe (H.seamFor probe) $ \svc → flip finally (H.openAllGates probe) $ do
     (client, lease) ← openGround svc "main"
     -- history in the cell's column, so that its staging read has a page to read
     _ ← removeCell' svc lease (tile 3 4 9)

@@ -7,6 +7,7 @@
 module Test.TerrainRuntime.Backed.Discovery (spec) where
 
 import Control.Concurrent.STM
+import Control.Exception (finally)
 import Control.Monad (foldM, forM, forM_)
 import Data.Maybe (listToMaybe)
 import qualified Hetoimasia.Terrain.Discovery as D
@@ -90,7 +91,7 @@ spec = describe "Discovery through the backed service" $ do
 
   it "after every committed batch, what the store knows and the work it keeps are the uninterrupted reference's after as many batches" $ do
     probe ← H.newProbe
-    withServiceSeam quiet defaultConfig {configDiscovery = limitsWith 1} alwaysAdmitting noProbe (H.seamFor probe) $ \svc → do
+    withServiceSeam quiet defaultConfig {configDiscovery = limitsWith 1} alwaysAdmitting noProbe (H.seamFor probe) $ \svc → flip finally (H.openAllGates probe) $ do
       client ← okOf (registerClient svc)
       lease ← okOf (openGeneratedArena svc client "cave" (groundGenerator twoOpeningsGround)) >>= await svc >>= expectSuccess
       -- one opening's three removals, admitted and staged with their hosts not yet eligible

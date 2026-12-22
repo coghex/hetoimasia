@@ -37,7 +37,7 @@ import System.IO (hFlush, stdout)
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Hspec
 import Test.Support.Bounded (bounded)
-import Test.Support.Owned (withOwnedThread)
+import Test.Support.Owned (withOwnedThreadOpening)
 import Test.TerrainRuntime.Fixtures (waitDrain)
 import Test.TerrainRuntime.Storage.Fixture
 import Test.TerrainRuntime.Storage.Harness
@@ -560,7 +560,7 @@ closeScenario env fact inj = do
       _ <- submitRead (envSvc env) b ExplicitWork (hCfg h0) (PageNo 5) 1 ReadProbe >>= either (fail . show) pure
       awaitReached g 1
       done <- newEmptyMVar
-      withOwnedThread (try (closeBacking (envSvc env) b) >>= putMVar done) $ \tid wait -> do
+      withOwnedThreadOpening (openGate g) (try (closeBacking (envSvc env) b) >>= putMVar done) $ \tid wait -> do
         bounded (atomically (backingView (envSvc env) b >>= \v -> check (maybe False bvClosing v)))
         throwTo tid UserInterrupt
         openGate g
@@ -604,7 +604,7 @@ startupClass = describe "(C) worker startup" $
         done <- newEmptyMVar
         let quietLogger = mkLogger defaultLogFilter (callbackSink (\_ -> pure ()))
             start = try (withStorageService (StoragePorts admission group quietLogger (seamFor probe) cfg) (\_ -> pure ())) >>= putMVar done
-        withOwnedThread start $ \tid wait -> do
+        withOwnedThreadOpening (forM_ gates (openGate . fst)) start $ \tid wait -> do
           -- a cancellation lands where the case holds the start (or the abort's join), then the hold is released
           forM_ gates $ \(g, cancelHere) -> do
             awaitReached g 1
@@ -722,7 +722,7 @@ chargeClass = describe "(D) every charge is released on every path" $ do
       held <- readJob' env b 6
       awaitReached g 1
       closed <- newEmptyMVar
-      withOwnedThread (closeBacking (envSvc env) b >>= putMVar closed) $ \_ wait -> do
+      withOwnedThreadOpening (openGate g) (closeBacking (envSvc env) b >>= putMVar closed) $ \_ wait -> do
         bounded (atomically (backingView (envSvc env) b >>= \v -> check (maybe False bvClosing v)))
         -- a finished outcome of the closing backing is refused, so nobody can keep borrowing while the close waits
         withOutcome (envSvc env) done pure >>= (`shouldSatisfy` isNothing')
