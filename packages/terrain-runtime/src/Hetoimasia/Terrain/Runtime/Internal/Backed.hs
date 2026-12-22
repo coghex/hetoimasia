@@ -183,14 +183,14 @@ gathersPerArena config = fromInteger (min (toInteger maxReaders) (A.ebsReadersPe
 -- service's arena cap, which bounds its backings.
 -- | What the staging a removal reserves for its whole life ('R.removalStagingBytes') holds, each part
 -- at its bound: the decoded segment of its cell's column in its region ('decodedCellBytes' a cell over a
--- segment's levels), its rebuilt copy (a segment's worst-case payload, 'maxSegmentPayloadBytes'), the staged overlay (what its preparation keeps: the changes
--- read over the cell and its two neighbours, at most four runs of one column, and the working
--- run, one, each at the tagged run's figure 'replacementRunBytes') and the result settlement (a settled result's record).
+-- segment's levels), its rebuilt copy (a segment's worst-case payload, 'maxSegmentPayloadBytes'), the overlay its preparation builds
+-- (the changes read over the cell and its two neighbours, at most four runs of one column, and one run more in a column of its own, each at
+-- the tagged run's figure 'replacementRunBytes'; it ends with the preparation, which keeps the verdict alone) and the result settlement (a settled result's record).
 removalStagingParts ∷ [(Text, Integer)]
 removalStagingParts = editStagingParts RefuseExactCorners 1
 
 -- | The same for an edit of this many cells, which reserves that many removals' staging: a segment, its copy and an overlay
--- for each cell, and one result record. A replacement keeps no overlay (only its verdict), and the runs it reads and the
+-- for each cell, and one result record. A staged edit keeps no overlay (only its verdict), and the runs it reads and the
 -- detour test's scratch are held under its read's credit, so the figure covers it.
 editStagingParts ∷ ExactCorners → Integer → [(Text, Integer)]
 editStagingParts exact cells =

@@ -195,7 +195,6 @@ module Hetoimasia.Terrain.Runtime
   , inspectPreparedGrowthJobSTM
   , inspectMaintenanceFirstSTM
   , inspectPendingExtraSTM
-  , inspectStagedOverlaySTM
   , inspectSurfaceWindowsSTM
   , inspectModel
   , inspectModelSTM
@@ -295,8 +294,6 @@ import Hetoimasia.Terrain.Residency (ArenaId, Model, RegionDemand, Revision)
 import Hetoimasia.Terrain.Palette (Palette)
 import Hetoimasia.Terrain.Resident (Resident, columnIndexBytes, residentColumns, residentSegments)
 import Hetoimasia.Terrain.Segment (segmentMetadataBytes, segmentPayloadBytes, segmentStart)
-import Hetoimasia.Terrain.Runtime.Internal.Content (Prepared (..))
-import Hetoimasia.Terrain.Changes (changesBytes)
 import Hetoimasia.Terrain.Runtime.Internal.Chain (chainSteps)
 import Hetoimasia.Terrain.Runtime.Internal.Core
 import Hetoimasia.Terrain.Shape (CornerMask)
@@ -1105,19 +1102,6 @@ inspectMaintenanceFirstSTM svc = Set.size . stateNeedsMaintenance <$> readSt svc
 -- | The windows the surface reads in progress go on with, as the owner stores them (not copied, so a suite can walk what they retain). Read-only.
 inspectSurfaceWindowsSTM ∷ Service → STM (Map.Map R.RequestId (Revision, (Int64, Int64)))
 inspectSurfaceWindowsSTM svc = stateSurfaceWindow <$> readSt svc
-
--- | Each staged removal's overlay: what its preparation keeps until it commits or settles (its
--- changes and its working interval), in bytes by the figures of "Hetoimasia.Terrain.Changes".
--- Read-only, for verification.
-inspectStagedOverlaySTM ∷ Service → STM [(R.RequestId, Int)]
-inspectStagedOverlaySTM svc = do
-  st <- readSt svc
-  pure
-    [ (rid, changesBytes (preparedChanges prepared) + changesBytes (preparedWorking prepared))
-    | (rid, req) ← Map.toList (stateRequests st)
-    , StagedPhase sg ← [reqPhase req]
-    , StagedEdit prepared ← [stagedWork sg]
-    ]
 
 -- | How many jobs the storage service holds (queued, running, or finished and not yet taken).
 -- Read-only, for verification.

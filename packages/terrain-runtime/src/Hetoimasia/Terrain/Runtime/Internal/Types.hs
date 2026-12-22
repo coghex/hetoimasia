@@ -255,7 +255,7 @@ import qualified Hetoimasia.Terrain.Runtime.Backed.Query as Query
 import qualified Hetoimasia.Terrain.Runtime.Backed.Growth as Growth
 import qualified Hetoimasia.Terrain.Runtime.Backed.Txn as Txn
 import qualified Hetoimasia.Terrain.Runtime.Backed.WriteProbe as WriteProbe
-import Hetoimasia.Terrain.Runtime.Internal.Content (Prepared, ReplaceVerdict)
+import Hetoimasia.Terrain.Runtime.Internal.Content (EditVerdict, ReplaceVerdict)
 import Hetoimasia.Terrain.Runtime.Internal.Receipts (ObservedCell, PackedRequest, ReceiptTable)
 import Hetoimasia.Terrain.Runtime.Receipt (OperationId)
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Service (Backing, StorageService, Ticket)
@@ -1058,8 +1058,8 @@ creatorFresh arena sg = maybe True (basisFresh arena) (stagedBasis sg)
 
 data StagedWork
   = StagedAnswer !Answer
-  | -- | The staged content change of a whole-cell removal or of a narrowing.
-    StagedEdit !Prepared
+  | -- | What a whole-cell removal or a narrowing found when its cell was read: the verdict alone, like a replacement's.
+    StagedEdit !EditVerdict
   | -- | What a replacement found when its cells were read: the verdict, and the store version they were read at. A version published
     -- since, whether it changed content or not, stages the replacement again.
     StagedReplacement !ReplaceVerdict !Word64

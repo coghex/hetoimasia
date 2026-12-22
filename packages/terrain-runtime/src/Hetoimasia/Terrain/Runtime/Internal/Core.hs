@@ -1214,15 +1214,16 @@ data EditEffect = EditAdvances | EditUnchanged | EditStale | EditSeals
 
 editEffect ∷ Cmd → StagedWork → ArenaId → Arena → Maybe EditEffect
 editEffect cmd work aid arena = case work of
-  StagedEdit prepared → Just (unlessStale (removalEffect prepared))
+  StagedEdit verdict → Just (unlessStale (removalEffect verdict))
   StagedReplacement verdict _ → Just (unlessStale (replacementEffect verdict))
   _ → Nothing
   where
     unlessStale effect = if preconditionStale aid arena precondition then EditStale else effect
-    removalEffect prepared
-      | preparedChanged prepared = EditAdvances
-      | CNarrow {} ← cmd = EditStale
-      | otherwise = EditUnchanged
+    removalEffect = \case
+      EditChanges → EditAdvances
+      EditKeeps
+        | CNarrow {} ← cmd → EditStale
+        | otherwise → EditUnchanged
     replacementEffect = \case
       ReplaceStale → EditStale
       ReplaceUnchanged → EditUnchanged

@@ -86,12 +86,7 @@ spec = describe "An arena's full receipt table, measured" $ do
         host ← newHost False
         request ← okOf (narrowWith svc (hostEndpoint svc Nothing host) lease (tile 0 0 5) observed (either (error . show) id (mkCornerMask 1)) Nothing)
         waitFor (stagedEditEffect svc request >>= check . (== Just effect))
-        -- the command keeps nothing of the caller's cell; beside it a staged narrowing keeps the overlay its cell was read from, which
-        -- the staging its edit reserved covers until it settles
-        (command, _) ← atomically (inspectRequestSTM svc request) >>= maybe (fail "no request") pure
-        kept ← evaluate command >>= retainedBy [] []
-        (retThunks kept, retBytes kept <= 160) `shouldBe` (0, True)
-        measureWhole svc request (160 + 3412)
+        measureWhole svc request 160
         grant host
         waitFor (readTVar (hostSettled host) >>= check . not . null)
         when (effect == StagedAdvances) $ measureWhole svc request 160 >> retire svc request
