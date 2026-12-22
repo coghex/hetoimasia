@@ -895,15 +895,16 @@ has. An exact run an edit makes keeps the source's own identifier for each mater
 `replaceCells limits ground entries changes` is the conditional exchange. An entry
 is a tile, the cell the caller observed there and the exact final cell: air, a
 solid of a material the source declares (`sourceMaterials` of a recipe) with a corner mask
-`1..15`, or, over a function source, exact corner contents of materials it declares. The entries are a set of one or two distinct tiles; their
-order changes neither the outcome nor the result. The outcomes are:
+`1..15`, or, over a function source, exact corner contents of materials it declares. The entries are a set of one to three
+distinct tiles over a function source (`maxReplacedCells`), or of one or two over a recipe (`maxRecipeReplacedCells`); their
+order changes neither the outcome nor the result, and a longer list is refused after one entry past the cap is read. The outcomes are:
 
 | Condition | Result |
 | --- | --- |
-| No entry, more than two, two naming one tile, a corner solid with mask 0 as an observed or final cell, a final cell naming an undeclared material at any corner, or, over a recipe, exact corner contents in any observed or final cell | `InvalidReplacement`, decided from the request alone |
-| Some observed cell differs from the current cell in mask, or in any corner's material or fill, an observed undeclared material included | `StaleReplacement`; neither cell changes |
-| The result, the value passed in included, would hold more runs than the limit | `ReplaceTooManyRuns` |
-| Every comparison passes | `ReplaceOutcome`: both cells apply together; `replaceChanged` is false, and the result is the value passed in, when no final cell differs from its observed cell |
+| No entry, more than the ground takes, two naming one tile, a corner solid with mask 0 as an observed or final cell, a final cell naming an undeclared material at any corner, or, over a recipe, exact corner contents in any observed or final cell | `InvalidReplacement`, decided from the request alone |
+| Some observed cell differs from the current cell in mask, or in any corner's material or fill, an observed undeclared material included | `StaleReplacement`; no cell changes |
+| The finished result, the value passed in included, would hold more runs than the limit | `ReplaceTooManyRuns` |
+| Every comparison passes | `ReplaceOutcome`: every cell applies together; `replaceChanged` is false, and the result is the value passed in, when no final cell differs from its observed cell |
 
 Every refusal leaves the previous value untouched.
 
@@ -1506,18 +1507,18 @@ class.
 
 ### Replacing cells
 
-`stageReplacement env header provider allowance entries` gives one cell, or two
-cells of distinct tiles, their exact final cells as one candidate. An entry
+`stageReplacement env header provider allowance entries` gives one to three cells of
+distinct tiles over a function source, or one or two over a recipe, their exact final cells as one candidate. An entry
 (`CellReplacement`) is a tile, the cell the caller observed there and the final
 cell: air, or a solid of a material the source declares with a corner mask. The
-entries are a set: both are resolved
+entries are a set: all are resolved
 against one base, in tile order, whatever order the request names them, and each
 current cell is resolved from the source and the model's own records
 (`queryResolvedCell`), never from a caller's copy.
 
 | Outcome | When |
 | --- | --- |
-| `PlaceInvalid` | the request has no entry, more than two, a tile twice, a corner solid of mask 0 or a final cell of a material the source does not declare; decided from the request and the source alone, before any record is read |
+| `PlaceInvalid` | the request has no entry, more than its ground takes (three over a function source, two over a recipe), a tile twice, a corner solid of mask 0 or a final cell of a material the source does not declare; decided from the request and the source alone, before any record is read |
 | `PlaceStale` | an observed cell differs from the cell resolved at its tile |
 | `PlaceUnchanged` | every final cell equals its resolved cell: no candidate, obligation or revision |
 | `MaySeal` | the request adds solid and the detour test fails; nothing is staged ([closures](#closures) take such a request) |
@@ -1581,13 +1582,33 @@ most three run records and one obligation for each changed tile
 enters either figure. The facts of a trace (`ReadSet`) are the floor answers and the
 records reached through the forest, each once. The two floods reuse `certificateScratchBytes`. All of it is
 charged before it is made, so the smallest valid configuration holds a
-replacement.
+replacement of two cells.
+
+**Three cells.** The figures are linear in the entries, so one bound serves each size and a pair's are what they were. For each
+entry a replacement reads its 27 cells, one root lookup of 65 records, two flanking runs and four run records, 98 in all, and writes
+three run records and an obligation: the runs of a column are rewritten in one diff, in which a changed level moves only the run that
+ends at it, the run that begins at it and the run that begins above it, and entries that share one write it once.
+
+| Entries | `placeReadsOf` | `placeWritesOf` | `placeDeltaBytesOf` (128 and 256 a write) | `placeScratchOf` | Obligations at most |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 98 | 4 | 1,152 | 26,496 | 1 |
+| 2 | 196 | 8 | 2,176 | 52,480 | 2 |
+| 3 | 294 | 12 | 3,200 | 78,464 | 3 |
+
+A candidate retains no more than it writes, so the delta bounds the retained growth too. A replacement over a function source needs less
+than this: it floods nothing, so an entry reads the floors at its level and at the two beside it and one root lookup, 68 records, and
+the 64 bytes a row and 512 of the floods (5,696 for three entries) are never held. A run with exact corner contents is charged as any exact run.
+`minimumScratchBytes` (52,736) is below three entries' figure: smaller limits stay valid, and a request of three that does
+not fit them, or its allowance, is refused whole with the resource it lacks. A transaction that also reads and writes the mark of
+each region the request changes needs 297 reads and 15 writes for three. That is a figure for a planner of three cells, and
+no planner takes them today: the page-resident store's take two (`maxPlannedCells`), under its own unchanged bounds, and so does a closure
+over either ground.
 
 ### Closures
 
 A replacement `stageReplacement` answers `MaySeal` can divide a space or cut it
 off from the sky. `beginClosure env header provider allowance entries` puts a
-request to that entry. Every other answer is returned as it is
+request to that entry, of at most two cells whatever its ground (more is `PlaceInvalid`). Every other answer is returned as it is
 (`ClosureDecided`), with no private record; `MaySeal` starts a preparation.
 `stepClosure env header provider private allowance` then does as much as the
 allowance affords, until the candidate is complete in the private records.
@@ -2020,7 +2041,7 @@ contents instead: an interval that adds `n` cells 100 + 16 of metadata, 4 of map
 (`exactScratchBytes`), and an edit 3,412 of staging a cell where an ordinary one reserves
 576 (`exactRemovalStagingBytes`): the segment it rebuilds may hold them whatever it writes.
 Its resident growth is 94 a cell where an ordinary one reserves 66 (`exactEditResidentGrowthBytes`): 8 of
-lanes, and the 4 of map and 16 of metadata its segment may not have had, which two cells of one segment add once.
+lanes, and the 4 of map and 16 of metadata its segment may not have had, which the cells of one segment add once.
 How many cells an edit may write is reckoned for each kind of arena apart
 (`limitEditCells`, `limitExactEditCells`). The model opens one only under limits that `fundExactCorners` made:
 the same limits, what they set aside worked out again from the larger of the ordinary and
@@ -2235,17 +2256,18 @@ exact integer arithmetic):
 | Edit | one cell edit's retained growth, 72 (a split inside a run of another tag is two new runs of 24; the first edit of a column is one run and its 48-byte entry) |
 | Load jobs | one: a slot is taken at dispatch |
 
-A chunk figure of zero gives each bank the figures it had before chunks. These minimums are those of one edited cell. An edit may also write two cells, in one region or two (`SubmitReplacement`): each cell
-reserves a removal's figures, and two cells are admitted only under limits whose edit bank and explicit reserve, reckoned with a chunk figure of zero, hold both
-(`limitEditCells`), whatever the query cap; other limits answer `Invalid (EditTooLarge ...)`. `defaultLimits` holds two.
+A chunk figure of zero gives each bank the figures it had before chunks. These minimums are those of one edited cell. An edit may also write two or three cells, in as many regions or fewer (`SubmitReplacement`): each cell
+reserves a removal's figures, each region is demanded once for the union of its cells, and several cells are admitted only under limits whose edit bank and explicit reserve, reckoned with a chunk figure of zero, hold that many,
+each in a region of its own (`limitEditCells`, 1 to 3), whatever the query cap; other limits answer `Invalid (EditTooLarge ...)` from every state, before anything is demanded or reserved. `defaultLimits` holds three.
+The model knows no ground: what serves a recipe, or plans at most a pair, refuses the third cell before it submits. The terrain service's requests hold two.
 
-An edit may ask for its cells' generated chunks, and one that does meets a second ceiling, `limitEditChunkCells`: 0, 1 or 2
+An edit may ask for its cells' generated chunks, and one that does meets a second ceiling, `limitEditChunkCells`: 0 to 3
 cells. It is 0 under a chunk figure of zero. Otherwise it is the most cells, each in a region of its own, whose retained
 growth the edit bank holds and whose other charges the explicit reserve, reckoned with the chunk figure, holds with the chunk
 figure added once in the resident bank and once in staging for each cell. Either ceiling may be the smaller, and an edit that
 asks may write the smaller of the two; an edit that asks for nothing is held to `limitEditCells` alone. No minimum above
 counts an asking edit: limits whose reserve does not hold one cell with its chunk are valid and refuse every edit that asks.
-`defaultLimits` holds two asking cells.
+`defaultLimits` holds three asking cells, in three regions with the largest chunks.
 
 `defaultLimits` is the approved initial CPU profile, sized for a normal laptop
 (hundreds of megabytes), and satisfies them:
@@ -2464,8 +2486,8 @@ stages, and releases them when that work ends (see the [terrain-runtime README](
 ### Content revisions
 
 A request names the arena's current revision or is stale. Revisions change only at an
-edit's commit: `RemovalCommitted`, which changes exactly one region, or `ReplacementCommitted`, which changes the one or
-two regions of its cells together. Work for other regions
+edit's commit: `RemovalCommitted`, which changes exactly one region, or `ReplacementCommitted`, which changes the one to
+three regions of its cells together, with one report of resident growth for each. Work for other regions
 carries over; queued work for a changed region is dropped, running work is
 superseded: it becomes cancelling, so its result is discarded and the owner's
 completion or acknowledgement releases its slot, scratch and reservation. The owners
