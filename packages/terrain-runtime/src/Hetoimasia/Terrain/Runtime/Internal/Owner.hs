@@ -1294,7 +1294,7 @@ publishChunk svc key@(aid, region) = do
         Just chunk → c {genHeld = holdChunk chunk (genHeld c), genArrived = Map.delete region (genArrived c)}
         Nothing → c
       modifySt svc (\cur → cur {stateTakers = Map.delete key (stateTakers cur)})
-      -- ANY LOAD REVEALS (D-13): a chunk that arrives is owed its staging by the arena's reveal chain
+      -- ANY LOAD REVEALS: a chunk that arrives is owed its staging by the arena's reveal chain
       when arrived (chainChunkArrived svc aid region)
 
 -- ---------------------------------------------------------------------------

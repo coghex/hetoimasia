@@ -289,7 +289,7 @@ packRequest palette = toShort . put (entries palette)
 -- Keys and values
 
 -- | The bytes of each value the control record takes: 64, the value limit it was laid out under, kept when the page's value limit
--- rose to 72 (D-19 as amended), so the record's format does not change with it.
+-- rose to 72, so the record's format does not change with it.
 progressChunkBytes ∷ Int
 progressChunkBytes = 64
 

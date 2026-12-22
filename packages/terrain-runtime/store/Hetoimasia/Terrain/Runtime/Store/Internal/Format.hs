@@ -129,7 +129,7 @@ minEntryBytes = 2 + 9 + 4
 maxKeyBytes ∷ Int
 maxKeyBytes = 64
 
--- | The longest encoded value a page holds (D-19 as amended, 2026-12-12). The widest real values are a run's, exact corner
+-- | The longest encoded value a page holds ("The page format" in the package README). The widest real values are a run's, exact corner
 -- contents that name a void (69 bytes), and a function source's link record that names a born parent and a born next and carries an
 -- ask (68: 'Hetoimasia.Terrain.Runtime.Store.Internal.Records.widestLinkValueBytes'). Every figure that follows from the limit is
 -- derived from this constant.
