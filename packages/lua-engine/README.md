@@ -1359,7 +1359,7 @@ module. Every call is a dot call with exactly its declared arguments; a request-
 | `api.terrain.surface(arena, {x=, y=})` | the highest occupied cell after edits, explicitly absent for an empty column |
 | `api.terrain.remove(arena, {x=, y=, z=} [, pick])` | remove one whole cell, a buried cell or a slope included; air is a no-op; an optional `pick` carries displayed-snapshot consistency |
 | `api.terrain.narrow(arena, {x=, y=, z=}, expected, target_mask [, pick])` | narrow the solid the script observed to a strict subset of its high corners, in one atomic edit (see **Narrowing** below); an optional `pick` is a removal's |
-| `api.terrain.replace(arena, replacement [, pick])` | change one or two cells from what was observed to what is asked, in one atomic edit under an operation identity that keeps its receipt (see [replacement](#replacement-and-acknowledgment)); an optional `pick` carries the observation |
+| `api.terrain.replace(arena, replacement [, pick])` | change one to three cells from what was observed to what is asked, in one atomic edit under an operation identity that keeps its receipt (see [replacement](#replacement-and-acknowledgment)); an optional `pick` carries the observation |
 | `api.terrain.incarnation(arena)` | the incarnation of the arena this lease names, which a replacement states with its observed revision; settled at the call as a status is, through any live lease. One above the VM's integer ceiling is a host defect |
 | `api.terrain.acknowledge(arena, operation)` | free an operation's receipt, at once: answers a word, not a request (see [replacement](#replacement-and-acknowledgment)) |
 | `api.terrain.region(arena, {x=, y=, z=})` | one 16 × 16 × 32 region, named by its region indices, copied whole: terrain and discovery at one pair of revisions (see [a regional read](#a-regional-read)), over a recipe or over the game's generator |
@@ -1425,7 +1425,7 @@ game's. A record with `corners` has no `material` and no `air`. No reply names o
   `material` and `corner_mask`, and is the identical request to one that states it so. An observation is compared whole: another fill at one
   corner is another cell (`stale_view`), and under a held identity another request (`identity_conflict`).
 * Only an arena opened to accept them takes exact contents. Any other, one over a recipe included, refuses the whole call as an ordinary
-  error before any bank: a replacement with a free identity and an exact cell on either side of either entry (a held identity still answers
+  error before any bank: a replacement with a free identity and an exact cell on either side of any entry, or with three entries whatever they hold (a held identity still answers
   by the receipt table), and a narrowing that observes one. Neither is ever `stale_view` or busy.
 * A regional read states an exact cell with one text in place of the table, so that a region has no more elements than any other:
   `{air = false, corner_mask = MASK, corner_data = TEXT}`. For each raised corner in the order NW, NE, SE, SW the text has two decimal digits
@@ -1561,21 +1561,59 @@ anything. Growth clears only `storage_full`; neither repeats a failed removal, r
 
 #### Replacement and acknowledgment
 
-`replace(arena, {operation = INT, incarnation = INT, revision = INT, cells = {ENTRY [, ENTRY]}} [, pick])` is the service's
+`replace(arena, {operation = INT, incarnation = INT, revision = INT, cells = {ENTRY [, ENTRY [, ENTRY]]}} [, pick])` is the service's
 [conditional replacement](../terrain-runtime/README.md#conditional-replacement). An `ENTRY` is `{x=, y=, z=, observed = VALUE, final = VALUE}`
 and a `VALUE` is a patch value, `{air = true}` or `{material = TEXT, corner_mask = INT}`, or [exact corner contents](#exact-corner-contents), `{corner_mask = INT, corners = CORNERS}`, so air and every mask stay different, in the observed and in the final cell alike, and a `shape` in either is refused. `operation` is 1 to 2^63 − 1 (and no more than the VM's integer ceiling). `incarnation`
 is what `incarnation` answers and `revision` what a read of the cells answered. With a `pick`, both are left out and the pick supplies
-them. The two cells are distinct, may lie in two regions, and their order means nothing. Both change, or neither. Any live lease of the
+them. The cells are distinct, may each lie in another region, and their order means nothing. All change, or none. Any live lease of the
 calling instance may replace.
 
+One or two cells may be asked of any arena. Three may be asked only of an arena the host opened over its generator to accept exact corner
+contents (`openGeneratedArenaCorners` with `AcceptExactCorners`, by a service configured with `configFundExactCorners`), even when every
+cell is an ordinary one, and only under limits that hold them
+([three cells of a function arena](../terrain-runtime/README.md#three-cells-of-a-function-arena)). A script reaches such an arena with
+`attach` or `attach_host`. An arena of `open`, over a recipe, takes two. Three cells take one request place and one receipt, as one does.
+
 The [receipt](../terrain-runtime/README.md#edit-receipts) is the arena's, shared with native clients: asking again with the same operation
-and the same cells, incarnation and revision, from either side and in either order, answers the original receipt whatever has changed
+and the same cells, incarnation and revision, from either side and in any order, answers the original receipt whatever has changed
 since; a retry that used a pick passes a pick carrying the same observation. A script records what an operation is worth under its
 identity, credits it once on success, and only then acknowledges. A lost or discarded result is recovered by asking again.
 
+One corner of a granite block at (15, 15, 1) falls in two parts, each onto a cell of another region:
+
+```lua
+-- made once, when the strike is decided, and kept until it is acknowledged; observed.* are what region or cell reads
+-- answered at this incarnation and revision
+self.strike = {
+  operation = 41, incarnation = observed.incarnation, revision = observed.revision,
+  cells = {
+    {x = 15, y = 15, z = 1, observed = {material = "granite", corner_mask = 15}, final = {material = "granite", corner_mask = 14}},
+    {x = 16, y = 15, z = 1, observed = {air = true}, final = {material = "gravel", corner_mask = 8}},
+    {x = 15, y = 16, z = 1, observed = {air = true}, final = {corner_mask = 2, corners = {ne = {material = "gravel", fill = 1}}}},
+  },
+}
+
+-- in update, until the strike is over
+if not self.request then
+  self.request = api.terrain.replace(arena, self.strike)      -- nil, busy: ask again in a later update
+elseif api.request.ready(self.request) then
+  local taken = api.request.take(self.request)
+  self.request = nil
+  if taken.status == "success" then
+    credit_once(taken.value.operation)                        -- the game's own ledger, keyed by the operation
+    api.terrain.acknowledge(arena, taken.value.operation)     -- only now may the receipt go
+    self.strike = nil
+  elseif taken.error and taken.error.code ~= "receipt_capacity" then
+    self.strike = nil                                         -- no cell changed; after stale_view, read again and decide anew
+  end                                                         -- receipt_capacity: the same request is asked again
+end
+```
+
+A game that lost the reply, a native client of the arena included, asks the same `self.strike` and gets the original receipt.
+
 | Condition | Outcome |
 | --- | --- |
-| A wrong arity, type or field; malformed [exact contents](#exact-corner-contents); `operation` below 1 or above the VM's ceiling; a negative, missing or (with a pick) present `incarnation` or `revision`; no entry, more than two, or one cell twice; a malformed value; a material that is not a terrain material identifier; a cell outside the supported range; a forged, foreign, released or wrong-kind handle or pick; for a free identity, what the service refuses as invalid: a corner solid of mask `0`, a material the arena does not hold, exact contents in an arena that does not accept them, more shape changes than the discovery limits hold or more cells than the service's edit limit (`EditTooLarge`), a cell outside the service's extent | an ordinary error: no request, receipt or reservation |
+| A wrong arity, type or field; malformed [exact contents](#exact-corner-contents); `operation` below 1 or above the VM's ceiling; a negative, missing or (with a pick) present `incarnation` or `revision`; no entry, more than three, or one cell twice; a malformed value; a material that is not a terrain material identifier; a cell outside the supported range; a forged, foreign, released or wrong-kind handle or pick; for a free identity, what the service refuses as invalid: a corner solid of mask `0`, a material the arena does not hold, exact contents or three cells in an arena that does not accept exact contents, more shape changes than the discovery limits hold or more cells or generated chunks than the service's edit limits (`EditTooLarge`), a cell outside the service's extent | an ordinary error: no request, receipt or reservation |
 | The request places, or the service's other banks, are full | `nil, busy` |
 | No receipt slot is free, or the identical request is still in flight | settles `receipt_capacity`: nothing reserved. After an acknowledgment, or once the first settles, ask again |
 | The identity is held for a different request | settles `identity_conflict` |
@@ -1584,12 +1622,13 @@ identity, credits it once on success, and only then acknowledges. A lost or disc
 | The arena or its storage cannot take it | settles `edit_capacity`, `storage_full`, `storage_io` or `storage_integrity`, as a removal does |
 | The arena closed | settles `arena_closed` |
 | The script cancels before the commit | settles cancelled |
-| Success | `{operation, incarnation, revision, changed}`; `changed = false` when both cells already held what was asked, and the receipt is kept all the same |
+| Success | `{operation, incarnation, revision, changed}`; `changed = false` when every cell already held what was asked, and the receipt is kept all the same |
 
 A failed or cancelled replacement changes no cell, knowledge, revision or retained receipt, and its identity is as free as before.
 
 Which of these a request meets is the service's decision, in its own order: a held identity answers by the table whatever its cells
-are, and the edit's cell limit and the extent are judged only for a request whose observation is current. The check asks the service
+are. For one or two cells the edit's cell and chunk limits and the extent are judged only for a request whose observation is current; for three they are
+judged before a receipt slot is looked for, so three cells that could never be taken are an ordinary error whatever is full or stale. The check asks the service
 (`replacementRefusalSTM`) before any bank, so a full request bank never answers busy for a request the service refuses for good; the
 hand-off decides again.
 
@@ -1672,7 +1711,7 @@ that exists only under another root or session is `not_found` and says nothing o
 
 **The revision ceiling.** A revision reaches a script only if the VM's profile holds it. A read is refused as a host defect, with nothing committed, when the arena's revision is above the ceiling; a removal, a narrowing or a replacement when it would need a revision above it. Whether a removal changes anything is the service's to say once it has staged the removal (`Terrain.stagedRemovalChanges`, a read-only query of the service's public interface): a removal of air commits as unchanged at the revision it finds, so it succeeds at the ceiling; one that changes content needs the next revision and is refused there as a defect, with nothing committed. A narrowing that wins always needs the next revision, and so does a replacement that changes a cell; one that changes none needs none beyond the arena's own. A replay of a receipt is judged on the receipt's own figures, whatever revision the arena has reached; one the VM cannot hold (committed natively above the ceiling) is a host defect, which commits nothing and does not fail the service. One the service finds will fail (`stale_view`, `identity_conflict`) carries no revision, so the ceiling never holds it back (`Terrain.stagedEditEffect` tells them apart). A replacement also hands the arena's incarnation, which the same rule bounds. The defect is recorded where it is first known, when the service stages the request (the readiness callback, a transaction that commits), because a settlement the host rejects *at the commit* abandons the transaction that would have recorded it and fails the service as a whole while the host's request is never told. Below the ceiling every removal passes.
 
-**What the host can carry.** A reply the VM's copied-value limits (bytes, depth, elements) could never carry is a host defect at the settlement, and the settlement of a removal cannot be rejected without abandoning its commit. So the largest answer a call can have (the arena's greatest revision, every field present, a material of the greatest length, and for a column as many runs as the range has levels and the service returns; in an arena opened to accept [exact contents](#exact-corner-contents), and only there, four corners of such materials in every solid) is judged **before any of the host's banks are asked**, in the call's permanent checks (`m1ReplyCheck` over `preflightDeliverable`, from the call's decoded arguments), by the host's own judgement of a reply (`Settling.settlingJudge`, the pure form of what `settlingSettle` checks): one the limits could not carry is refused as an ordinary error naming the range (*narrow the range*), never busy because a bank is full, with nothing reserved and no work reaching the service. The hand-off judges it once more (`settlingJudge`). On the fixed M1 profile every such answer fits: a column of 1,024 exact runs is 18,437 elements at depth 6 and about 0.6 MB. A replacement of two cells, exact on both sides with the longest identifiers, is copied in at depth 6 and under 3 KiB; its reply holds no cell. The cost is conservative for a small profile: a range whose worst answer does not fit is refused although its actual answer would. A read's settlement the host rejects anyway keeps its recorded defect (it commits nothing, so nothing is abandoned) and the owner fails with it.
+**What the host can carry.** A reply the VM's copied-value limits (bytes, depth, elements) could never carry is a host defect at the settlement, and the settlement of a removal cannot be rejected without abandoning its commit. So the largest answer a call can have (the arena's greatest revision, every field present, a material of the greatest length, and for a column as many runs as the range has levels and the service returns; in an arena opened to accept [exact contents](#exact-corner-contents), and only there, four corners of such materials in every solid) is judged **before any of the host's banks are asked**, in the call's permanent checks (`m1ReplyCheck` over `preflightDeliverable`, from the call's decoded arguments), by the host's own judgement of a reply (`Settling.settlingJudge`, the pure form of what `settlingSettle` checks): one the limits could not carry is refused as an ordinary error naming the range (*narrow the range*), never busy because a bank is full, with nothing reserved and no work reaching the service. The hand-off judges it once more (`settlingJudge`). On the fixed M1 profile every such answer fits: a column of 1,024 exact runs is 18,437 elements at depth 6 and about 0.6 MB. The widest replacement, three cells with four raised corners of the longest identifiers on both sides, is copied in as 3,328 bytes and 109 elements at depth 6 (3,301 and 107 with a pick); its reply holds no cell and is the same for one cell as for three. The cost is conservative for a small profile: a range whose worst answer does not fit is refused although its actual answer would. A read's settlement the host rejects anyway keeps its recorded defect (it commits nothing, so nothing is abandoned) and the owner fails with it.
 
 **The service's extent.** The columns, rows and levels of a region that may ever be loaded: a cell, a removal's or a replacement's cell, or a range of a column that names a level of a region beyond it is refused by the service's own admission, permanently. The adapter decides it in the same permanent checks, from the same extent and the same decomposition of a cell, before any bank; for a replacement it asks the service instead ([replacement](#replacement-and-acknowledgment)). (The default extent is a whole region and refuses nothing.) A surface's extent depends on the arena's content and is the service's alone. The service's own limits on a column's range are decided the same way: the most levels one range may name (`limitRangeLevels`) and the most regions one request may demand (`limitQueryRegions`, the model's `DemandTooLarge`). Every permanent refusal a call can know is enumerated, with its code site and its example, in the pull request for TRA-5 (the classification of every `Residency` invalid reason included); the ones that cannot occur from Lua (an empty or duplicate demand, an unsupported region, a counter at the end of its range) are stated there with the reason.
 
