@@ -2572,6 +2572,15 @@ a cancel can win between the provider's commit and its reply.)
 | `settlingSettleKeeping reply` (STM) | settles the request but does **not** prove the provider's work over (it still holds something borrowed); the places return only when the provider reports completion. Not for a resource reply |
 | `settlingCancel` (STM) | the provider ended its own interest: the request settles as cancelled, unless already settled |
 
+**What runs a transaction holding `settlingEligible` again.** Until it commits,
+it is run again after any change to the owner's provider state, whichever
+request it was for: the requests and their accounting, the subscriptions and
+events, and the counters, those of refusals included. So it is when the owner
+is asked to stop and when its scheduler closes and, on logical time, after
+every change of the scheduler's state. An owner boundary that finds nothing to
+do for its requests writes none of the provider state, so on elapsed time an
+owner that only runs updates which ask for nothing does not disturb it.
+
 `preflightDeliverable context admission schema reply` is the same judgement
 for a binding's precondition, reserving nothing.
 
