@@ -72,7 +72,7 @@ import Hetoimasia.Terrain.Runtime.Internal.Chain
 import Hetoimasia.Terrain.Runtime.Internal.Content
 import Hetoimasia.Terrain.Runtime.Internal.Core
 import Hetoimasia.Terrain.Runtime.Internal.Publish
-import Hetoimasia.Terrain.Runtime.Internal.Receipts (emptyReceiptTable, settleSlot)
+import Hetoimasia.Terrain.Runtime.Internal.Receipts (emptyReceiptTable, observedBy, settleSlot)
 import Hetoimasia.Terrain.Runtime.Receipt (EditReceipt (..))
 import Hetoimasia.Terrain.Runtime.Internal.Hand (HandNeed (..), handLine, handNeed, handStepSTM)
 import Hetoimasia.Terrain.Runtime.Internal.Types
@@ -1443,11 +1443,11 @@ stageFromRuns svc rid runs revision readAt = do
                _ → walkStep st aid source held changes column lo hi sky
              -- AN EDIT is staged from the stored changes it read and the chunks the arena holds, by the kernel's edit over function
              -- ground read with the stated levels alone ('chunkGround'), by a recipe arena's rules of staging
-             CRemove tile _ → stageEdit aid StagedEdit (prepareRemovalOver (changeLimitsOf config) (chunkGround (holding source held)) changes tile)
-             CNarrow tile expected target _ → stageEdit aid StagedEdit (prepareNarrowingOver (changeLimitsOf config) (chunkGround (holding source held)) changes tile expected target)
+             CRemove tile _ → stageEdit aid StagedEdit (judgeRemovalOver (changeLimitsOf config) (chunkGround (holding source held)) changes tile)
+             CNarrow tile observed target _ → stageEdit aid StagedEdit (judgeNarrowingOver (changeLimitsOf config) (chunkGround (holding source held)) changes tile (observedBy (arenaPalette arena) observed) target)
              -- a replacement is judged stale, unchanged or advancing, never sealing, and only the verdict is kept, as over a recipe
              CReplace request →
-               stageEdit aid (`StagedReplacement` readAt) ((\verdict → verdict `seq` Right verdict) <$> judgeReplacementOver (chunkGround (holding source held)) changes (requestedCells svc arena request))
+               stageEdit aid (`StagedReplacement` readAt) ((\verdict → verdict `seq` Right verdict) <$> judgeReplacementOver (chunkGround (holding source held)) changes (requestedCells arena request))
              cmd → answer req aid (generatedAnswer aid revision source held changes cmd)
       RecipeSource source → do
        let
@@ -1511,24 +1511,24 @@ stageFromRuns svc rid runs revision readAt = do
           -- request holds is released, whoever cancels it or closes its arena meanwhile.
           Right changes → case cmd of
             CRemove tile _ →
-              running svc rid (tryNonAsync (probe svc (PointStaging rid) >> evaluate (prepareRemoval (changeLimitsOf config) source changes tile))) >>= \case
+              running svc rid (tryNonAsync (probe svc (PointStaging rid) >> evaluate (judgeRemoval (changeLimitsOf config) source changes tile))) >>= \case
                 Nothing → pure ()
                 Just (Left failure) → atomically (terminate svc rid (Failed (HostFailure (Text.pack ("preparation failed: " <> show failure)))))
                 Just (Right (Left why)) → atomically (terminate svc rid (Failed (HostFailure (Text.pack ("preparation refused: " <> why)))))
-                Just (Right (Right prepared)) → void $ stage svc rid (Just aid) revision (StagedEdit prepared)
+                Just (Right (Right verdict)) → void $ stage svc rid (Just aid) revision (StagedEdit verdict)
             -- A NARROWING is staged from the cell as the runs it read leave it. When that is not the cell the caller observed it
             -- stages as no change, and settles stale_view in the arbitration, in admission order, once every earlier edit of the
             -- arena has committed (it is staged again against the revision they leave).
-            CNarrow tile expected target _ →
-              running svc rid (tryNonAsync (probe svc (PointStaging rid) >> evaluate (prepareNarrowing (changeLimitsOf config) source changes tile expected target))) >>= \case
+            CNarrow tile observed target _ →
+              running svc rid (tryNonAsync (probe svc (PointStaging rid) >> evaluate (judgeNarrowing (changeLimitsOf config) source changes tile (observedBy (arenaPalette arena) observed) target))) >>= \case
                 Nothing → pure ()
                 Just (Left failure) → atomically (terminate svc rid (Failed (HostFailure (Text.pack ("preparation failed: " <> show failure)))))
                 Just (Right (Left why)) → atomically (terminate svc rid (Failed (HostFailure (Text.pack ("preparation refused: " <> why)))))
-                Just (Right (Right prepared)) → void $ stage svc rid (Just aid) revision (StagedEdit prepared)
+                Just (Right (Right verdict)) → void $ stage svc rid (Just aid) revision (StagedEdit verdict)
             -- A REPLACEMENT is judged on the cells as the runs it read leave them, and only the verdict is kept: the
             -- arbitration settles one that is stale, unchanged or refused, and the slot plans one that advances
             CReplace request →
-              running svc rid (tryNonAsync (probe svc (PointStaging rid) >> evaluate (judgeReplacement source changes (requestedCells svc arena request)))) >>= \case
+              running svc rid (tryNonAsync (probe svc (PointStaging rid) >> evaluate (judgeReplacement source changes (requestedCells arena request)))) >>= \case
                 Nothing → pure ()
                 Just (Left failure) → atomically (terminate svc rid (Failed (HostFailure (Text.pack ("preparation failed: " <> show failure)))))
                 Just (Right verdict) → void $ stage svc rid (Just aid) revision (StagedReplacement verdict readAt)
@@ -1542,7 +1542,7 @@ stageFromRuns svc rid runs revision readAt = do
       _ → False
     -- an edit over a function arena, prepared under the request's credits: a read that lacks a chunk the edit's interest keeps is
     -- the service's defect, the edit settling with it
-    -- the preparation itself is forced under the credits too, as deep as a recipe's ('prepareRemoval'): the read's result and the
+    -- the preparation itself is forced under the credits too, as deep as a recipe's ('judgeRemoval'): the read's result and the
     -- kernel's decision on it
     stageEdit ∷ ArenaId → (a → StagedWork) → Either GroundFailure (Either String a) → IO ()
     stageEdit aid staged work =
@@ -2403,10 +2403,11 @@ publishSlot svc task tid plan = do
     -- narrowing or a replacement
     editOf st req = case reqCmd req of
       CRemove tile precondition → Just (precondition, [(tile, Air)], \rev → ARemoved (RemoveAnswer (slotArena task) rev True))
-      CNarrow tile expected target precondition →
-        (\left → (precondition, [(tile, left)], \rev → ANarrowed (RemoveAnswer (slotArena task) rev True))) <$> narrowedCell expected target
+      CNarrow tile observed target precondition →
+        (\left → (precondition, [(tile, left)], \rev → ANarrowed (RemoveAnswer (slotArena task) rev True)))
+          <$> (Map.lookup (slotArena task) (stateArenas st) >>= \arena → observedBy (arenaPalette arena) observed >>= \expected → narrowedCell expected target)
       CReplace request →
-        (\op arena → (Just (replacePrecondition request), [(replaceTile e, replaceFinal e) | e <- requestedCells svc arena request], \rev → AReplaced (ReplaceAnswer op (slotArena task) rev True)))
+        (\op arena → (Just (replacePrecondition request), [(replaceTile e, replaceFinal e) | e <- requestedCells arena request], \rev → AReplaced (ReplaceAnswer op (slotArena task) rev True)))
           <$> reqReceipt req <*> Map.lookup (slotArena task) (stateArenas st)
       _ → Nothing
     removalOf = \case

@@ -1,7 +1,6 @@
 -- | WHAT A REQUEST KEEPS OF A COLUMN IS BOUNDED BY WHAT IT NEEDS, never by the column's history. In a
--- column of sixty separate removed runs, a cell read keeps at most one, a removal at most three (its
--- cell and the two beside it), and a staged removal's overlay stays within the part of its staging that
--- covers it. A surface whose column was dug out below the first window it reads is answered at its true
+-- column of sixty separate removed runs, a cell read keeps at most one, and a removal at most three (its
+-- cell and the two beside it). A surface whose column was dug out below the first window it reads is answered at its true
 -- top, found by reading further down, never at the edge of what was read. Counted, never timed.
 --
 -- * WHAT A READ KEEPS IS WHAT ITS RANGE CAN HOLD, never cut at the answer's limit: removed runs that
@@ -125,7 +124,7 @@ spec = describe "What a request keeps of a column" $ do
       readTVarIO mismatched >>= (`shouldSatisfy` all (\(few, many) → not (null few) && not (null many)))
       waitDrain ((&&) <$> backedAtRestSTM svc <*> backedQuiescentSTM svc >>= check)
       inspectBacked svc >>= (`shouldBe` [])
-  it "keeps at most one run for a cell, at most three for a removal, and a staged removal's overlay within its part, in a column of sixty runs" $ do
+  it "keeps at most one run for a cell, and at most three for a removal, in a column of sixty runs" $ do
     gathered ← newTVarIO Map.empty
     windows ← newTVarIO []
     let probe = Probe $ \case
@@ -152,10 +151,6 @@ spec = describe "What a request keeps of a column" $ do
       waitFor (readTVar (hostReady host) >>= \n → check (n >= 1))
       removalRuns ← Map.elems <$> readTVarIO gathered
       removalRuns `shouldSatisfy` (\ns → not (null ns) && all (<= 3) ns)
-      overlays ← atomically (inspectStagedOverlaySTM svc)
-      -- the staged overlay's part of a removal's staging: four runs of one column, and the working interval
-      let part = changeColumnBytes + 4 * replacementRunBytes + changeColumnBytes + replacementRunBytes
-      map snd overlays `shouldSatisfy` (\bs → not (null bs) && all (<= part) bs)
       grant host
       waitFor (readTVar (hostSettled host) >>= \s → check (not (null s)))
 

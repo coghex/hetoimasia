@@ -41,9 +41,8 @@ import Hetoimasia.Terrain.Runtime.Settlement
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (NativeOp (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (Errno (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (EditBankSpec (..), defaultEditBankSpec)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Format (ExactCorners (..))
 import Test.Hspec hiding (after, before)
-import Test.TerrainRuntime.ExactCells (fourCorners, fundedPort, marker, placeCells, withMore)
+import Test.TerrainRuntime.ExactCells (accepting, fourCorners, openAccepting, placeCells, withMore)
 import Test.TerrainRuntime.Fixtures
 import Test.TerrainRuntime.FunctionArena.Rig
 import Test.TerrainRuntime.FunctionEdits (block)
@@ -112,10 +111,9 @@ exactCopies ∷ Spec
 exactCopies = do
   it "copies cells of four materials whole, as terrain, as changes over the held ground and cell by cell, and a change of one fill alone is in the next copy and not in the one before it" $ do
     rig ← newRig
-    withRigServicePort rig exactConfig noProbe fundedPort $ \svc → guarded svc $ \taken → do
-      client ← okOf (registerClient svc)
-      lease ← okOf (openGeneratedArena svc client "main" (withMore (generatorOver rig pressingWorld))) >>= await svc >>= expectSuccess
-      placeCells svc lease 1 [((0, 0, 35), block "dirt", marker 1), ((1, 0, 50), Air, marker 2)]
+    withRigService rig exactConfig $ \svc → guarded svc $ \taken → do
+      (_, lease) ← openAccepting svc "main" (withMore (generatorOver rig pressingWorld))
+      placeCells svc lease 1 [((0, 0, 35), block "dirt", fourCorners 1), ((1, 0, 50), Air, fourCorners 2)]
       let regions = [region 0 0 0, region 0 0 1]
           edited top at = case at of
             (0, 0, 35) → materialOf (fourCorners top)
@@ -133,7 +131,7 @@ exactCopies = do
       knownAsKernel rig [placements] snapshot
       knownAsService svc lease snapshot
       let known = concatMap (knownAt snapshot) regions
-      placeCells svc lease 2 [((0, 0, 35), marker 1, marker 3)]
+      placeCells svc lease 2 [((0, 0, 35), fourCorners 1, fourCorners 3)]
       restIdle svc lease
       later ← regionBorrowSnapshot <$> warmCopy taken lease regions
       holds later 3
@@ -149,8 +147,8 @@ exactCopies = do
   it "reserves a region's 8,192 runs at eleven bytes, admits a copy its bank funds to the byte and refuses it one byte short, holding nothing" $ do
     -- a region, its largest chunk and one region's build scratch, beside an ordinary arena's
     (generatedReservation AcceptExactCorners 1, generatedRegionSnapshotReservation 1) `shouldBe` (3459144, 3418184)
-    let idleOf svc rig = openGenerated svc rig "main" >>= \(_, lease) → restIdle svc lease >> pure lease
-        serving config body = newRig >>= \rig → withRigServicePort rig config noProbe fundedPort (\svc → guarded svc (\taken → idleOf svc rig >>= body svc taken))
+    let idleOf svc rig = openAccepting svc "main" (generator rig) >>= \(_, lease) → restIdle svc lease >> pure lease
+        serving config body = newRig >>= \rig → withRigService rig (accepting config) (\svc → guarded svc (\taken → idleOf svc rig >>= body svc taken))
         need = pendingRecord + generatedReservation AcceptExactCorners 2
         regions = [region 0 0 0, region 0 0 1]
     base ← serving defaultConfig (\svc _ _ → retained svc)
@@ -637,7 +635,7 @@ evictingConfig = defaultConfig {configLimits = limitsOf (over (smallest + 8 * ch
 -- | 'evictingConfig' for a service that funds exact corner contents, with the command slots and the room beside its smallest bank that
 -- the batches of 'answersOf' take.
 exactConfig ∷ Config
-exactConfig = defaultConfig {configLimits = limitsOf (over (smallest + 64 * chunkFigure))}
+exactConfig = accepting defaultConfig {configLimits = limitsOf (over (smallest + 64 * chunkFigure))}
   where
     over bytes = regionalSpec {specResidentBytes = bytes, specQueuedCommands = 128}
     smallest = until (\bytes → either (const False) (const True) (mkLimits (over bytes) >>= fundExactCorners)) (+ 100) 1000

@@ -61,6 +61,7 @@ import Hetoimasia.Terrain.Internal.Residency.Coverage
   , regionSegmentReserveBytes
   , regionSegmentStoredBytes
   , removalResidentGrowthBytes
+  , exactEditResidentGrowthBytes
   , removalRetainedBytes
   , removalStagingBytes
   )
@@ -313,6 +314,10 @@ intervalFor detail = toInteger regionSegmentReserveBytes + (case detail of Ordin
 editStagingFor ∷ Detail → Integer
 editStagingFor detail = toInteger (case detail of Ordinary → removalStagingBytes; EitherDetail → exactRemovalStagingBytes)
 
+-- | The resident growth one cell of an edit reserves.
+editGrowthFor ∷ Detail → Integer
+editGrowthFor detail = toInteger (case detail of Ordinary → removalResidentGrowthBytes; EitherDetail → exactEditResidentGrowthBytes)
+
 -- | The most one region can occupy, whatever sequence of requests and edits made
 -- it: its metadata, a column index entry for each of the extent's columns, and for
 -- each cell at most one segment of its own (32 bytes of metadata) with three payload
@@ -362,7 +367,7 @@ explicitMinimumFor detail spec bank = case bank of
   ResidentBank →
     maximum
       [ queryN * (stored + job + chunk)
-      , stored + toInteger regionColumnReserveBytes + intervalFor detail + toInteger removalResidentGrowthBytes
+      , stored + toInteger regionColumnReserveBytes + intervalFor detail + editGrowthFor detail
       ]
   EditBank → toInteger removalRetainedBytes
   StagingBank →
@@ -482,7 +487,7 @@ defaultSpec =
 holdsCells ∷ Detail → LimitsSpec → Word64 → Word64 → Bool
 holdsCells detail spec edit cells =
   toInteger edit >= n * toInteger removalRetainedBytes
-    && explicitMinimumFor detail spec ResidentBank >= n * (storedFor detail x y z + toInteger regionColumnReserveBytes + intervalFor detail + toInteger removalResidentGrowthBytes + chunk)
+    && explicitMinimumFor detail spec ResidentBank >= n * (storedFor detail x y z + toInteger regionColumnReserveBytes + intervalFor detail + editGrowthFor detail + chunk)
     && explicitMinimumFor detail spec StagingBank
       >= toInteger (commandRecordBytes cells)
         + n * (editStagingFor detail + toInteger interestRecordBytes + 256 + toInteger (cellsScratchBytes (fromInteger (min z (toInteger maxSegmentLevels)))) + toInteger (loadRunsBytes (fromInteger z) 1) + exactScratchFor detail (min z (toInteger maxSegmentLevels)) + chunk)

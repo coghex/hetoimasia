@@ -149,8 +149,8 @@
 -- does, and its commit needs every chunk it asked for held, as it needs its cells resident
 -- ('EditBeforeResident'). Such an edit meets a second ceiling, reckoned with the chunk figure
 -- ('limitEditChunkCells', zero when that figure is), and may write the smaller of the two; an edit that asks
--- for nothing meets no new check. An arena whose cells may hold exact corner contents reserves 'exactRemovalStagingBytes' a
--- cell and has ceilings of its own ('limitExactEditCells', 'limitExactEditChunkCells'). Work for every
+-- for nothing meets no new check. An arena whose cells may hold exact corner contents reserves 'exactRemovalStagingBytes'
+-- of staging and 'exactEditResidentGrowthBytes' of resident growth a cell and has ceilings of its own ('limitExactEditCells', 'limitExactEditChunkCells'). Work for every
 -- other region of the arena carries over to the new revision; queued work for a changed region is
 -- dropped, running work for it is marked stale and its result is discarded, and
 -- the owners whose demand lost work are reported so that a camera demand can be
@@ -253,6 +253,7 @@ module Hetoimasia.Terrain.Residency
   , removalRetainedBytes
   , removalStagingBytes
   , exactRemovalStagingBytes
+  , exactEditResidentGrowthBytes
 
     -- * The model
   , ArenaId (..)

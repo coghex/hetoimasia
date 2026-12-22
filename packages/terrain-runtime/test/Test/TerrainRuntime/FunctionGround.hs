@@ -50,7 +50,7 @@ import Hetoimasia.Terrain.Residency
   )
 import Hetoimasia.Terrain.Runtime
 import Test.Hspec
-import Test.TerrainRuntime.ExactCells (fourCorners, fundedPort, marker, placeCells, withMore)
+import Test.TerrainRuntime.ExactCells (accepting, fourCorners, openAccepting, placeCells, withMore)
 import Test.TerrainRuntime.Fixtures
 import Test.TerrainRuntime.FunctionArena.Rig
 import Test.TerrainRuntime.FunctionEdits (block, readColumn, readKnowledge)
@@ -428,8 +428,8 @@ snapshots = do
 
   it "answers cells of four materials whole in every read, over the generator's ground and in the air above it, tells one from another of the same shape by a fill alone, keeps a held snapshot's, and answers them again once their region has left memory" $ do
     rig ← newRig
-    withRigServicePort rig exactConfig noProbe fundedPort $ \svc → do
-      (_, lease) ← openGeneratedWith svc (withMore (generatorOver rig pressingWorld))
+    withRigService rig exactConfig $ \svc → do
+      (_, lease) ← openAccepting svc "main" (withMore (generatorOver rig pressingWorld))
       let home = region 0 0 1
           dirt = block "dirt"
           readsAs replacedAt33 = do
@@ -441,14 +441,14 @@ snapshots = do
             top ← surfaceTop <$> (okOf (surfaceAt svc lease (column 0 0)) >>= await svc >>= expectSuccess)
             fmap (\o → (toInteger (axisValue (Q.occupiedLevel o)), Just (Q.occupiedOccupant o))) top `shouldBe` Just (45, fst <$> cellOccupant (fourCorners 2))
           known = mapM (readKnowledge svc lease . tile 0 0) [32 .. 46]
-      placeCells svc lease 1 [((0, 0, 33), dirt, marker 1), ((0, 0, 45), Air, marker 2)]
+      placeCells svc lease 1 [((0, 0, 33), dirt, fourCorners 1), ((0, 0, 45), Air, fourCorners 2)]
       readsAs 1
       restIdle svc lease
       knownBefore ← known
       okOf . withSnapshot svc lease [home] $ \snapshot → do
         [snapshotCell snapshot (tile 0 0 z) | z ← [33, 45]] `shouldBe` map (Known . fourCorners) [1, 2]
         -- one corner's fill alone changes: every live read tells it, the held snapshot answers as it was taken
-        placeCells svc lease 2 [((0, 0, 33), marker 1, marker 3)]
+        placeCells svc lease 2 [((0, 0, 33), fourCorners 1, fourCorners 3)]
         readsAs 3
         [snapshotCell snapshot (tile 0 0 z) | z ← [33, 45]] `shouldBe` map (Known . fourCorners) [1, 2]
       restIdle svc lease
@@ -457,7 +457,7 @@ snapshots = do
       forgetWhole svc lease [home]
       readsAs 3
       -- equal complete cells join, and only those
-      placeCells svc lease 3 [((0, 0, 34), dirt, marker 3)]
+      placeCells svc lease 3 [((0, 0, 34), dirt, fourCorners 3)]
       joined ← columnAnswerRuns <$> readColumn svc lease (column 0 0) (range 33 36)
       [(zRangeLo (Q.runRange r), zRangeHi (Q.runRange r), Q.runCell r) | r ← joined] `shouldBe` [(33, 35, fourCorners 3), (35, 36, dirt)]
       settleChecks svc
@@ -466,9 +466,9 @@ snapshots = do
     rig ← newRig
     let limits = either (error . show) id (mkLimits (generatedSpec 4 (256 * 1024 * 1024)) {specExtentX = 1, specExtentY = 1, specExtentZ = 3})
         ground z = maybe Air block (expectedCell 0 0 z)
-    withRigServicePort rig defaultConfig {configLimits = limits} noProbe fundedPort $ \svc → do
-      (_, lease) ← openGeneratedWith svc (withMore (generatorOver rig uniformWorld))
-      let place n z = placeCells svc lease n [((0, 0, z), ground z, marker (fromIntegral n))]
+    withRigService rig (accepting defaultConfig {configLimits = limits}) $ \svc → do
+      (_, lease) ← openAccepting svc "main" (withMore (generatorOver rig uniformWorld))
+      let place n z = placeCells svc lease n [((0, 0, z), ground z, fourCorners (fromIntegral n))]
           charged = restIdle svc lease >> (\m → [regionBytes i | i ← modelRegions m, regionCoord i == region 0 0 0]) <$> inspectModel svc
       place 1 0
       place 2 2

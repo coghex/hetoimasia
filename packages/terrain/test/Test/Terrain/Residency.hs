@@ -247,6 +247,17 @@ limitSpec = describe "validated limits" $ do
     plainRemoval ← stagingOfRemoval defaultLimits OpenArena
     stagingOfRemoval funded OpenArena `shouldReturn` plainRemoval
     stagingOfRemoval funded OpenExactArena `shouldReturn` plainRemoval + (4 * 32 + 80 * 32) + (80 * 32 + 276)
+    -- and of resident growth, beside its load's 28 more: 66, and the lanes of its cell, a map and 16 of metadata
+    let growthOfRemoval limits open = do
+          m0 ← fst <$> stepOk (newModel limits) (open a1 rev0)
+          m1 ← fst <$> stepOk m0 (SubmitRemoval (RequestId 1) a1 rev0 (tileAt 0 0 0) False)
+          pure (ledgerReserved (bankLedger m1 ResidentBank))
+    growthOfRemoval funded OpenArena `shouldReturn` fst plain + 66
+    growthOfRemoval funded OpenExactArena `shouldReturn` fst plain + 28 + 66 + 28
+    -- two cells of one segment: what the segment grew by is taken up to both cells' reservation, and no byte past it
+    twice ← fst <$> stepOk (newModel funded) (OpenExactArena a1 rev0) >>= \m0 → fst <$> stepOk m0 (SubmitReplacement (RequestId 1) a1 rev0 [(tileAt 0 0 0, False), (tileAt 0 0 1, False)]) >>= loadAll
+    stepRefused twice (ReplacementCommitted (RequestId 1) (Revision 1) 0 [(reg 0 0 0, 189)]) `shouldReturn` ContractFailure (ResidentGrowthExceedsReservation 188 189)
+    _ ← stepOk twice (ReplacementCommitted (RequestId 1) (Revision 1) 0 [(reg 0 0 0, 188)])
     -- the cells an edit may write are the arena's own as well: these limits hold two of an ordinary arena, funded or not, and one of an
     -- arena that may hold exact corner contents, open beside it
     let narrow = defaultSpec {specQueryRegions = 1, specExtentX = 1, specExtentY = 4, specExtentZ = 20, specChunkBytes = 0}

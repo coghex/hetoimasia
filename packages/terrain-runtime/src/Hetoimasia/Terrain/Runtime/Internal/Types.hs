@@ -255,12 +255,11 @@ import qualified Hetoimasia.Terrain.Runtime.Backed.Query as Query
 import qualified Hetoimasia.Terrain.Runtime.Backed.Growth as Growth
 import qualified Hetoimasia.Terrain.Runtime.Backed.Txn as Txn
 import qualified Hetoimasia.Terrain.Runtime.Backed.WriteProbe as WriteProbe
-import Hetoimasia.Terrain.Runtime.Internal.Content (Prepared, ReplaceVerdict)
-import Hetoimasia.Terrain.Runtime.Internal.Receipts (PackedRequest, ReceiptTable)
+import Hetoimasia.Terrain.Runtime.Internal.Content (EditVerdict, ReplaceVerdict)
+import Hetoimasia.Terrain.Runtime.Internal.Receipts (ObservedCell, PackedRequest, ReceiptTable)
 import Hetoimasia.Terrain.Runtime.Receipt (OperationId)
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Service (Backing, StorageService, Ticket)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (Admission, EditBankError, EditBankSpec, Grant)
-import Hetoimasia.Terrain.Runtime.Backed.Port (ExactPort)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (ExactCorners (..), PageNo, StoreIdentity (siExactCorners))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Condition, GrowthProposal, GrowthView, Store, growthView, storeConfig, storeIdentity, storeHeader)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (CapacityWhy)
@@ -650,6 +649,11 @@ data Config = Config
   , -- | The generation workers, which run the chunk function of every function arena: at least one, two by default. They start
     -- with the service whether or not an arena over a function is ever opened.
     configGenerationWorkers ∷ !Int
+  , -- | Whether the service sets aside what function arenas opened to accept exact corner contents take ('AcceptExactCorners'); off by
+    -- default. It permits nothing: an arena accepts them only by its own open, which a service without this refuses. What it costs every
+    -- arena of the service is the room the larger reserve takes from views and holds: at the default limits 9,079,296 bytes more of the
+    -- staging bank kept for explicit requests, so fewer camera loads at once. The limits are checked with it when the service is built.
+    configFundExactCorners ∷ !Bool
   }
 
 -- | The configuration cannot be built: the limits, with the snapshot bank taken out of the
@@ -827,8 +831,6 @@ data Service = Service
     serviceCompileBank ∷ !Word64
   , -- | The port's test refusal of a build step ('Hetoimasia.Terrain.Runtime.Backed.Port.spBuildRefusal').
     serviceBuildRefusal ∷ !(STM (Maybe CapacityWhy))
-  , -- | The port's setting for exact corner contents ('Hetoimasia.Terrain.Runtime.Backed.Port.spExact').
-    serviceExact ∷ !ExactPort
   }
 
 -- ---------------------------------------------------------------------------
@@ -859,8 +861,9 @@ data Cmd
     -- own, so a recipe surface's record keeps its bound.
     CGeneratedSurface !Column {-# UNPACK #-} !Int64 {-# UNPACK #-} !Int64 {-# UNPACK #-} !ReadSky
   | CRemove !TileCoord !(Maybe Precondition)
-  | -- | A conditional narrowing: the cell the caller observed, the corners it keeps, and its precondition.
-    CNarrow !TileCoord !Cell !CornerMask !(Maybe Precondition)
+  | -- | A conditional narrowing: the cell the caller observed, by the arena's palette ('ObservedCell'), the corners it keeps, and its
+    -- precondition.
+    CNarrow !TileCoord !ObservedCell !CornerMask !(Maybe Precondition)
   | -- | A replacement of one or two observed cells, as its receipt slot holds the request: the incarnation and revision the
     -- caller observed (its precondition) and the entries in the order of their positions. Its operation identity is the
     -- request's ('reqReceipt').
@@ -868,6 +871,9 @@ data Cmd
   | -- | A replacement that has settled with its answer and waits to be taken. Nothing of the request's entries or demand is
     -- kept, and the constructor allocates nothing, so the whole record the service holds fits its charge.
     CSettledReplace
+  | -- | A removal or a narrowing that has settled with its answer and waits to be taken: nothing of its cell, what it observed, its
+    -- precondition or its demand is kept, and the constructor allocates nothing.
+    CSettledEdit
   | -- | A read of the model that has settled with its answer and waits to be taken: nothing of its command or demand is kept,
     -- only how many regions it demands, which the model still charges it for until then.
     CSettledRead !Int
@@ -913,7 +919,7 @@ pattern CColumn column range sky exact ← (columnRead → Just (column, range, 
       RefuseExactCorners → COrdinaryColumn column range sky
       AcceptExactCorners → CExactColumn column range sky
 
-{-# COMPLETE COpen, CAttach, CAttachFrom, CCell, CGeneratedSurface, CNarrow, CReplace, CSettledReplace, CSettledRead, COvertaken, CAnswered, CKnowledge, CGeneratedKnowledge, CRegions, CEdited, CEditedRead, CEditedSettled, CGrow, CRetry, CReplayed, CConflicted, CSurface, CRemove, CColumn #-}
+{-# COMPLETE COpen, CAttach, CAttachFrom, CCell, CGeneratedSurface, CNarrow, CReplace, CSettledReplace, CSettledEdit, CSettledRead, COvertaken, CAnswered, CKnowledge, CGeneratedKnowledge, CRegions, CEdited, CEditedRead, CEditedSettled, CGrow, CRetry, CReplayed, CConflicted, CSurface, CRemove, CColumn #-}
 
 columnRead ∷ Cmd → Maybe (Column, ZRange, ReadSky, ExactCorners)
 columnRead = \case
@@ -940,6 +946,7 @@ recordBytesOf limits = \case
   CRegions {} → readRecordBytes
   CReplace {} → replacementRecordBytes
   CSettledReplace → replacementRecordBytes
+  CSettledEdit → commandRecordBytes 1
   COvertaken → replacementRecordBytes
   CReplayed {} → replacementRecordBytes
   CConflicted → replacementRecordBytes
@@ -1055,8 +1062,8 @@ creatorFresh arena sg = maybe True (basisFresh arena) (stagedBasis sg)
 
 data StagedWork
   = StagedAnswer !Answer
-  | -- | The staged content change of a whole-cell removal or of a narrowing.
-    StagedEdit !Prepared
+  | -- | What a whole-cell removal or a narrowing found when its cell was read: the verdict alone, like a replacement's.
+    StagedEdit !EditVerdict
   | -- | What a replacement found when its cells were read: the verdict, and the store version they were read at. A version published
     -- since, whether it changed content or not, stages the replacement again.
     StagedReplacement !ReplaceVerdict !Word64
@@ -1354,7 +1361,7 @@ censusRetainedBytes (ArenaCensus _ _ _ n) = n
 -- removal, whether the model still holds its record and credits, whether it has
 -- settled (its result waiting to be taken), and whether it was withdrawn behind a
 -- running preparation and is still charged; and the cells an edit writes (none
--- for any other request, and for a replacement that has given its entries up), and
+-- for any other request, and for an edit that has settled or been overtaken, which keeps no cell), and
 -- the kind of its record.
 data RequestCensus = RequestCensus !Int !Bool !Bool !Bool !Bool !Int !RecordKind
   deriving stock (Eq, Show)

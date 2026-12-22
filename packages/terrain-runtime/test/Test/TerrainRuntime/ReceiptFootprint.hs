@@ -6,14 +6,16 @@ module Test.TerrainRuntime.ReceiptFootprint (spec) where
 import Data.Word (Word64)
 import Control.Concurrent.STM
 import Control.Exception (evaluate)
-import Control.Monad (forM_, void, unless)
+import Control.Monad (forM, forM_, void, unless, when)
 import Data.Maybe (fromMaybe)
-import Hetoimasia.Terrain.Cell (Cell (..))
+import Hetoimasia.Terrain.Cell (Cell (..), CornerFill (..), MaterialId, mkCornerCell, mkMaterialId)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Receipt
 import Hetoimasia.Terrain.Runtime.Settlement
+import Hetoimasia.Terrain.Shape (Corner (..), mkCornerMask)
 import Test.Hspec
+import Test.TerrainRuntime.ExactCells (Many (..), accepting, fourCorners, manyMaterials, manyName, openAccepting, placeCells, withMore)
 import Test.TerrainRuntime.Fixtures
 import Test.TerrainRuntime.Heap (Retained (..), retainedBy)
 import Test.TerrainRuntime.Usage (chargedOf, disagreements, heldOf, usageSTM, withRetained)
@@ -37,6 +39,58 @@ spec = describe "An arena's full receipt table, measured" $ do
       measured ← retainedBy [] [] table
       retThunks measured `shouldBe` 0
       fromIntegral (retBytes measured) `shouldSatisfy` (<= receiptTableBytes)
+      settleChecks svc
+
+  it "keeps no more on the heap than the table is charged with the largest requests in every slot, reserved or settled: two entries, four partial corners in every cell, of a palette of 4,095 materials" $
+    withService (accepting defaultConfig) $ \svc → do
+      (_, lease) ← openAccepting svc "main" manyMaterials
+      let rows = [0 .. fromIntegral receiptSlots - 1] ∷ [Integer]
+          tiles n = [tile n 0 5, tile n 0 50]
+          identity n = fromMaybe (error "identity") (mkOperationId (n + 1))
+          asked revision n was now = either (error . show) id (mkReceiptRequest (ArenaId 0) (Revision revision) [ReceiptEntry at (was i) (now i) | (at, i) ← zip (tiles n) [2 * n, 2 * n + 1]])
+          measure = do
+            table ← atomically (inspectReceiptTableSTM svc lease) >>= maybe (fail "no table") evaluate
+            measured ← retainedBy [] [] table
+            retThunks measured `shouldBe` 0
+            fromIntegral (retBytes measured) `shouldSatisfy` (<= receiptTableBytes)
+            pure (retBytes measured)
+      -- the cells the measured requests observe, their receipts given up
+      forM_ rows $ \n → do
+        was ← mapM (fmap cellValue . readCell svc lease) (tiles n)
+        void (okOf (replaceAt svc lease (identity n) (asked (fromInteger n) n (\i → was !! fromInteger (i - 2 * n)) (largest 1))) >>= await svc >>= expectSuccess)
+        acknowledgeReceipt svc lease (identity n) >>= (`shouldBe` Right Acknowledged)
+      -- every slot reserved: no host takes its outcome yet
+      let revision = fromIntegral receiptSlots
+      waiting ← forM rows $ \n → do
+        host ← newHost False
+        okOf (replaceWith svc (hostEndpoint svc Nothing host) lease (identity n) (asked revision n (largest 1) (largest 2)))
+      atomically (inspectReceiptsSTM svc lease) >>= (`shouldBe` Just (receiptSlots, receiptSlots))
+      reserved ← measure
+      forM_ waiting $ \request → cancel svc request >>= (`shouldBe` CancelWon)
+      atomically (inspectReceiptsSTM svc lease) >>= (`shouldBe` Just (0, 0))
+      -- and every slot settled
+      forM_ rows $ \n → void (okOf (replaceAt svc lease (identity n) (asked (revision + fromInteger n) n (largest 1) (largest 2))) >>= await svc >>= expectSuccess)
+      atomically (inspectReceiptsSTM svc lease) >>= (`shouldBe` Just (receiptSlots, 0))
+      settled ← measure
+      putStrLn ("      receipt table: " <> show reserved <> " bytes reserved, " <> show settled <> " settled, of " <> show receiptTableBytes <> " charged")
+      settleChecks svc
+
+  it "keeps no more on the heap than its record is charged for the command of a narrowing of exact corner contents waiting for its host, and for its whole record untaken, of a cell the arena holds or cannot hold" $
+    withService (accepting defaultConfig) $ \svc → do
+      (_, lease) ← openAccepting svc "main" (withMore groundSpec)
+      soil ← cellValue <$> readCell svc lease (tile 0 0 5)
+      placeCells svc lease 1 [((0, 0, 5), soil, fourCorners 1)]
+      forM_ [(unheld, StagedStale), (fourCorners 1, StagedAdvances)] $ \(observed, effect) → do
+        host ← newHost False
+        request ← okOf (narrowWith svc (hostEndpoint svc Nothing host) lease (tile 0 0 5) observed (either (error . show) id (mkCornerMask 1)) Nothing)
+        waitFor (stagedEditEffect svc request >>= check . (== Just effect))
+        -- while it waits, its command: the demand and staging frame every staged edit keeps for its readmission are not counted here
+        (command, _) ← atomically (inspectRequestSTM svc request) >>= maybe (fail "no request") pure
+        kept ← evaluate command >>= retainedBy [] []
+        (retThunks kept, retBytes kept <= 160) `shouldBe` (0, True)
+        grant host
+        waitFor (readTVar (hostSettled host) >>= check . not . null)
+        when (effect == StagedAdvances) $ measureWhole svc request 160 >> retire svc request
       settleChecks svc
 
   forM_ [("a pair that changes two regions", True, True), ("an unchanged pair", False, True), ("one changed cell", True, False)] $ \(label, changes, pair) →
@@ -119,12 +173,20 @@ spec = describe "An arena's full receipt table, measured" $ do
         bankHeld svc >>= (`shouldBe` atStart)
         settleChecks svc
   where
+    unheld = either (error . show) id (mkCornerCell [(NorthWest, named "ash", PartialCorner 1), (NorthEast, named "granite", PartialCorner 5)])
     bankHeld ∷ Service → IO Word64
     bankHeld svc = sum . map limitRowCounted . filter ((== "retained bank") . limitRowName) <$> inspectLimits svc
 
+named ∷ String → MaterialId
+named = either (error . show) id . mkMaterialId
+
+-- | A cell of four partial corners, each a material of its own from the end of the palette; cells of different numbers share none.
+largest ∷ Int → Integer → Cell
+largest fill n = either (error . show) id (mkCornerCell [(corner, named (manyName (Many (4094 - 4 * fromInteger n - k))), PartialCorner (fill + k)) | (corner, k) ← zip [minBound .. maxBound] [0 ..]])
+
 -- | The constructors every record shares, which are not counted, nor is the host's endpoint.
 shared ∷ [String]
-shared = ["Endpoint", "Done", "Announced", "False", "[]", "Nothing", "CSettledReplace", "COvertaken", "CAnswered", "CConflicted"]
+shared = ["Endpoint", "Done", "Announced", "False", "[]", "Nothing", "CSettledReplace", "CSettledEdit", "COvertaken", "CAnswered", "CConflicted"]
 
 -- | The service's whole record of a request is within what it is charged.
 measureWhole ∷ Service → Request → Int → IO ()

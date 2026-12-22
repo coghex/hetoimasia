@@ -39,7 +39,7 @@ import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Settlement
 import Hetoimasia.Terrain.Shape (mkCornerMask)
 import Test.Hspec
-import Test.TerrainRuntime.ExactCells (fourCorners, fundedPort, marker, placeCells, withMore)
+import Test.TerrainRuntime.ExactCells (accepting, fourCorners, openAccepting, placeCells, withMore)
 import Test.TerrainRuntime.Fixtures
 import Test.TerrainRuntime.Heap (Retained (..), retainedDataBeside)
 import Test.TerrainRuntime.Output (printLine)
@@ -179,10 +179,12 @@ boundFor preparing c
 -- | Sample the waiting record with the answer it keeps alive, print its bytes against the bytes that state is charged, then grant
 -- the read and take its answer.
 measured ∷ Bool → Case → IO ()
-measured preparing c = withServicePort quiet config alwaysAdmitting noProbe (if null (caseWritten c) then id else fundedPort) $ \svc → do
-  client ← okOf (registerClient svc)
-  lease ← okOf (if null (caseWritten c) then openGeneratedArena svc client "main" (caseGround c) else openGeneratedArena svc client "main" (withMore (caseGround c))) >>= await svc >>= expectSuccess
-  placeCells svc lease 1 [(at, soil, marker n) | (at, n) ← caseWritten c]
+measured preparing c = withService config $ \svc → do
+  lease ←
+    if null (caseWritten c)
+      then okOf (registerClient svc) >>= \client → okOf (openGeneratedArena svc client "main" (caseGround c)) >>= await svc >>= expectSuccess
+      else snd <$> openAccepting svc "main" (withMore (caseGround c))
+  placeCells svc lease 1 [(at, soil, fourCorners n) | (at, n) ← caseWritten c]
   -- the pages those edits left to reclaim and what they gave to discover are done with: the read is the service's only work
   waitDrain (backedQuiescentSTM svc >>= check)
   host ← newHost False
@@ -260,7 +262,7 @@ measured preparing c = withServicePort quiet config alwaysAdmitting noProbe (if 
     soil = CornerSolid (either (error . show) id (mkMaterialId "soil")) (either (error . show) id (mkCornerMask 15))
     cap = fromIntegral (limitHoldRegions (configLimits defaultConfig))
     config
-      | not (null (caseWritten c)) = defaultConfig
+      | not (null (caseWritten c)) = accepting defaultConfig
       | otherwise = if caseSnapshot c == manyRegions then fundedWith generatedRegionSnapshotReservation else fundedWith regionSnapshotReservation
     -- the larger snapshot's bank could reserve a copy of the default cap's regions, more than the case names. Beside that half the
     -- default allowance, which leaves the staging bank what the service's own reservations need

@@ -1221,7 +1221,7 @@ planAdmission m arena owner demands extras = do
       newInterests = fromIntegral (length [() | u ← units, upNewInterest u])
       nJobs = fromIntegral (length jobs) ∷ Word64
       nCommands = if exCommand extras then 1 else 0
-      growth = exCells extras * removalResidentGrowthBytes
+      growth = exCells extras * (if arenaExact m arena then exactEditResidentGrowthBytes else removalResidentGrowthBytes)
       stagingNeed = newInterests * interestRecordBytes + sum [njScratch j + njChunk j | j ← jobs] + exRequestBytes extras
       editNeed = exCells extras * removalRetainedBytes
   -- Retained edits are exhausted, not merely busy, when the committed bytes

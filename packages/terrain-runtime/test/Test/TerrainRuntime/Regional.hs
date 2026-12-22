@@ -60,7 +60,6 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.State (minAllowanceBytes)
 import Hetoimasia.Terrain.Runtime.Backed.Backend (Closing (..))
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (RegionCopy (..))
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (generatedReservation, regionEntryBytes, shortBytes, unpackTerrain, worstExactRegionBytes, worstGeneratedRegionBytes)
-import Hetoimasia.Terrain.Runtime.Backed.Port (StoragePort (..))
 import Hetoimasia.Terrain.Runtime.Backed.Regional (BProgress (..), Build, buildCopies, buildDraining, buildRegionsDone, buildVersion, endBuild, startBuild, startBuildWith, stepBuild)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Planned (..), TxClass (..))
 import qualified Data.ByteString.Short as SBS
@@ -68,12 +67,12 @@ import Test.TerrainRuntime.Heap (Retained (..), retainedBy, retainedEach, walkOf
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Io (..))
 import qualified Hetoimasia.Terrain.Runtime.Storage.Internal.Service as Storage
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (WorkClass (..))
-import Hetoimasia.Terrain.Runtime.Store.Internal.Format (ExactCorners (..), PageNo (..), StoreIdentity (..))
+import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo (..), StoreIdentity (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Store)
 import Test.Hspec hiding (after, before, pending)
 import Test.Support.Bounded (bounded)
 import Test.Support.Owned (withOwnedThread)
-import Test.TerrainRuntime.ExactCells (fourCorners, fundedPort, marker, placeCells, withMore)
+import Test.TerrainRuntime.ExactCells (accepting, fourCorners, openAccepting, placeCells, withMore)
 import Test.TerrainRuntime.ExactRegional (commitRecords)
 import Test.TerrainRuntime.Fixtures hiding (Ground (..))
 import Test.TerrainRuntime.Output (printLine)
@@ -1091,7 +1090,7 @@ failureSpec ∷ Spec
 failureSpec =
   it "makes unavailable, at every cell, each part a failed page was needed for, records the failure as any read's, reads that page once, and keeps every region established without it" $ do
     storage ← H.newProbe
-    withServicePort quiet defaultConfig alwaysAdmitting noProbe (\port → fundedPort port {spSeam = H.seamFor storage}) $ \svc → guarded svc $ \taken → do
+    withServiceSeam quiet (accepting defaultConfig) alwaysAdmitting noProbe (H.seamFor storage) $ \svc → guarded svc $ \taken → do
       let surface = [(x, y, 7) | x ← [0 .. 15], y ← [0 .. 3]]
           -- a cell of four materials in each region, in place of the top of the ground there
           mixed = [(8, 8, 7), (24, 8, 7), (-40, 8, 7)]
@@ -1100,9 +1099,11 @@ failureSpec =
           apart = region (-3) 0 0
       -- 64 removals, one run in each of 64 of the region's columns and their discovery: the store spans pages
       -- the region's build reads and a far region's does not
-      (_, lease) ← openWith svc (withMore (ground [])) surface
+      (_, lease) ← openAccepting svc "regional" (withMore (ground []))
+      forM_ surface $ \(x, y, z) → removeCell' svc lease (tile x y z)
+      settled svc lease
       was ← forM mixed (\(x, y, z) → cellValue <$> readCell svc lease (tile x y z))
-      placeCells svc lease 1 [(at, observed, marker 1) | (at, observed) ← zip mixed was]
+      placeCells svc lease 1 [(at, observed, fourCorners 1) | (at, observed) ← zip mixed was]
       let pagesReadFor regions = do
             settled svc lease
             H.clearEvents storage

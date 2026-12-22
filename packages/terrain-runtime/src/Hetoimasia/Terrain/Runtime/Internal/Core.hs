@@ -112,7 +112,6 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , isDone
   , editTarget
   , requestedCells
-  , heldCells
   , EditTarget (..)
   , editDemands
 
@@ -218,7 +217,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (Admission, Grant)
 import qualified Hetoimasia.Terrain.Residency as R
 import Hetoimasia.Terrain.Residency (ArenaId (..), HoldId (..), RegionDemand, RequestId (..), Revision (..), ViewId (..))
 import Hetoimasia.Terrain.Runtime.Internal.Content
-import Hetoimasia.Terrain.Runtime.Internal.Receipts (Claim (..), Standing (..), acknowledgeSlot, emptyReceiptTable, packRequest, packedPrecondition, packedReplacements, packedTiles, releaseHeld, releaseSlot, reserveSlot, slotsHeld, standingOf, PackedRequest, packedUnchanging)
+import Hetoimasia.Terrain.Runtime.Internal.Receipts (Claim (..), Standing (..), acknowledgeSlot, cellTaken, emptyReceiptTable, observedCell, packRequest, packedPrecondition, packedReplacements, packedTiles, releaseHeld, releaseSlot, reserveSlot, slotsHeld, standingOf, PackedRequest, packedUnchanging)
 import Hetoimasia.Terrain.Runtime.Receipt (Acknowledgment (..), EditReceipt (..), OperationId, ReceiptEntry (..), ReceiptRequest, maxReceiptEntries, receiptTableBytes, requestEntries)
 import Hetoimasia.Terrain.Runtime.Internal.Snapshot
 import Hetoimasia.Terrain.Resident (ResidentStats (..), columnIndexBytes, discardRegion, residentStats)
@@ -228,7 +227,6 @@ import qualified Hetoimasia.Terrain.Runtime.Backed.Txn as Txn
 import Hetoimasia.Terrain.Runtime.Backed.Fault (StorageFault)
 import Hetoimasia.Terrain.Runtime.Backed.Surface (surfaceProbe)
 import Hetoimasia.Terrain.Palette (Palette)
-import Hetoimasia.Terrain.Runtime.Backed.Port (ExactPort (..))
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (generatedReservation, regionReservation)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (ExactCorners (..))
 import Hetoimasia.Terrain.Runtime.Backed.Regional (Build, buildAsk, buildChunks, buildInHand, buildProbing)
@@ -990,6 +988,7 @@ commandRanges surfaceWindow = \case
   CNarrow (TileCoord x y z) _ _ _ → [(Column x y, axisValue z - 1, axisValue z + 2)]
   CReplace request → replacementRanges (packedTiles request)
   CSettledReplace → []
+  CSettledEdit → []
   CSettledRead {} → []
   COvertaken → []
   CAnswered → []
@@ -1195,7 +1194,7 @@ isAcquisition ∷ Req → Bool
 isAcquisition req = case reqCmd req of COpen {} → True; CAttach {} → True; CAttachFrom {} → True; _ → False
 
 isEdit ∷ Req → Bool
-isEdit req = case reqCmd req of CRemove {} → True; CNarrow {} → True; CReplace {} → True; CSettledReplace → True; COvertaken → True; _ → False
+isEdit req = case reqCmd req of CRemove {} → True; CNarrow {} → True; CReplace {} → True; CSettledReplace → True; CSettledEdit → True; COvertaken → True; _ → False
 
 -- | Whether an arena has moved past a precondition (another incarnation, or a content revision other than the one the caller displayed):
 -- the one test every place that settles or admits an edit applies, at admission, at the decision and in the staged-effect query.
@@ -1216,15 +1215,16 @@ data EditEffect = EditAdvances | EditUnchanged | EditStale | EditSeals
 
 editEffect ∷ Cmd → StagedWork → ArenaId → Arena → Maybe EditEffect
 editEffect cmd work aid arena = case work of
-  StagedEdit prepared → Just (unlessStale (removalEffect prepared))
+  StagedEdit verdict → Just (unlessStale (removalEffect verdict))
   StagedReplacement verdict _ → Just (unlessStale (replacementEffect verdict))
   _ → Nothing
   where
     unlessStale effect = if preconditionStale aid arena precondition then EditStale else effect
-    removalEffect prepared
-      | preparedChanged prepared = EditAdvances
-      | CNarrow {} ← cmd = EditStale
-      | otherwise = EditUnchanged
+    removalEffect = \case
+      EditChanges → EditAdvances
+      EditKeeps
+        | CNarrow {} ← cmd → EditStale
+        | otherwise → EditUnchanged
     replacementEffect = \case
       ReplaceStale → EditStale
       ReplaceUnchanged → EditUnchanged
@@ -1263,18 +1263,9 @@ editTarget palette = \case
   CReplace request → Just (TargetReplace (packedReplacements palette request))
   _ → Nothing
 
--- | The cells a replacement's request names, as its arena holds them. Of an arena whose cells may hold exact corner contents each is the
--- cell the port says the entry stands for ('exactCell'), itself in production.
-requestedCells ∷ Service → Arena → PackedRequest → [CellReplacement]
-requestedCells svc arena = heldCells svc arena . packedReplacements (arenaPalette arena)
-
--- | 'requestedCells' of entries already read from their request.
-heldCells ∷ Service → Arena → [CellReplacement] → [CellReplacement]
-heldCells svc arena entries = case arenaExactCorners arena of
-  RefuseExactCorners → entries
-  AcceptExactCorners → [CellReplacement tile (stands tile observed) (stands tile final) | CellReplacement tile observed final ← entries]
-  where
-    stands = exactCell (serviceExact svc)
+-- | The cells a replacement's request names, as its arena holds them.
+requestedCells ∷ Arena → PackedRequest → [CellReplacement]
+requestedCells arena = packedReplacements (arenaPalette arena)
 
 isDone ∷ Req → Bool
 isDone req = case reqPhase req of Done → True; _ → False
@@ -1526,8 +1517,8 @@ overtakeSTM svc rid req = do
   modifySt svc $ \s → s {stateRequests = Map.insert rid req {reqCmd = COvertaken, reqModel = False, reqDemand = [], reqReceipt = Nothing, reqPhase = Waiting} (stateRequests s)}
 
 -- | The record of an edit that has just settled with its answer, as the service keeps it until it is taken: no model record, no
--- demand and, of a replacement, neither entries nor operation identity (its receipt slot is the arena's now, and nothing of the
--- record releases it).
+-- demand and nothing of its command: no cell, entry, observation or precondition, nor a replacement's operation identity (its receipt
+-- slot is the arena's now, and nothing of the record releases it).
 settledEdit ∷ Req → Req
 settledEdit req =
   req
@@ -1537,7 +1528,7 @@ settledEdit req =
     , reqReceipt = Nothing
     , reqCmd = case reqCmd req of
         CReplace {} → CSettledReplace
-        other → other
+        _ → CSettledEdit
     }
 
 -- | The record of a request that has just settled with its staged answer, as the service keeps it until it is taken. A read
@@ -1693,8 +1684,6 @@ decide editStep svc st rid = \case
     cid <- first' ShortRefused (clientOf svc client st)
     checkName name
     when (Map.member name (stateNames st)) (Left (ShortFailed NameInUse))
-    -- an arena whose cells may hold exact corner contents is opened only by a service that set aside what they take
-    when (exact == AcceptExactCorners && not (R.limitsFundExactCorners (R.modelLimits (stateModel st)))) (Left (ShortRefused (RefusedInvalid "the service sets nothing aside for exact corner contents")))
     when (arenaUse st >= configMaxArenas config) (Left (ShortRefused (RefusedBusy BusyArenas)))
     when (leaseUse >= configMaxLeases config) (Left (ShortRefused (RefusedBusy BusyLeases)))
     forM_ (capacityRefusal config st True) (Left . busyWhy)
@@ -1806,8 +1795,8 @@ decide editStep svc st rid = \case
   SubReplace lease op asked → case liveArena lease of
     Left short → pure (Left short)
     -- THE HELD IDENTITY IS CHECKED FIRST, before anything that inspects the request's cells: a held identity answers by its own rules
-    -- whatever this request could do, and a request that cannot be packed (a material the arena does not hold, a cell with no packed
-    -- form) is a different request than any held one, so it conflicts rather than being refused as invalid. OVER A FUNCTION ARENA
+    -- whatever this request could do, and a request that cannot be packed (a material the arena does not hold, exact corner
+    -- contents it does not accept) is a different request than any held one, so it conflicts rather than being refused as invalid. OVER A FUNCTION ARENA
     -- the same, the final materials checked against those the generator declares, and its demand asking for the chunk of each cell
     -- between the stated levels ('replacementAsks'): the model refuses an ask its limits cannot hold as invalid, creating nothing.
     Right (lid, ls, aid, arena) →
@@ -1815,9 +1804,9 @@ decide editStep svc st rid = \case
           resolved = case arenaGround arena of
             RecipeSource source → resolveReplacements source entries
             FunctionSource (GenSource source _ _) → resolveReplacementsOver (generatedMaterials source) entries
-          invalid = Left (ShortRefused (RefusedInvalid "a replacement names a solid with no corner or a material the arena does not hold"))
+          invalid = Left (ShortRefused (RefusedInvalid "a replacement names a solid with no corner, a material the arena does not hold, or exact corner contents the arena does not accept"))
           full = Left (ShortRefused (RefusedBusy BusyReceipts))
-          packed = packRequest (arenaPalette arena) asked
+          packed = packRequest (arenaExactCorners arena) (arenaPalette arena) asked
           shapeChanges = length [() | e ← requestEntries asked, cellShapeKey (entryObserved e) /= cellShapeKey (entryFinal e)]
           obligationLimit = D.limitPendingObligations (configDiscovery config)
        in case standingOf op packed (arenaReceipts arena) of
@@ -1832,7 +1821,7 @@ decide editStep svc st rid = \case
               Conflict → fixed lid ls aid CConflicted
               InFlight → pure full
               fresh → case (resolved, packed) of
-                (Just _, Right request)
+                (Just _, Just request)
                   -- each cell whose shape changes needs a pending obligation: more of them than the limit holds can never fit
                   | shapeChanges > obligationLimit → pure (Left (busyWhy (R.Invalid (R.EditTooLarge shapeChanges (fromIntegral obligationLimit)))))
                   | otherwise → case fresh of
@@ -1843,15 +1832,17 @@ decide editStep svc st rid = \case
                 _ → pure invalid
   -- A NARROWING is refused before admission when the pair is no narrowing (air, a corner solid of
   -- mask 0, a target that equals or adds to the observed corners): no request, credit or reservation. A well-formed pair is
-  -- admitted like a removal, and whether the cell is still the observed one is decided where the content is read. EXACT CORNER
-  -- CONTENTS ARE REFUSED HERE BY THEIR OWN GUARD, over every ground, in an arena that may hold them too: 'narrowedCell' takes them, and
-  -- nothing of the service is sized for such an edit.
+  -- admitted like a removal, and whether the cell is still the observed one is decided where the content is read. EXACT CORNER CONTENTS
+  -- are refused whole by the check a replacement's cells meet ('cellTaken'), where the arena was not opened to accept them. The request
+  -- keeps the observed cell by the arena's palette: one of a material the arena does not hold matches no cell, and settles stale.
   SubNarrow lease tile expected target precondition → case liveArena lease of
     Left short → pure (Left short)
-    Right _
-      | CornerExact _ ← expected → pure (Left (ShortRefused (RefusedInvalid "a live narrowing takes no exact corner contents")))
+    Right (_, _, _, arena)
+      | not (cellTaken (arenaExactCorners arena) expected) → pure (Left (ShortRefused (RefusedInvalid "a narrowing observes exact corner contents the arena does not accept")))
       | Nothing ← narrowedCell expected target → pure (Left (ShortRefused (RefusedInvalid "a narrowing must clear corners of an observed solid")))
-      | otherwise → editCommand lease tile precondition (CNarrow tile expected target precondition)
+      | otherwise →
+          let !observed = observedCell (arenaExactCorners arena) (arenaPalette arena) expected
+           in editCommand lease tile precondition (CNarrow tile observed target precondition)
   where
     config = serviceConfig svc
     -- WHETHER THE CONFIGURATION CAN NEVER SERVE A COPY OF A FUNCTION ARENA, decided from it alone: a part of a copy asks for up to
@@ -2201,7 +2192,7 @@ retireArenaRecord svc aid = do
 -- | What a preparation holds, from the command it runs: the command record it reads
 -- under and, for a removal, the resident growth, staging and retained-edit bytes its
 -- buffers and its result can hold (a segment's worst case, 'maxSegmentPayloadBytes': a dense
--- segment of 32 cells, two bytes and a tag bit each). Recorded for inspection only.
+-- segment of 32 cells, two bytes and a tag bit each; in an arena that accepts exact corner contents, theirs beside it). Recorded for inspection only.
 preparationWorkOf ∷ ExactCorners → RequestId → Req → PreparationWork
 preparationWorkOf exact rid req = case reqCmd req of
   CRemove {} → editWork 1
@@ -2209,8 +2200,10 @@ preparationWorkOf exact rid req = case reqCmd req of
   CReplace request → editWork (fromIntegral (length (packedTiles request)))
   _ → PreparationWork rid (reqArena req) False recordBytes 0 0 0
   where
-    editWork cells = PreparationWork rid (reqArena req) True recordBytes (cells * (fromIntegral maxSegmentPayloadBytes - 2)) (cells * staging) (cells * R.removalRetainedBytes)
-    staging = case exact of RefuseExactCorners → R.removalStagingBytes; AcceptExactCorners → R.exactRemovalStagingBytes
+    editWork cells = PreparationWork rid (reqArena req) True recordBytes (cells * growth) (cells * staging) (cells * R.removalRetainedBytes)
+    (growth, staging) = case exact of
+      RefuseExactCorners → (fromIntegral maxSegmentPayloadBytes - 2, R.removalStagingBytes)
+      AcceptExactCorners → (R.exactEditResidentGrowthBytes, R.exactRemovalStagingBytes)
     recordBytes = R.commandRecordBytes (fromIntegral (Set.size (Set.fromList (map R.demandRegion (reqDemand req)))))
 
 -- | Keep the record of accepted load jobs in step with the jobs the model holds, in the
@@ -2900,8 +2893,8 @@ compileBankChecked arenas limits
 --
 -- A service that funds exact corner contents sets aside what arenas that hold them take as well ('R.fundExactCorners'), and one whose
 -- banks cannot is refused here, before anything starts.
-modelLimitsChecked ∷ ExactPort → Config → Either ConfigError R.Limits
-modelLimitsChecked exact config = either (Left . ConfigError) Right (modelLimitsFor config >>= if exactFunded exact then R.fundExactCorners else Right)
+modelLimitsChecked ∷ Config → Either ConfigError R.Limits
+modelLimitsChecked config = either (Left . ConfigError) Right (modelLimitsFor config >>= if configFundExactCorners config then R.fundExactCorners else Right)
 
 -- | The accounting model's limits: the configured profile with the snapshot bank taken out
 -- of its staging bank and the compile account (every arena's compiled connectivity and the

@@ -29,6 +29,7 @@ module Hetoimasia.Terrain.Internal.Residency.Coverage
   , exactReserveCost
   , exactColumnStoredBytes
   , removalResidentGrowthBytes
+  , exactEditResidentGrowthBytes
   , cellsScratchBytes
   , regionMetadataBytes
   , interestRecordBytes
@@ -239,6 +240,12 @@ exactColumnStoredBytes levels = 63 * ((levels + 1) `div` 2) + (if even levels th
 -- payload beside them is an ordinary one.
 removalResidentGrowthBytes ∷ Word64
 removalResidentGrowthBytes = segmentPayloadBound - 2
+
+-- | The same for each cell an edit writes in an arena whose cells may hold exact corner contents: beside the ordinary growth, a cell
+-- written with them adds its 8 bytes of lanes and, where its segment had none, the segment's 4-byte map and 16 bytes of metadata: 94.
+-- Two such cells in one segment add the map and the metadata once, so two of these cover them.
+exactEditResidentGrowthBytes ∷ Word64
+exactEditResidentGrowthBytes = removalResidentGrowthBytes + fromIntegral (exactDetailBytes 1) + exactMetadataBytes
 
 -- | The most payload bytes one segment holds ('maxSegmentPayloadBytes').
 segmentPayloadBound ∷ Word64

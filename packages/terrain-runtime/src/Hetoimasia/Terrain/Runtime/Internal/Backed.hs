@@ -183,14 +183,14 @@ gathersPerArena config = fromInteger (min (toInteger maxReaders) (A.ebsReadersPe
 -- service's arena cap, which bounds its backings.
 -- | What the staging a removal reserves for its whole life ('R.removalStagingBytes') holds, each part
 -- at its bound: the decoded segment of its cell's column in its region ('decodedCellBytes' a cell over a
--- segment's levels), its rebuilt copy (a segment's worst-case payload, 'maxSegmentPayloadBytes'), the staged overlay (what its preparation keeps: the changes
--- read over the cell and its two neighbours, at most four runs of one column, and the working
--- run, one, each at the tagged run's figure 'replacementRunBytes') and the result settlement (a settled result's record).
+-- segment's levels), its rebuilt copy (a segment's worst-case payload, 'maxSegmentPayloadBytes'), the overlay its preparation builds
+-- (the changes read over the cell and its two neighbours, at most four runs of one column, and one run more in a column of its own, each at
+-- the tagged run's figure 'replacementRunBytes'; it ends with the preparation, which keeps the verdict alone) and the result settlement (a settled result's record).
 removalStagingParts ∷ [(Text, Integer)]
 removalStagingParts = editStagingParts RefuseExactCorners 1
 
 -- | The same for an edit of this many cells, which reserves that many removals' staging: a segment, its copy and an overlay
--- for each cell, and one result record. A replacement keeps no overlay (only its verdict), and the runs it reads and the
+-- for each cell, and one result record. A staged edit keeps no overlay (only its verdict), and the runs it reads and the
 -- detour test's scratch are held under its read's credit, so the figure covers it.
 editStagingParts ∷ ExactCorners → Integer → [(Text, Integer)]
 editStagingParts exact cells =
@@ -868,8 +868,8 @@ deliveryBytesI exact cap columns returned =
 -- | The query limits leave every read kind the pages one read step needs beside what it keeps, and what it holds through its delivery fits the credit: each
 -- kind over the range limit (a column query, 'rangeKeep' of it with the returned-run limit's answer; a surface's window, one run more) is refused at
 -- construction otherwise. Of a service that funds exact corner contents the answer's runs are counted as such an arena's.
-queryKeepChecked ∷ Bool → Config → Either ConfigError ()
-queryKeepChecked funded config
+queryKeepChecked ∷ Config → Either ConfigError ()
+queryKeepChecked config
   | kept > allowed = Left (ConfigQueryKeep kept allowed)
   | delivered > toInteger A.readerPinnedCacheBytes = Left (ConfigQueryKeep delivered (toInteger A.readerPinnedCacheBytes))
   | otherwise = Right ()
@@ -880,7 +880,7 @@ queryKeepChecked funded config
     -- each kind of read for what it holds: a surface's window keeps one run more than its levels (the nearest run below it) while it reads; a column
     -- query holds through its delivery its runs and the answer it returns
     kept = keptRunsBytesI (levels + 1) 1
-    delivered = deliveryBytesI (if funded then AcceptExactCorners else RefuseExactCorners) levels 1 (toInteger (Q.limitReturnedRuns (configQueryLimits config)))
+    delivered = deliveryBytesI (if configFundExactCorners config then AcceptExactCorners else RefuseExactCorners) levels 1 (toInteger (Q.limitReturnedRuns (configQueryLimits config)))
     allowed = toInteger A.readerPinnedCacheBytes - toInteger readStepPages * toInteger windowPageBytes
 
 -- | What a copy's build that waits ('BWaits') waits for: that its one decision says anything else.
@@ -1409,7 +1409,7 @@ grantSlot svc host st adm contender = if not (hostOpen host) then pure False els
         Just env → txn aid arena (SlotRemoval rid) $ case target of
           TargetRemove tile → removalPlanner env (arenaStore arena) tile
           TargetNarrow tile mask → narrowingPlanner env (arenaStore arena) tile mask
-          TargetReplace entries → replacementPlanner env (arenaStore arena) (heldCells svc arena entries)
+          TargetReplace entries → replacementPlanner env (arenaStore arena) entries
           TargetClose entries → closurePlanner (arenaEnv arena) (arenaStore arena) entries
           TargetBuild → buildPlanner (maybe id (\why _ → BuildExhausted why NoWork) refusal) (arenaEnv arena) (arenaStore arena)
     ContendAbandon aid → live aid $ \arena → txn aid arena SlotAbandon (abandonPlanner (arenaStore arena))

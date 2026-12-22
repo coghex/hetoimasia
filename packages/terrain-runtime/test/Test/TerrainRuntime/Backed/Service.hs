@@ -16,6 +16,7 @@ import Hetoimasia.Terrain.Coordinate (decomposeTile, mkLocalCoord)
 import Hetoimasia.Terrain.Query (QueryLimits (..), defaultQueryLimits)
 import Hetoimasia.Terrain.Cell (Cell (..))
 import Hetoimasia.Terrain.Changes (gatheredColumnFoldBytes, gatheredOverheadBytes, gatheredStepBytes)
+import Hetoimasia.Terrain.Generated (GeneratorSpec (..))
 import Hetoimasia.Terrain.Residency (ArenaId (..), RegionDemand (..), RegionInfo (..), Revision (..), coverageTile, modelJobs, modelRegions)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Settlement
@@ -29,7 +30,7 @@ import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (Errno (..))
 import Hetoimasia.Terrain.Runtime.Store (StoreSpec (..), Usage (..), defaultStoreSpec, minAllowanceBytes)
 import Test.Hspec
 import Test.Support.Bounded (bounded)
-import Test.TerrainRuntime.ExactCells (fundedPort)
+import Test.TerrainRuntime.ExactCells (accepting)
 import Test.TerrainRuntime.Fixtures
 import qualified Test.TerrainRuntime.Storage.Harness as H
 
@@ -268,7 +269,7 @@ spec = describe "The backed terrain service" $ do
       other → expectationFailure ("expected the returned-run limit refused, got " <> either show (const "acceptance") other)
     -- a service that funds exact corner contents holds each returned run at 120 bytes, and the default limit of 1,024 still fits
     let largestExact = (credit - beside) `div` 120
-        funded limits = withServicePort quiet limits alwaysAdmitting noProbe fundedPort (\_ → pure ())
+        funded limits = withService (accepting limits) (\_ → pure ())
     (largestExact, beside + largestExact * 120, beside + (largestExact + 1) * 120) `shouldBe` (2294, 480176, 480296)
     funded defaultConfig
     funded (config (fromInteger largestExact))
@@ -780,6 +781,33 @@ spec = describe "The backed terrain service" $ do
         H.events probe >>= (`shouldBe` [])
         (fmap censusRequests . atomically . inspectCensusSTM) svc >>= (`shouldSatisfy` null)
         _ ← okOf (openWith svc client "main" (Just (128 * mib))) >>= await svc >>= expectSuccess
+        settleChecks svc
+
+    it "opens an arena that accepts exact corner contents with its own allowance where the service funds them, which every live lease answers beside an ordinary arena's, and refuses it whole where it does not" $ do
+      withService (accepting defaultConfig) $ \svc → do
+        client ← okOf (registerClient svc)
+        lease ← okOf (openGeneratedArenaCorners svc client "exact" groundSpec AcceptExactCorners (OpenOptions (Just (96 * mib)))) >>= await svc >>= expectSuccess
+        statusReservedBytes <$> (arenaStatus svc lease >>= expectRight) `shouldReturn` fromInteger (96 * mib)
+        plain ← okOf (openWith svc client "plain" Nothing) >>= await svc >>= expectSuccess
+        other ← okOf (registerClient svc)
+        attached ← okOf (attachArena svc other "exact") >>= await svc >>= expectSuccess
+        let accepts = atomically . exactCornersSTM svc
+        mapM accepts [lease, attached, plain] `shouldReturn` [Right AcceptExactCorners, Right AcceptExactCorners, Right RefuseExactCorners]
+        okOf (releaseLease svc attached)
+        accepts attached `shouldReturn` Left RefusedAuthority
+        settleChecks svc
+      withService defaultConfig $ \svc → do
+        client ← okOf (registerClient svc)
+        let accounts = atomically ((,) <$> inspectRetainedChargesSTM svc <*> (censusRequests <$> inspectCensusSTM svc))
+        void (okOf (openWith svc client "taken" Nothing) >>= await svc >>= expectSuccess)
+        atStart ← accounts
+        -- a name in use and a generator that is refused or throws change nothing: neither is looked at
+        forM_ [("main", groundSpec), ("taken", groundSpec), ("main", groundSpec {genLowest = 200}), ("main", groundSpec {genMaterialName = \_ → error "a name was asked for"})] $ \(name, spec') → do
+          refused ← openGeneratedArenaCorners svc client name spec' AcceptExactCorners defaultOpenOptions
+          refusedWith refused `shouldBe` Just (RefusedInvalid "the service sets nothing aside for exact corner contents")
+        accounts >>= (`shouldBe` atStart)
+        -- the name is free
+        void (okOf (openWith svc client "main" Nothing) >>= await svc >>= expectSuccess)
         settleChecks svc
 
   it "opens an arena of a configured larger allowance and reserves it" $

@@ -1,5 +1,5 @@
 -- | Pure content operations of the terrain service: demand construction, the
--- real work of a load job, removal preparation and snapshot restriction.
+-- real work of a load job, the verdicts of edits and snapshot restriction.
 --
 -- Everything here is a pure function of immutable values. The owner thread
 -- calls these between its transactions; nothing here reads or writes service
@@ -16,11 +16,11 @@ module Hetoimasia.Terrain.Runtime.Internal.Content
   , columnsSegmentStats
 
     -- * Removal
-  , Prepared (..)
-  , prepareRemoval
-  , prepareNarrowing
-  , prepareRemovalOver
-  , prepareNarrowingOver
+  , EditVerdict (..)
+  , judgeRemoval
+  , judgeNarrowing
+  , judgeRemovalOver
+  , judgeNarrowingOver
   , rebuildCell
   , chargeEdit
 
@@ -47,7 +47,7 @@ import Hetoimasia.Terrain.Palette (Palette)
 import Hetoimasia.Terrain.Residency
 import Hetoimasia.Terrain.Resident
 import Hetoimasia.Terrain.Segment (segmentMetadataBytes, segmentPayloadBytes)
-import Hetoimasia.Terrain.Shape (CornerMask, cornerMaskValue)
+import Hetoimasia.Terrain.Shape (CornerMask)
 import Hetoimasia.Terrain.Source (Source)
 import Hetoimasia.Terrain.Generated (GroundFailure, HeldSource)
 import Hetoimasia.Terrain.Runtime.Backed.LoadJob (chargeEdit, checkPieces, columnsSegmentStats, regionLevelsInteger, runJob)
@@ -85,90 +85,57 @@ columnDemands column range = traverse piece [first .. final]
       cover ← either (Left . show) Right (coverageBox lx (lx + 1) ly (ly + 1) (fromInteger zLo) (fromInteger zHi))
       Right (RegionDemand (RegionCoord rx ry (fromInteger rz)) cover False)
 
--- | The staged result of a removal, ready to publish. Nothing in it has been
--- published: the owner publishes it, with the success settlement, in one
--- transaction. It holds the content change only. The resident detail is rebuilt
--- from the current residency inside the commit ('rebuildCell'), because loads
--- and evictions may change residency while the commit waits for its grant.
-data Prepared = Prepared
-  { preparedChanged ∷ !Bool
-  , preparedChanges ∷ !Changes
-  , -- | The removed interval as retained changes of its own, to join the changed
-    -- region's working set. Built here, where a failure is an ordinary refusal,
-    -- so that nothing fallible is left for after the commit has mutated.
-    preparedWorking ∷ !Changes
-  , -- | The retained-edit bytes the removal adds. Coalescing can make the real
-    -- retained size shrink; the model accounts retained bytes monotonically, so
-    -- a decrease is reported as zero added bytes (conservative).
-    preparedRetained ∷ !Word64
-  }
+-- | What a removal or a narrowing is over the cell as it was read: all that is kept of the edit while it is staged. The changes it was
+-- decided from end with its preparation. The slot plans the edit again from the store, and the resident detail is rebuilt from the
+-- current residency inside the commit ('rebuildCell'), because loads and evictions may change residency while the commit waits for its
+-- grant.
+data EditVerdict
+  = -- | The cell changes.
+    EditChanges
+  | -- | It does not: a removal of air, or a narrowing whose observed cell is not the cell now.
+    EditKeeps
+  deriving stock (Eq, Show)
 
--- | Remove a whole cell from source plus changes. Removing air changes nothing.
+-- | Judge the removal of a whole cell from source plus changes. Removing air changes nothing.
 -- Total: it returns a typed refusal and builds no partial value.
-prepareRemoval ∷ ChangeLimits → Source → Changes → TileCoord → Either String Prepared
-prepareRemoval limits source changes tile = removedOf limits changes tile (removeCell limits source tile changes)
+judgeRemoval ∷ ChangeLimits → Source → Changes → TileCoord → Either String EditVerdict
+judgeRemoval limits source changes tile = removalVerdict (removeCell limits source tile changes)
 
--- | 'prepareRemoval' over a function source held with its chunks, read by the kernel's removal over function ground: the
--- 'GroundFailure' a read of the tile meets, or the prepared removal.
-prepareRemovalOver ∷ ChangeLimits → HeldSource s → Changes → TileCoord → Either GroundFailure (Either String Prepared)
-prepareRemovalOver limits ground changes tile = removedOf limits changes tile <$> removeCell limits ground tile changes
+-- | 'judgeRemoval' over a function source held with its chunks, read by the kernel's removal over function ground: the
+-- 'GroundFailure' a read of the tile meets, or the verdict.
+judgeRemovalOver ∷ ChangeLimits → HeldSource s → Changes → TileCoord → Either GroundFailure (Either String EditVerdict)
+judgeRemovalOver limits ground changes tile = removalVerdict <$> removeCell limits ground tile changes
 
--- | A removal prepared from the kernel's outcome.
-removedOf ∷ ChangeLimits → Changes → TileCoord → Either ChangeError RemoveOutcome → Either String Prepared
-removedOf limits changes tile removed = do
-  outcome ← either (Left . show) Right removed
-  if not (removeChanged outcome)
-    then Right (Prepared False changes emptyChanges 0)
-    else do
-      let TileCoord x y z = tile
-          column = Column x y
-          level = toInteger (axisValue z)
-      range ← either (Left . show) Right (mkZRange level (level + 1))
-      working ← either (Left . show) Right (changesFromIntervals limits [(column, range)])
-      let changes' = removeResult outcome
-          before = changesBytes changes
-          after = changesBytes changes'
-      Right
-        Prepared
-          { preparedChanged = True
-          , preparedChanges = changes'
-          , preparedWorking = working
-          , preparedRetained = if after > before then fromIntegral (after - before) else 0
-          }
-
--- | Narrow a cell the caller observed, from source plus changes. When the current cell is not the observed one (a duplicate, a
--- changed or a removed cell) nothing changes ('preparedChanged' is false): the arbitration settles that request stale at the
--- revision it finds, in admission order, as a removal of air commits unchanged. A pair that is no narrowing or a result over the
--- run limit is a typed refusal; nothing partial is built. A success always changes the cell.
-prepareNarrowing ∷ ChangeLimits → Source → Changes → TileCoord → Cell → CornerMask → Either String Prepared
-prepareNarrowing limits source changes tile expected target = narrowedOf limits changes tile target (narrowCell limits source tile expected target changes)
-
--- | 'prepareNarrowing' over a function source held with its chunks, read by the kernel's narrowing over function ground: the
--- 'GroundFailure' a read of the tile meets, or the prepared narrowing.
-prepareNarrowingOver ∷ ChangeLimits → HeldSource s → Changes → TileCoord → Cell → CornerMask → Either GroundFailure (Either String Prepared)
-prepareNarrowingOver limits ground changes tile expected target = narrowedOf limits changes tile target <$> narrowCell limits ground tile expected target changes
-
--- | A narrowing prepared from the kernel's outcome.
-narrowedOf ∷ ChangeLimits → Changes → TileCoord → CornerMask → Either NarrowError Changes → Either String Prepared
-narrowedOf limits changes tile target narrowed = case narrowed of
-  Left StaleObservation → Right (Prepared False changes emptyChanges 0)
+-- | The verdict of the kernel's outcome, decided before it is returned: an answer in hand holds nothing of the outcome or its overlay,
+-- which the credits of the preparation cover only until its safe point.
+removalVerdict ∷ Either ChangeError RemoveOutcome → Either String EditVerdict
+removalVerdict = \case
   Left refusal → Left (show refusal)
-  Right changes' → do
-    let TileCoord x y z = tile
-        column = Column x y
-        level = toInteger (axisValue z)
-        tag = if cornerMaskValue target == 0 then ReplaceAir else ReplaceMask target
-    range ← either (Left . show) Right (mkZRange level (level + 1))
-    working ← either (Left . show) Right (changesFromReplacements limits [(column, range, tag)])
-    let before = changesBytes changes
-        after = changesBytes changes'
-    Right
-      Prepared
-        { preparedChanged = True
-        , preparedChanges = changes'
-        , preparedWorking = working
-        , preparedRetained = if after > before then fromIntegral (after - before) else 0
-        }
+  Right outcome
+    | removeChanged outcome → Right EditChanges
+    | otherwise → Right EditKeeps
+
+-- | Judge the narrowing of a cell the caller observed, from source plus changes. When the current cell is not the observed one (a
+-- duplicate, a changed or a removed cell) nothing changes ('EditKeeps'): the arbitration settles that request stale at the
+-- revision it finds, in admission order, as a removal of air commits unchanged. A pair that is no narrowing or a result over the
+-- run limit is a typed refusal; nothing partial is built. A success always changes the cell. 'Nothing' observed is a cell the arena
+-- cannot hold: no cell is that one, so nothing changes either.
+judgeNarrowing ∷ ChangeLimits → Source → Changes → TileCoord → Maybe Cell → CornerMask → Either String EditVerdict
+judgeNarrowing limits source changes tile observed target =
+  narrowingVerdict (maybe (Left StaleObservation) (\expected → narrowCell limits source tile expected target changes) observed)
+
+-- | 'judgeNarrowing' over a function source held with its chunks, read by the kernel's narrowing over function ground: the
+-- 'GroundFailure' a read of the tile meets, or the verdict.
+judgeNarrowingOver ∷ ChangeLimits → HeldSource s → Changes → TileCoord → Maybe Cell → CornerMask → Either GroundFailure (Either String EditVerdict)
+judgeNarrowingOver limits ground changes tile observed target =
+  narrowingVerdict <$> maybe (Right (Left StaleObservation)) (\expected → narrowCell limits ground tile expected target changes) observed
+
+-- | The verdict of the kernel's outcome, decided before it is returned as a removal's is ('removalVerdict').
+narrowingVerdict ∷ Either NarrowError Changes → Either String EditVerdict
+narrowingVerdict = \case
+  Left StaleObservation → Right EditKeeps
+  Left refusal → Left (show refusal)
+  Right changed → changed `seq` Right EditChanges
 
 -- | What a replacement is over the cells as they were read. It is decided in this order: an observation that differs,
 -- then no change, then the detour test.

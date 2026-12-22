@@ -1,31 +1,25 @@
--- | Cells of four materials in a live function arena, for the examples that read them: no public request can name one, so an entry
--- of a replacement names a marker, an ordinary cell, and the port of the service says which cell the marker stands for
--- ('Hetoimasia.Terrain.Runtime.Backed.Port.exactCell'). The request is admitted, reserved, planned and published as any other, and what
--- the store takes is a cell the kernel's own constructor validated.
+-- | Cells of four materials in a live function arena opened to accept them, for the examples that write and read them.
 module Test.TerrainRuntime.ExactCells
   ( fourCorners
-  , marker
-  , fundedPort
-  , permitting
-  , fundedOnly
+  , accepting
+  , openAccepting
   , withMore
   , placeCells
+  , Many (..)
+  , manyName
+  , manyMaterials
   ) where
 
 import Control.DeepSeq (NFData (..))
 import Control.Monad (forM_, void)
-import qualified Data.Text as Text
 import Data.Text (Text)
 import Data.Word (Word8)
-import Hetoimasia.Terrain.Cell (Cell (..), CornerFill (..), MaterialId, materialIdString, mkCornerCell, mkMaterialId)
+import Hetoimasia.Terrain.Cell (Cell (..), CornerFill (..), MaterialId, mkCornerCell, mkMaterialId)
 import Hetoimasia.Terrain.Generated (GeneratorSpec (..), Stretch (..))
 import Hetoimasia.Terrain.Runtime
-import Hetoimasia.Terrain.Runtime.Backed.Port (ExactPort (..), StoragePort (..))
 import Hetoimasia.Terrain.Runtime.Receipt (ReceiptEntry (..), mkOperationId, mkReceiptRequest)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Format (ExactCorners (..))
-import Hetoimasia.Terrain.Shape (Corner (..), mkCornerMask)
-import Test.TerrainRuntime.Fixtures (expectSuccess, okOf, tile)
-import Text.Read (readMaybe)
+import Hetoimasia.Terrain.Shape (Corner (..))
+import Test.TerrainRuntime.Fixtures (expectSuccess, groundSpec, okOf, tile)
 
 named ∷ String → MaterialId
 named = either (error . show) id . mkMaterialId
@@ -35,33 +29,24 @@ named = either (error . show) id . mkMaterialId
 fourCorners ∷ Int → Cell
 fourCorners n = either (error . show) id (mkCornerCell [(NorthWest, named "ash", PartialCorner n), (NorthEast, named "clay", PartialCorner 5), (SouthEast, named "slate", PartialCorner 9), (SouthWest, named "chalk", PartialCorner 13)])
 
--- | The ordinary cell a request names for 'fourCorners' of this number.
-marker ∷ Int → Cell
-marker n = CornerSolid (named ("marker-" <> show n)) (either (error . show) id (mkCornerMask 15))
+-- | A service that sets aside what arenas opened to accept exact corner contents take.
+accepting ∷ Config → Config
+accepting config = config {configFundExactCorners = True}
 
--- | A port that funds exact corner contents and gives the arenas of the names it accepts the permission to hold them.
-permitting ∷ (Text → Bool) → StoragePort → StoragePort
-permitting accepts port = port {spExact = ExactPort True (\name → if accepts name then AcceptExactCorners else RefuseExactCorners) (const stands)}
-  where
-    stands cell = case cell of
-      CornerSolid material _ | Just n ← Text.stripPrefix "marker-" (Text.pack (materialIdString material)) >>= readMaybe . Text.unpack → fourCorners n
-      _ → cell
+-- | A client with an arena of this name over this ground, opened to accept them.
+openAccepting ∷ (Bounded m, Enum m, NFData m) ⇒ Service → Text → GeneratorSpec m → IO (Client, ArenaLease)
+openAccepting svc name spec = do
+  client ← okOf (registerClient svc)
+  lease ← okOf (openGeneratedArenaCorners svc client name spec AcceptExactCorners defaultOpenOptions) >>= await svc >>= expectSuccess
+  pure (client, lease)
 
--- | Every arena may hold them.
-fundedPort ∷ StoragePort → StoragePort
-fundedPort = permitting (const True)
-
--- | The arena's permission without the service's set-aside.
-fundedOnly ∷ Bool → StoragePort → StoragePort
-fundedOnly funded port = let port' = fundedPort port in port' {spExact = (spExact port') {exactFunded = funded}}
-
--- | A generator's materials, and those 'fourCorners' and 'marker' name, which its ground never has.
+-- | A generator's materials, and those 'fourCorners' names, which its ground never has.
 data Also m = Own !m | Extra !Word8
   deriving stock (Eq, Show)
 
 -- | The names of the added materials, in the order of their numbers.
 extras ∷ [String]
-extras = ["ash", "clay", "slate", "chalk"] <> ["marker-" <> show n | n ← [1 .. 4 ∷ Int]]
+extras = ["ash", "clay", "slate", "chalk"]
 
 instance (Bounded m, Enum m) ⇒ Bounded (Also m) where
   minBound = Own minBound
@@ -84,7 +69,7 @@ instance NFData m ⇒ NFData (Also m) where
     Own m → rnf m
     Extra n → rnf n
 
--- | The same ground of a generator that also holds the materials of 'fourCorners' and 'marker': a replacement names only materials its
+-- | The same ground of a generator that also holds the materials of 'fourCorners': a replacement names only materials its
 -- arena holds.
 withMore ∷ GeneratorSpec m → GeneratorSpec (Also m)
 withMore spec =
@@ -102,6 +87,29 @@ withMore spec =
     also = \case
       AirStretch n → AirStretch n
       SolidStretch n m shape → SolidStretch n (Own m) shape
+
+-- | One of the 4,095 materials an arena can declare at most.
+newtype Many = Many Int
+  deriving newtype (Eq, Enum, NFData)
+
+instance Bounded Many where
+  minBound = Many 0
+  maxBound = Many 4094
+
+manyName ∷ Many → String
+manyName (Many i) = "m" <> show i
+
+-- | The ground of 'groundSpec', of the first of them.
+manyMaterials ∷ GeneratorSpec Many
+manyMaterials =
+  GeneratorSpec
+    { genMaterialName = manyName
+    , genBelowMaterial = minBound
+    , genLowest = genLowest groundSpec
+    , genHighest = genHighest groundSpec
+    , genSkyLevel = genSkyLevel groundSpec
+    , genChunk = \at → let chunk = genChunk groundSpec at in \x y → map (\case AirStretch n → AirStretch n; SolidStretch n _ shape → SolidStretch n minBound shape) (chunk x y)
+    }
 
 -- | Write these cells, two at a time, each entry with the cell the arena holds there now: the operations are numbered from the first given.
 placeCells ∷ Service → ArenaLease → Integer → [((Integer, Integer, Integer), Cell, Cell)] → IO ()

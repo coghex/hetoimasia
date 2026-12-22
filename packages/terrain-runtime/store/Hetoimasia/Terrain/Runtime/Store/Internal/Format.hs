@@ -255,9 +255,10 @@ data StoreIdentity = StoreIdentity
 -- store over a function's ground: nothing derives it, not from a palette nor from what a history lacks. It is part of the store's identity,
 -- so a window, its facts, a reader's pin, a plan and a transaction of one store are refused by a store that differs in it alone.
 data ExactCorners
-  = -- | A recipe's store, and that of every arena a client can open: such a run is refused before it is planned, and its bytes are malformed.
+  = -- | A recipe's store, and that of every function arena not opened to accept them: such a run is refused before it is planned, and its
+    -- bytes are malformed.
     RefuseExactCorners
-  | -- | A function source's store whose every reader takes such contents, in a service that sets aside what they hold. No client can open one yet.
+  | -- | A function source's store whose arena was opened to accept them, in a service that sets aside what they hold.
     AcceptExactCorners
   deriving stock (Eq, Show)
 
