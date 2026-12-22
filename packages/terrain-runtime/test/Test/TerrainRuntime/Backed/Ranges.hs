@@ -201,8 +201,13 @@ spec = describe "What a request keeps of a column" $ do
     withServiceUsing defaultConfig alwaysAdmitting probe $ \svc → do
       atomically (writeTVar svcRef (Just svc))
       lease ← dug svc
+      -- the credit sampled is the whole service's, so the surface measured must start no load: a load of a region below may still be
+      -- reading when the surface's next step is prepared, and its read holds a credit of its own. A column read over the levels the
+      -- surface asks for is answered only once each of their regions is resident (an earlier surface would not do: it gives up its
+      -- interest in the regions below the level it finds, and their loads with it)
+      _ ← okOf (columnAt svc lease (column 3 3) (range (-1) 72)) >>= bounded . await svc >>= expectSuccess
       waitDrain (backedQuiescentSTM svc >>= check)
-      atomically (writeTVar windows [])
+      atomically (writeTVar seen [] >> writeTVar windows [])
       baseline ← A.lgCachePinned <$> atomically (inspectEditBankSTM svc)
       answer ← okOf (surfaceAt svc lease (column 3 3)) >>= bounded . await svc >>= expectSuccess
       fmap (axisValue . occupiedLevel) (surfaceTop answer) `shouldBe` Just 6
