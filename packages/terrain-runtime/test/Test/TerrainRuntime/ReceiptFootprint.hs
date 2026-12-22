@@ -5,19 +5,17 @@ module Test.TerrainRuntime.ReceiptFootprint (spec) where
 
 import Data.Word (Word64)
 import Control.Concurrent.STM
-import Control.DeepSeq (NFData)
 import Control.Exception (evaluate)
 import Control.Monad (forM, forM_, void, unless, when)
 import Data.Maybe (fromMaybe)
 import Hetoimasia.Terrain.Cell (Cell (..), CornerFill (..), MaterialId, mkCornerCell, mkMaterialId)
-import Hetoimasia.Terrain.Generated (GeneratorSpec (..), Stretch (..))
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Receipt
 import Hetoimasia.Terrain.Runtime.Settlement
 import Hetoimasia.Terrain.Shape (Corner (..), mkCornerMask)
 import Test.Hspec
-import Test.TerrainRuntime.ExactCells (accepting, fourCorners, openAccepting, placeCells, withMore)
+import Test.TerrainRuntime.ExactCells (Many (..), accepting, fourCorners, manyMaterials, manyName, openAccepting, placeCells, withMore)
 import Test.TerrainRuntime.Fixtures
 import Test.TerrainRuntime.Heap (Retained (..), retainedBy)
 import Test.TerrainRuntime.Usage (chargedOf, disagreements, heldOf, usageSTM, withRetained)
@@ -181,29 +179,6 @@ spec = describe "An arena's full receipt table, measured" $ do
 
 named ∷ String → MaterialId
 named = either (error . show) id . mkMaterialId
-
--- | One of the 4,095 materials an arena can declare at most.
-newtype Many = Many Int
-  deriving newtype (Eq, Enum, NFData)
-
-instance Bounded Many where
-  minBound = Many 0
-  maxBound = Many 4094
-
-manyName ∷ Many → String
-manyName (Many i) = "m" <> show i
-
--- | The ground of 'groundSpec', of the first of them.
-manyMaterials ∷ GeneratorSpec Many
-manyMaterials =
-  GeneratorSpec
-    { genMaterialName = manyName
-    , genBelowMaterial = minBound
-    , genLowest = genLowest groundSpec
-    , genHighest = genHighest groundSpec
-    , genSkyLevel = genSkyLevel groundSpec
-    , genChunk = \at → let chunk = genChunk groundSpec at in \x y → map (\case AirStretch n → AirStretch n; SolidStretch n _ shape → SolidStretch n minBound shape) (chunk x y)
-    }
 
 -- | A cell of four partial corners, each a material of its own from the end of the palette; cells of different numbers share none.
 largest ∷ Int → Integer → Cell

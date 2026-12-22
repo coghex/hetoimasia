@@ -1684,8 +1684,6 @@ decide editStep svc st rid = \case
     cid <- first' ShortRefused (clientOf svc client st)
     checkName name
     when (Map.member name (stateNames st)) (Left (ShortFailed NameInUse))
-    -- an arena whose cells may hold exact corner contents is opened only by a service that set aside what they take
-    when (exact == AcceptExactCorners && not (R.limitsFundExactCorners (R.modelLimits (stateModel st)))) (Left (ShortRefused (RefusedInvalid "the service sets nothing aside for exact corner contents")))
     when (arenaUse st >= configMaxArenas config) (Left (ShortRefused (RefusedBusy BusyArenas)))
     when (leaseUse >= configMaxLeases config) (Left (ShortRefused (RefusedBusy BusyLeases)))
     forM_ (capacityRefusal config st True) (Left . busyWhy)

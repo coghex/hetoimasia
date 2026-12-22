@@ -123,14 +123,17 @@ openGeneratedArenaWithOptions svc ep client name spec = openGeneratedArenaWithCo
 -- | 'openGeneratedArenaWithOptions', saying whether edits of the arena may name exact corner contents
 -- ('Hetoimasia.Terrain.Cell.CornerExact'). An arena opened with 'AcceptExactCorners' takes them in a replacement's cells and a
 -- narrowing's observation, through every lease on it and for as long as it is open; any other refuses such a request whole. A service
--- that does not fund them ('configFundExactCorners') refuses the accepting open ('RefusedInvalid'), and no request exists. Only a
--- function arena has the choice: a recipe's never accepts them.
+-- that does not fund them ('configFundExactCorners') refuses the accepting open ('RefusedInvalid') before it evaluates anything
+-- of the generator or looks at the name, and no request exists. Only a function arena has the choice: a recipe's never accepts them.
 openGeneratedArenaWithCorners ∷ (Bounded m, Enum m, NFData m) ⇒ Service → Endpoint → Client → Text → GeneratorSpec m → ExactCorners → OpenOptions → IO (Either Refused Request)
 openGeneratedArenaWithCorners svc ep client name spec exact options = case openStoreConfig svc options of
   Left why → pure (Left (RefusedInvalid why))
   Right store
     | R.limitChunkBytes (configLimits (serviceConfig svc)) < fromIntegral maxPackedChunkBytes →
         pure (Left (RefusedInvalid "the service's limits give a chunk less than the largest packed chunk"))
+    -- an arena whose cells may hold exact corner contents is opened only by a service that set aside what they take
+    | exact == AcceptExactCorners && not (configFundExactCorners (serviceConfig svc)) →
+        pure (Left (RefusedInvalid "the service sets nothing aside for exact corner contents"))
     | otherwise → do
         made ← tryNonAsync (evaluate (withGenerated spec Left (Right . Made)) >>= either (pure . Left) (\(Made source) → Right (Made source) <$ forced source))
         ground ← case made of

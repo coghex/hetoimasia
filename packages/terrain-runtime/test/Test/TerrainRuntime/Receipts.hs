@@ -17,14 +17,16 @@ import Hetoimasia.Terrain.Shape (Corner (..), mkCornerMask)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, decomposeTile)
 import Hetoimasia.Terrain.Discovery (Capacity (..), DiscoveryLimits, DiscoverySpec (..), minimumRetainedBytes, mkDiscoveryLimits)
 import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..))
+import Hetoimasia.Terrain.Palette (emptyPalette, internMaterial, packCell, packedBits)
 import Hetoimasia.Terrain.Residency (ArenaId (..), LimitsSpec (..), Revision (..), modelJobs, modelRegions, regionCoord)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Receipt
 import Hetoimasia.Terrain.Runtime.Settlement
+import Hetoimasia.Terrain.Runtime.Store.Internal.Records (cellLanes)
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (NativeOp (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (Errno (..))
 import Test.Hspec
-import Test.TerrainRuntime.ExactCells (accepting, fourCorners, openAccepting, withMore)
+import Test.TerrainRuntime.ExactCells (Many (..), accepting, fourCorners, manyMaterials, manyName, openAccepting, withMore)
 import Test.TerrainRuntime.Fixtures
 import qualified Test.TerrainRuntime.Storage.Harness as H
 
@@ -202,6 +204,24 @@ spec = describe "An arena's edit receipts" $ do
       revisionOf svc lease >>= (`shouldBe` Revision 2)
       acknowledgeReceipt svc attached (op 2) >>= (`shouldBe` Right Acknowledged)
       replaced svc lease 2 (requestOf 2 [entry solidAt (fourCorners 3) (fourCorners 4)]) >>= (`shouldBe` Right (answer 2 3 True))
+      settleChecks svc
+
+  it "tells an ordinary cell from the exact contents whose lanes are its packed value" $ do
+    let first = materialOf (manyName (Many 0))
+        ordinary = CornerSolid first (either (error . show) id (mkCornerMask 1))
+        exact = either (error . show) id (mkCornerCell [(NorthWest, materialOf (manyName (Many 16)), FullCorner), (NorthEast, first, FullCorner)])
+        -- the arena's materials have the indices 1, 2, ... in the order its generator declares them
+        palette = foldl (\p n → either (error . show) snd (internMaterial (materialOf (manyName (Many n))) p)) emptyPalette [0 .. 16]
+    (fromIntegral . packedBits <$> either (const Nothing) Just (packCell palette ordinary)) `shouldBe` cellLanes palette exact
+    withService (accepting defaultConfig) $ \svc → do
+      (_, lease) ← openAccepting svc "main" manyMaterials
+      let one observed final = [ReceiptEntry (tileOf airAt) observed final]
+      forM_ [(1, 0, Air, ordinary, exact), (2, 1, ordinary, exact, ordinary)] $ \(n, revision, observed, final, other) → do
+        let settled = answer n (fromInteger n) True
+        replaced svc lease n (requestOf revision (one observed final)) >>= (`shouldBe` Right settled)
+        replaced svc lease n (requestOf revision (one observed other)) >>= (`shouldBe` Left (Failed IdentityConflict))
+        replaced svc lease n (requestOf revision (one observed final)) >>= (`shouldBe` Right settled)
+        cellNow svc lease airAt >>= (`shouldBe` final)
       settleChecks svc
 
   it "refuses a fresh identity when the table is full, and still replays and acknowledges" $

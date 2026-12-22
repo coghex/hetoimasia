@@ -16,6 +16,7 @@ import Hetoimasia.Terrain.Coordinate (decomposeTile, mkLocalCoord)
 import Hetoimasia.Terrain.Query (QueryLimits (..), defaultQueryLimits)
 import Hetoimasia.Terrain.Cell (Cell (..))
 import Hetoimasia.Terrain.Changes (gatheredColumnFoldBytes, gatheredOverheadBytes, gatheredStepBytes)
+import Hetoimasia.Terrain.Generated (GeneratorSpec (..))
 import Hetoimasia.Terrain.Residency (ArenaId (..), RegionDemand (..), RegionInfo (..), Revision (..), coverageTile, modelJobs, modelRegions)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Settlement
@@ -798,10 +799,13 @@ spec = describe "The backed terrain service" $ do
       withService defaultConfig $ \svc → do
         client ← okOf (registerClient svc)
         let accounts = atomically ((,) <$> inspectRetainedChargesSTM svc <*> (censusRequests <$> inspectCensusSTM svc))
-        atStart ← fst <$> accounts
-        refused ← openGeneratedArenaCorners svc client "main" groundSpec AcceptExactCorners defaultOpenOptions
-        refusedWith refused `shouldBe` Just (RefusedInvalid "the service sets nothing aside for exact corner contents")
-        accounts >>= (`shouldSatisfy` \(charges, requests) → charges == atStart && null requests)
+        void (okOf (openWith svc client "taken" Nothing) >>= await svc >>= expectSuccess)
+        atStart ← accounts
+        -- a name in use and a generator that is refused or throws change nothing: neither is looked at
+        forM_ [("main", groundSpec), ("taken", groundSpec), ("main", groundSpec {genLowest = 200}), ("main", groundSpec {genMaterialName = \_ → error "a name was asked for"})] $ \(name, spec') → do
+          refused ← openGeneratedArenaCorners svc client name spec' AcceptExactCorners defaultOpenOptions
+          refusedWith refused `shouldBe` Just (RefusedInvalid "the service sets nothing aside for exact corner contents")
+        accounts >>= (`shouldBe` atStart)
         -- the name is free
         void (okOf (openWith svc client "main" Nothing) >>= await svc >>= expectSuccess)
         settleChecks svc

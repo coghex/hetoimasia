@@ -5,6 +5,9 @@ module Test.TerrainRuntime.ExactCells
   , openAccepting
   , withMore
   , placeCells
+  , Many (..)
+  , manyName
+  , manyMaterials
   ) where
 
 import Control.DeepSeq (NFData (..))
@@ -16,7 +19,7 @@ import Hetoimasia.Terrain.Generated (GeneratorSpec (..), Stretch (..))
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Receipt (ReceiptEntry (..), mkOperationId, mkReceiptRequest)
 import Hetoimasia.Terrain.Shape (Corner (..))
-import Test.TerrainRuntime.Fixtures (expectSuccess, okOf, tile)
+import Test.TerrainRuntime.Fixtures (expectSuccess, groundSpec, okOf, tile)
 
 named ∷ String → MaterialId
 named = either (error . show) id . mkMaterialId
@@ -84,6 +87,29 @@ withMore spec =
     also = \case
       AirStretch n → AirStretch n
       SolidStretch n m shape → SolidStretch n (Own m) shape
+
+-- | One of the 4,095 materials an arena can declare at most.
+newtype Many = Many Int
+  deriving newtype (Eq, Enum, NFData)
+
+instance Bounded Many where
+  minBound = Many 0
+  maxBound = Many 4094
+
+manyName ∷ Many → String
+manyName (Many i) = "m" <> show i
+
+-- | The ground of 'groundSpec', of the first of them.
+manyMaterials ∷ GeneratorSpec Many
+manyMaterials =
+  GeneratorSpec
+    { genMaterialName = manyName
+    , genBelowMaterial = minBound
+    , genLowest = genLowest groundSpec
+    , genHighest = genHighest groundSpec
+    , genSkyLevel = genSkyLevel groundSpec
+    , genChunk = \at → let chunk = genChunk groundSpec at in \x y → map (\case AirStretch n → AirStretch n; SolidStretch n _ shape → SolidStretch n minBound shape) (chunk x y)
+    }
 
 -- | Write these cells, two at a time, each entry with the cell the arena holds there now: the operations are numbered from the first given.
 placeCells ∷ Service → ArenaLease → Integer → [((Integer, Integer, Integer), Cell, Cell)] → IO ()
