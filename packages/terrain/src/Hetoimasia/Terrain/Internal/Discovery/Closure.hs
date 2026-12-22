@@ -67,7 +67,7 @@ import Data.Word (Word64)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, isJust)
 import Hetoimasia.Terrain.Cell (Cell (..), Column (..), cellShapeKey)
-import Hetoimasia.Terrain.Changes (CellReplacement (..), emptyChanges, resolveReplacements)
+import Hetoimasia.Terrain.Changes (CellReplacement (..), emptyChanges, maxRecipeReplacedCells, resolveReplacements)
 import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisValue)
 import Hetoimasia.Terrain.Geometry (FaceKind (..))
 import Hetoimasia.Terrain.Internal.Cell (bottomLevel, topExclusive)
@@ -271,13 +271,14 @@ hashed = foldl' (\h c → (h `xor` fromIntegral (ord c)) * 1099511628211) 146959
 
 -- | Put a replacement of one or two observed cells to 'stageReplacement', and start a preparation
 -- when it answers 'MaySeal'. A certified, malformed, stale or unchanged request has exactly that
--- entry's answer.
+-- entry's answer. A closure's inputs are at most 'maxRecipeReplacedCells' whatever the ground, so a request of more is
+-- 'PlaceInvalid' here even over a function source, whose three cells 'stageReplacement' itself takes.
 beginClosure ∷ Env → Header → Provider → Allowance → [CellReplacement] → Either Refusal ClosureOutcome
 beginClosure env hdr prov allow entries = fst (beginClosureTraced env hdr prov allow entries)
 
 -- | 'beginClosure' and the records the provider answered it.
 beginClosureTraced ∷ Env → Header → Provider → Allowance → [CellReplacement] → (Either Refusal ClosureOutcome, ReadSet)
-beginClosureTraced env hdr prov allow entries = case stageReplacementTraced env hdr prov allow entries of
+beginClosureTraced env hdr prov allow entries = if not (null (drop maxRecipeReplacedCells entries)) then (Right (ClosureDecided PlaceInvalid), noReads) else case stageReplacementTraced env hdr prov allow entries of
   (Left refusal, rs) → (Left refusal, rs)
   -- only a recipe answers 'MaySeal': over a function source a replacement never rebuilds
   (Right MaySeal, rs) → case envRecipe env of
@@ -358,7 +359,7 @@ stepClosureWithin most env hdr prov0 work allow = case envRecipe env of
       CapacityObligations → limitPendingObligations limits
 
 -- | The whole preparation in one call, over records held in memory and one allowance for each step.
--- The outcome is 'stageReplacement''s for every request it does not answer 'MaySeal', and never
+-- The outcome is 'stageReplacement''s for every request of one or two cells it does not answer 'MaySeal', and never
 -- 'MaySeal'.
 stageClosure ∷ Env → Header → Provider → Allowance → [CellReplacement] → Either Refusal PlaceOutcome
 stageClosure env hdr prov allow entries = beginClosure env hdr prov allow entries >>= \case

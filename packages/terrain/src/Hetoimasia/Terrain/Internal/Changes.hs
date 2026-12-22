@@ -38,6 +38,8 @@ module Hetoimasia.Terrain.Internal.Changes
   , retainFinal
   , isPayloadRun
   , isExactRun
+  , maxReplacedCells
+  , maxRecipeReplacedCells
   ) where
 
 import Data.Bits ((.&.))
@@ -48,6 +50,14 @@ import Hetoimasia.Terrain.Internal.Cell (Cell (..), Column, Occupant (..), cellO
 import Hetoimasia.Terrain.Internal.Interval (IntervalMap, Span, spanAt)
 import Hetoimasia.Terrain.Internal.Overlay
 import Hetoimasia.Terrain.Internal.Shape (cornerMaskValue, mkCornerMask)
+
+-- | The most cells one replacement may name over a function source, its source cell counted.
+maxReplacedCells ∷ Int
+maxReplacedCells = 3
+
+-- | The most over a recipe, whose replacements may need a certificate or a closure, both made for a pair.
+maxRecipeReplacedCells ∷ Int
+maxRecipeReplacedCells = 2
 
 -- | A rewrite of one level range's retained value.
 data Rewrite

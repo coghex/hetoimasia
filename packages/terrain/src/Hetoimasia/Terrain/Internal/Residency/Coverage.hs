@@ -243,7 +243,7 @@ removalResidentGrowthBytes = segmentPayloadBound - 2
 
 -- | The same for each cell an edit writes in an arena whose cells may hold exact corner contents: beside the ordinary growth, a cell
 -- written with them adds its 8 bytes of lanes and, where its segment had none, the segment's 4-byte map and 16 bytes of metadata: 94.
--- Two such cells in one segment add the map and the metadata once, so two of these cover them.
+-- Several such cells in one segment add the map and the metadata once, so one of these for each covers them.
 exactEditResidentGrowthBytes ∷ Word64
 exactEditResidentGrowthBytes = removalResidentGrowthBytes + fromIntegral (exactDetailBytes 1) + exactMetadataBytes
 

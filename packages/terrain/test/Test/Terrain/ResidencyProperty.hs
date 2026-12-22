@@ -107,9 +107,11 @@ eventFor m (k, a, b) = case k `mod` 22 of
   0 → OpenArena (ArenaId (modelClock m + 1)) (Revision 0)
   1 → SubmitQuery fresh arena (revisionOf arena) [queryDemandFor m a b, queryDemandFor m (a + b) (a + 1)]
   2 → SubmitQuery fresh arena (revisionOf arena) [queryDemandFor m a b]
-  -- Some edits write two cells, in one region or two.
+  -- Some edits write two or three distinct cells, in one region or several, and some of those ask for their chunks.
   3
-    | b `mod` 5 == 4 → SubmitReplacement fresh arena (revisionOf arena) [(tileFor a b, False), (tileFor (a + b + 1) (b + 1), False)]
+    | b `mod` 5 == 4 →
+        SubmitReplacement fresh arena (revisionOf arena) $
+          take (2 + a `mod` 2) [(tileFor (a + i * (b + 1)) (b + i), figure > 0 && even (b + i)) | i ← [0 .. 2]]
     | otherwise → SubmitRemoval fresh arena (revisionOf arena) (tileFor a b) False
   4 → SetCameraDemand (ViewId (fromIntegral (a `mod` 2))) arena [queryDemandFor m b a, queryDemandFor m (b + 1) (a + 2)]
   5 → ClearCameraDemand (ViewId (fromIntegral (a `mod` 2)))
@@ -344,12 +346,13 @@ runSequence ∷ [(Int, Int, Int)] → (Either String Model, Stats)
 runSequence = runSequenceWith pressure
 
 -- | The same sequences under room for more concurrent work, where commits meet
--- queued and running jobs of their region far more often.
+-- queued and running jobs of their region far more often, and whose reserves hold a
+-- replacement of three cells: five regions a query.
 roomyPressure ∷ Limits
 roomyPressure =
   limitsWith $ \s →
     s
-      { specResidentBytes = 9400
+      { specResidentBytes = 12000
       , specEditBytes = 2048
       , specStagingBytes = 12000
       , specLoadJobs = 8
@@ -357,7 +360,7 @@ roomyPressure =
       , specPinsPerView = 2
       
       , specAgingQuanta = 2
-      , specQueryRegions = 2
+      , specQueryRegions = 5
       , specExtentX = 2
       , specExtentY = 1
       , specExtentZ = 6
@@ -397,7 +400,7 @@ nearSpec resident staging =
       }
 
 runSequenceWith ∷ Limits → [(Int, Int, Int)] → (Either String Model, Stats)
-runSequenceWith limits seeds = go (newModel limits) seeds (Stats 0 0 0 0 0 0 0 0 0 0 0 0 0)
+runSequenceWith limits seeds = go (newModel limits) seeds (Stats 0 0 0 0 0 0 0 0 0 0 0 0 0 0)
   where
     go m [] st = (settleEverything m >>= retireEverything, st)
     go m (s : rest) st =
@@ -426,12 +429,21 @@ data Stats = Stats
   , oracleExhausted ∷ !Int
   , -- | Completions that made a chunk held.
     chunksHeld ∷ !Int
+  , -- | Commits of a replacement of three cells.
+    threeCells ∷ !Int
   }
   deriving stock (Eq, Show)
 
 tally ∷ Model → Event → Either Refusal Report → Stats → Stats
-tally prior event result st0 = withChunks (withOracle (tallyResult event result st0))
+tally prior event result st0 = withThree (withChunks (withOracle (tallyResult event result st0)))
   where
+    withThree st = case (committing, result) of
+      (Just rid, Right _) | [()] ← [() | r ← modelRequests prior, requestId r == rid, sum (map (coverageCells . snd) (requestEditCells r)) == 3] → st {threeCells = threeCells st + 1}
+      _ → st
+    committing = case event of
+      RemovalCommitted rid _ _ _ → Just rid
+      ReplacementCommitted rid _ _ _ → Just rid
+      _ → Nothing
     withChunks st = case (event, result) of
       (JobCompleted j _ _, Right report)
         | Published {} ← reportDecision report
@@ -1045,6 +1057,7 @@ spec = describe "Residency model properties" $ do
       , ("completed", completed, 200)
       , ("commits", committed, 40)
       , ("superseded", superseded, 1)
+      , ("commits of three cells", threeCells, 1)
       , ("acknowledged", acknowledged, 20)
       , ("replaced", replaced, 20)
       ]

@@ -70,6 +70,7 @@ import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Int (Int64)
 import Data.Word (Word64)
+import Hetoimasia.Terrain.Changes (maxReplacedCells)
 import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord, composeTile, decomposeTile, mkLocalCoord)
 import Hetoimasia.Terrain.Internal.Residency.Coverage
 import Hetoimasia.Terrain.Internal.Residency.Limits
@@ -142,7 +143,7 @@ data Event
     -- reservations, atomically. The flag says whether it asks for the generated chunk of the cell's region: the edit's
     -- interest then keeps the chunk, and the commit needs it held.
     SubmitRemoval !RequestId !ArenaId !Revision !TileCoord !Bool
-  | -- | Accept a replacement of one or two distinct cells: the demand of every region they lie in and, for each
+  | -- | Accept a replacement of one to three distinct cells ('maxReplacedCells'): the demand of every region they lie in and, for each
     -- cell, a removal's worst-case reservations, all or nothing. Each cell says whether it asks for its region's
     -- chunk; a region's demand asks when any of its cells does.
     SubmitReplacement !RequestId !ArenaId !Revision ![(TileCoord, Bool)]
@@ -877,10 +878,9 @@ run m = \case
     | wellShaped → submit m rid a rev (cellDemands tiles) (length tiles) False
     | otherwise → Left (Invalid EmptyDemand)
     where
-      wellShaped = case tiles of
-        [_] → True
-        [(x, _), (y, _)] → x /= y
-        _ → False
+      -- reads one entry past the cap, so a longer list is refused unread
+      wellShaped = not (null named) && length named <= maxReplacedCells && Set.size (Set.fromList named) == length named
+      named = map fst (take (maxReplacedCells + 1) tiles)
   SetCameraDemand v a demands → setCamera m v a demands
   ClearCameraDemand v → case Map.lookup v (mViews m) of
     Nothing → Left (Stale (UnknownView v))
@@ -1455,8 +1455,8 @@ submit m rid a rev demands written removal = do
     _ → Right ()
   arena ← liveArena m a
   if arRevision arena /= rev then Left (Stale (RevisionMismatch (arRevision arena) rev)) else Right ()
-  -- an edit of two cells is admitted only under limits whose explicit reserve holds it ('limitEditCells'), and may then
-  -- name its two regions whatever the query cap; limits too small for it refuse it from every state
+  -- an edit of several cells is admitted only under limits whose explicit reserve holds it ('limitEditCells'), and may then
+  -- name all its regions whatever the query cap; limits too small for it refuse it from every state
   if cells > max 1 most then Left (Invalid (EditTooLarge written most)) else Right ()
   checkDemand m (Just (max cells (limitQueryRegions (mLimits m)))) demands
   let count = fromIntegral (length demands)

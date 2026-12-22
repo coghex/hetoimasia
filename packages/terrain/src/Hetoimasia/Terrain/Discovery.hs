@@ -105,12 +105,12 @@
 --
 -- = Replacing observed cells
 --
--- 'stageReplacement' gives one or two observed cells their exact final cells in one candidate. Both
--- are resolved against one base, in either input order. A malformed request is refused from the
+-- 'stageReplacement' gives observed cells their exact final cells in one candidate: up to three over a function source, one or
+-- two over a recipe. All are resolved against one base, in any input order. A malformed request is refused from the
 -- request alone ('PlaceInvalid'), an observed cell that differs from the cell the records resolve is
 -- 'PlaceStale', a request whose final cells equal the resolved ones is 'PlaceUnchanged' (no
 -- candidate, obligation or revision), and only a matched request that changes a cell and adds solid
--- is put to the detour test. A record the provider has not supplied suspends the request.
+-- is put to the detour test, over a recipe alone. A record the provider has not supplied suspends the request.
 --
 -- /Exact corner contents./ Over a function source an observed or a final cell may hold them ('CornerExact'), and so may the
 -- runs the records keep: an observation matches only the same material and fill at every corner. A change of material or fill
@@ -138,8 +138,8 @@
 --
 -- = Closures
 --
--- 'beginClosure' answers exactly as 'stageReplacement' does for every request that entry does not
--- answer 'MaySeal', and writes no private record. For a 'MaySeal' request it starts a preparation
+-- 'beginClosure' answers exactly as 'stageReplacement' does for every request of one or two cells that entry does not
+-- answer 'MaySeal', and writes no private record; more cells are malformed to it, whatever the ground. For a 'MaySeal' request it starts a preparation
 -- that 'stepClosure' continues, one allowance at a time, until one candidate is complete
 -- ("Hetoimasia.Terrain.Internal.Discovery.Closure"); 'stageClosure' runs it whole. Between steps
 -- everything is in private records served by key ('WorkProvider'), which no query, plan, operation
@@ -323,6 +323,10 @@ module Hetoimasia.Terrain.Discovery
   , worstPlaceWrites
   , certificateScratchBytes
   , worstPlaceScratch
+  , placeReadsOf
+  , placeWritesOf
+  , placeDeltaBytesOf
+  , placeScratchOf
   , maxRecordBytes
   , headerBytes
   , minimumDeltaBytes

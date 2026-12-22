@@ -127,6 +127,18 @@ pairSpec = describe "certified replacements through the page-resident store" $ d
     cellsIn yardGround changes window `shouldBe` cellsIn yardGround (oracle yardGround emptyChanges (request emptyChanges)) window
     groundCell yardGround changes pile `shouldBe` stone
     groundCell yardGround changes support `shouldBe` stoneCorner 7
+  it "plans no third cell, which the staging of the same ground takes, for a replacement or a closure, and plans the pair" $
+    forM_ [yardRun, openRun yardGround] $ \run → do
+      let h = runH run
+          third = entry yardGround emptyChanges (tile 15 3 4) stone
+          planning plan entries = must (placeUnplanned h (\w → plan (runEnv run) (hStore h) w entries))
+      case stageReplacement (runEnv run) (retainedHeader (runRef run)) (retainedProvider (runRef run)) (allowanceOf (envLimits (runEnv run))) (third : request emptyChanges) of
+        Right (PlaceStaged _) → pure ()
+        other → expectationFailure ("the three cells were not staged: " <> show other)
+      forM_ [third : request emptyChanges, cycle (third : request emptyChanges)] $ \entries → do
+        planning planReplacement entries `shouldReturn` PlacedInvalid
+        planning planClosure entries `shouldReturn` PlacedInvalid
+      planning planReplacement (request emptyChanges) >>= (`shouldSatisfy` \case PlacedBy (Planned _) → True; _ → False)
   it "reloads the same cells, origins, knowledge and pending work after eviction, and replays one more ordinary edit of each kind" $ do
     run1 ← placed yardRun (request emptyChanges)
     pendingAfterPair ← pure (pendingObligations (retainedHeader (runRef run1)))
@@ -175,6 +187,14 @@ pairSpec = describe "certified replacements through the page-resident store" $ d
     (one, tokOne) ← staged [entry yardGround emptyChanges support stone, entry yardGround emptyChanges pile stone] >>= committedFor
     must (marksH one) `shouldReturn` Set.fromList [(1, 0, 0)]
     must (mapM (markedAt one tokOne) regions) `shouldReturn` [False, True, False, False]
+    -- a candidate of three cells, which the ground's staging makes, is refused by the count, and one prepared against another
+    -- revision for that, as a pair's is
+    let third = entry yardGround emptyChanges (tile 15 3 4) stone
+        planOn h cand = (\(planned, _, _) → planned) <$> must (fillWith h (\w → planEdit (hStore h) w cand))
+    triple ← staged (third : request emptyChanges)
+    pair ← staged (request emptyChanges)
+    planOn (runH yardRun) triple `shouldReturn` Refused (Invalid (Plan.TooManyCells 3))
+    forM_ [triple, pair] $ \cand → planOn one cand >>= (`shouldSatisfy` \case Refused (Stale _) → True; _ → False)
   it "stores alternating exact payloads at every level of a column, one placement after another" $ do
     let levels = [4 .. 9]
         cellAtLevel z = if even z then stone else slab

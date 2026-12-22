@@ -214,6 +214,7 @@ classifyPlanRefusal = \case
     Plan.ForeignArena → defect "the planner refused a valid candidate: ForeignArena"
     Plan.InconsistentRevisions → defect "the planner refused a valid candidate: InconsistentRevisions"
     Plan.TooManyUpdates n → defect ("the planner refused a valid candidate: TooManyUpdates " <> show n)
+    Plan.TooManyCells n → defect ("the planner refused a valid candidate: TooManyCells " <> show n)
     Plan.MalformedWrite key → defect ("the planner refused a valid candidate: MalformedWrite " <> show key)
     Plan.UnsupportedRecordKind → defect "the planner refused a candidate that holds a kind this format cannot encode"
     Plan.ChunkOverRecipe → defect "the planner was asked to plan a chunk over a recipe"

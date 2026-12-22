@@ -46,6 +46,10 @@ module Hetoimasia.Terrain.Internal.Discovery.Limits
   , worstPlaceWrites
   , certificateScratchBytes
   , worstPlaceScratch
+  , placeReadsOf
+  , placeWritesOf
+  , placeDeltaBytesOf
+  , placeScratchOf
   , maxRecordBytes
   , headerBytes
   , worstEdgeBytes
@@ -129,7 +133,11 @@ worstNarrowWrites = 3 + 4 + 1
 -- | The most cells a replacement reads: the union of the two clipped 3 × 3 × 3 neighbourhoods of its
 -- entries, two of them 27 cells each. The runs above and below an entry are among them.
 placeCellReads ∷ Int
-placeCellReads = 2 * 27
+placeCellReads = placeCellReadsOf 2
+
+-- | The same of @n@ entries: their neighbourhoods, disjoint at the most.
+placeCellReadsOf ∷ Int → Int
+placeCellReadsOf n = n * 27
 
 -- | The most records a replacement of two cells reads: the cell lookups, two root lookups for the
 -- knowledge of the voids it keeps, the four runs that flank the two entries and the eight
@@ -137,25 +145,54 @@ placeCellReads = 2 * 27
 -- among the cell lookups, so the figure is a ceiling the staging never needs; neither the size of the
 -- arena nor the height of a run enters it.
 worstPlaceReads ∷ Int
-worstPlaceReads = placeCellReads + 2 * findReadsBound + 4 + 8
+worstPlaceReads = placeReadsOf 2
+
+-- | The most records a replacement of @n@ cells reads: for each, its neighbourhood, one root lookup, the two runs that flank it
+-- and the four run records it may confirm. Three cells, which only a function source takes, read at most 294. Staging over a function
+-- source floods nothing, so it asks for less: the floor at the entry's level and at the two beside it, and the root lookup, 68 an entry.
+-- The figure is kept linear in the entries, so a pair's is what it was.
+placeReadsOf ∷ Int → Int
+placeReadsOf n = placeCellReadsOf n + n * (findReadsBound + 2 + 4)
 
 -- | The most records a replacement writes: at most three run records and one obligation for each of two
 -- points. A history of removals and narrowings alone stays within 'worstNarrowWrites', which equals it.
 worstPlaceWrites ∷ Int
-worstPlaceWrites = 2 * (3 + 1)
+worstPlaceWrites = placeWritesOf 2
+
+-- | The most records a replacement of @n@ cells writes: three run records and one obligation for each. The runs of a column are
+-- rewritten in one diff, and one changed level moves only three of their records: the run that reaches it from below, whose end
+-- changes, and the runs that begin at the level and just above it. Two entries that share one of those write it once. Three cells
+-- write at most 12.
+placeWritesOf ∷ Int → Int
+placeWritesOf n = n * (3 + 1)
+
+-- | The most accounted bytes a replacement of @n@ cells adds to a candidate, the header included. It bounds the growth of the
+-- retained records too: a candidate retains no more than it writes.
+placeDeltaBytesOf ∷ Int → Int
+placeDeltaBytesOf n = headerBytes + placeWritesOf n * maxRecordBytes
 
 -- | The accounted scratch of the two floods of a replacement: 54 rows of 64 bytes for packed cell
 -- tags, portal masks and component labels, and 512 bytes for the queue and the per-component marks. The
 -- two floods reuse it.
 certificateScratchBytes ∷ Int
-certificateScratchBytes = placeCellReads * 64 + 512
+certificateScratchBytes = certificateScratchOf 2
+
+certificateScratchOf ∷ Int → Int
+certificateScratchOf n = placeCellReadsOf n * 64 + 512
 
 -- | The most scratch bytes a replacement holds: the cell lookups and the two root lookups it reads at
 -- 'maxRecordBytes' each, its six run records at 200 bytes (one that names a source node) and two
 -- obligations at 104, and the flood.
 -- It is within 'minimumScratchBytes', so the smallest valid configuration holds one.
 worstPlaceScratch ∷ Int
-worstPlaceScratch = (placeCellReads + 2 * findReadsBound) * maxRecordBytes + (6 * 200 + 2 * 104) + certificateScratchBytes
+worstPlaceScratch = placeScratchOf 2
+
+-- | The same of @n@ cells: for each, its lookups, three run records and one obligation, and the flood's 64 bytes a row. A run that
+-- holds exact corner contents takes the 16 bytes any exact cell does, and one of a function source names a node of at most 48, so
+-- its entry is at most 160 of the 200. Three cells hold at most 78,464 bytes, 5,696 of them the flood's, which a function source
+-- never runs. That is above 'minimumScratchBytes': limits too small for three stay valid, and a triple that does not fit is refused.
+placeScratchOf ∷ Int → Int
+placeScratchOf n = (placeCellReadsOf n + n * findReadsBound) * maxRecordBytes + n * (3 * 200 + 104) + certificateScratchOf n
 
 -- | A conservative accounted size of the largest single record entry: the key,
 -- the value and the container overhead.

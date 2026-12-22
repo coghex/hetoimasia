@@ -2,7 +2,7 @@
 -- retained runs, the identity and knowledge of the voids a replacement keeps or opens, and the replay of a
 -- history. Over a function source no request is put to the local detour test, and no example here is about it.
 --
--- Every example that reads ground stands on one of four grounds, each stated once below as a function scene
+-- Every example that reads ground stands on one of five grounds, each stated once below as a function scene
 -- ("Test.Terrain.DiscoveryHarness") and held with every chunk the examples' edits and queries need. No chunk
 -- is processed: every example starts from the empty retained state, or from records it builds by hand. That
 -- is sound for these grounds, where no untouched pocket of covered air connects across a chunk face, and an
@@ -21,6 +21,7 @@
 module Test.Terrain.DiscoveryReplacement (spec) where
 
 import Control.Monad (forM_)
+import Data.List (permutations)
 import qualified Data.Map.Lazy as Lazy
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, isJust)
@@ -129,6 +130,27 @@ rooms =
       , fnSceneGround = StatedGround ["stone", "slab"] topEnd [(topEnd, "stone", 15)] (((5, 3, 2), Nothing) : [((x, y, 2), Nothing) | x ← [1 .. 4] <> [6 .. 9], y ← [1 .. 13]])
       , fnSceneWindow = Window (0, 11) (0, 15) (0, 5)
       }
+
+-- | A step: granite below level 1 with one full block of it standing at (15, 15, 1), where four regions meet, and open sky
+-- from level 2.
+step' ∷ World
+step' =
+  worldOf
+    [(x, y, 0) | x ← [0, 1], y ← [0, 1]]
+    FnScene
+      { fnSceneName = "step"
+      , fnSceneGround = StatedGround ["granite", "gravel"] 2 [(1, "granite", 15), (2, "granite", 0)] [((15, 15, 1), Just ("granite", 15))]
+      , fnSceneWindow = Window (13, 19) (13, 19) (0, 5)
+      }
+
+-- | The strike of the design over 'step'': the block loses a corner, and the cells east and south of it, in two other
+-- regions, take the rubble, one of them as a corner partly filled.
+strike ∷ [(Cell3, Cell)]
+strike = [((15, 15, 1), corner "granite" 14), ((16, 15, 1), corner "gravel" 8), ((15, 16, 1), rubble 1)]
+
+-- | Gravel at the north-east corner alone, as high as the fill.
+rubble ∷ Int → Cell
+rubble fill = either (error . show) id (mkCornerCell [(NorthEast, cellMaterial "gravel", PartialCorner fill)])
 
 -- ---------------------------------------------------------------------------
 -- Driving the model
@@ -279,8 +301,15 @@ stoneFull = corner "stone" 15
 slabFull = corner "slab" 15
 
 orders ∷ [a] → [[a]]
-orders [a, b] = [[a, b], [b, a]]
-orders xs = [xs]
+orders = permutations
+
+-- | A provider that answers only what a trace holds.
+fromTrace ∷ Header → ReadSet → Provider
+fromTrace header trace =
+  (recordProvider header mempty)
+    { fetchRecord = \k → maybe (Unavailable (LookupRecord k)) (maybe Absent Found) (lookup k (readRecords trace))
+    , fetchFloorRun = \c z → maybe (Unavailable (LookupFloor c z)) (maybe Absent Found) (lookup (c, z) (readFloors trace))
+    }
 
 spec ∷ Spec
 spec = describe "Terrain, Discovery of replaced cells" $ do
@@ -326,18 +355,49 @@ outcomeSpecs = describe "the outcome of a request" $ do
     classify (stage w fresh [malformed]) `shouldBe` "invalid"
     classify (stage w fresh []) `shouldBe` "invalid"
     classify (stage w fresh [door, door]) `shouldBe` "invalid"
-    classify (stage w fresh [door, entry w (1, 1, 2) Air, entry w (2, 2, 2) Air]) `shouldBe` "invalid"
-    -- a stale partner makes a request stale whatever its other entry is
-    classify (stage w fresh [door, (entry w (1, 1, 2) stoneFull) {replaceObserved = stoneFull}]) `shouldBe` "stale"
+    let others = [entry w (1, 1, 2) Air, entry w (2, 2, 2) Air]
+    forM_ [[door, entry w (1, 1, 2) Air, door], [door] <> others <> [entry w (3, 3, 2) Air], [door] <> others <> [entry w (3, 3, 2) Air] <> error "the tail is never read", cycle (door : others)] $ \request →
+      classify (stage w fresh request) `shouldBe` "invalid"
+    -- a stale partner makes a request stale whatever its other entries are
+    forM_ (orders [door, (entry w (1, 1, 2) stoneFull) {replaceObserved = stoneFull}, entry w (2, 2, 2) stoneFull]) $ \request →
+      classify (stage w fresh request) `shouldBe` "stale"
     -- exact corner contents are compared whole and checked at every corner
     let banked = place w fresh [entry w (5, 3, 2) (bank (PartialCorner 2))]
     classify (stage w banked [CellReplacement (mustTile 5 3 2) (bank (PartialCorner 3)) Air]) `shouldBe` "stale"
     classify (stage w banked [entryFrom w banked (5, 3, 2) (bank (PartialCorner 2))]) `shouldBe` "unchanged"
     classify (stage w fresh [door {replaceFinal = either (error . show) id (mkCornerCell [(NorthWest, cellMaterial "stone", FullCorner), (NorthEast, cellMaterial "lava", FullCorner)])}]) `shouldBe` "invalid"
     -- a request whose final cells equal the resolved ones changes nothing, with no obligation or revision
-    classify (stage w fresh [unchanged, entry w (1, 1, 2) Air]) `shouldBe` "unchanged"
-    -- a request of one changed entry and one matched unchanged entry is staged, in either order
-    forM_ (orders [door, entry w (1, 1, 2) Air]) $ \request → classify (stage w fresh request) `shouldBe` "staged"
+    classify (stage w fresh (unchanged : others)) `shouldBe` "unchanged"
+    -- a request of one changed entry and matched unchanged ones is staged, in any order, and names the changed tile alone
+    forM_ (orders (door : others)) $ \request → candidateEdited (staged w fresh request) `shouldBe` [mustTile 5 3 2]
+  it "strikes a block and lays its rubble in two other regions as one candidate, whatever the order, replayed from what it read" $ do
+    let w = step'
+        request = [entry w c final | (c, final) ← strike]
+        whole = staged w fresh request
+        header = retainedHeader fresh
+        traced provider entries = stageReplacementTraced (worldEnv w) header provider (allowance (worldEnv w)) entries
+    forM_ (orders request) $ \entries → do
+      staged w fresh entries `shouldBe` whole
+      let (outcome, trace) = traced (retainedProvider fresh) entries
+      outcome `shouldBe` Right (PlaceStaged whole)
+      fst (traced (fromTrace header trace) entries) `shouldBe` outcome
+    Set.fromList (candidateEdited whole) `shouldBe` Set.fromList [mustTile x y z | ((x, y, z), _) ← strike]
+    -- three shapes change: three obligations, and one advance of the content
+    let struck = applied whole fresh
+        contentOf r = let Revision n = authContent (hAuthority (retainedHeader r)) in n
+    (pendingObligations (retainedHeader struck), contentOf struck) `shouldBe` (3, contentOf fresh + 1)
+    _ ← history w [Place strike, Step 2, Place [((15, 16, 1), Air), ((16, 15, 1), block 9), ((15, 15, 1), Air)]]
+    -- a change of one fill and one material among three entries keeps the shapes, what is known of them and the pending work
+    let same = [entryFrom w struck (15, 15, 1) (corner "granite" 14), entryFrom w struck (16, 15, 1) (corner "granite" 8), entryFrom w struck (15, 16, 1) (rubble 2)]
+        refilled = staged w struck same
+        after = applied refilled struck
+        kept r = (authKnowledge (hAuthority (retainedHeader r)), pendingObligations (retainedHeader r), [(knowledgeOf w r c, observedValue (queryCellClass (worldEnv w) (retainedProvider r) (mustTile x y z))) | (c@(x, y, z), _) ← strike])
+    Set.fromList (candidateEdited refilled) `shouldBe` Set.fromList [mustTile 16 15 1, mustTile 15 16 1]
+    (kept after, contentOf after) `shouldBe` (kept struck, contentOf struck + 1)
+    -- a fill observed before that change makes the whole request stale
+    forM_ (orders same) $ \entries → classify (stage w after entries) `shouldBe` "stale"
+  where
+    block = corner "granite"
 
 -- ---------------------------------------------------------------------------
 -- Histories
@@ -688,6 +748,15 @@ historySpecs = describe "a history of ordinary edits and replacements" $ do
       other → expectationFailure ("the upper part: " <> show other)
     restored ← history w (carved <> [Place [((2, 3, 2), corner "stone" 7)], Place [((2, 3, 2), Air)]])
     runsAt (stateRetained restored) `shouldBe` runsAt (stateRetained base)
+  it "keeps each of three edits of one column made together: a split of its run, a level restored to its source cell and a solid above it" $ do
+    let w = field
+        carved = carve ([(2, 3, z) | z ← [3, 2, 1, 0]] <> [(3, 3, z) | z ← [3, 2, 1, 0]]) <> [Step 40]
+        three = [((2, 3, 1), corner "stone" 7), ((2, 3, 2), stoneFull), ((2, 3, 5), slabFull)]
+    base ← stateRetained <$> history w carved
+    let candidates = [staged w base [entryFrom w base c final | (c, final) ← cells] | cells ← orders three]
+    forM_ candidates (`shouldBe` staged w base [entryFrom w base c final | (c, final) ← three])
+    _ ← history w (carved <> [Place three, Step 3, Remove (2, 3, 2)])
+    pure ()
   it "holds a run for a level that returns to its source cell only to name the void it opens" $ do
     let w = field
         col = columnAt' 3 3
@@ -849,10 +918,10 @@ ceilingSpecs = describe "the resources of a replacement" $ do
       case stageReplacement tight (retainedHeader ret) (retainedProvider ret) (allowanceOf smallest) (request ret) of
         Right (PlaceStaged _) → pure ()
         other → expectationFailure ("the smallest configuration: " <> show other)
-  it "stays within the figures of a pair and is refused with the resource when its allowance is one short" $ do
+  it "stays within the figures of two or three cells and is refused with the resource when its allowance is one short" $ forM_ [2, 3] $ \cells → do
     let w = field
         base = foldl (\r c → removeAt w r c) fresh ([(x, 3, z) | x ← [2, 3, 4], z ← [3, 2, 1, 0]])
-        request = [entryFrom w base (2, 3, 2) (corner "stone" 7), entryFrom w base (3, 3, 2) (corner "stone" 7)]
+        request = take cells [entryFrom w base (x, 3, 2) (corner "stone" 7) | x ← [2, 3, 4]]
         env = worldEnv w
         run a = stageReplacement env (retainedHeader base) (retainedProvider base) a request
     case run (allowance env) of
@@ -860,8 +929,17 @@ ceilingSpecs = describe "the resources of a replacement" $ do
         let report = candidateReport c
             reads' = reportReads report
             writes' = reportWrites report
-        reads' `shouldSatisfy` (<= worstPlaceReads)
-        writes' `shouldSatisfy` (<= worstPlaceWrites)
+        reads' `shouldSatisfy` (<= placeReadsOf cells)
+        writes' `shouldSatisfy` (<= placeWritesOf cells)
+        reportDeltaBytes report `shouldSatisfy` (<= placeDeltaBytesOf cells)
+        reportScratchBytes report `shouldSatisfy` (<= placeScratchOf cells)
+        reportPendingAfter report - pendingObligations (retainedHeader base) `shouldBe` fromIntegral cells
+        retainedBytes (applied c base) `shouldSatisfy` (<= retainedBytes base + placeDeltaBytesOf cells)
+        forM_ [(CapacityDeltaBytes, \n a → a {allowDeltaBytes = n}, reportDeltaBytes report), (CapacityScratchBytes, \n a → a {allowScratchBytes = n}, reportScratchBytes report)] $ \(resource, under, used) → do
+          classify (run (under used (allowance env))) `shouldBe` "staged"
+          case run (under (used - 1) (allowance env)) of
+            Left (CapacityBlocked blocked _ _) → blocked `shouldBe` resource
+            other → expectationFailure ("one byte short: " <> show other)
         case run ((allowance env) {allowReads = reads'}) of
           Right (PlaceStaged _) → pure ()
           other → expectationFailure ("the exact read allowance failed: " <> show other)
@@ -875,6 +953,12 @@ ceilingSpecs = describe "the resources of a replacement" $ do
           Left (CapacityBlocked CapacityWrites _ _) → pure ()
           other → expectationFailure ("one write short: " <> show other)
       other → expectationFailure (show other)
+  it "holds up to three cells to figures linear in them, a pair's and one cell's what they were" $ do
+    -- for each cell: 27 cell lookups, 65 records of a root lookup, two flanking runs and four confirmed; three runs and an obligation
+    [(placeReadsOf n, placeWritesOf n) | n ← [1, 2, 3]] `shouldBe` [(98, 4), (196, 8), (294, 12)]
+    (worstPlaceReads, worstPlaceWrites) `shouldBe` (196, 8)
+    -- the header's 128 bytes and 256 a write; the lookups at 256 bytes, the 704 of the writes, and 64 bytes a row and 512 of a flood
+    [(placeDeltaBytesOf n, placeScratchOf n) | n ← [2, 3]] `shouldBe` [(2176, 52480), (3200, 78464)]
 
 -- ---------------------------------------------------------------------------
 -- The frontier, the integrity of an obligation and the facts of a trace
@@ -895,6 +979,8 @@ integritySpecs = describe "obligations and the facts a replacement reads" $ do
         roomy = worldUnder w limitedFrontier
     stageReplacement roomy (retainedHeader placed) (retainedProvider placed) (allowanceOf limitedFrontier) both
       `shouldBe` Left (CapacityBlocked CapacityObligations 2 1)
+    stageReplacement roomy (retainedHeader placed) (retainedProvider placed) (allowanceOf limitedFrontier) (both <> [entryFrom w placed (5, 5, 5) (corner "stone" 12)])
+      `shouldBe` Left (CapacityBlocked CapacityObligations 3 1)
   it "refuses a replacement at an exhausted queue sequence" $ do
     let w = field
         env = worldEnv w
@@ -912,9 +998,9 @@ integritySpecs = describe "obligations and the facts a replacement reads" $ do
     case step (retained True) of
       Right (Progress _ _) → pure ()
       other → expectationFailure (show other)
-  it "lists no more facts than the ceiling, on success and on a late suspension, over two disjoint windows of distinct runs" $ do
+  it "lists no more facts than the ceiling, on success and on a late suspension, over three disjoint windows of distinct runs" $ do
     let w = field
-        centres = [(2, 3, 5), (6, 3, 5)] ∷ [Cell3]
+        centres = [(2, 3, 5), (6, 3, 5), (2, 6, 5)] ∷ [Cell3]
         window = [(x, y, z) | (cx, cy, cz) ← centres, x ← [cx - 1 .. cx + 1], y ← [cy - 1 .. cy + 1], z ← [cz - 1 .. cz + 1]]
         -- a cell that rises above another's surface while it gains void elsewhere and keeps volume with it
         (old, new) = case [(x, y) | x ← catalog, x /= Air, cellHasVoid x, y ← catalog, y /= x, oracleSolidAdded x y, or (zipWith (<) (heightsOf y) (heightsOf x)), oracleVoidsShare x y] of
@@ -933,22 +1019,23 @@ integritySpecs = describe "obligations and the facts a replacement reads" $ do
         facts (ReadSet rs fl _ _ _ _) = length rs + length fl
         -- a run is a fact once, as the floor answer that found it: its record, which that answer derives, is not listed too
         runFacts trace = [key | (key@(KeyRun _ _), _) ← readRecords trace]
-    length window `shouldBe` 54
+    length window `shouldBe` 81
     case run (retainedProvider ret) of
       (Right (PlaceStaged c), trace) → do
-        facts trace `shouldSatisfy` (<= worstPlaceReads)
-        reportReads (candidateReport c) `shouldSatisfy` (<= worstPlaceReads)
-        -- both chains were walked to their roots
-        length [() | (KeyLink _, _) ← readRecords trace] `shouldBe` 130
+        facts trace `shouldSatisfy` (<= placeReadsOf 3)
+        reportReads (candidateReport c) `shouldSatisfy` (<= placeReadsOf 3)
+        reportScratchBytes (candidateReport c) `shouldSatisfy` (<= placeScratchOf 3)
+        -- the three chains were walked to their roots
+        length [() | (KeyLink _, _) ← readRecords trace] `shouldBe` 195
         runFacts trace `shouldBe` []
       other → expectationFailure (show other)
-    -- the second chain is withheld after 89 answered link reads
+    -- one chain is withheld part of the way along
     let withheld = KeyLink (RunNode (columnAt' 6 3) 1024)
         provider = (retainedProvider ret) {fetchRecord = \k → if k == withheld then Unavailable (LookupRecord k) else fetchRecord (retainedProvider ret) k}
     case run provider of
       (Right (PlaceSuspended key), trace) → do
         key `shouldBe` LookupRecord withheld
-        facts trace `shouldSatisfy` (<= worstPlaceReads)
+        facts trace `shouldSatisfy` (<= placeReadsOf 3)
         runFacts trace `shouldBe` []
       other → expectationFailure (show other)
   it "removes a cell between two air runs of other voids within the smallest allowance, with the three longest chains walked" $ do
