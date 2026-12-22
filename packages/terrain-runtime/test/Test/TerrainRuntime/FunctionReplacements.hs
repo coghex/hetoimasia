@@ -34,7 +34,6 @@ import Hetoimasia.Terrain.Shape (Corner (..))
 import Hetoimasia.Terrain.Source (LayerSpec (..), SourceSpec (..))
 import Test.Hspec
 import Test.Support.Bounded (bounded)
-import Test.Support.Owned (withOwnedThread)
 import Test.TerrainRuntime.ExactCells (accepting, fourCorners, openAccepting, withMore)
 import Test.TerrainRuntime.Fixtures
 import Test.TerrainRuntime.FunctionArena.Rig
@@ -571,7 +570,7 @@ threeInterrupted = do
       replaced svc lease 1 (asking 0 strike) >>= (`shouldBe` Right (answer 1 1 True))
       settleChecks svc
 
-  it "commits none of three cells when a write of theirs fails, and takes them once the arena is retried" $ do
+  it "commits none of three cells when a write fails while their build is live, and takes them once the arena is retried" $ do
     rig ← newRig
     storage ← H.newProbe
     betweenSteps rig (\port → port {spSeam = H.seamFor storage}) $ \svc lease host _ → do
@@ -620,23 +619,52 @@ threeInterrupted = do
         forM_ later $ \asked → (cellValue <$> (await svc asked >>= expectSuccess)) `shouldReturn` granite 15
       settleChecks svc
 
-  it "commits three cells while the reveal chain always has another chunk to work on, and the chain goes on after them" $ do
+  it "lets the reveal chain publish past three staged cells once, holds what else it has until they commit, and goes on after them" $ do
     rig ← newRig
-    stop ← newTVarIO False
-    withRigService rig threeConfig $ \svc → do
+    storage ← H.newProbe
+    host ← newHost False
+    passes ← newTVarIO Unwatched
+    -- on the owner's thread, as each publication commits: the first past the three makes their host eligible before the owner goes on
+    let watches = Probe $ \case
+          PointDiscoveryCommitted _ → atomically $ readTVar passes >>= \case
+            Unwatched → pure ()
+            Unpassed → writeTVar passes (Passed 0) >> writeTVar (hostEligible host) True
+            Passed n → writeTVar passes (Passed (n + 1))
+            Over n later → writeTVar passes (Over n (later + 1))
+          PointCommitted {} → atomically (modifyTVar' passes (\case Passed n → Over n 0; other → other))
+          _ → pure ()
+        -- far enough apart that each is a piece of the chain's own, and each with a pocket it publishes
+        pocketed = [0, 3, 6, 9]
+    withRigServicePort rig threeConfig watches (\port → port {spSeam = H.seamFor storage}) $ \svc → do
       lease ← openStrike svc rig
-      -- another caller keeps loading chunks nobody read, each with a pocket the chain publishes, until the three have committed
-      let load n = do
-            over ← readTVarIO stop
-            unless over (cellAt svc lease (tile (16 * (n `mod` 20)) (64 + 16 * (n `div` 20)) 0) >>= either (const (pure ())) (void . await svc) >> load (n + 1))
-      withOwnedThread (load (0 ∷ Integer)) $ \_ ended → do
-        forM_ [1 .. 4] $ \n → do
-          let there = [((x, 0, 0), if odd n then granite 15 else Air, if odd n then Air else granite 15) | x ← [0, 16, 32]]
-          replaced svc lease n (asking (fromIntegral n - 1) there) >>= (`shouldBe` Right (answer n (fromIntegral n) True))
-        atomically (writeTVar stop True)
-        bounded ended
+      void (cellsAt svc lease strikeAt)
       restIdle svc lease
+      request ← okOf (replaceWith svc (hostEndpoint svc Nothing host) lease (op 1) (asking 0 strike))
+      void (waitFor (stagedEditEffect svc request >>= check . (== Just StagedAdvances)))
+      atomically (writeTVar passes Unpassed)
+      -- nothing is published until every chunk is loaded, so the chain has the others left when it has passed the three
+      firstWrite ← H.addGateOnce storage (\case OpWriteAt {} → True; _ → False)
+      flip finally (H.openGate firstWrite) $ do
+        reads' ← forM pocketed $ \x → okOf (cellAt svc lease (tile (16 * x) 64 0))
+        waitFor (inspectModelSTM svc >>= \model → check (and [or [regionCoord i == RegionCoord (fromInteger x) 4 0 && regionChunkBytes i /= Nothing | i ← modelRegions model] | x ← pocketed]))
+        H.awaitReached firstWrite 1
+        H.openGate firstWrite
+        settlesAs host [Succeeded (AReplaced (answer 1 1 True))]
+        forM_ reads' $ \asked → (cellValue <$> (await svc asked >>= expectSuccess)) `shouldReturn` granite 15
+      restIdle svc lease
+      readTVarIO passes >>= (`shouldSatisfy` \case Over 0 later → later > 0; _ → False)
       settleChecks svc
+
+-- | The discovery publications an example has seen since it began to watch.
+data Passes
+  = Unwatched
+  | -- | None yet.
+    Unpassed
+  | -- | One, and this many after it, the watched edit not committed.
+    Passed !Int
+  | -- | As many again before the edit's commit, and this many after it.
+    Over !Int !Int
+  deriving stock (Eq, Show)
 
 -- | A strike whose host stops being eligible once its first private step is published, handed over there: its build is live and its next step
 -- waits for the host. The chunks of its regions are loaded.
