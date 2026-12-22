@@ -944,8 +944,10 @@ pinned version, the same two parts a region, the same borrow. What differs:
   and for its knowledge, in eight corner parts, those across the faces a part's cells can lie on. An ask ends with its part, or with the build. What
   it loads is explicit work, reveals as any load does, and may stay in memory afterwards, also after a copy that failed or was cancelled. An ask
   refused for room holds nothing and is made again when room is freed; a copy is never refused or failed for it.
-* **Knowledge** is one evaluation a tile over the part's analysed chunks, in [the hand](#function-arenas). Its plan is cell by cell, so the build
-  reads no column beside a region ahead of its evaluations.
+* **Knowledge** is one evaluation a tile over the part's analysed chunks, in [the hand](#function-arenas). It is planned by runs: each column is planned
+  once, in the first part that holds the chunks beside it, and its tile on the region's lowest or highest level is evaluated in the part that holds
+  the chunk below or above. The build reads the edits of the 64 columns beside the region first, after the region's own, as a recipe's does; a page
+  that fails there makes the region's knowledge unavailable, also where no evaluation would have read that page.
 * **The pin.** A build keeps its one pin while it waits for chunks, for the hand and for room, with the labels of the version it pinned. It takes the
   pin only where one pin of the arena is left that no such build holds. There is one exception to the held pin (`copyMove`): a build lets go exactly
   when its ask was refused for room, its own arena owes maintenance before any other work of the slot, and the store version it pinned is older than
