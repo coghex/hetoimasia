@@ -18,12 +18,15 @@
 --   and 68 bytes).
 module Test.Terrain.Residency (spec) where
 
-import Control.Monad (foldM, forM_)
+import Control.Exception (evaluate)
+import Control.Monad (foldM, forM, forM_)
 import Data.List (sort)
+import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, listToMaybe)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, tileCoord)
 import Hetoimasia.Terrain.Residency
 import Test.Hspec
+import Test.Terrain.Heap (Reach (..), reachBeside)
 import Test.Terrain.ResidencySupport
 
 -- | Limits at the staging minimum the model computes for the changed tiny specification: a fixture
@@ -1804,6 +1807,13 @@ editSpec = describe "retained edits" $ do
     -- The job waits; the removal cannot commit before its growth is funded.
     map requestResidentDeferred (modelRequests m6) `shouldBe` [66]
     stepRefused m6 (RemovalCommitted (RequestId 3) (Revision 1) 72 0) `shouldReturn` ContractFailure (EditNotFunded (RequestId 3))
+    -- What its record keeps for the victim it awaits, on the heap: the same record before the release and after it.
+    [awaited] ← pure (admissionVictims (admission waiting))
+    m7 ← fst <$> stepOk m6 (uncurry VictimReleased awaited)
+    [before, after] ← forM [m6, m7] $ \m → do
+      [record] ← mapM evaluate (Map.elems (fst (modelRequestRecord (RequestId 3) m)))
+      reachBeside () record
+    putStrLn ("      a removal's model request: " <> show (reachBytes before) <> " bytes awaiting one victim, " <> show (reachBytes after) <> " once it is released; unevaluated " <> show (reachUnevaluated before, reachUnevaluated after))
   it "admits a replacement across two regions as one request and commits both at one revision" $ do
     m0 ← opened defaultLimits
     (m1, accepted) ← stepOk m0 (SubmitReplacement (RequestId 1) a1 rev0 [(tileAt 15 0 0, False), (tileAt 16 0 0, False)])

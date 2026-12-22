@@ -54,6 +54,7 @@ module Hetoimasia.Terrain.Internal.Residency.Model
   , modelViews
   , RequestInfo (..)
   , modelRequests
+  , modelRequestRecord
   , modelHolds
   , CameraCount (..)
   , modelCameraCount
@@ -777,6 +778,15 @@ modelViews m =
   | (v, x) ← Map.toAscList (mViews m)
   , let pending = [demandRegion d | d ← vwDemand x, not (hasInterest m (vwArena x, demandRegion d) (OwnerView v))]
   ]
+
+-- | What the model holds for one request, for a suite to measure on the heap beside what the request is charged: its entry in the
+-- table of requests, and its interest's entry in each region it has one in. Each is the map's own key and value, in a map of that
+-- entry alone; both are empty when the model does not hold the request. Read-only, for verification, and opaque outside the package.
+modelRequestRecord ∷ RequestId → Model → (Map RequestId Request, [Map Owner Interest])
+modelRequestRecord rid m =
+  ( Map.filterWithKey (\r _ → r == rid) (mRequests m)
+  , [own | t ← Map.elems (mTargets m), let own = Map.filterWithKey (\o _ → o == OwnerRequest rid) (tgInterests t), not (Map.null own)]
+  )
 
 -- | An accepted, unsettled request.
 data RequestInfo = RequestInfo

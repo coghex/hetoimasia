@@ -5,11 +5,13 @@ module Test.TerrainRuntime.ReceiptFootprint (spec) where
 
 import Data.Word (Word64)
 import Control.Concurrent.STM
-import Control.Exception (evaluate)
+import Control.Exception (evaluate, finally)
 import Control.Monad (forM, forM_, void, unless, when)
+import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, isJust)
+import GHC.Exts (Any)
 import Hetoimasia.Terrain.Cell (Cell (..), CornerFill (..), MaterialId, mkCornerCell, mkMaterialId)
-import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
+import Hetoimasia.Terrain.Residency (ArenaId (..), RequestInfo (..), Revision (..), modelRequestRecord, modelRequests)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Receipt
 import Hetoimasia.Terrain.Runtime.Settlement
@@ -17,7 +19,8 @@ import Hetoimasia.Terrain.Shape (Corner (..), mkCornerMask)
 import Test.Hspec
 import Test.TerrainRuntime.ExactCells (Many (..), accepting, fourCorners, manyMaterials, manyName, openAccepting, placeCells, withMore)
 import Test.TerrainRuntime.Fixtures
-import Test.TerrainRuntime.Heap (Retained (..), retainedBy, retainedDataBeside)
+import Test.TerrainRuntime.Heap (Retained (..), retainedBy, retainedDataBeside, retainedInTurn)
+import Unsafe.Coerce (unsafeCoerce)
 import Test.TerrainRuntime.Usage (chargedOf, disagreements, heldOf, usageSTM, withRetained)
 
 spec ∷ Spec
@@ -153,6 +156,92 @@ spec = describe "An arena's full receipt table, measured" $ do
       retire svc request
       settleChecks svc
 
+  it "measures what both records keep for one waiting edit" $ do
+    held ← newTVarIO Nothing
+    let holding = Probe $ \point → readTVarIO held >>= \case
+          Just gate | Probe hold ← gatedProbe (\case PointStaging _ → True; _ → False) gate → hold point
+          _ → pure ()
+    withServiceUsing (accepting defaultConfig) alwaysAdmitting holding $ \svc → do
+      (_, lease) ← openAccepting svc "main" (withMore groundSpec)
+      soil ← cellValue <$> readCell svc lease (tile 0 0 5)
+      placeCells svc lease 1 [((0, 0, 5), soil, fourCorners 1)]
+      -- every region an edit below names is resident from here on
+      forM_ [tile 0 0 50, tile 16 0 5, tile 0 16 5] (readCell svc lease)
+      let precondition = Precondition <$> viewIncarnation <*> viewRevision
+          removal _ endpoint arena = removeWith svc endpoint lease (tile 0 0 6) (Just (precondition arena))
+          narrowing _ endpoint arena = narrowWith svc endpoint lease (tile 0 0 5) (fourCorners 1) (either (error . show) id (mkCornerMask 1)) (Just (precondition arena))
+          replacement tiles n endpoint arena =
+            let entries = [ReceiptEntry (tile x y z) soil Air | (x, y, z) ← tiles]
+                asked = either (error . show) id (mkReceiptRequest (viewIncarnation arena) (viewRevision arena) entries)
+             in replaceWith svc endpoint lease (fromMaybe (error "identity") (mkOperationId n)) asked
+          one = (1, 0, 5)
+      forM_
+        ( zip
+            [100, 102 ..]
+            [ ("removal", 160, 1, removal)
+            , ("narrowing", 160, 1, narrowing)
+            , ("replacement, 1 cell, 1 region", 192, 1, replacement [one])
+            , ("replacement, 2 cells, 1 region", 192, 1, replacement [one, (2, 1, 9)])
+            , ("replacement, 2 cells, 2 regions", 192, 2, replacement [one, (16, 0, 5)])
+            , ("replacement, 3 cells, 1 region", 192, 1, replacement [one, (2, 1, 9), (3, 2, 13)])
+            , ("replacement, 3 cells, 2 regions", 192, 2, replacement [one, (2, 1, 9), (16, 0, 5)])
+            , ("replacement, 3 cells, 3 regions", 192, 3, replacement [one, (16, 0, 5), (0, 16, 5)])
+            ]
+        )
+        $ \(n, (label, retainedCharge, regions, ask ∷ Integer → Endpoint → ArenaView → IO (Either Refused Request))) → do
+          arena ← inspectArena svc lease >>= maybe (fail "the arena is not live") pure
+          let charged = retainedCharge + modelCharge regions ∷ Int
+              table = inspectReceiptTableSTM svc lease >>= maybe retry pure
+              -- the edit the model holds: no other is waiting
+              modelled = (\model → [(r, modelRequestRecord r model) | info ← modelRequests model, requestRemoval info, let r = requestId info]) <$> inspectModelSTM svc
+              figures state whole (rid, (requests, interests)) = do
+                receipts ← atomically table
+                records ← mapM evaluate (Map.elems requests)
+                interest ← mapM evaluate (concatMap Map.elems interests)
+                length interest `shouldBe` regions
+                named' ← evaluate (Map.singleton rid whole)
+                measured ← retainedInTurn (["Tip", "True", "I#"] <> shared) ([asAny receipts, asAny whole] <> map asAny records <> map asAny interest <> [asAny named', asAny requests] <> map asAny interests)
+                let sumOf = sum . map retBytes
+                    (own, nodes) = splitAt (1 + 1 + length interest) (drop 1 measured)
+                    service = sumOf (take 1 own)
+                    request = sumOf (take 1 (drop 1 own))
+                    interestBytes = sumOf (drop 2 own)
+                    total = sumOf own
+                putStrLn (concat ["      ", label, " | ", state, " | service ", show service, " | model request ", show request, " | interests ", show interestBytes, " | both ", show total, " | charged ", show charged, " | over ", show (total - charged), " | nodes and keys ", show (sumOf nodes), " | unevaluated ", show (map retThunks measured)])
+          -- held while its preparation runs: admitted, with nothing staged
+          gate ← newGate
+          atomically (writeTVar held (Just gate))
+          first ← newHost False
+          running ← okOf (ask n (hostEndpoint svc Nothing first) arena)
+          (`finally` openGate gate) $ do
+            awaitReached gate
+            (_, whole) ← atomically (inspectRequestSTM svc running) >>= maybe (fail "no request") pure
+            record ← evaluate whole
+            waiting ← atomically modelled
+            length waiting `shouldBe` 1
+            mapM_ (figures "admitted" record) waiting
+            -- cancelled: the service holds this same record behind the preparation, its receipt slot given back
+            cancel svc running >>= (`shouldBe` CancelWon)
+            behind ← atomically modelled
+            length behind `shouldBe` 1
+            mapM_ (figures "cancelled while prepared" record) behind
+            atomically (writeTVar held Nothing)
+          waitFor (modelled >>= check . null)
+          -- staged, its host withholding the grant
+          second ← newHost False
+          staged ← okOf (ask (n + 1) (hostEndpoint svc Nothing second) arena)
+          (whole, waiting) ← waitFor $ do
+            stagedEditEffect svc staged >>= check . isJust
+            (,) <$> (inspectRequestSTM svc staged >>= maybe retry (pure . snd)) <*> modelled
+          record ← evaluate whole
+          length waiting `shouldBe` 1
+          mapM_ (figures "staged" record) waiting
+          -- cancelled with no preparation running: neither record is left
+          cancel svc staged >>= (`shouldBe` CancelWon)
+          left ← atomically ((,) <$> inspectRequestSTM svc staged <*> modelled)
+          (isJust (fst left), length (snd left)) `shouldBe` (False, 0)
+      settleChecks svc
+
   forM_ [("a pair", True), ("one cell", False)] $ \(label, pair) →
    it ("keeps no more on the heap for an overtaken replacement's record than it is charged while its host withholds the grant, for " <> label) $
     withService defaultConfig $ \svc → do
@@ -214,6 +303,9 @@ named = either (error . show) id . mkMaterialId
 -- | A cell of four partial corners, each a material of its own from the end of the palette; cells of different numbers share none.
 largest ∷ Int → Integer → Cell
 largest fill n = either (error . show) id (mkCornerCell [(corner, named (manyName (Many (4094 - 4 * fromInteger n - k))), PartialCorner (fill + k)) | (corner, k) ← zip [minBound .. maxBound] [0 ..]])
+
+asAny ∷ a → Any
+asAny = unsafeCoerce
 
 -- | The constructors every record shares, which are not counted, nor is the host's endpoint.
 shared ∷ [String]

@@ -10,6 +10,7 @@ module Test.TerrainRuntime.Heap
   , Root
   , walkOf
   , retainedEach
+  , retainedInTurn
   ) where
 
 import Control.Exception (evaluate)
@@ -85,6 +86,16 @@ retainedEach roots = do
   ready ← mapM evaluate roots
   performMajorGC
   mapM walk ready
+
+-- | One sample of values that belong together: one major collection, then each is walked in turn as 'retainedData' walks it, past
+-- everything an earlier one reached. So a closure two of them share is counted once, with the first.
+retainedInTurn ∷ [String] → [Any] → IO [Retained]
+retainedInTurn skip values = do
+  ready ← mapM evaluate values
+  performMajorGC
+  let next (seen, claimed, done) value = (\(seen', claimed', r, _) → (seen', claimed', r : done)) <$> walkWith (seen, claimed) (Root skip [] True (asBox value))
+  (_, _, figures) ← foldM next (IntMap.empty, [], []) ready
+  pure (reverse figures)
 
 -- | The walk of one root, after its sample's collection.
 walk ∷ Root → IO Retained
