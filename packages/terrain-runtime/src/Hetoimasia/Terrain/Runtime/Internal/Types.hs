@@ -871,6 +871,9 @@ data Cmd
   | -- | A replacement that has settled with its answer and waits to be taken. Nothing of the request's entries or demand is
     -- kept, and the constructor allocates nothing, so the whole record the service holds fits its charge.
     CSettledReplace
+  | -- | A removal or a narrowing that has settled with its answer and waits to be taken: nothing of its cell, what it observed, its
+    -- precondition or its demand is kept, and the constructor allocates nothing.
+    CSettledEdit
   | -- | A read of the model that has settled with its answer and waits to be taken: nothing of its command or demand is kept,
     -- only how many regions it demands, which the model still charges it for until then.
     CSettledRead !Int
@@ -916,7 +919,7 @@ pattern CColumn column range sky exact ← (columnRead → Just (column, range, 
       RefuseExactCorners → COrdinaryColumn column range sky
       AcceptExactCorners → CExactColumn column range sky
 
-{-# COMPLETE COpen, CAttach, CAttachFrom, CCell, CGeneratedSurface, CNarrow, CReplace, CSettledReplace, CSettledRead, COvertaken, CAnswered, CKnowledge, CGeneratedKnowledge, CRegions, CEdited, CEditedRead, CEditedSettled, CGrow, CRetry, CReplayed, CConflicted, CSurface, CRemove, CColumn #-}
+{-# COMPLETE COpen, CAttach, CAttachFrom, CCell, CGeneratedSurface, CNarrow, CReplace, CSettledReplace, CSettledEdit, CSettledRead, COvertaken, CAnswered, CKnowledge, CGeneratedKnowledge, CRegions, CEdited, CEditedRead, CEditedSettled, CGrow, CRetry, CReplayed, CConflicted, CSurface, CRemove, CColumn #-}
 
 columnRead ∷ Cmd → Maybe (Column, ZRange, ReadSky, ExactCorners)
 columnRead = \case
@@ -943,6 +946,7 @@ recordBytesOf limits = \case
   CRegions {} → readRecordBytes
   CReplace {} → replacementRecordBytes
   CSettledReplace → replacementRecordBytes
+  CSettledEdit → commandRecordBytes 1
   COvertaken → replacementRecordBytes
   CReplayed {} → replacementRecordBytes
   CConflicted → replacementRecordBytes
@@ -1357,7 +1361,7 @@ censusRetainedBytes (ArenaCensus _ _ _ n) = n
 -- removal, whether the model still holds its record and credits, whether it has
 -- settled (its result waiting to be taken), and whether it was withdrawn behind a
 -- running preparation and is still charged; and the cells an edit writes (none
--- for any other request, and for a replacement that has given its entries up), and
+-- for any other request, and for an edit that has settled or been overtaken, which keeps no cell), and
 -- the kind of its record.
 data RequestCensus = RequestCensus !Int !Bool !Bool !Bool !Bool !Int !RecordKind
   deriving stock (Eq, Show)

@@ -988,6 +988,7 @@ commandRanges surfaceWindow = \case
   CNarrow (TileCoord x y z) _ _ _ → [(Column x y, axisValue z - 1, axisValue z + 2)]
   CReplace request → replacementRanges (packedTiles request)
   CSettledReplace → []
+  CSettledEdit → []
   CSettledRead {} → []
   COvertaken → []
   CAnswered → []
@@ -1193,7 +1194,7 @@ isAcquisition ∷ Req → Bool
 isAcquisition req = case reqCmd req of COpen {} → True; CAttach {} → True; CAttachFrom {} → True; _ → False
 
 isEdit ∷ Req → Bool
-isEdit req = case reqCmd req of CRemove {} → True; CNarrow {} → True; CReplace {} → True; CSettledReplace → True; COvertaken → True; _ → False
+isEdit req = case reqCmd req of CRemove {} → True; CNarrow {} → True; CReplace {} → True; CSettledReplace → True; CSettledEdit → True; COvertaken → True; _ → False
 
 -- | Whether an arena has moved past a precondition (another incarnation, or a content revision other than the one the caller displayed):
 -- the one test every place that settles or admits an edit applies, at admission, at the decision and in the staged-effect query.
@@ -1516,8 +1517,8 @@ overtakeSTM svc rid req = do
   modifySt svc $ \s → s {stateRequests = Map.insert rid req {reqCmd = COvertaken, reqModel = False, reqDemand = [], reqReceipt = Nothing, reqPhase = Waiting} (stateRequests s)}
 
 -- | The record of an edit that has just settled with its answer, as the service keeps it until it is taken: no model record, no
--- demand and, of a replacement, neither entries nor operation identity (its receipt slot is the arena's now, and nothing of the
--- record releases it).
+-- demand and nothing of its command: no cell, entry, observation or precondition, nor a replacement's operation identity (its receipt
+-- slot is the arena's now, and nothing of the record releases it).
 settledEdit ∷ Req → Req
 settledEdit req =
   req
@@ -1527,7 +1528,7 @@ settledEdit req =
     , reqReceipt = Nothing
     , reqCmd = case reqCmd req of
         CReplace {} → CSettledReplace
-        other → other
+        _ → CSettledEdit
     }
 
 -- | The record of a request that has just settled with its staged answer, as the service keeps it until it is taken. A read

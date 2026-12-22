@@ -77,7 +77,7 @@ spec = describe "An arena's full receipt table, measured" $ do
       putStrLn ("      receipt table: " <> show reserved <> " bytes reserved, " <> show settled <> " settled, of " <> show receiptTableBytes <> " charged")
       settleChecks svc
 
-  it "keeps no more on the heap for a narrowing of exact corner contents than its record is charged, waiting for its host and untaken, of a cell the arena holds or cannot hold" $
+  it "keeps no more on the heap than its record is charged for the command of a narrowing of exact corner contents waiting for its host, and for its whole record untaken, of a cell the arena holds or cannot hold" $
     withService (accepting defaultConfig) $ \svc → do
       (_, lease) ← openAccepting svc "main" (withMore groundSpec)
       soil ← cellValue <$> readCell svc lease (tile 0 0 5)
@@ -86,7 +86,10 @@ spec = describe "An arena's full receipt table, measured" $ do
         host ← newHost False
         request ← okOf (narrowWith svc (hostEndpoint svc Nothing host) lease (tile 0 0 5) observed (either (error . show) id (mkCornerMask 1)) Nothing)
         waitFor (stagedEditEffect svc request >>= check . (== Just effect))
-        measureWhole svc request 160
+        -- while it waits, its command: the demand and staging frame every staged edit keeps for its readmission are not counted here
+        (command, _) ← atomically (inspectRequestSTM svc request) >>= maybe (fail "no request") pure
+        kept ← evaluate command >>= retainedBy [] []
+        (retThunks kept, retBytes kept <= 160) `shouldBe` (0, True)
         grant host
         waitFor (readTVar (hostSettled host) >>= check . not . null)
         when (effect == StagedAdvances) $ measureWhole svc request 160 >> retire svc request
@@ -208,7 +211,7 @@ largest fill n = either (error . show) id (mkCornerCell [(corner, named (manyNam
 
 -- | The constructors every record shares, which are not counted, nor is the host's endpoint.
 shared ∷ [String]
-shared = ["Endpoint", "Done", "Announced", "False", "[]", "Nothing", "CSettledReplace", "COvertaken", "CAnswered", "CConflicted"]
+shared = ["Endpoint", "Done", "Announced", "False", "[]", "Nothing", "CSettledReplace", "CSettledEdit", "COvertaken", "CAnswered", "CConflicted"]
 
 -- | The service's whole record of a request is within what it is charged.
 measureWhole ∷ Service → Request → Int → IO ()
