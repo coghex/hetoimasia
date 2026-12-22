@@ -377,7 +377,8 @@ Two things are kept apart:
 
 * **The permission is the arena's**, its store's identity (`siExactCorners`), fixed when the arena is opened. A recipe's arena never has it.
 * **The funding is the service's** (`exactFunded`), fixed and checked when the service is built, and permits nothing by itself. An ordinary
-  arena of a funded service is charged and refused exactly as in any other. An open that asks for the permission where nothing is funded is
+  arena of a funded service is charged as in any other, and may ask for and edit as much. What the service sets aside for explicit requests is
+  larger, so the room its arenas share for views and holds is smaller. An open that asks for the permission where nothing is funded is
   refused whole, `RefusedInvalid`, and holds nothing.
 
 Each figure is reserved before its read is admitted or its job dispatched. Exact contents are held compactly, four shared names and one word of
@@ -395,6 +396,7 @@ fills, so a cell takes 48 bytes where an ordinary solid takes 24. At the default
 | The most `limitReturnedRuns` may be there | 2,868 | 2,294 |
 | A load's new interval of `n` cells, column entry apart | 100 | 120 + 8`n`, a column 1,024 at the most |
 | The scratch of a load that decodes `c` cells | the kernel's | 4`c` + 2,560 more |
+| The staging of an edit, for each cell | 576 | 3,412: the segment it rebuilds may hold 32 levels of them |
 | Staging set aside for explicit requests | 66,826,296 | 75,905,592 |
 | The least the staging bank may be | 67,086,480 | 76,201,104 |
 | A copied region, its chunk apart | 66,832 | 107,792 |
@@ -404,7 +406,11 @@ fills, so a cell takes 48 bytes where an ordinary solid takes 24. At the default
 A service is refused when it is built, and starts nothing, if its limits cannot fund what it claims to: `ConfigQueryKeep` where a column at
 `limitReturnedRuns` does not fit the reader's credit at 120 bytes a run, and the model's `BankBelowMinimum` where a bank cannot hold what is set
 aside. A region of an extent 1, 2, 3, 4, 5 or 7 levels high can hold more with exact corner contents than its ordinary worst, so a funded service
-sets aside the larger of the two for it; no extent is refused for that.
+sets aside the larger of the two for it; no extent is refused for that. How many cells one edit may write is worked out for each kind of arena
+apart (`limitEditCells`, `limitExactEditCells`): under small limits an arena that may hold exact corner contents may be held to one.
+
+A region is charged the most its detail has held. A load that joins segments may shrink them; in such an arena what it gives back is credited to
+the region, as an edit's is, and later growth spends the credit first (`chargeEdit`), so the charge never passes the region's maximum.
 
 A column read is answered from its packed runs, folded over the ground the arena holds, in every function arena as over a recipe: it builds no
 overlay. A page, a run or a copied part that is malformed is a defect or an unavailable part, never an ordinary cell, air or the source's.
@@ -1957,13 +1963,13 @@ reading must attribute is measured by walking it exactly (every closure reachabl
 | `pageSetElemBytes` | a set node, the boxed number and the pointers | set of page numbers (the replaced pages of an edit) | 56 | 64 | 8 B |
 | `rootRecordBytes` | every root present, the header at its largest, every checksum, a live build with its request, the loose list at its cap of 1,024 distinct pages | with and without roots, with and without the loose list | 43,156 | 49,792 (512 + 128 + 1,024 cells) | 6,636 B |
 | `readerRecordBytes` | every record root pinned with its checksum, and the pinned version's header | with and without | 353 | 640 | 287 B |
-| `writeRetainedBytes` | a source-node key and a source-node child, each with ALL THREE optional coordinates populated, held three times at once (the candidate's list, the planner's map, its canonical list); in a store that takes exact corner contents, a run key and a run of four partial corners naming a pocket | every pairing of a key kind and a record kind the planner accepts | 576 (560 in a store that refuses them, 272 with no optional coordinate) | 640 | 64 B |
+| `writeRetainedBytes` | a source-node key and a source-node child, each with ALL THREE optional coordinates populated, held three times at once (the candidate's list, the planner's map, its canonical list); a run of four partial corners naming a pocket is smaller | every pairing of a key kind and a record kind the planner accepts | 560 (272 with no optional coordinate) | 640 | 80 B |
 | `hotNodeBytes` | the densest valid page of any tree: 270 changes of 9 + 4 bytes fill a leaf of the pending tree | the densest leaf and internal page of every tree and kind | 30,339 | 32,768 | 2,429 B |
 | `pageStateEntryBytes` | every state is nullary: one cost | the four states | 64 | 80 | 16 B |
 | `overlayNodeBytes` | a leaf packs to its page payload; an internal page packs each entry one byte larger (the tag of its reference), so the shortest separator (`minKeyBytes`, 8) gives the most entries: 4,232 bytes packed | leaf and internal page of the free, retirement and runs trees | 4,478 (for its own 4,552) | payload + 320; the worst 4,564 | **74 B (2%)** |
 | `writtenPageBytes` | a plan's page list holds a cons cell, a tuple, a page number and a pinned buffer around each 4,096 bytes | tree leaf, tree internal, retirement list at its cap | 4,245 | 4,288 | **43 B (thin)** |
 | a `Facts` value | N packed read facts at the largest kind, N proof facts of the largest constructor (a LIST there, not the window's set), the worst fingerprint | reads 296 B each (own charge 304, the link after a link with the widest link); proof facts 56 B each (80); one fingerprint of a live build with 16 readers, each on a version of its own, 8,533 B (`fingerprintBytes` 9,216) | a Facts of 3,449 reads and 1,088 proof facts: 1,081,800 | 1,144,752 (`factsRetainedBytes`) | 62,952 B |
-| `typedReadBytes` | a floor answer that found one level of four partial corners naming a pocket, as #661's core holds a read: in the floor map and as its record, each in its ascending list, a cell of its own for every entry and the palette's material shared | the pairings of a key and a record and the floor queries | 745 (672 in a store that refuses exact corner contents, an exact cell naming a source node) | 768 | 23 B |
+| `typedReadBytes` | a floor answer that found one level of an exact cell naming a source node, as #661's core holds a read: in the floor map and as its record, each in its ascending list, a cell of its own for every entry and the palette's material shared | the pairings of a key and a record and the floor queries | 665 (577 for four partial corners naming a pocket) | 768 | 103 B |
 | `headerBytes` | an authority and three counters, all at their largest | one | 113 | 128 | 15 B |
 
 The read facts at their ceiling (3,449, each the link after a link with the widest link, a function source's child) retain 1,021,480 of `maxReadFactBytes` (1,048,576). The terms of the charge
@@ -1989,7 +1995,7 @@ cross the API PACKED: a `Facts` holds the read facts in the form a window holds 
 (`factsOf`), so nothing typed leaves the planner; `factsRetainedBytes` counts what the caller keeps between a `Checkpoint` and
 `windowCheckpoint` (the fingerprint, the proof facts as a list, the packed reads) and the ceiling on the reads a plan carries is
 checked against those bytes. The type is the control: `Facts` has no typed field. (3) The read phase IN FLIGHT: #661 holds the typed
-read set while it reads (`typedReadBytes` 768, measured 745). It checks its read allowance only as it reads, so the allowance is
+read set while it reads (`typedReadBytes` 768, measured 665). It checks its read allowance only as it reads, so the allowance is
 what bounds that memory: `maxTypedReads` is derived to fill a plan's `txnRamLimit` exactly from its seven terms, the typed reads, a full
 window (1,638,400), the ownership probes (131,072), the packed facts at their ceiling (1,048,576), the proof facts a replayed read
 phase carries (110,640), the writes staging has accumulated (122,880: 192 at `writeRetainedBytes`) and the fixed records with the nodes
