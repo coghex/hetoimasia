@@ -203,6 +203,7 @@ packages, whose READMEs are the contracts.
 | `equal_quarter_terrain_design.md` | Epic #900 delivered equal-quarter corner terrain with one material per cell. EQ-1 (#901) added convex patches, EQ-2 (#915) switched geometry and discovery together, and EQ-3 (#918) verified native and Lua agreement through edits and reload. The terrain, terrain-runtime, terrain-render-2d and lua-engine READMEs are the contracts. | `2b035131b` |
 | `lua_shared_terrain_design.md` | Epic #743 delivered Lua attachments to host-published arenas (#744, PR #747) and a copy of one region's terrain and discovery at the same pair of revisions (#745, PR #746). | `8f98b85bd` |
 | `staged_read_charges_design.md` | PRs #866, #869 and #870 reduced what a staged read keeps and reserved 384 bytes per read until settlement, plus 96 bytes per run a column answer can hold. | `8f98b85bd` |
+| `world_generation_split_design.md` | Epic #841: a game supplies its ground as a pure function, the engine generates chunks on workers and keeps edits and discovery on top. All slices are delivered except planning regional knowledge by runs, deferred until a measurement shows the need. Foundation D-9 and the terrain and terrain-runtime READMEs hold the rules. | `c7856bf22` |
 
 ## Evidence of the retired side-shape family
 
