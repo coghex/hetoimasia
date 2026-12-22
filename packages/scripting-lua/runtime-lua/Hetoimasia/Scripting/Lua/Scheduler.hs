@@ -442,6 +442,9 @@ import Hetoimasia.Scripting.Lua.Scheduler.Types
 data Scheduler v = Scheduler
   { schedConfig ∷ !SchedulerConfig
   , schedState ∷ !(TVar (SchedState v))
+  , schedHasClosed ∷ !(TVar Bool)
+    -- ^ Whether the state's phase is 'Closed', for 'schedulerClosed': written once, by the
+    -- transaction that closes it, so a reader is not run again for every other change of the state.
   , schedTimerOf ∷ !Timer
   }
 
@@ -456,8 +459,9 @@ newScheduler ∷ SchedulerConfig → IO (Either SchedulerRefused (Scheduler v))
 newScheduler config = case (NonEmpty.nonEmpty violations, built) of
   (Nothing, Right session) → do
     state ← newTVarIO (initialState (schedLabel config) session)
+    closed ← newTVarIO False
     timer ← newTimer (schedTimer config)
-    pure (Right (Scheduler config state timer))
+    pure (Right (Scheduler config state closed timer))
   (Just refused, _) → pure (Left (SchedulerRefused refused))
   (Nothing, Left refused) → pure (Left (SchedulerRefused (fmap LimitRefused refused)))
   where
@@ -487,13 +491,10 @@ isOpen scheduler state = case ssPhase state of
   Open → not <$> schedStopRequested (schedConfig scheduler)
   _ → pure False
 
--- | Whether the scheduler has stopped.
+-- | Whether the scheduler has stopped. A transaction that read this is run again when the
+-- scheduler closes and for no other change of its state.
 schedulerClosed ∷ Scheduler v → STM Bool
-schedulerClosed scheduler = do
-  state ← readTVar (schedState scheduler)
-  pure $ case ssPhase state of
-    Closed _ → True
-    _ → False
+schedulerClosed = readTVar . schedHasClosed
 
 -- Producers ---------------------------------------------------------------------
 
@@ -1298,4 +1299,5 @@ stopScheduler scheduler host = mask_ $ do
                 , diagDiscarded = diagDiscarded counts + discardedAdmissions discards + discardedResults discards
                 }
           }
+      writeTVar (schedHasClosed scheduler) True
       pure report

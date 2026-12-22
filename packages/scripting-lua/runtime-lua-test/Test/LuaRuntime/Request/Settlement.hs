@@ -243,12 +243,19 @@ spec = describe "settlement" $ do
     it "is revoked when the task ends, and the provider is told" $ bounded $ do
       fixture ← newIFixture
       fake ← newFake
-      withBoundary $ \_ runtime → providersFinish fake $ do
+      withBoundary $ \control runtime → providersFinish fake $ do
         owner ← startRequester fixture runtime "task end" [asker] cmdConfig (grantOf fake 4) requiredPolicy
         ticket ← taskOf owner "start_only" [VText "path", VInteger 8]
         _ ← waitTask ticket
         awaitCancelled fake 1
         cancelledOrder fake >>= (`shouldBe` [0])
         rdInvalidated <$> diagnostics owner >>= (`shouldBe` 1)
+        -- Its work is not over, so the owner finds the ended task again at each boundary. It has nothing
+        -- left to end: a transaction that read the service is still valid after one.
+        readingAcross (fmap rdWorkPending <$> requestDiagnostics (scheduledEndpoint owner)) (do
+          other ← taskOf owner "ask_nothing" [VInteger 9]
+          _ ← waitTask other
+          awaitScheduledAccounting control owner >>= (`shouldBe` AccountingComplete))
+          >>= (`shouldBe` (Just 1, 1))
         finishWork fake 0
         awaitDiagnostic owner ((== 0) . rdOutstanding)

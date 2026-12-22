@@ -950,22 +950,22 @@ takeTerminal service requester number = do
 -- or gone. A lease that was adopted is the instance's resource, and nothing here touches it. Never
 -- called from a provider's completion: a capacity a native thread frees is not visible to
 -- admission until the owner's next accounted boundary, or the take that finds it already
--- accounted.
+-- accounted. Writes nothing when it discharged no lease and gave nothing back.
 releaseSettled ∷ ProviderState → STM ()
 releaseSettled service = do
   st ← readTVar (psVar service)
-  kept ← foldM (settle st) Map.empty (Map.toList (pHeld st))
-  st' ← readTVar (psVar service)
-  writeTVar (psVar service) st' {pHeld = kept}
+  (kept, changed) ← foldM (settle st) (Map.empty, False) (Map.toList (pHeld st))
+  when changed $ modifyTVar' (psVar service) (\now → now {pHeld = kept})
   where
-    settle st kept (identity, held) = do
+    settle st (kept, changed) (identity, held) = do
       let reaped = Map.notMember identity (pWork st)
           record = Map.lookup identity (pRecs st)
           resolved = maybe True (isSettled st) record && Map.notMember identity (pAdopting st)
       -- A reservation nothing will use any more: its work is retired and the request has
       -- settled without a resource for it (or is gone).
+          discharging = reaped && resolved && isJust (heldLease held)
       held' ←
-        if reaped && resolved && isJust (heldLease held)
+        if discharging
           then do
             forM_ ((,) <$> psLeases service <*> heldLease held) (uncurry abandon)
             pure held {heldLease = Nothing}
@@ -980,8 +980,8 @@ releaseSettled service = do
           released ← forM (heldCredits held') (\credit → releaseCredit credit CreditSettled)
           unless (null (catMaybes released)) $
             modifyTVar' (psVar service) (\now → now {pCleanup = take defectLimit (pCleanup now <> catMaybes released)})
-          pure kept
-        else pure (Map.insert identity held' kept)
+          pure (kept, True)
+        else pure (Map.insert identity held' kept, changed || discharging)
 
 -- | Drop entries from the resource replies waiting to be built, but never one the owner is
 -- building: the building finishes or fails it.
@@ -999,21 +999,21 @@ adoptedOf record = case (recAdopted record, recLease record, recRequester record
 takeDiscards ∷ ProviderState → STM [(Word64, Word64)]
 takeDiscards service = do
   st ← readTVar (psVar service)
-  writeTVar (psVar service) st {pDiscards = []}
+  unless (null (pDiscards st)) $ writeTVar (psVar service) st {pDiscards = []}
   pure (pDiscards st)
 
 -- | The failures of providers' credit releases the owner has yet to keep as cleanup evidence, taken.
 takeCleanup ∷ ProviderState → STM [SomeException]
 takeCleanup service = do
   st ← readTVar (psVar service)
-  writeTVar (psVar service) st {pCleanup = []}
+  unless (null (pCleanup st)) $ writeTVar (psVar service) st {pCleanup = []}
   pure (pCleanup st)
 
 -- | The provider defects the owner has yet to raise, taken, oldest first.
 takeDefects ∷ ProviderState → STM [Text]
 takeDefects service = do
   st ← readTVar (psVar service)
-  writeTVar (psVar service) st {pDefects = []}
+  unless (null (pDefects st)) $ writeTVar (psVar service) st {pDefects = []}
   pure (pDefects st)
 
 -- | The resource replies the owner has yet to build into their leases, taken: each is the
@@ -1022,7 +1022,8 @@ takePendingAdoptions ∷ ProviderState → STM [(RequestId, Adopting)]
 takePendingAdoptions service = do
   st ← readTVar (psVar service)
   let waiting = Map.filter (not . adoptingClaimed) (pAdopting st)
-  writeTVar (psVar service) st {pAdopting = Map.map (\adopting → adopting {adoptingClaimed = True}) (pAdopting st)}
+  unless (Map.null waiting) $
+    writeTVar (psVar service) st {pAdopting = Map.map (\adopting → adopting {adoptingClaimed = True}) (pAdopting st)}
   pure (Map.toList (Map.map (\adopting → adopting {adoptingClaimed = True}) waiting))
 
 -- | The resource of a request was built into its reserved lease: the lease is live, the places
@@ -1641,15 +1642,24 @@ endWork identity st =
 -- whatever settles it, so the model is never asked twice and never counts a late completion
 -- this service caused.
 retireProviderWork ∷ RequestId → Session Value → Session Value
-retireProviderWork identity session = case Map.lookup identity (sessionRequests session) of
-  Just found | requestSettled found && requestProviderOutstanding found → fst (completeProviderWorkIn identity session)
-  _ → session
+retireProviderWork identity session
+  | owesRetirement identity session = fst (completeProviderWorkIn identity session)
+  | otherwise = session
+
+-- | Whether the request has settled and the model still counts its provider's work as outstanding.
+owesRetirement ∷ RequestId → Session Value → Bool
+owesRetirement identity session =
+  maybe False (\found → requestSettled found && requestProviderOutstanding found) (Map.lookup identity (sessionRequests session))
 
 -- | Tell the model the provider's work is over for every request whose work this service
 -- has accounted over. Called after the model settled requests by revocation, so a request
 -- whose provider had already answered is free to be reclaimed.
 retireEnded ∷ PState → PState
 retireEnded st = st {pSession = foldl' (flip retireProviderWork) (pSession st) [identity | (identity, work) ← Map.toList (pWork st), workEnded work]}
+
+-- | Whether 'retireEnded' has anything to tell the model.
+endedUntold ∷ PState → Bool
+endedUntold st = or [owesRetirement identity (pSession st) | (identity, work) ← Map.toList (pWork st), workEnded work]
 
 -- | Give back the hold a request has on its tick, once.
 dropGate ∷ ProviderState → Rec → STM Rec
@@ -1783,12 +1793,13 @@ stillDue st record = case recDue record of
 -- Serving ticks -------------------------------------------------------------------------
 
 -- | Take the requests whose places are at or before this tick out of the places not yet
--- served, in the order of their places.
+-- served, in the order of their places. A tick with none due writes nothing: the last request due
+-- at it may have been cancelled after the owner's watch was set.
 takeDue ∷ ProviderState → Word64 → STM [RequestId]
 takeDue service tick = do
   st ← readTVar (psVar service)
   let (due, later) = Map.partitionWithKey (\slot _ → dueTick slot <= tick) (pDue st)
-  writeTVar (psVar service) st {pDue = later}
+  unless (Map.null due) $ writeTVar (psVar service) st {pDue = later}
   pure (Map.elems due)
 
 -- | The earliest tick a request not yet served is due at.
@@ -1882,6 +1893,9 @@ data EndReport = EndReport
 -- the way a retiring task's are; its holds on ticks are given back; and the provider's work
 -- on them is to be told, once, as soon as it can be. The provider's accounting is untouched:
 -- it ends when the provider proves it.
+--
+-- A requester that was already ended is ended again at every boundary while its work is pending
+-- ('goneRequesters'): it has nothing left to revoke, forget or tell, and nothing is written.
 endRequesterSTM ∷ ProviderState → Requester → CancelCause → STM EndReport
 endRequesterSTM service requester cause = do
   st ← readTVar (psVar service)
@@ -1912,9 +1926,17 @@ endRequesterSTM service requester cause = do
                 (pWork withEnded)
                 theirWork
           }
+      instances = [number | RequesterInstance number ← [requester]]
+      changes =
+        not (null mine)
+          || Map.member requester (pHolders st)
+          || or [not (workEnded work) && not (workWantsCancel work) | identity ← theirWork, Just work ← [Map.lookup identity (pWork st)]]
+          || not (null owned)
+          || any (`Map.member` pForget st) instances
+          || endedUntold st
   ended ← endSubs service EndByOwner owned prelim
   -- An instance that ended needs nothing let go of: its VM is released with it.
-  writeTVar (psVar service) (retireEnded ended {pForget = foldr Map.delete (pForget ended) [number | RequesterInstance number ← [requester]], pAdopting = unclaimed (\held → foldr Map.delete held gone) (pAdopting ended)})
+  when changes $ writeTVar (psVar service) (retireEnded ended {pForget = foldr Map.delete (pForget ended) instances, pAdopting = unclaimed (\held → foldr Map.delete held gone) (pAdopting ended)})
   -- What the requester had left uncollected is discarded now, on the owner's thread: the banks of
   -- the requests whose providers have already retired are free from here.
   releaseSettled service
@@ -2052,22 +2074,24 @@ data Claimed = Claimed
 
 -- | Claim the provider work that is to be told, once each: the telling is the claiming
 -- thread's, so no other tells it again. Work that is already over is not told, and is marked
--- so: a provider that finished is not asked to stop.
+-- so: a provider that finished is not asked to stop. With none to claim nothing is written.
 claimCancels ∷ ProviderState → STM [Claimed]
 claimCancels service = do
   st ← readTVar (psVar service)
   let wanting = [(identity, work) | (identity, work) ← Map.toList (pWork st), workWantsCancel work, not (workCancelClaimed work), isJust (workProvider work)]
       toTell = [Claimed identity (workLabel work) provided | (identity, work) ← wanting, not (workEnded work), Just provided ← [workProvider work]]
-  writeTVar (psVar service) st
-    { pWork = foldr (Map.adjust (\work → work {workCancelClaimed = True}) . fst) (pWork st) wanting
-    }
+  unless (null wanting) $
+    writeTVar (psVar service) st
+      { pWork = foldr (Map.adjust (\work → work {workCancelClaimed = True}) . fst) (pWork st) wanting
+      }
   pure toTell
 
 -- | Read the providers' own accounts of work whose interest was withdrawn, through the one
 -- reading every retained obligation goes through, and answer the disposals that are now due:
 -- those of work that is over and did not fail, each once. Work a provider proves over is
 -- over; work whose retirement it reports failed keeps the failure, and the failure is
--- answered once, to be recorded as cleanup evidence.
+-- answered once, to be recorded as cleanup evidence. A sweep in which no obligation ended and
+-- no disposal fell due leaves every work as it was, and writes nothing.
 sweepWorks ∷ ProviderState → STM ([(Text, ExceptionWithContext SomeException)], [(RequestId, Text, [IO ()])])
 sweepWorks service = do
   st ← readTVar (psVar service)
@@ -2087,7 +2111,7 @@ sweepWorks service = do
             , ready <> [(identity, workLabel work, due) | not (null due)]
             )
       (final, evidence, disposals) = foldl' step (st, [], []) swept
-  writeTVar (psVar service) final
+  unless (and [null ended && null due | (_, _, _, ended, due) ← swept]) $ writeTVar (psVar service) final
   pure (evidence, disposals)
 
 -- | Retain the failure of work's retirement or of the disposal of what it needed. The first
@@ -2112,9 +2136,8 @@ reapWorks service = do
   let forgettable identity work =
         workEnded work && null (retainedDeferred (workRetained work)) && isJust (workProvider work) && isNothing (workFailure work)
           && not (modelOwes (pSession st) identity)
-  writeTVar (psVar service) st
-    { pWork = Map.filterWithKey (\identity work → not (forgettable identity work)) (pWork st)
-    }
+      (forgotten, kept) = Map.partitionWithKey forgettable (pWork st)
+  unless (Map.null forgotten) $ writeTVar (psVar service) st {pWork = kept}
   -- Work that is reaped here has been accounted at the owner's boundary: the banks of the requests
   -- that were already taken or discarded are visible to admission from now on.
   releaseSettled service
