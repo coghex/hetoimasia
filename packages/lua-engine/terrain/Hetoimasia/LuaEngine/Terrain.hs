@@ -1175,6 +1175,8 @@ replacementOf picked replacement = do
     (Just (Precondition incarnation revision), Nothing) → Right (incarnation, revision)
     (Nothing, Just (incarnation, revision)) → Right (ArenaId (fromIntegral incarnation), Revision (fromIntegral revision))
     _ → Left "a replacement takes its observation from the record or from the pick"
+  -- the engine takes three cells of some arenas; a script's replacement, however it was built, has two at most
+  if null (drop 2 (trChanges replacement)) then Right () else Left "a replacement has one or two cells"
   entries ← entriesOf replacement
   request ← either (\why → Left (Text.pack (show why))) Right (mkReceiptRequest incarnation revision entries)
   Right (operation, request)
