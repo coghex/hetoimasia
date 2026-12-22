@@ -384,7 +384,7 @@ Two things are kept apart, and an arena takes such cells only with both:
   larger, so the room its arenas share for views and holds is smaller. An open that asks for the permission where nothing is funded is
   refused whole, `RefusedInvalid`, and holds nothing.
 
-A working configuration is the default one, funded, which admits a pair of such cells in two regions with both their chunks:
+A working configuration is the default one, funded, which admits [three such cells](#three-cells-of-a-function-arena) in three regions with their chunks:
 
 ```haskell
 withTerrainService defaultConfig {configFundExactCorners = True} ports $ \svc → do
@@ -455,10 +455,10 @@ arena's, in its order, and these differences (WGS-5 and WGS-34):
 
 * **Its chunk.** An edit's demand is its cell's, and it asks for the region's chunk exactly when the tile lies between the stated
   levels, whatever its column's sky level: a cell of open sky between them asks too, and a tile below the lowest or at or above the
-  highest asks for none. A replacement's demand is its cells', each asking by the same rule; two cells of one region ask for one
+  highest asks for none. A replacement's demand is its cells', each asking by the same rule; cells of one region ask for one
   chunk. The asks go to the model at admission and wherever the edit is admitted again, and the whole demand is admitted or refused at
   once; an edit that asks and writes more cells than the limits hold with their chunks (`limitEditChunkCells`, three under the default
-  configuration, where a request holds at most two) is `RefusedInvalid` and creates nothing.
+  configuration) is `RefusedInvalid` and creates nothing.
 * **A replacement's checks.** Before admission they are a recipe arena's, in its order: the receipt table; for a free identity, that
   the request is well formed, its final materials checked against those the generator declares; `EditTooLarge` by its shape changes;
   a free receipt slot. Replay, an identity conflict, a busy table, a stale view, cancellation, acknowledgment and what a receipt
@@ -469,8 +469,8 @@ arena's, in its order, and these differences (WGS-5 and WGS-34):
   unchanged or advancing. Over a function arena no replacement seals and no closure is built, as the kernel has it. A read that lacks
   a chunk the edit's interest keeps is the service's defect: the edit settles `Failed (HostFailure …)` and the defect is recorded.
 * **Its plan.** An edit that asked for chunks takes the [hand](#function-arenas) and plans over them analysed, in
-  `mkFunctionEnvWithSkies` with no level named; a plan that names a chunk it was not given is the service's defect, as above, and
-  nothing is published. An analysis that fails settles the edit `Failed (Generator …)` with the failure, as a knowledge read's does
+  `mkFunctionEnvWithSkies` with no level named; a plan of one or two cells that names a chunk it was not given is the service's defect, as above, and
+  nothing is published ([three cells](#three-cells-of-a-function-arena) differ). An analysis that fails settles the edit `Failed (Generator …)` with the failure, as a knowledge read's does
   (a sky-level function that throws there is `ChunkThrew` of the chunk's region), and ends the hand. An edit that asked for no chunk
   takes no hand and plans over the same environment with no chunk.
 * **Its commit** is a recipe arena's: the answer, the revision and the stored change of each cell, a replacement's two in one
@@ -485,6 +485,55 @@ region whose detail or chunk left memory loads again and reads the same, also a 
 only the edited cells' changes are stored, so `editedIn` names no region an edit did not. A cell replaced by its generated cell is
 kept as no change, as the kernel has it, and its region stays an edited region. `requestRegionSnapshot` copies whole regions of the
 edited ground ([a copy of a function arena](#a-copy-of-a-function-arena)).
+
+#### Three cells of a function arena
+
+An arena opened to accept [exact corner contents](#exact-corner-contents-in-a-function-arena) also takes a replacement of three cells, in up
+to three regions, by the same `replaceAt` and `replaceWith` and with the same answers, receipts and guarantees. A recipe arena, and one that
+was not opened so, refuse it whole. The default configuration with `configFundExactCorners = True` is a working profile: three cells, each with
+a chunk of its own.
+
+`inspectReplacementCeilingsSTM svc lease` answers what the running limits hold (`ReplacementCeilings`): the most cells of any replacement
+through the lease, and the most of one with a cell that asks for a chunk. Admission and `replacementRefusalSTM` refuse by the same figures. They are
+two at most for any other arena, for limits whose explicit reserve holds no more, and where `configRetainedBytes` is under 2,296 bytes: a table,
+a record and a third entry's 56, which no wait could make room for.
+
+A fresh request of three cells meets its refusals in this order, so it is never told to try again when it never could succeed. One or two cells
+keep the order under [Conditional replacement](#conditional-replacement).
+
+| Checked, in this order | Refusal |
+| --- | --- |
+| The identity is not held | replay, `IdentityConflict`, or `RefusedBusy BusyReceipts` for the same request in flight |
+| The request is well formed; the arena takes three; its cells are in the extent and within the ceilings | `RefusedInvalid` (`EditTooLarge` for a ceiling) |
+| A receipt slot is free | `RefusedBusy BusyReceipts` |
+| The incarnation, the revision and every observed cell | admitted and settled `StaleView` |
+| The retained bank holds the 192-byte record | `RefusedBusy (BusyModel (BankFull StagingBank …))` |
+| and 56 bytes more | `RefusedBusy BusyRetained` |
+| The model admits every cell's growth, staging and chunks together | its own busy answer |
+
+A refusal leaves no slot, charge or demand behind.
+
+* **It is built in private steps.** One that changes a cell commits through [a build of its own](#private-work-for-three-cells-of-function-ground),
+  a transaction a step. No reader, revision or receipt shows a step; the last one is the commit, one decision like any other edit's. One that
+  changes nothing settles without a build.
+* **Its chunks** are held and charged from admission until it settles or is withdrawn, whatever pressure the bank is under. Another request that
+  asked for one of them keeps it when this one ends.
+* **It holds the hand twice at most a build**: to begin, and for the comparison and switch. It gives it back in between, so other
+  requests analyse their chunks meanwhile, and it never waits for it with a transaction open. The step that needs ground ends by naming a chunk;
+  the build stays, and the step is planned again in a fresh driver with every chunk the request asked for. A chunk the request did not ask for is the
+  service's defect, as for one cell. A request whose cells all lie outside the stated levels asks for no chunk, and commits
+  without the hand. Either way the resident detail of its regions is patched from the final cells over the segments resident there, never from ground.
+* **Discovery passes it once.** A reveal-chain batch may end its build, or lift the held boundary changes above what a build may begin over (102;
+  the request has them folded and begins). From that batch on the arena's discovery waits until the request has ended, as long as its host is
+  eligible and it waits for no reader.
+* **An arena whose revisions have run out** settles an admitted edit that would change it, of any width, `Superseded`, also while it waits
+  for maintenance: that could never be published either. An edit already stale is `StaleView` first, and one that changes nothing still succeeds.
+  Three cells end so earlier, as a closure's build does: a private step always leaves as many revisions as the arena's allowance has pages.
+* **Another request first in the arena's order** ends the build of one whose host withholds it. The withheld one is told nothing then: it
+  is staged again from the records as they are, begins again if the other changed no content, and settles `StaleView` if it did.
+* **A step the backing cannot hold** settles it as a closure's does: `storage_full` with the figures and the pause, or `AtCapacity` for a discovery
+  limit. It is not begun again by itself. The build it leaves belongs to nobody, and the owner ends it before anything else of the
+  arena takes the slot, as it ends the build of a cancelled request.
 
 `editedIn`, leases, `arenaStatus`, `growArena`, `retryArena` and close work as for a recipe. A native attach, by name or from a lease,
 reaches either kind.
@@ -506,7 +555,7 @@ values.
 | The line of reads (`stateReadLine`: the place of each pinned read found unable to start, and the next place) | The owner thread, by the transactions that decide (`nextWork` writes it with the work it chooses, and alone only before it waits; a start or the dispatch that finds a read waiting gives it its place); a read's start or a dispatch gives up its place; and the port and closing transactions that end an arena's chain or start a pass afresh (`leaveLine`: a lease's release, a client's end, the service's close, a worker's guard) drop a chain's read | Inspection | Owner | One number for each waiting read: bounded by the requests, loads and arenas the service already limits; nothing reserved or charged for it | A place goes when its read starts or is no longer wanted |
 | Compile account | The owner | Inspection | The owner | Every other arena's per-arena bound plus one compilation's peak | An open's peak is charged before its first quantum; an arena keeps its share until its retirement completes |
 | Accounting model (`Model`) | Port transactions (admission, cancel, release, close, holds, views) and the owner (job events, victims, commit) | The owner and inspection | Any, one transaction at a time | The three banks and three slots of #639 | Every credit is derived from the model's records, so none is freed twice |
-| Receipt table (`arenaReceipts`): eight slots, each an operation identity, its exact request and, once settled, its receipt | The port reserves a slot in the transaction that admits a fresh identity, releases it in the transaction that ends the request without a commit, and frees it at an acknowledgment; the committing transaction (the publication decision, or the arbitration of an unchanged success) settles it | Admission (replay, conflict), acknowledgment, inspection | Any | Eight slots of 256 accounted bytes: 208 a slot's fixed layout takes (its map node, key, slot and request, the two entries within the request's one closure) and 48 it does not use. The suite measures a full table of the largest requests against it: 1,696 bytes settled and 1,552 reserved, of 2,048, 2,048 bytes per arena, charged in the retained bank when the arena's open is admitted | A reserved slot ends with its request; a settled one stays through the request's retirement, later edits and eviction until acknowledged or the arena closes, which empties the table (a retiring arena keeps none of it) and returns its charge; the exact request lives only in the slot, its cells held by the arena's stable palette index and never by the material's name |
+| Receipt table (`arenaReceipts`): eight slots, each an operation identity, its exact request and, once settled, its receipt | The port reserves a slot in the transaction that admits a fresh identity, releases it in the transaction that ends the request without a commit, and frees it at an acknowledgment; the committing transaction (the publication decision, or the arbitration of an unchanged success) settles it | Admission (replay, conflict), acknowledgment, inspection | Any | Eight slots of 256 accounted bytes: 208 a slot's fixed layout takes (its map node, key, slot and request, two entries within the request's one closure) and 48 it does not use. A held request of three entries is charged 56 more beside the table while its slot holds it, 448 at most, so 2,496 bytes in all. The suite measures a full table of the largest requests against it: 1,696 bytes settled and 1,552 reserved, of 2,048, 2,048 bytes per arena, charged in the retained bank when the arena's open is admitted | A reserved slot ends with its request; a settled one stays through the request's retirement, later edits and eviction until acknowledged or the arena closes, which empties the table (a retiring arena keeps none of it) and returns its charge; the exact request lives only in the slot, its cells held by the arena's stable palette index and never by the material's name |
 | Request table (`Req`) | The port inserts; whoever finds a request in the table removes and settles it | The owner, the port | Any | 256 accepted commands (model) | Removed in the transaction that settles it; a settled read stays until its result is taken |
 | Staged work (answer, prepared edit or a replacement's verdict), tagged with incarnation and revision | The owner | The commit transaction | The owner | One per request | Published only if the arena still has the tagged revision; otherwise recomputed, never relabeled |
 | Leases, clients, names | The port | The port, the owner | Any | 64 leases, four arenas | Released by `releaseLease`, `endClient`, arena closure or service closure; names freed at arena closure or when a pending open ends |
@@ -520,7 +569,7 @@ values.
 | A function arena's chunks (`GenChunks`): those it holds and those a call made that no completion has published | The owner (a completion publishes, a victim drops, a job's end discards); a generation worker writes an arrival; the transaction that lets go of a call after the close | Reads' evaluation on the owner; inspection (`inspectInvariants` checks the held chunks are those the model charges) | Owner, worker | The resident bank's chunk charges; an arrival is paid by the chunk reservations of the jobs that took it | A held chunk until its region or chunk is a victim, or the arena retires; an arrival until it is published or its last taker ends |
 | A function arena's reveal chain (`stateChains`: the chunks owed their staging, the count of wanted chunks the store holds, and the pass: its store version and reader pin, the pieces it has tried, one page of wanted chunks at the version it was read at and the last want tried), the piece in hand (`statePiece`: its target, asks, named chunks and ground) and the line's head (`stateLineHead`) | The owner thread, in transactions of the service's state; and any transaction that applies a model event (a port's admission or view demand whose report drops the piece's ask or fails its load, `applyEvent`) or ends the arena (a lease's release, a client's end, the service's close, a worker's guard: `endChainOf`, `leaveLine`); a chunk's arrival and departure and the model's dropped asks and failed loads mark it | The owner; inspection | Owner | One chain per function arena; one piece in the service, at most three asks | Ends with the arena (`endChainOf`); its piece's asks go with `RetireArena` |
 | Analyses (`stateAnalyses`) and the analysed chunks (the piece in hand's ground) | The owner's chain creates one; a worker claims it and reports it into the piece's ground, or its guard lets it go; the piece's end releases them | The owner, the workers, inspection (`inspectLimits`, `inspectInvariants`) | Any, one transaction at a time | At most two in the service, 8 MiB each reserved from staging | Released when the piece ends, the arena closes or the service closes; a claimed one when its worker reports |
-| The request in hand, a knowledge read, an edit or a regional copy (`stateReadHand`: its request, chunks, attempt and ground, the only holder of its analysed chunks), its analyses (`stateReadAnalyses`) and the places of the requests that wait for it (`stateHandLine`) | The owner: its choice writes the places, a request's preparation takes the hand and asks for each analysis; a worker claims an analysis and reports it into the ground, or its guard lets it go; any transaction that ends the request, admits a read again, ends an edit's plan, finds an edit no longer offered or ends a copy's build ends the hand (`endReadHand`); a copy's build passes it from one part of a region to the next (`followCopySTM`) | The owner, the workers, inspection (`inspectLimits`, `inspectInvariants`) | Any, one transaction at a time | One request in the service; at most four analyses (an edit one or two), one being made at a time; 16 MiB reserved from staging | Released when a read's answer is staged, the request ends or a read is admitted again, an edit's plan transaction ends or the edit is no longer offered, a copy's region or build ends or its next part's chunks are not all in memory; a claimed analysis when its worker reports |
+| The request in hand, a knowledge read, an edit or a regional copy (`stateReadHand`: its request, chunks, attempt and ground, the only holder of its analysed chunks), its analyses (`stateReadAnalyses`) and the places of the requests that wait for it (`stateHandLine`) | The owner: its choice writes the places, a request's preparation takes the hand and asks for each analysis; a worker claims an analysis and reports it into the ground, or its guard lets it go; any transaction that ends the request, admits a read again, ends an edit's plan, finds an edit no longer offered or ends a copy's build ends the hand (`endReadHand`); a copy's build passes it from one part of a region to the next (`followCopySTM`) | The owner, the workers, inspection (`inspectLimits`, `inspectInvariants`) | Any, one transaction at a time | One request in the service; at most four analyses (an edit one to three), one being made at a time; 16 MiB reserved from staging | Released when a read's answer is staged, the request ends or a read is admitted again, an edit's plan transaction ends or the edit is no longer offered, a copy's region or build ends or its next part's chunks are not all in memory; a claimed analysis when its worker reports |
 | Generation calls (`stateCalls`), takers (`stateTakers`) and each job's kept sky level (one word of the model's job record) | The owner's dispatch creates a call; a worker claims it and lets go by its report or its guard; the owner gives its result to the jobs that wait; the closing transaction removes every unclaimed call | The owner, the workers, inspection | Any, one transaction at a time | One call per region; claimed calls at most the workers; jobs as the model bounds them | A call ends when its result is taken or the close removes it; a claimed one stays until its worker lets go; a job's sky level ends with the job |
 | Running-work record (`RunningWork`: every accepted load job as granted and as its coverage must hold it; the preparation; each borrow's regions; each view description's regions) | The owner thread (running marks, preparation, a job's end) and the port transactions that admit the work (a job's grant, a borrow, a view's demand), each in the transaction of the model event it mirrors | Inspection only (`inspectCensusSTM`); no production decision reads it | Owner and port | What the model bounds (jobs, holds, views) plus one preparation | Each entry ends with the work it describes (a job's report, the owner's safe point, a borrow's release, a view's clearing); the owner's terminal step empties the owner's |
 
@@ -652,7 +701,7 @@ commit against the names that have settled, so a pending open is invisible to it
 
 A committed operation's receipt outlives the request that produced it, so a reply that is lost stays recoverable until the caller acknowledges the operation. Each arena owns one table of `receiptSlots` (8) slots; a slot holds an operation identity, the exact request and the receipt (incarnation, committed content revision, changed flag). The vocabulary is `Hetoimasia.Terrain.Runtime.Receipt`; the table is private.
 
-An `OperationId` is an integer from 1 to 9,223,372,036,854,775,807, so it round-trips through a Lua integer; zero, a negative integer and larger values cannot be built. A `ReceiptRequest` is the incarnation and content revision observed and one or two entries at distinct positions, each with its observed and final cell. Entry order is ignored. For a free identity, a corner solid of mask 0, a cell of a material the source does not declare at any corner, or [exact corner contents](#exact-corner-contents-in-a-function-arena) in an arena not opened to accept them, observed or final, is `RefusedInvalid`. A slot keeps each cell, ordinary or not, as one word of the arena's palette indices and fills, so two requests that differ in one corner's fill differ. For a held identity the identity is checked first, on the request as given, and such a request is a different one, an `IdentityConflict`. The lease and the host endpoint are no part of it.
+An `OperationId` is an integer from 1 to 9,223,372,036,854,775,807, so it round-trips through a Lua integer; zero, a negative integer and larger values cannot be built. A `ReceiptRequest` is the incarnation and content revision observed and one to three entries at distinct positions, each with its observed and final cell; [an arena must take three](#three-cells-of-a-function-arena). Entry order is ignored. For a free identity, a corner solid of mask 0, a cell of a material the source does not declare at any corner, or [exact corner contents](#exact-corner-contents-in-a-function-arena) in an arena not opened to accept them, observed or final, is `RefusedInvalid`. A slot keeps each cell, ordinary or not, as one word of the arena's palette indices and fills, so two requests that differ in one corner's fill differ. For a held identity the identity is checked first, on the request as given, and such a request is a different one, an `IdentityConflict`. The lease and the host endpoint are no part of it.
 
 | Condition | Outcome |
 | --- | --- |
@@ -666,11 +715,11 @@ An `OperationId` is an integer from 1 to 9,223,372,036,854,775,807, so it round-
 
 `acknowledgeReceipt` takes a lease and an identity and acts on the table of the arena incarnation that lease names. Any live lease of the arena may acknowledge any identity of its table; the identity is not tied to the lease that reserved it. A lease of another service or one that was released is `RefusedAuthority` and frees nothing; a lease whose arena closed finds `ArenaGone`. A retained receipt is freed (`Acknowledged`); an identity the table does not hold, including one already acknowledged, changes nothing (`NotRetained`); a reservation that has not settled is never freed (`NotSettled`), so no request commits without its receipt. After an acknowledgment the identity is fresh.
 
-The table is charged whole in the retained bank when the open that creates its arena is admitted, and returned when the arena closes; an arena is created only where the bank funds its table and 160 bytes beside every table, or 192, a replacement record's, while any table holds a receipt or a reservation (otherwise `RefusedBusy BusyRetained`), and no later fresh identity can fail for table memory, only for a free slot. `inspectLimits` counts the tables beside an enumeration of the arenas and pending opens that hold them.
+The table is charged whole in the retained bank when the open that creates its arena is admitted, and returned when the arena closes; an arena is created only where the bank funds its table and 160 bytes beside every table, or 192, a replacement record's, while any table holds a receipt or a reservation (otherwise `RefusedBusy BusyRetained`), and no later fresh identity of one or two entries can fail for table memory, only for a free slot. A request of three takes 56 bytes more with its slot, and returns them when the slot is free again: at its acknowledgment, at the safe point of a request that ended without a commit, or with the arena. `inspectLimits` counts the tables and those 56 bytes beside an enumeration of the arenas, pending opens and held requests that take them.
 
 ## Conditional replacement
 
-`replaceAt` (`replaceWith` for a host) takes any live lease of the arena, an `OperationId` and a `ReceiptRequest`, and changes each entry's cell from the observed one to the final one, which may add solid. It is staged, ordered, decided and answered under a removal's lifecycle, pressure and storage rules, with both cells in one decision: one content revision if either cell changes (none, with `replacedChanged = False`, if the pair asks for what both hold), one resident patch per region, the discovery the changes start, the receipt and the success settlement. `ReplaceAnswer` is the operation, the incarnation, the committed content revision and the changed flag. The two cells may lie in two regions, whose demand is admitted all or nothing. Each cell whose shape changes needs one pending obligation under the discovery limits (`configDiscovery`): a pair with more shape changes than the limit holds is `RefusedInvalid` (`EditTooLarge`) at admission, and one that changes no shape needs none.
+`replaceAt` (`replaceWith` for a host) takes any live lease of the arena, an `OperationId` and a `ReceiptRequest`, and changes each entry's cell from the observed one to the final one, which may add solid. It is staged, ordered, decided and answered under a removal's lifecycle, pressure and storage rules, with every cell in one decision: one content revision if any cell changes (none, with `replacedChanged = False`, if the request asks for what they hold), one resident patch per region, the discovery the changes start, the receipt and the success settlement. `ReplaceAnswer` is the operation, the incarnation, the committed content revision and the changed flag. The cells may lie in as many regions, whose demand is admitted all or nothing. Each cell whose shape changes needs one pending obligation under the discovery limits (`configDiscovery`): a request with more shape changes than the limit holds is `RefusedInvalid` (`EditTooLarge`) at admission, and one that changes no shape needs none.
 
 | Checked, in this order | Outcome if it fails |
 | --- | --- |
@@ -1094,7 +1143,7 @@ the stores only after the borrowers finish.
 | A page a regional snapshot's build needs fails or reads back invalid | The parts that needed it `PartUnavailable` (never air, fog or the source), the arena paused for the cause as for any read, the snapshot settled; other regions unaffected |
 | Forged, foreign, released or wrong-service authority | `RefusedAuthority` before admission |
 | Bank, slot, arena, lease or view cap | `RefusedBusy`, nothing created |
-| An identity, or a content, knowledge or store revision, that would wrap | `RefusedExhausted` before admission; internal work whose next commit would wrap stops |
+| An identity, or a content, knowledge or store revision, that would wrap | `RefusedExhausted` before admission; an edit admitted before that settles `Superseded`; internal work whose next commit would wrap stops |
 | The arena's allowance cannot take the next transaction beside the protected reserve; a page write or read fails; a page reads back invalid | `storage_full` / `storage_io` / `storage_integrity`: the arena pauses for that cause, its uncommitted removals settle with it and new ones at once while it holds, its committed terrain stays readable, other arenas continue; growth clears only `storage_full`, an explicit retry re-tests the recorded pages (a read again, a write by a probe it abandons) and clears, at its own publication, what it verified, and no failed removal is ever repeated |
 | An open on an unqualified filesystem; a reservation that fails; a source past a compile bound | `storage_unsupported` / `reservation_failed` / `source_complexity` (settled), nothing published, the name released |
 | A smaller growth | `storage_size_not_increased`; an equal one succeeds unchanged |
@@ -1128,7 +1177,7 @@ of connectivity plus 32 bytes per node: 18 MiB) plus one compilation's 48 MiB pe
 for four arenas, and a configuration it cannot hold is refused. A source the compiler
 accepted before can now be refused at that bound: a column of 1,024 one-level patches two
 levels apart compiles to 16,777,224 bytes and is `source_complexity`.
-The compile account and the source it compiles are frozen legacy: they gain no feature, are unsupported, and are kept so that existing content runs. No example of this package covers the account, or opens a recipe arena: its suites stand on ground stated by a function.
+The compile account and the source it compiles are frozen legacy: they gain no feature, are unsupported, and are kept so that existing content runs. No example of this package covers the account, and one opens a recipe arena, to have it refuse three cells: the suites stand on ground stated by a function.
 The service gives its model the configured chunk figure (`limitChunkBytes`, `maxPackedChunkBytes` by default), so the model's
 minimum budgets include it, and a configuration whose staging after the retained allowance and the analysed chunks' reservations (two
 of `analysedChunkBytes` for the chains and 16 MiB for the request in hand, when the chunk figure is not zero) is below that
@@ -1728,8 +1777,8 @@ the work tree, which every proof that a page is free consults.
 
 ### Private work for three cells of function ground
 
-The planner, the format and the bounds of a three-cell replacement over function ground (`FunctionBuild`, `FunctionWork`). **It is internal:** no
-request reaches it. Every public planner, receipt and request path still takes two cells at most, and MAT-10 is what will admit three.
+The planner, the format and the bounds of a three-cell replacement over function ground (`FunctionBuild`, `FunctionWork`). It is internal to the store;
+the service plans it for [a replacement of three cells](#three-cells-of-a-function-arena). Every other public planner takes two cells at most.
 
 #### Three cells: planning a build
 
@@ -1780,10 +1829,10 @@ three chunks**, one for the region of each tile. A call names one it lacks at a 
 nothing, and leaves the last committed step as it is.
 
 * **All together.** The caller keeps the regions named so far and gives the next call the chunks of all of them, in a fresh driver. A caller that
-  gave only the last one named could be asked for two in turn for ever. MAT-10 funds three.
+  gave only the last one named could be asked for two in turn for ever. The service gives every chunk its request asked for at once.
 * **Borrowed for one call.** No plan, root or stored work keeps a chunk or anything read from one, so every step can be given them afresh and a caller may
-  let them go between steps. The live hold, its charge and its release are the service's, and MAT-10 writes them: a chunk is held, and charged,
-  until the planning call it was given to has returned an evaluated plan, and is released then, also when the build ends any other way.
+  let them go between steps. The live hold, its charge and its release are the service's: an analysed chunk is held, and charged,
+  until the transaction it was given to has ended, and is released then, also when the build ends any other way. The packed chunks stay with the request.
 * A missing chunk is never a missing page (`Pending`), and never air.
 
 #### Three cells: how a build ends
