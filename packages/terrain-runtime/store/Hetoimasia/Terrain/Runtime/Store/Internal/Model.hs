@@ -89,10 +89,16 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Model
   , candidateOpenReads
   , closureStepUnits
   , planAbandon
+  , exhausting
+  , holdingCells
   , buildLive
   , buildReady
+  , functionReady
+  , ContentSince (..)
+  , contentSince
   , planReplacementWith
   , stagedOver
+  , settleReads
   , prepare
   , planDiscovery
   , planDiscoveryWith
@@ -100,6 +106,8 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Model
   , planChunkWith
   , planMaintenanceWith
   , planMaintenance
+  , planFunctionRoom
+  , planFunctionRoomWith
   , maintenanceOwed
   , discoveryOwed
   , upkeepOwed
@@ -199,7 +207,7 @@ import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord)
 import Hetoimasia.Terrain.Shape (CornerMask)
 import Hetoimasia.Terrain.Discovery
   ( Allowance (..)
-  , Authority
+  , Authority (..)
   , Candidate
   , ChunkOutcome (ChunkStaged, ChunkSuspended, ChunkUnchanged)
   , ClosureMissing (..)
@@ -472,12 +480,34 @@ buildLive s = case rPrivate (sRoots s) of
 buildReady ∷ Store → Bool
 buildReady s = rPrivate (sRoots s) == NoBuild && not (upkeepOwed s)
 
+-- | The same for three cells of function ground, which begin over fewer held boundary changes ('functionHeldCap') than an edit does.
+-- While it is not so and no build is live, 'planFunctionRoom' is what makes it so.
+functionReady ∷ Store → Bool
+functionReady s = rPrivate (sRoots s) == NoBuild && rHeld (sRoots s) <= functionHeldCap
+
+-- | What a build that ended was overtaken by, for a request that waits to be prepared again.
+data ContentSince
+  = -- | No cell has changed since: the cells observed are the store's still, and the request may be prepared again from the newer state.
+    ContentSame
+  | -- | An edit was committed since: what the request observed is stale, whichever cells it changed.
+    ContentChanged
+  deriving stock (Eq, Show)
+
+-- | Whether the content is what it was at an authority of this store: that of the plan which began the build ('effAuthority'), whose content
+-- revision no step of the build moves. An authority of another arena observed nothing here.
+contentSince ∷ Authority → Store → ContentSince
+contentSince was s
+  | (authArena was, authContent was) == (authArena now, authContent now) = ContentSame
+  | otherwise = ContentChanged
+  where
+    now = hAuthority (storeHeader s)
+
 -- | Whether maintenance has work.
 maintenanceOwed ∷ Store → Bool
 maintenanceOwed = not . null . duties
 
 duties ∷ Store → [Duty]
-duties s = maintenanceDuties (sRoots s) (pinnedRoots s)
+duties s = maintenanceDuties pendingSoftCap (sRoots s) (pinnedRoots s)
 
 -- | Whether discovery has work: obligations in its queue, those a closure finished included, or a header the next plan reports as corrupt.
 discoveryOwed ∷ Store → Bool
@@ -496,7 +526,21 @@ planWriteProbeFor s = planWriteProbe standardBounds (sCfg s) (sIdent s) (sRoots 
 
 -- | 'planMaintenance' under given bounds.
 planMaintenanceWith ∷ Bounds → Store → Window → Planned
-planMaintenanceWith bounds s = planMaintenancePinned bounds (sCfg s) (sIdent s) (sRoots s) (pinnedRoots s)
+planMaintenanceWith bounds = maintained bounds pendingSoftCap
+
+-- | Plan the maintenance three cells of function ground wait for: 'planMaintenance', which here folds held boundary changes until no more
+-- than 'functionHeldCap' are left, where otherwise it leaves up to 'pendingSoftCap'. Whoever holds the request plans this until
+-- 'functionReady', and begins next: each fold lowers what is held, so the request never waits for changes that nothing folds.
+planFunctionRoom ∷ Store → Window → Planned
+planFunctionRoom = planFunctionRoomWith standardBounds
+
+-- | 'planFunctionRoom' under given bounds.
+planFunctionRoomWith ∷ Bounds → Store → Window → Planned
+planFunctionRoomWith bounds = maintained bounds functionHeldCap
+
+-- | Maintenance that leaves so many held boundary changes at most.
+maintained ∷ Bounds → Int → Store → Window → Planned
+maintained bounds most s = planMaintenancePinned bounds most (sCfg s) (sIdent s) (sRoots s) (pinnedRoots s)
 
 -- | Why a window cannot be used for a store or a pinned version.
 data WindowRefusal
@@ -693,11 +737,7 @@ planBuildStepWith = planBuildStepThrough id id
 -- | The same, reading the private records and the candidate's records through the functions given.
 planBuildStepThrough ∷ (Discovery.WorkProvider → Discovery.WorkProvider) → (Provider → Provider) → Bounds → Env → Store → Window → BuildStep
 planBuildStepThrough throughWork throughRecords bounds env s win0 = case rPrivate roots of
-  Building request next taken → case withWindow s win0 (const (maybe (work next) (publishing . takes request next) taken)) of
-    Refused (Capacity why@DiskFull {}) → case planDiscard bounds (sIdent s) roots (pinnedRoots s) win of
-      refused@(Refused _) → BuildBy refused
-      discard → BuildExhausted why discard
-    planned → BuildBy planned
+  Building request next taken → exhausting bounds s win (withWindow s win0 (const (maybe (work next) (publishing . takes request next) taken)))
   _ → BuildEnded
   where
     roots = sRoots s
@@ -765,12 +805,7 @@ planBuildStepThrough throughWork throughRecords bounds env s win0 = case rPrivat
           Discovery.WorkFound (Stored.WorkState p) | packRequest (siPalette (sIdent s)) (Stored.progressEntries p) == request → holding (Stored.progressEntries p)
           _ → contradiction
           where
-            holding [] = planSwitch bounds (sIdent s) roots (pinnedRoots s) next grown hdr win0
-            holding (entry : rest) = case Discovery.observedValue (Discovery.queryResolvedCell env prov (replaceTile entry)) of
-              Right cell | cell == replaceFinal entry → holding rest
-              Left (Discovery.MissingRecord asked) → waiting bounds fp win noReads (missingPage (candidateView s next win) hdr (`pinRootOf` next) asked)
-              _ → contradiction
-            prov = throughRecords (providerFor (candidateView s next win) hdr (`pinRootOf` next))
+            holding entries = holdingCells throughRecords bounds env s win0 next hdr entries (planSwitch bounds (sIdent s) roots (pinnedRoots s) next grown hdr win0)
         -- a full window writes the outputs before a missing page instead of waiting for it
         short acc at = \case
           ClosureUnsupplied _ | not (null acc), windowFull bounds win → taking acc at
@@ -785,6 +820,30 @@ planBuildStepThrough throughWork throughRecords bounds env s win0 = case rPrivat
       Refused why | shrinkable why || noRoom why, units > 1 → Checkpoint (Facts fp [FactChunk (units `div` 2)] noReadFacts)
       other → other
     noRoom = \case Capacity DiskFull {} → True; _ → False
+
+-- | A step of a live build, or its end when the backing has no room for the step: the plan that ends the build writes no page.
+exhausting ∷ Bounds → Store → Window → Planned → BuildStep
+exhausting bounds s win = \case
+  Refused (Capacity why@DiskFull {}) → case planDiscard bounds (sIdent s) (sRoots s) (pinnedRoots s) win of
+    refused@(Refused _) → BuildBy refused
+    discard → BuildExhausted why discard
+  planned → BuildBy planned
+
+-- | What follows once a candidate under a header holds the final cell of every entry: a page or a chunk of the ground a cell waits for is asked
+-- for, and another cell contradicts the build's records. Ground is read for a cell the candidate leaves to it, and at the entries' own tiles
+-- alone. The candidate's records are read through the function given.
+holdingCells ∷ (Provider → Provider) → Bounds → Env → Store → Window → Pins → Header → [CellReplacement] → Planned → Planned
+holdingCells through bounds env s win0 next hdr entries held = go entries
+  where
+    (fp, win, _) = readPhase s win0
+    view = candidateView s next win
+    prov = through (providerFor view hdr (`pinRootOf` next))
+    go [] = held
+    go (entry : rest) = case Discovery.observedValue (Discovery.queryResolvedCell env prov (replaceTile entry)) of
+      Right cell | cell == replaceFinal entry → go rest
+      Left (Discovery.MissingRecord (LookupChunk region)) → ChunkNeeded region
+      Left (Discovery.MissingRecord asked) → waiting bounds fp win noReads (missingPage view hdr (`pinRootOf` next) asked)
+      _ → Refused (Integrity (RecordsContradict TreeWork))
 
 -- | The most lookups one step of a publication makes: one for each output it may take, and those that open the candidate. A switch takes no
 -- output: it opens the candidate, finds the end of the outputs and looks at the cells asked for, which are two at most.

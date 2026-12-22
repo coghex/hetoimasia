@@ -1,8 +1,19 @@
 -- | The private work of a three-cell replacement over function ground: made from what staging answered, read back whole, and taken by the
 -- candidate one output at a time. Its byte form is "Hetoimasia.Terrain.Runtime.Store.Internal.FunctionWork".
 --
--- INACTIVE. No request reaches any of these: the planners take two cells at most, and the switch, the end and the reclamation of such work are
--- driven by nobody yet. They exist so that the format, its validation and its bounds are exercised by real plans.
+-- INTERNAL. No request reaches any of these: every public planner takes two cells at most, and the service that asks for three is not written.
+--
+-- The build is a closure's ('Private'): one at a time, begun by 'planFunction', stepped by 'planFunctionStep' until its switch, and ended by a
+-- publication that changes the committed records, by 'planAbandon' or by a step the backing has no room for ('BuildExhausted'); maintenance gives
+-- its pages back. The caller keeps nothing between steps: the next one is planned from the committed roots and the work they reach.
+--
+-- == The ground
+--
+-- Staging and the final comparison read the ground of the request's own tiles and no other, and no step between them reads any, so ONE CALL
+-- NEEDS AT MOST 'maxReplacedCells' CHUNKS, those of the regions its tiles are in. It names one at a time ('ChunkNeeded'). The caller adds each
+-- to those it was named before and gives them all to the next call, in a fresh driver: with one alone, two could be asked for in turn for ever.
+-- A chunk is borrowed for the one call its environment is given to. No plan, root or stored work keeps any of it, so a caller may
+-- drop them between steps and hold them again. A step that lacks one plans nothing, and the committed progress stays.
 --
 -- Nothing here is told the same thing twice. The store is one value: its identity, roots, readers and header cannot be another's. A work is made by
 -- staging its request over that store and by nothing else, so the rules staging writes by are staging's and are not said again here, and it is what
@@ -19,7 +30,12 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.FunctionBuild
   , forgedFunctionWork
   , functionHeader
   , planFunctionBegin
-  , planFunctionTake
+
+    -- * The planners
+  , planFunction
+  , planFunctionWith
+  , planFunctionStep
+  , planFunctionStepWith
   ) where
 
 import Control.Monad (guard)
@@ -31,13 +47,13 @@ import qualified Data.Set as Set
 import Hetoimasia.Terrain.Cell (Cell (..), Column (..))
 import Hetoimasia.Terrain.Changes (CellReplacement (..), maxReplacedCells)
 import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord (..), axisValue)
-import Hetoimasia.Terrain.Discovery (Authority (..), Env, Header (..), RecordKey (..), RunBody (..), RunValue (..), candidateNext, candidateWrites, placeWritesOf, recordRun)
+import Hetoimasia.Terrain.Discovery (Authority (..), Env, Header (..), ReadSet, RecordKey (..), RunBody (..), RunValue (..), candidateNext, candidateWrites, entryBytes, placeWritesOf, recordRun)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.FunctionWork
-import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Placed (..), Store, pinnedRoots, prepare, stagedOver, storeHeader, storeIdentity, storeRoots)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Model (BuildStep (..), Placed (..), Store, exhausting, holdingCells, pinnedRoots, prepare, settleReads, stagedOver, storeHeader, storeIdentity, storeRoots)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
 import Hetoimasia.Terrain.Runtime.Store.Internal.Ranges (le32)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Records (regionOfTile)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Records (decodeValue, encodeKey, encodeValue, markKey, markValue, regionOfTile, treeOfKey)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
 
@@ -59,13 +75,17 @@ forgedFunctionWork (FunctionWork ident _ _) = FunctionWork ident
 -- cell of. Any other answer is a replacement's own ('Placed'): malformed, stale, without a change, a page it needs, a refusal. The environment is
 -- the store's by its caller's contract, as every planner's is.
 functionWork ∷ Bounds → Env → Store → Window → [CellReplacement] → Either Placed FunctionWork
-functionWork bounds env s win asked = do
+functionWork bounds env s win asked = snd <$> functionWorkRead bounds env s win asked
+
+-- | The same, with the read phase that gave it.
+functionWorkRead ∷ Bounds → Env → Store → Window → [CellReplacement] → Either Placed ((Fingerprint, Window, ReadSet), FunctionWork)
+functionWorkRead bounds env s win asked = do
   either (Left . PlacedBy) Right (planReading bounds ident (storeRoots s) (pinnedRoots s) win (pure ()))
   -- counted before it is walked
   if length (take (maxReplacedCells + 1) asked) == maxReplacedCells then Right () else Left PlacedInvalid
   if siExactCorners ident == AcceptExactCorners then Right () else unsupported
-  (_, _, candidate) ← stagedOver maxReplacedCells bounds env s win asked
-  maybe unsupported Right (made candidate)
+  ((fp, view), rs, candidate) ← stagedOver maxReplacedCells bounds env s win asked
+  maybe unsupported (Right . ((fp, view, rs),)) (made candidate)
   where
     ident = storeIdentity s
     base = storeHeader s
@@ -194,13 +214,13 @@ planFunctionBegin bounds s work@(FunctionWork ident c outputs) win = case planRe
     unsupported = Refused (Invalid UnsupportedRecordKind)
 
 -- | Plan the next step of the live build: a run output's key is cleared or an output is written, and the control record and what the roots keep of
--- it are past it, in one transaction. 'NoWork' when the work is complete, and when no build is live; a window that is not this version's is refused
--- before either.
-planFunctionTake ∷ Bounds → Store → Window → Planned
-planFunctionTake bounds s win = case readFunctionWork bounds s win of
+-- it are past it, in one transaction. A work that is complete has the plan given for it. A window that is not this version's is refused before
+-- either.
+advancing ∷ (FunctionWork → Planned) → Bounds → Store → Window → Planned
+advancing whenComplete bounds s win = case readFunctionWork bounds s win of
   Left planned → planned
   Right Nothing → NoWork
-  Right (Just (FunctionWork ident c outputs)) →
+  Right (Just work@(FunctionWork ident c outputs)) →
     let taking writes marks stage = case (,) <$> encodeFunctionControl (siPalette ident) c {functionStage = stage} <*> keptOf ident c {functionStage = stage} of
           Just (entries, kept) → prepare bounds s win (Preparation (CandidateTakes (storeCells ident) writes marks (Just kept)) [(k, Just v) | (k, v) ← entries] Nothing [])
           Nothing → Refused (Invalid UnsupportedRecordKind)
@@ -210,4 +230,66 @@ planFunctionTake bounds s win = case readFunctionWork bounds s win of
           WritingOutput n →
             let output = take 1 (drop n outputs)
              in taking [(key, record) | OutputRecord key record ← output] [region | OutputMark region ← output] (if n + 1 < length outputs then WritingOutput (n + 1) else FunctionComplete)
-          FunctionComplete → NoWork
+          FunctionComplete → whenComplete work
+
+-- | Plan the beginning of the replacement of three observed cells of function ground. The request is staged over the committed records first, so
+-- every answer that needs no build is given whatever build there is: malformed, stale, without a change, a page or a chunk it waits for, a
+-- refusal. One that changes a cell begins a build, or waits for the one that is live ('BuildActive') or for maintenance ('MaintenanceDue',
+-- which 'Hetoimasia.Terrain.Runtime.Store.Internal.Model.planFunctionRoom' ends).
+planFunction ∷ Env → Store → Window → [CellReplacement] → Placed
+planFunction = planFunctionWith standardBounds
+
+-- | 'planFunction' under given bounds.
+planFunctionWith ∷ Bounds → Env → Store → Window → [CellReplacement] → Placed
+planFunctionWith bounds env s win asked = case functionWorkRead bounds env s win asked of
+  Left answer → answer
+  Right ((fp, view, rs), work) → PlacedBy (settleReads bounds fp view rs (planFunctionBegin bounds s work view))
+
+-- | Plan the next step of the live build: an output, or, once the candidate has them all, the switch to it. One the backing has no room for ends the
+-- build ('BuildExhausted'), and that is the final answer to its request: whoever began it does not begin it again by itself, or a full arena would
+-- begin and discard for ever.
+planFunctionStep ∷ Env → Store → Window → BuildStep
+planFunctionStep = planFunctionStepWith standardBounds
+
+-- | 'planFunctionStep' under given bounds.
+planFunctionStepWith ∷ Bounds → Env → Store → Window → BuildStep
+planFunctionStepWith bounds env s win = case rPrivate (storeRoots s) of
+  Building {} → exhausting bounds s win (advancing (planFunctionSwitch bounds env s win) bounds s win)
+  _ → BuildEnded
+
+-- | Plan the switch to the candidate of a work that is complete, once the candidate is what the work says. The work has been read whole, so it is
+-- the roots' request over the pinned base; here the pinned base is held against the committed header, every output against the record or the mark
+-- the candidate has under its key, the change in retained bytes against the records of the candidate and of the base, and each of the
+-- three cells, one left to the ground included, against the cell the candidate gives. The header is the one the outputs leave.
+planFunctionSwitch ∷ Bounds → Env → Store → Window → FunctionWork → Planned
+planFunctionSwitch bounds env s win work@(FunctionWork ident c outputs) = case rPrivate roots of
+  Building _ next _
+    | sameBase (pinHeader next), Just hdr ← functionHeader (pinHeader next) work →
+        case planReading bounds ident roots (pinnedRoots s) win (traverse (taken next) outputs) of
+          Left planned → planned
+          Right changes'
+            | (sum <$> sequence changes') == Just (functionGrown c) →
+                holdingCells id bounds env s win next hdr (functionRequest c) (planSwitch bounds ident roots (pinnedRoots s) next (functionGrown c) hdr win)
+          _ → contradiction
+  _ → contradiction
+  where
+    roots = storeRoots s
+    cells = storeCells ident
+    contradiction = Refused (Integrity (RecordsContradict TreeWork))
+    -- steps and maintenance move the store revision alone
+    sameBase pinned = pinned {hAuthority = (hAuthority pinned) {authStore = authStore (hAuthority now)}} == now
+      where
+        now = storeHeader s
+    -- the change an output makes in the retained bytes, if the candidate holds it
+    taken next = \case
+      OutputMark region → do
+        held ← lookupKey TreeLinks (Disk <$> pinRootOf TreeLinks next) (markKey region)
+        pure (0 <$ guard (held == Just markValue))
+      OutputRecord key record → do
+        let tree = treeOfKey key
+        held ← lookupKey tree (Disk <$> pinRootOf tree next) (encodeKey key)
+        before ← lookupKey tree (Disk <$> rootOf roots tree) (encodeKey key)
+        pure $ do
+          guard (held == (encodeValue cells <$> record))
+          old ← maybe (Just 0) (fmap (entryBytes key) . decodeValue cells key) before
+          Just (maybe 0 (entryBytes key) record - old)

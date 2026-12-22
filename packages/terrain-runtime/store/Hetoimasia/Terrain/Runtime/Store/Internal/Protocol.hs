@@ -26,8 +26,9 @@
 -- | @Refused (Stale _)@                     | 'Replan': the candidate is the caller's to remake|
 -- | @Refused other@ (each constructor named) | 'Refuse', classified by 'classifyPlan'           |
 -- | @ChunkNeeded region@                    | 'Stuck' ('ChunkUnsupplied'): the chunk is not    |
--- |                                         | the driver's to supply; a reveal chain's plan    |
--- |                                         | ends and is planned again with it                |
+-- |                                         | the driver's to supply; a reveal chain's plan, or|
+-- |                                         | a three-cell build's, ends and is planned again  |
+-- |                                         | with it in a fresh driver                        |
 -- +-----------------------------------------+--------------------------------------------------+
 --
 -- A driver that follows this protocol never ends in an @Invalid@, @Integrity@ or @Stale@
@@ -49,6 +50,9 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Protocol
   , replacementPlanner
   , closurePlanner
   , buildPlanner
+  , functionPlanner
+  , functionBuildPlanner
+  , functionRoomPlanner
   , abandonPlanner
   , discoveryPlanner
   , maintenancePlanner
@@ -84,7 +88,8 @@ import Hetoimasia.Terrain.Shape (CornerMask)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (Failure, classifyPlan)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageError, PageNo, maxLevel, maxTxnPages)
 import Hetoimasia.Terrain.Changes (CellReplacement)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Model (BuildStep (..), Placed (..), Store, planAbandon, planBuildStep, planClosure, planDiscovery, planMaintenance, planNarrowing, planRemoval, planReplacement, planWriteProbeFor, storeConfig, storeWindow)
+import Hetoimasia.Terrain.Runtime.Store.Internal.FunctionBuild (planFunction, planFunctionStep)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Model (BuildStep (..), Placed (..), Store, planAbandon, planBuildStep, planClosure, planDiscovery, planFunctionRoom, planMaintenance, planNarrowing, planRemoval, planReplacement, planWriteProbeFor, storeConfig, storeWindow)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (CapacityWhy (..), Effects (..), InvalidWhy (..), Plan (..), PlanRefusal (..), Planned (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (cfgTotalPages, maxEditReads, maxEditWrites, maxMemoBytes, maxReaders, maxReclaimPages, worstReplacedPerWrite)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (Facts, Window, memoBaseBytes, reduceWork, windowCheckpoint, windowInsert, windowPageNumbers, windowProbe, windowReadFactCount, windowSize, windowWork)
@@ -106,7 +111,11 @@ narrowingPlanner env store tile target window = planNarrowing env store window t
 -- request it has judged to advance the revision; should the committed records now answer otherwise (stale, refused by the
 -- detour test, invalid) nothing is planned, and the caller reads and judges again.
 replacementPlanner ∷ Env → Store → [CellReplacement] → Planner
-replacementPlanner env store entries window = case planReplacement env store window entries of
+replacementPlanner env store entries window = judged (planReplacement env store window entries)
+
+-- | The plan of a request its caller has judged to advance the revision: any other answer plans nothing.
+judged ∷ Placed → Planned
+judged = \case
   PlacedBy planned → planned
   PlacedMaySeal → NoWork
   PlacedStale → NoWork
@@ -116,21 +125,36 @@ replacementPlanner env store entries window = case planReplacement env store win
 -- while the store is ready for a build ('Hetoimasia.Terrain.Runtime.Store.Internal.Model.buildReady'); a request the
 -- committed records certify after all is planned as 'replacementPlanner' plans it.
 closurePlanner ∷ Env → Store → [CellReplacement] → Planner
-closurePlanner env store entries window = case planClosure env store window entries of
-  PlacedBy planned → keepingAnEnd store planned
-  PlacedMaySeal → NoWork
-  PlacedStale → NoWork
-  PlacedInvalid → NoWork
+closurePlanner env store entries window = keepingAnEnd store (judged (planClosure env store window entries))
 
 -- | The next step of the live build: private records, or the switch. A build that ended is 'NoWork', and the caller
 -- compares its request again. A backing that cannot hold the build is its capacity refusal: nothing is planned, and the
 -- caller ends the build ('abandonPlanner') once the request has settled. The store's answer passes through the function
 -- given first: 'id', except where a test substitutes the answer of a backing it cannot build.
 buildPlanner ∷ (BuildStep → BuildStep) → Env → Store → Planner
-buildPlanner through env store window = case through (planBuildStep env store window) of
+buildPlanner through env store window = stepped store (through (planBuildStep env store window))
+
+stepped ∷ Store → BuildStep → Planned
+stepped store = \case
   BuildBy planned → keepingAnEnd store planned
   BuildEnded → NoWork
   BuildExhausted why _ → Refused (Capacity why)
+
+-- | The first step of a replacement of three cells of function ground, judged like any other. It is planned while the store is ready for it
+-- ('Hetoimasia.Terrain.Runtime.Store.Internal.Model.functionReady'), which 'functionRoomPlanner' makes it. No request the service takes is
+-- planned by it yet.
+functionPlanner ∷ Env → Store → [CellReplacement] → Planner
+functionPlanner env store entries window = keepingAnEnd store (judged (planFunction env store window entries))
+
+-- | The next step of a build 'functionPlanner' began, answered as 'buildPlanner' answers a closure's. A backing that cannot hold it is the final
+-- answer to its request: the caller ends the build ('abandonPlanner') and does not begin it again by itself. A build that ended was
+-- overtaken, and 'Hetoimasia.Terrain.Runtime.Store.Internal.Model.contentSince' says whether by a change of content.
+functionBuildPlanner ∷ Env → Store → Planner
+functionBuildPlanner env store window = stepped store (planFunctionStep env store window)
+
+-- | The maintenance three waiting cells need: it leaves fewer held boundary changes than 'maintenancePlanner' does.
+functionRoomPlanner ∷ Store → Planner
+functionRoomPlanner store window = planFunctionRoom store window
 
 -- | A private step publishes records that only later publications give back: the end of its build and the maintenance that
 -- follows, each a store revision and a version, and never more of them than the backing has pages. A step that would leave
@@ -233,8 +257,9 @@ data Stall
     -- reduction starts a fresh window and a fresh count (the facts are gone with the window).
     TooManyCheckpoints !Int
   | -- | The plan suspended on a chunk of a function source's ground ('ChunkNeeded'): the chunk it needs and was not given. It
-    -- is not the driver's to supply. A reveal chain's plan ends with it and is planned again with the chunk; for any other
-    -- planner, which reads a recipe's arena, it is the planner's defect, as a record it cannot encode is.
+    -- is not the driver's to supply. Two callers end with it and plan again in a fresh driver with the chunk: a reveal chain's plan, and
+    -- three cells' build ('functionPlanner', 'functionBuildPlanner'), whose committed progress stays and whose next call is given every
+    -- chunk named so far together, three at most. For any other planner it is a defect, the planner's or its caller's, as a record that cannot be encoded is.
     ChunkUnsupplied !RegionCoord
   deriving stock (Show)
 
