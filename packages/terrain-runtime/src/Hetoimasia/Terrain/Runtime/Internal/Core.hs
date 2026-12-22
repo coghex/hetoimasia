@@ -309,7 +309,7 @@ applyEvent svc event = do
       unless (null failed && null dropped) $ modifySt svc (\cur → cur {statePiece = fmap record (statePiece cur)})
       pure outcome
 
--- | The bytes reserved from the staging bank for one analysed chunk (D-23, requirement 12 of #905): at least the most the
+-- | The bytes reserved from the staging bank for one analysed chunk ("Analysed chunks" in the package README): at least the most the
 -- service holds for one beside its packed chunk, while a worker makes it and while it is held. Measured on the chunk with the
 -- most pockets a generator can return (every covered cell a slope of its own, 8,192 pockets): the finished analysis keeps
 -- at most 2,601,384 bytes alive beside its packed chunk: 2,598,728 by a walk of its heap before it kept sky levels, and at most
@@ -1322,10 +1322,12 @@ isDone req = case reqPhase req of Done → True; _ → False
 countReqs ∷ (Req → Bool) → St → Int
 countReqs p st = Map.size (Map.filter p (stateRequests st)) + Map.size (Map.filter p (stateGhosts st))
 
--- | The removals admitted for an arena and not yet settled.
--- | Accounted bytes a settled removal result holds in the retained bank until it is
--- taken: the request, its endpoint and its demand are kept (the size of a one-region
--- command record).
+-- | The accounted bytes of a one-region record in the retained bank (the size of a one-region command record). Used by name for a
+-- settled regional snapshot, which keeps only its hold until it is taken or released ('requestRecordBytes'); for the room that
+-- an open, an attach, a growth and a retry need for their record at admission ('capacityRefusal'); and for the room an open leaves
+-- beside the receipt tables while none holds a slot. 'recordBytesOf' charges a removal and a narrowing the same, pending or settled:
+-- a settled edit keeps its endpoint and neither its command nor a demand ('settledEdit'). A settled read keeps no demand either
+-- ('settledRead'), and while the model still charges its record it holds none of these bytes.
 resultRecordBytes ∷ Word64
 resultRecordBytes = 160
 
@@ -1495,8 +1497,9 @@ recordRefusal config st record
     held = R.slotInUse model R.CommandSlot + fromIntegral (slotsHeldHere st)
 
 -- | A read or removal that was withdrawn from the model to be admitted again at a
--- newer revision and has not been: the service still holds its request, endpoint
--- and demand, so it stays charged, like any record the service holds for a request,
+-- newer revision and has not been: the service still holds its request, with its
+-- command and endpoint and, of a read, the demand it is to be admitted with (an edit's
+-- record keeps no demand in any state), so it stays charged, like any record the service holds for a request,
 -- until it is readmitted or ends.
 waitingReadmission ∷ Req → Bool
 waitingReadmission req = case (reqCmd req, reqPhase req) of
@@ -3002,7 +3005,7 @@ modelLimitsFor config =
       { R.specResidentBytes = bytes R.ResidentBank
       -- every command slot can hold an edit of three cells, a removal's retained figure for each
       , R.specEditBytes = min R.limitCeiling (slot R.CommandSlot * toInteger maxReceiptEntries * toInteger R.removalRetainedBytes)
-      -- and the chains' analysed chunks and the knowledge read in hand's, reserved from staging at construction (D-23)
+      -- and the chains' analysed chunks and the knowledge read in hand's, reserved from staging at construction
       , R.specStagingBytes = bytes R.StagingBank - toInteger (configRetainedBytes config) - toInteger (analysisReservation limits) - toInteger (readAnalysisReservation limits)
       , R.specLoadJobs = slot R.LoadJobSlot
       , R.specQueuedCommands = slot R.CommandSlot
