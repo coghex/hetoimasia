@@ -163,8 +163,9 @@ does (`askedChunks`). A dispatched job that loads a chunk gets it from a generat
 time: every job that loads the chunk takes that call's result, the chunk or the failure. A chunk that has arrived stays shareable until a
 completion publishes it (the arena then holds it) or every job that took it has ended without publishing it (it is discarded). A load
 asks the source only for the cells of its coverage that are not already resident and keeps resident cells as they are
-(`materializeReusingOrdinary`), so it never needs a chunk its own demand did not ask for. Its completion reports `packedChunkBytes`. A load that
-reads or keeps exact corner contents fails whole before any detail of them is built and publishes nothing: its reservation covers ordinary cells only. A region
+(`materializeReusing`; `materializeReusingOrdinary` in an ordinary arena), so it never needs a chunk its own demand did not ask for. Its completion
+reports `packedChunkBytes`. In an ordinary arena a load that reads or keeps exact corner contents fails whole before any detail of them is built and
+publishes nothing, for its reservation covers ordinary cells only; in one that [may hold them](#exact-corner-contents-in-a-function-arena) it is reserved for them. A region
 taken whole drops its detail and its chunk; a chunk taken alone (`admissionChunkVictims`) drops the chunk and keeps the region's detail.
 A chunk needed again is generated again; nothing of a chunk is written to disk.
 
@@ -363,6 +364,54 @@ chunk is recorded as wanted, and every held chunk is staged. With work owed it i
 `DiscoveryPending` otherwise. The knowledge revision is the store's: it advances exactly when hidden space becomes known. Air that
 touches the sky was never hidden, so revealing it moves nothing; hidden air joined to it does.
 
+### Exact corner contents in a function arena
+
+A cell can hold a material and a fill of its own at each corner (`CornerExact`, see the kernel's
+[exact corner contents](../terrain/README.md#exact-corner-contents)). Every native read of a function arena whose store takes them carries
+such a cell whole: `cellAt`, `columnAt`, `surfaceAt`, `snapshotCell`, `regionTerrain`, `regionChanges` and `regionCell`. None answers one of
+its materials in its place, runs join only where the whole cells are equal, and a cell whose material or fill alone changed moves no opening
+and nothing that is known. **No client can open such an arena yet**, and no public request can name such a cell: the setting below is internal
+to the service's port, and only this package's suite sets it.
+
+Two things are kept apart:
+
+* **The permission is the arena's**, its store's identity (`siExactCorners`), fixed when the arena is opened. A recipe's arena never has it.
+* **The funding is the service's** (`exactFunded`), fixed and checked when the service is built, and permits nothing by itself. An ordinary
+  arena of a funded service is charged and refused exactly as in any other. An open that asks for the permission where nothing is funded is
+  refused whole, `RefusedInvalid`, and holds nothing.
+
+Each figure is reserved before its read is admitted or its job dispatched. Exact contents are held compactly, four shared names and one word of
+fills, so a cell takes 48 bytes where an ordinary solid takes 24. At the default limits:
+
+| | Ordinary arena | Arena that may hold exact corner contents |
+| --- | --- | --- |
+| A gathered run | 24 | 24: the four lanes are its payload word |
+| A returned run of a column | 96 | 120 |
+| A column read's record | 384 + 96 a run, 98,688 at the most | 384 + 120 a run, 123,264 at the most |
+| Any other read's record | 384 | 384 |
+| A cell's waiting record, direct / preparing host | 256 / 280 | 280 / 304 |
+| A surface's | 312 / 344 | 336 / 368 |
+| A column's delivery, 8,192 levels and 1,024 runs, of the 480,256 a reader's pin credit holds | 303,200 | 327,776 |
+| The most `limitReturnedRuns` may be there | 2,868 | 2,294 |
+| A load's new interval of `n` cells, column entry apart | 100 | 120 + 8`n`, a column 1,024 at the most |
+| The scratch of a load that decodes `c` cells | the kernel's | 4`c` + 2,560 more |
+| Staging set aside for explicit requests | 66,826,296 | 75,905,592 |
+| The least the staging bank may be | 67,086,480 | 76,201,104 |
+| A copied region, its chunk apart | 66,832 | 107,792 |
+| A copy of one region, with its scratch | 3,418,184 | 3,459,144 |
+| Regions of the largest copy a 16 MiB retained bank admits | 158 | 106 |
+
+A service is refused when it is built, and starts nothing, if its limits cannot fund what it claims to: `ConfigQueryKeep` where a column at
+`limitReturnedRuns` does not fit the reader's credit at 120 bytes a run, and the model's `BankBelowMinimum` where a bank cannot hold what is set
+aside. A region of an extent 1, 2, 3, 4, 5 or 7 levels high can hold more with exact corner contents than its ordinary worst, so a funded service
+sets aside the larger of the two for it; no extent is refused for that.
+
+A column read is answered from its packed runs, folded over the ground the arena holds, in every function arena as over a recipe: it builds no
+overlay. A page, a run or a copied part that is malformed is a defect or an unavailable part, never an ordinary cell, air or the source's.
+
+Refused still, whatever the arena's permission: a recipe, a narrowing whose observed cell holds exact corner contents, and Lua, which
+has no form for them.
+
 ### Edits of a function arena
 
 Through a function arena's lease `removeAt`, `removeWith`, `narrowAt`, `narrowWith`, `replaceAt` and `replaceWith` are admitted,
@@ -483,7 +532,7 @@ A removal is staged, then committed:
 
 Every record the service itself holds for a request is charged **from admission** to
 take, discard or cancellation, in the retained bank (160 accounted bytes each, a
-one-region command record; a replacement's, of one cell or two, its replay's and its identity conflict's is a two-region one, 192, so that what the bank admits to commit it also admits to replay; a cell, surface, knowledge or regional snapshot read's is 384, 128 bytes and two of an edited-region read's 128-byte units, and a column read's is 384 + 96 × N, N being the levels its range asks for, at most the query limits' `limitReturnedRuns` (a limit below zero counting as zero), so that it covers every answer the read can stage (98,688 for a column of 1,024 or more levels under the default limit of 1,024), from its admission until its answer is settled, whatever it waits for meanwhile: its regions, its job, its host's grant, or a stale answer read again; it is never lowered before then, so a column never asks the bank for more after it is admitted): a removal's (pending, then its settled result, a no-op's
+one-region command record; a replacement's, of one cell or two, its replay's and its identity conflict's is a two-region one, 192, so that what the bank admits to commit it also admits to replay; a cell, surface, knowledge or regional snapshot read's is 384, 128 bytes and two of an edited-region read's 128-byte units, and a column read's is 384 + 96 × N (120 × N in an arena that [may hold exact corner contents](#exact-corner-contents-in-a-function-arena)), N being the levels its range asks for, at most the query limits' `limitReturnedRuns` (a limit below zero counting as zero), so that it covers every answer the read can stage (98,688 for a column of 1,024 or more levels under the default limit of 1,024), from its admission until its answer is settled, whatever it waits for meanwhile: its regions, its job, its host's grant, or a stale answer read again; it is never lowered before then, so a column never asks the bank for more after it is admitted): a removal's (pending, then its settled result, a no-op's
 included, until the holder takes it with `await`, or `retire` for a host), a pending
 open's or attach's, and a read's until it settles; a settled regional snapshot's, which keeps only its hold, is charged 160 until it is taken or released. A settled result the model no longer records, and a pending open
 or attach, also hold a command slot. Admission of any of them is busy once the slots
@@ -714,8 +763,9 @@ transaction that pinned that version; its ground (`regionSnapshotGround`), which
 (`PartNotHeld` for a region not held):
 
 * terrain (`regionTerrain`): the replacement runs of its 256 columns, clipped to its 32 levels, each air, a nonzero corner mask of
-  the source's own cell, or one exact solid cell (`Retained`): the two ends and a tag byte, and for an exact cell the three bytes of
-  the arena's palette (six bytes a run at the most, one run for each level at the most). A run that only names a void changes no
+  the source's own cell, or one exact cell (`Retained`): the two ends and a tag byte, and for an exact cell the three bytes of
+  the arena's palette (tag 16; six bytes a run at the most, one run for each level at the most), or for exact corner contents their four
+  lanes in eight bytes, high byte first, as the store writes them (tag 17, eleven bytes). A run that only names a void changes no
   cell and is not copied. The palette is the incarnation's own, shared by every snapshot as the source is. With the source the runs
   answer every cell, as `cellAt` does at the copy's content revision (`regionCell`), and `regionChanges` gives them as packed
   `Changes`. A native consumer that inspects the runs handles every kind, an air run being a removed cell, a mask run a narrowed
@@ -808,7 +858,7 @@ same order, one pinned version, the same two parts a region, the same borrow. Wh
   published, is pending or is held up by a pause. The copy carries the version and labels of its last start. A build pinned at the committed
   version holds no page back, so it waits for room with its pin.
 * **Its charge** is the recipe form's with the chunks: the reservation (`generatedRegionSnapshotReservation`) is a 144-byte record, for each
-  region the 66,832 bytes above, the largest packed chunk and the 80 bytes that hold one in the copy, and one region's build scratch. The footprint counts each chunk's accounted bytes and those 80. The generator's own value is
+  region the 66,832 bytes above (107,792 in an arena that may hold exact corner contents, each of the 8,192 runs at eleven bytes), the largest packed chunk and the 80 bytes that hold one in the copy, and one region's build scratch. The footprint counts each chunk's accounted bytes and those 80. The generator's own value is
   the incarnation's, shared, and not counted. Under the default 16 MiB, beside one idle open arena, the largest copy admitted is 158 regions.
 * **Failure.** A chunk the generator refuses, or a game function that throws for it, settles the copy `Failed (Generator (ChunkRefused …))` or
   `Failed (Generator (ChunkThrew …))`, and what the request owned returns: its slot, hold, reservation, pin, ask and analysed chunks. A
@@ -1509,9 +1559,8 @@ from that identity (`storeCells`), for a write, a page, a restored window, a che
 a store that refuses them a write is refused as `UnsupportedRecordKind` and the same bytes are a malformed value. **It is for a function
 source's store only.** A build's private records, and what a closure publishes, go by the refusing form whatever the store takes
 (`ordinaryCells`): a control record or an output that holds such contents is refused as `UnsupportedRecordKind` before it is planned
-(`storableWork`), and its bytes are never read as a deletion. **No live arena takes them yet**: both identities the service makes refuse,
-and every read of the live side (a gather, a load, a query, a regional build) begins at `pinOrdinary`, which refuses a store that takes
-them (`ExactCornersUnread`), for those readers have no form for such a cell.
+(`storableWork`), and its bytes are never read as a deletion. Every read of the live side (a gather, a load, a query, a regional build)
+[carries them](#exact-corner-contents-in-a-function-arena); no client can open an arena whose store takes them yet.
 
 **A function source's records** are held too: a chunk recorded as processed (`RecProcessed`, the faces its pockets open on), a
 chunk wanted (`RecWanted`), a processed chunk's obligation (`RecChunkTodo`), a link that names the next member of its class's ring

@@ -573,9 +573,9 @@ kind with its source's type parameter hidden, and answers as it does.
   an answer is built before it returns and keeps nothing of the overlay or of the
   list of runs. A run whose cell is air or a corner solid, one an exact run gives
   included, takes at most `returnedRunBytes` (96). A run whose cell is `CornerExact`
-  takes at most `returnedExactRunBytes` (288): its list cell, run, range, cell and
-  all its corner data, measured with four distinct partial corners. Both leave out
-  only the material names, which are shared. No live charge covers the second.
+  takes at most `returnedExactRunBytes` (120): its list cell, run, range and cell,
+  whose corners are four shared names and one word of fills, measured with four
+  distinct partial corners. Both leave out only the material names, which are shared.
 - `highestOccupied` answers the highest solid cell as an `Occupied`, or
   `Nothing` for an empty column. An `Occupied` is a level (`occupiedLevel`)
   and the cell exactly as it is held (`occupiedCell`). Its constructor is
@@ -2010,9 +2010,17 @@ the scratch. The runs read for a gap are the source read's own. These are accoun
 values; as lists the scratch takes 40 bytes a level and 80 more an exact one, 3,840 in
 all.
 
-**Live charges.** Every reservation of [the residency model](#residency-and-admission)
+**Live charges.** The ordinary reservations of [the residency model](#residency-and-admission)
 (68 payload bytes and 32 metadata a segment, `decodedCellBytes`, 4, a decoded cell)
-covers ordinary cells only. No live path admits exact contents against them.
+cover ordinary cells only. An arena opened with `OpenExactArena` is reserved for exact
+contents instead: an interval that adds `n` cells 100 + 16 of metadata, 4 of map and
+8`n` (`exactReserveCost`), a column never more than it can hold in all
+(`exactColumnStoredBytes`, 1,024 over 32 levels, within the ordinary 1,120), and a load
+4 bytes more for each decoded cell and 80 for each of the 32 levels being rebuilt
+(`exactScratchBytes`). The model opens one only under limits that `fundExactCorners` made:
+the same limits, what they set aside worked out again from the larger of the ordinary and
+the exact region, job and scratch, or refused by the bank that cannot hold it. An ordinary
+arena is reserved the same under either.
 
 ### Sparse resident detail
 
