@@ -2019,6 +2019,8 @@ contents instead: an interval that adds `n` cells 100 + 16 of metadata, 4 of map
 4 bytes more for each decoded cell and 80 for each of the 32 levels being rebuilt
 (`exactScratchBytes`), and an edit 3,412 of staging a cell where an ordinary one reserves
 576 (`exactRemovalStagingBytes`): the segment it rebuilds may hold them whatever it writes.
+Its resident growth is 94 a cell where an ordinary one reserves 66 (`exactEditResidentGrowthBytes`): 8 of
+lanes, and the 4 of map and 16 of metadata its segment may not have had, which two cells of one segment add once.
 How many cells an edit may write is reckoned for each kind of arena apart
 (`limitEditCells`, `limitExactEditCells`). The model opens one only under limits that `fundExactCorners` made:
 the same limits, what they set aside worked out again from the larger of the ordinary and
@@ -2289,7 +2291,7 @@ Each cost category is assigned to exactly one bank or slot:
 | Sparse column index entries, charged to each region for its own columns | Resident | 48 bytes each |
 | Segment metadata | Resident | 32 bytes each |
 | Packed detail payload | Resident | the encoded bytes stored; reserved at the payload bound, 68 per interval |
-| A removal's rebuilt segment (its payload is between 2 and 68 bytes) | Resident | 66 reserved; the growth actually stored is charged at the commit |
+| A removal's rebuilt segment (its payload is between 2 and 68 bytes) | Resident | 66 reserved, 94 in an arena opened with `OpenExactArena`; the growth actually stored is charged at the commit |
 | Retained replacements | Edit | 16 per air run, 24 per mask run and 48 per column entry (worst case for one cell edit: 72) |
 | Load scratch | Staging | 256 + 4 per decoded 32-bit cell (the whole segment each interval merges into: at most 32 cells per interval and the extent's height in a column; the cells themselves for a whole extent), and the replacement runs of every column it touches over the extent's height h: h runs of 24 (a run for each level: runs of different tags may alternate) and 48 a column (816 a column at 32 levels; 208,896 for a default region) |
 | Interest records | Staging | 64 each |
@@ -2322,7 +2324,7 @@ shared index's growth) and whose segments and payload are what it stored there; 
 larger figure than reserved, or arithmetic that does not fit 64 bits, is a contract
 failure, never silent growth or a retroactive busy. A removal's commit reports the
 growth of the rebuilt segment the same way (`RemovalCommitted`'s last argument,
-at most the 66 reserved for each cell; `ReplacementCommitted` reports it for each region of its cells); the removal's growth is funded like a job's and the commit
+at most the 66, or 94, reserved for each cell; `ReplacementCommitted` reports it for each region of its cells); the removal's growth is funded like a job's and the commit
 is refused (`EditNotFunded`) while it still waits for a victim's release. A commit never
 lowers a region's charge, so the runtime reports only what an edited region occupies
 beyond it: what one edit shrinks is room a later one fills.
