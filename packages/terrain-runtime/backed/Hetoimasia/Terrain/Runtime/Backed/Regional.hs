@@ -102,7 +102,7 @@ import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord (..), axisValue, co
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Generated (Chunks, GeneratedSource, PackedChunk, holdChunk, noChunks, readsSky)
 import Hetoimasia.Terrain.Runtime.Backed.Backend (Closing, Handling (..))
-import Hetoimasia.Terrain.Runtime.Backed.Gather (GProgress (..), Gather, GatherRefusal, GatherRun, PackedRuns, packedRunCount, packedRunList, cancelGather, gatherFetching, gatherOnPin, gatherPinLimit, gatherWindow, pinOrdinary, stepGather)
+import Hetoimasia.Terrain.Runtime.Backed.Gather (GProgress (..), Gather, GatherRefusal, GatherRun, PackedRuns, packedRunCount, packedRunList, cancelGather, gatherFetching, gatherOnPin, gatherPinLimit, gatherWindow, pinCommitted, stepGather)
 import Hetoimasia.Terrain.Runtime.Backed.Mark (MProgress (..), Mark, cancelMark, markOnPin, markWindow, stepMark)
 import Hetoimasia.Terrain.Runtime.Backed.Query (QProgress (..), Query, cancelQuery, queryFetching, queryOnPin, queryWindow, stepQuery, stepQueryWith)
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (PackedTerrain, RegionCopy (..), RegionWork (..), packKnowledge, packedTerrain, terrainBytes)
@@ -225,7 +225,7 @@ startGeneratedBuild store limits source look = startWith gatherPinLimit store (G
 
 startWith ∷ Int → Store → Mode → [RegionCoord] → Either GatherRefusal (Store, Build)
 startWith pin store mode regions = do
-  (token, pinned, _, version) ← pinOrdinary store
+  (token, pinned, _, version) ← pinCommitted store
   Right (pinned, Build token version regions Between [] Map.empty False pin mode [] 0)
 
 -- | Release the build's pin (releasing twice changes nothing). Called once no read of it is in flight.

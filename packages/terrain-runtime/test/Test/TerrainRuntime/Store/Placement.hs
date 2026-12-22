@@ -15,7 +15,7 @@ import Hetoimasia.Terrain.Residency (Revision (..))
 import Hetoimasia.Terrain.Changes (CellReplacement (..), ChangeLimits (..), ChangeRun (..), Changes, ReplaceOutcome (..), changesFromRuns, emptyChanges, narrowedCell, replaceCells)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, tileCoord)
 import Hetoimasia.Terrain.Discovery
-import Hetoimasia.Terrain.Runtime.Backed.Gather (GatherRefusal (..), startGather)
+import Hetoimasia.Terrain.Runtime.Backed.Gather (startGather)
 import Hetoimasia.Terrain.Runtime.Backed.Query (startQuery)
 import Hetoimasia.Terrain.Runtime.Backed.Regional (startBuild)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (ExactCorners (..), PageNo (..), TreeId (..), StoreIdentity (..), maxLevel, maxTxnPages, probeBytes, worstUpdatePages)
@@ -244,10 +244,10 @@ pairSpec = describe "certified replacements through the page-resident store" $ d
     held tok (runH run2) `shouldBe` Right (Just (BodyExact (mixedCorners 9)))
     (tok2, now) ← must (either (Left . show) Right (acquireReader (hStore (runH run2))))
     held tok2 (runH run2) {hStore = now} `shouldBe` Right (Just (BodyExact (mixedCorners 10)))
-    -- no gather, query or regional build begins on such a store: none has a form for these contents
-    either Just (const Nothing) (startGather s1 [(columnOf 16 2, 0, 8)]) `shouldBe` Just ExactCornersUnread
-    either Just (const Nothing) (startQuery s1 (\p → queryCell (runEnv run1) p pile)) `shouldBe` Just ExactCornersUnread
-    either Just (const Nothing) (startBuild s1 (runEnv run1) [RegionCoord 0 0 0]) `shouldBe` Just ExactCornersUnread
+    -- a gather, a query and a regional build begin on such a store as on any other
+    either (Just . show) (const Nothing) (startGather s1 [(columnOf 16 2, 0, 8)]) `shouldBe` Nothing
+    either (Just . show) (const Nothing) (startQuery s1 (\p → queryCell (runEnv run1) p pile)) `shouldBe` Nothing
+    either (Just . show) (const Nothing) (startBuild s1 (runEnv run1) [RegionCoord 0 0 0]) `shouldBe` Nothing
     -- the same pair over the same ground is refused by a store that does not take them, which stays as it was
     let h = runH yardRun
     must (placeUnplanned h (\w → planReplacement (runEnv yardRun) (hStore h) w (pair emptyChanges))) `shouldReturn` PlacedBy (Refused (Invalid Plan.UnsupportedRecordKind))

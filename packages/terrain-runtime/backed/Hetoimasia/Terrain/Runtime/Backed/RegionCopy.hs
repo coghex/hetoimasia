@@ -12,7 +12,7 @@
 -- a chunk the arena lets go of stays alive in the copy.
 --
 -- * /terrain/: the replacement runs of the region's 256 columns, clipped to its 32 levels, each air, the
---   nonzero corner mask its levels keep, or one exact solid cell. With the source they answer every cell (a
+--   nonzero corner mask its levels keep, or one exact cell, exact corner contents included. With the source they answer every cell (a
 --   level in an air run is air, a level in a mask run is the source's cell limited to that mask, a level in an
 --   exact run is that cell whatever the source holds there, every other cell is the source's), and a consumer
 --   reads them as packed 'Hetoimasia.Terrain.Changes.Changes' with 'regionChanges' or
@@ -68,6 +68,7 @@ module Hetoimasia.Terrain.Runtime.Backed.RegionCopy
   , walkTerrain
   , terrainCapacities
   , terrainRunBytes
+  , exactTerrainRunBytes
   , gatheredRunBytes
   , packKnowledge
   , unpackKnowledge
@@ -78,6 +79,7 @@ module Hetoimasia.Terrain.Runtime.Backed.RegionCopy
   , regionEntryBytes
   , shortBytes
   , worstRegionBytes
+  , worstExactRegionBytes
   , buildScratchBytes
   , regionReservation
   , generatedHeaderBytes
@@ -109,6 +111,8 @@ import Hetoimasia.Terrain.Residency (ArenaId, Revision)
 import Hetoimasia.Terrain.Palette (Palette, mkPackedBits, packCell, packedBits, unpackCell)
 import Hetoimasia.Terrain.Shape (cornerMaskValue, mkCornerMask)
 import Hetoimasia.Terrain.Runtime.Backed.Gather (GatherRun)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Format (ExactCorners (..))
+import Hetoimasia.Terrain.Runtime.Store.Internal.Records (cellOfLanes, cornerLanes)
 import Hetoimasia.Terrain.Source (Source)
 
 -- ---------------------------------------------------------------------------
@@ -196,7 +200,7 @@ regionSnapshotRegions ∷ RegionSnapshot → [RegionCoord]
 regionSnapshotRegions = Map.keys . rsRegions
 
 -- | A held region's replacement runs, @[lo, hi)@ in absolute levels, clipped to its 32 levels: each is air, a nonzero
--- corner mask of the source's own cell, or one exact solid cell ('ChangeRun'), as the arena's store holds them. A client that
+-- corner mask of the source's own cell, or one exact cell, exact corner contents included ('ChangeRun'), as the arena's store holds them. A client that
 -- inspects runs handles every kind, or reads a cell with 'regionCell'; a run of the air tag alone is what a removal-only
 -- history holds.
 regionTerrain ∷ RegionSnapshot → RegionCoord → RegionPart [(Column, ZRange, ChangeRun)]
@@ -289,9 +293,10 @@ workPerLevelEvaluations (RegionWork _ _ _ _ _ n) = n
 -- | Pack a region's replacement runs (the runs of its own columns, @[lo, hi)@, as read over its levels
 -- and one beyond) clipped to its 32 levels: for each column with a run, ascending by its local index
 -- @y * 16 + x@, the index, the count and each run's ends relative to the region's floor and its tag (0
--- for air, a corner mask 1 to 15, or 16 for an exact cell, followed by that cell's three palette bytes). A run that
+-- for air, a corner mask 1 to 15, 16 for an exact cell, followed by that cell's three palette bytes, or 17 for exact corner
+-- contents, followed by their four lanes in eight big-endian bytes, the word the store writes for them). A run that
 -- only names a void changes no cell and is not packed. A column holds at most 32 runs, one for each level, so at most
--- 'terrainRunBytes' each. A run that names a material the palette does not assign has no packed form and is left out
+-- 'terrainRunBytes' each, or 'exactTerrainRunBytes' where cells may hold exact corner contents. A run that names a material the palette does not assign has no packed form and is left out
 -- of the copy's bytes as 'Nothing'.
 packTerrain ∷ Palette → RegionCoord → [GatherRun] → Maybe ShortByteString
 packTerrain palette region runs = do
@@ -314,6 +319,7 @@ packTerrain palette region runs = do
     payloadOf = \case
       Tagged ReplaceAir → Just [0]
       Tagged (ReplaceMask mask) → Just [fromIntegral (cornerMaskValue mask)]
+      Exact (CornerExact contents) → (\lanes → lanesTag : [fromIntegral (lanes `shiftR` at) | at ← [56, 48 .. 0]]) <$> cornerLanes palette contents
       Exact cell → case packCell palette cell of
         Right packed | cell /= Air → let w = packedBits packed in Just [exactTag, fromIntegral (w `shiftR` 16), fromIntegral (w `shiftR` 8), fromIntegral w]
         _ → Nothing
@@ -338,13 +344,29 @@ terrainBytes = \case
 exactTag ∷ Word8
 exactTag = 16
 
--- | The most bytes one packed run takes: its two ends, the tag and the three bytes of an exact cell.
+-- | The tag byte of a run of exact corner contents in a packed terrain part.
+lanesTag ∷ Word8
+lanesTag = 17
+
+-- | The bytes one packed run takes, by its tag.
+runBytesOf ∷ Word8 → Int
+runBytesOf tag
+  | tag == exactTag = terrainRunBytes
+  | tag == lanesTag = exactTerrainRunBytes
+  | otherwise = 3
+
+-- | The most bytes one packed run of an ordinary cell takes: its two ends, the tag and the three bytes of an exact cell.
 terrainRunBytes ∷ Int
 terrainRunBytes = 6
 
+-- | The most bytes one packed run takes at all: its two ends, the tag and the eight bytes of exact corner contents.
+exactTerrainRunBytes ∷ Int
+exactTerrainRunBytes = 11
+
 -- | The replacement runs a packed terrain part holds, in absolute levels; 'Nothing' for bytes that do not
--- describe a region's runs (a truncated column or run, a tag that is neither a mask, air nor an exact cell, an exact cell that is
--- not a canonical solid of a material the palette assigns, or a run that is empty or ends outside the region's 32 levels).
+-- describe a region's runs (a truncated column or run, a tag that is neither a mask, air, an exact cell nor exact
+-- corner contents, an exact cell that is not a canonical solid of a material the palette assigns, lanes that name one it does not or
+-- are of a cell with another form, or a run that is empty or ends outside the region's 32 levels).
 unpackTerrain ∷ Palette → RegionCoord → ShortByteString → Maybe [(Column, ZRange, ChangeRun)]
 unpackTerrain palette region packed = runST $ do
   found ← newSTRef []
@@ -366,15 +388,16 @@ walkTerrain palette region wanted visit packed = columnAt 0
           Just column → runAt column (wanted column) (fromIntegral (SBS.index packed (off + 1))) (off + 2)
     runAt _ _ 0 off = columnAt off
     runAt column keep n off
-      | off + 3 > len || (SBS.index packed (off + 2) == exactTag && off + 6 > len) = pure False
+      | off + 3 > len || next > len = pure False
       | otherwise =
-          let next = off + if SBS.index packed (off + 2) == exactTag then 6 else 3
-              rest = runAt column keep (n - 1 ∷ Int) next
+          let rest = runAt column keep (n - 1 ∷ Int) next
            in if not keep
                 then rest
                 else case decodeRun off of
                   Nothing → pure False
                   Just (range, run) → visit column range run >>= \more → if more then rest else pure False
+      where
+        next = off + runBytesOf (SBS.index packed (off + 2))
     decodeRun off = do
       let lo = SBS.index packed off
           hi = SBS.index packed (off + 1)
@@ -388,6 +411,7 @@ walkTerrain palette region wanted visit packed = columnAt 0
               bits ← either (const Nothing) Just (mkPackedBits ((byte 3 `shiftL` 16) + (byte 4 `shiftL` 8) + byte 5))
               cell ← either (const Nothing) Just (unpackCell palette bits)
               if cell == Air then Nothing else Just (Exact cell)
+          | t == lanesTag → Exact <$> cellOfLanes palette (foldl' (\acc k → (acc `shiftL` 8) + fromIntegral (SBS.index packed (off + k))) 0 [3 .. 10])
           | otherwise → Tagged . ReplaceMask <$> either (const Nothing) Just (mkCornerMask (fromIntegral t))
       pure (range, retained)
 
@@ -507,15 +531,22 @@ regionEntryBytes = objectBytes 5 + objectBytes 3 + objectBytes 3 + 2 * objectByt
 shortBytes ∷ Int → Word64
 shortBytes n = objectBytes 1 + objectBytes 1 + wordBytes * ((fromIntegral n + 7) `div` 8)
 
--- | The most one held region can hold: its entry, a terrain part of 256 columns each with the most runs
+-- | The most one held region of ordinary cells can hold: its entry, a terrain part of 256 columns each with the most runs
 -- 32 levels can hold (32: runs of different values may alternate at every level), 'terrainRunBytes' each, and a
 -- knowledge part of 256 distinct classes each of 32 runs with the column map.
 worstRegionBytes ∷ Word64
-worstRegionBytes = regionEntryBytes + shortBytes (256 * (2 + terrainRunBytes * 32)) + shortBytes (2 + 256 * (1 + 2 * 32) + 256)
+worstRegionBytes = worstRegionOf terrainRunBytes
+
+-- | The same where cells may hold exact corner contents: every one of the 8,192 runs at 'exactTerrainRunBytes'.
+worstExactRegionBytes ∷ Word64
+worstExactRegionBytes = worstRegionOf exactTerrainRunBytes
+
+worstRegionOf ∷ Int → Word64
+worstRegionOf runBytes = regionEntryBytes + shortBytes (256 * (2 + runBytes * 32)) + shortBytes (2 + 256 * (1 + 2 * 32) + 256)
 
 -- | What the build keeps of one gathered run while it runs, at the package's accounted figures: the run packed in what its read keeps (24 bytes) and the
--- same run decoded in the map of its plan (a cons cell of 24, a triple of 32, the run value of 24 and an exact body of 40, the cell's material the palette's
--- own and shared): 144, held to 256.
+-- same run decoded in the map of its plan (a cons cell of 24, a triple of 32, the run value of 24 and an exact body of 40, or 64 with exact corner
+-- contents, the materials the palette's own and shared): 168, held to 256.
 gatheredRunBytes ∷ Word64
 gatheredRunBytes = 256
 
@@ -536,14 +567,19 @@ buildScratchBytes = runsBytes + pieceBytes + tileBytes
 regionReservation ∷ Int → Word64
 regionReservation n = snapshotHeaderBytes + fromIntegral n * worstRegionBytes + buildScratchBytes
 
--- | The most one copied region of a function arena can hold: 'worstRegionBytes', the largest chunk and what holds it.
-worstGeneratedRegionBytes ∷ Word64
-worstGeneratedRegionBytes = worstRegionBytes + fromIntegral maxPackedChunkBytes + heldChunkBytes
+-- | The most one copied region of a function arena can hold: 'worstRegionBytes', or 'worstExactRegionBytes' of an arena that accepts exact
+-- corner contents, the largest chunk and what holds it.
+worstGeneratedRegionBytes ∷ ExactCorners → Word64
+worstGeneratedRegionBytes exact = region + fromIntegral maxPackedChunkBytes + heldChunkBytes
+  where
+    region = case exact of
+      RefuseExactCorners → worstRegionBytes
+      AcceptExactCorners → worstExactRegionBytes
 
 -- | 'regionReservation' for a snapshot of @n@ regions of a function arena: its record, the most each region can hold with its chunk, and
--- one region's build scratch.
-generatedReservation ∷ Int → Word64
-generatedReservation n = generatedHeaderBytes + fromIntegral n * worstGeneratedRegionBytes + buildScratchBytes
+-- one region's build scratch, which is the same whichever cells the arena accepts ('gatheredRunBytes').
+generatedReservation ∷ ExactCorners → Int → Word64
+generatedReservation exact n = generatedHeaderBytes + fromIntegral n * worstGeneratedRegionBytes exact + buildScratchBytes
 
 -- ---------------------------------------------------------------------------
 -- Helpers

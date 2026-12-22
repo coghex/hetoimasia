@@ -120,9 +120,13 @@ readRecord = 128 + 2 * 128
 runPrice ∷ Word64
 runPrice = 96
 
+-- | The same of an arena whose cells may hold exact corner contents.
+exactRunPrice ∷ Word64
+exactRunPrice = 120
+
 -- | The retained record of a request by its kind and whether it has settled: everything about a replacement is charged 192, so
 -- that what commits can be replayed; a read 'readRecord' until it settles, then, untaken (a regional snapshot's hold), 160; a
--- column read not yet settled 'readRecord' and 'runPrice' for each run it is charged for.
+-- column read not yet settled 'readRecord' and 'runPrice' ('exactRunPrice') for each run it is charged for.
 recordPrice ∷ Bool → RecordKind → Word64
 recordPrice settled = \case
   RecordReplacement → 192
@@ -133,6 +137,7 @@ recordPrice settled = \case
   RecordEdited regions prepares → 128 + 128 * fromIntegral regions + (if prepares then 128 else 0)
   RecordRead → if settled then resultRecord else readRecord
   RecordColumn runs → readRecord + runPrice * fromIntegral runs
+  RecordExactColumn runs → readRecord + exactRunPrice * fromIntegral runs
   RecordOther → resultRecord
 
 -- | The most a whole-cell removal can raise the payload of the segment it edits: a dense

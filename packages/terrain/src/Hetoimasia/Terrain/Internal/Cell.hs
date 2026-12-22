@@ -1,3 +1,6 @@
+{-# LANGUAGE PatternSynonyms #-}
+{-# LANGUAGE ViewPatterns #-}
+
 -- | The cell value, material identity and Z-interval representations behind
 -- "Hetoimasia.Terrain.Cell".
 --
@@ -29,7 +32,7 @@ module Hetoimasia.Terrain.Internal.Cell
   , CornerFill (..)
   , minPartialFill
   , maxPartialFill
-  , CornerContents (..)
+  , CornerContents (CornerContents)
   , Lane (..)
   , CornerError (..)
   , mkCornerCell
@@ -57,8 +60,10 @@ module Hetoimasia.Terrain.Internal.Cell
   , mkColumn
   ) where
 
+import Data.Bits (shiftL, shiftR, (.&.), (.|.))
 import Data.Char (isControl)
 import Data.Int (Int64)
+import Data.Word (Word32)
 import Hetoimasia.Terrain.Internal.Coordinate
 import Hetoimasia.Terrain.Internal.Shape (Corner (..), CornerMask (..), ShapeKey, allCorners, cornerRaised, cornerWeight, resolveCorner)
 
@@ -143,7 +148,7 @@ utf8LengthCapped cap = go 0
 data Cell
   = Air
   | CornerSolid !MaterialId !CornerMask
-  | CornerExact !CornerContents
+  | CornerExact {-# UNPACK #-} !CornerContents
   deriving stock (Eq, Ord, Show)
 
 -- | The cell of a material and a corner mask. Mask zero has no solid, so it is
@@ -202,8 +207,53 @@ data Lane = Unraised | Raised !MaterialId !CornerFill
 -- south-west. Private to the package: every value 'mkCornerCell' returns
 -- raises at least one corner and is not one material full at every raised
 -- corner.
-data CornerContents = CornerContents !Lane !Lane !Lane !Lane
-  deriving stock (Eq, Ord, Show)
+--
+-- HELD COMPACTLY, because an answer of the live service holds one for each exact
+-- cell: the four materials, shared with the palette or source that names them,
+-- and one word of four bytes, north-west in the lowest, each zero for an unraised
+-- corner, 1 for a full one and one more than the code of a partial one. An
+-- unraised corner's material is 'noMaterial', so equal contents have equal fields.
+-- 'CornerContents' the pattern reads and makes them by 'Lane'.
+data CornerContents = Held !MaterialId !MaterialId !MaterialId !MaterialId {-# UNPACK #-} !Word32
+  deriving stock (Eq)
+
+{-# COMPLETE CornerContents #-}
+
+-- | The four lanes, north-west, north-east, south-east and south-west.
+pattern CornerContents ∷ Lane → Lane → Lane → Lane → CornerContents
+pattern CornerContents nw ne se sw ← (contentsLanes → (nw, ne, se, sw))
+  where
+    CornerContents nw ne se sw = Held (material nw) (material ne) (material se) (material sw) (fills nw ne se sw)
+      where
+        material = \case
+          Unraised → noMaterial
+          Raised m _ → m
+        fills a b c d = code a .|. (code b `shiftL` 8) .|. (code c `shiftL` 16) .|. (code d `shiftL` 24)
+        code = \case
+          Unraised → 0
+          Raised _ FullCorner → 1
+          Raised _ (PartialCorner n) → fromIntegral n + 1
+
+-- | What stands for the material of an unraised corner: no identifier 'mkMaterialId' accepts.
+noMaterial ∷ MaterialId
+noMaterial = MaterialId []
+
+contentsLanes ∷ CornerContents → (Lane, Lane, Lane, Lane)
+contentsLanes (Held nw ne se sw fills) = (lane 0 nw, lane 8 ne, lane 16 se, lane 24 sw)
+  where
+    lane at material = case (fills `shiftR` at) .&. 0xFF of
+      0 → Unraised
+      1 → Raised material FullCorner
+      n → Raised material (PartialCorner (fromIntegral n - 1))
+
+-- | By the lanes, corner by corner, an unraised corner first.
+instance Ord CornerContents where
+  compare a b = compare (contentsLanes a) (contentsLanes b)
+
+instance Show CornerContents where
+  showsPrec d (CornerContents nw ne se sw) =
+    showParen (d > 10) $
+      showString "CornerContents " . showsPrec 11 nw . showChar ' ' . showsPrec 11 ne . showChar ' ' . showsPrec 11 se . showChar ' ' . showsPrec 11 sw
 
 -- | Why a set of corner assignments was refused.
 data CornerError

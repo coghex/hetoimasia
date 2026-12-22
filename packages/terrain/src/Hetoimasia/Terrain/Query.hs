@@ -132,7 +132,7 @@ data Run = Run
 -- kept with their key. The occupant and the cell are made when asked for.
 data Occupied
   = OccupiedUniform !AxisCoord !MaterialId !ShapeKey
-  | OccupiedExact !AxisCoord !CornerContents !ShapeKey
+  | OccupiedExact !AxisCoord {-# UNPACK #-} !CornerContents !ShapeKey
   deriving stock (Eq, Show)
 
 -- | The occupied level holding a cell, or 'Nothing' for air, which occupies no level. The answer is built before it is
@@ -361,8 +361,7 @@ returnedRunBytes ∷ Int
 returnedRunBytes = 96
 
 -- | The most bytes one run of a column answer holds when its cell is exact corner contents: its list cell, the run and its
--- range (three words each), the cell and its contents (seven), and for each of four partial corners the corner and its fill
--- (five). Material names are shared, as in 'returnedRunBytes'. The live service holds no such answer, and its charges for a
--- column read do not cover one.
+-- range (three words each) and the cell with its contents in it (six). Material names are shared, as in 'returnedRunBytes'.
+-- The live service charges it for a column read of an arena whose runs may hold such contents.
 returnedExactRunBytes ∷ Int
-returnedExactRunBytes = 288
+returnedExactRunBytes = 120

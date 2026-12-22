@@ -257,7 +257,7 @@ replaceResidentCell resident column level value = rewriteLevel resident column l
 
 -- | 'replaceResidentCell' with a whole cell, exact corner contents included: each raised corner's material is interned, and the
 -- palette is returned with the detail. A level no segment holds changes neither. For the detail of function ground, the only
--- ground whose changes hold exact contents; the service patches with packed values alone.
+-- ground whose changes hold exact contents.
 patchResidentCell ∷ Palette → Resident → Column → Int64 → Cell → Either ResidentError (Palette, Resident)
 patchResidentCell palette resident column level cell = case residentSegmentAt resident column level of
   Nothing → Right (palette, resident)

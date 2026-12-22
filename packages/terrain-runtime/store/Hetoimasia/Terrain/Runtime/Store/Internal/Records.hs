@@ -92,6 +92,8 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Records
   , encodeKey
   , encodeValue
   , storableRecord
+  , cornerLanes
+  , cellOfLanes
   , decodeKey
   , processedTag
   , wantedTag

@@ -37,7 +37,7 @@ import Hetoimasia.Terrain.Coordinate (RegionCoord)
 import Hetoimasia.Terrain.Discovery (Lookup (..), Observed (..), Provider, Unresolved (..))
 import Hetoimasia.Terrain.Runtime.Backed.Backend
 import Hetoimasia.Terrain.Runtime.Backed.Fault
-import Hetoimasia.Terrain.Runtime.Backed.Gather (GatherRefusal, gatherPinLimit, lostTicket, pinOrdinary, supplied)
+import Hetoimasia.Terrain.Runtime.Backed.Gather (GatherRefusal, gatherPinLimit, lostTicket, pinCommitted, supplied)
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Io (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Service
   ( ReadMode (..)
@@ -101,7 +101,7 @@ queryCharge q = windowSize (qWindow q) + (windowReadFactBytes (qWindow q) + leng
 -- | Pin the committed version and begin the query.
 startQuery ∷ Store → (Provider → Observed a) → Either GatherRefusal (Store, Query a)
 startQuery store run = do
-  (token, pinned, window, version) ← pinOrdinary store
+  (token, pinned, window, version) ← pinCommitted store
   Right (pinned, Query token window version run Nothing False gatherPinLimit True [] Map.empty)
 
 -- | A query on a pin its caller already holds and keeps (a regional build's one committed version),

@@ -26,6 +26,8 @@ module Hetoimasia.Terrain.Internal.Residency.Coverage
   , Cost (..)
   , costBytes
   , reserveCost
+  , exactReserveCost
+  , exactColumnStoredBytes
   , removalResidentGrowthBytes
   , cellsScratchBytes
   , regionMetadataBytes
@@ -34,6 +36,7 @@ module Hetoimasia.Terrain.Internal.Residency.Coverage
   , commandRecordBytes
   , descriptionBytes
   , scratchBytes
+  , exactScratchBytes
   , loadRunsBytes
   , removalRetainedBytes
   , removalStagingBytes
@@ -52,7 +55,7 @@ import Data.Word (Word64)
 import Hetoimasia.Terrain.Changes (changeColumnBytes, replacementRunBytes, replacementRunsMeetingLevels)
 import Hetoimasia.Terrain.Coordinate (LocalCoord, localX, localY, localZ)
 import Hetoimasia.Terrain.Resident (columnIndexBytes)
-import Hetoimasia.Terrain.Segment (decodedCellBytes, maxSegmentLevels, maxSegmentPayloadBytes)
+import Hetoimasia.Terrain.Segment (decodedCellBytes, exactDetailBytes, maxSegmentLevels, maxSegmentPayloadBytes)
 
 -- | A set of cells inside one region.
 newtype Coverage = Coverage (Map (Int, Int) [(Int, Int)])
@@ -206,6 +209,27 @@ reserveCost delta =
     , costPayloadBytes = segmentPayloadBound * coverageSegments delta
     }
 
+-- | 'reserveCost' in an arena whose cells may hold exact corner contents, whose loadable extent is @levels@ high. An interval's
+-- segment may then hold their detail: 16 more bytes of metadata, a 4-byte map and 8 bytes for each cell the interval adds (the
+-- cells it merges with brought theirs), beside the ordinary 100. A column never grows by more than it can hold in all, so its
+-- intervals are reserved 'exactColumnStoredBytes' at the most. The figure is all payload: 'costBytes' adds the column entries.
+exactReserveCost ∷ Word64 → Coverage → Cost
+exactReserveCost levels delta = Cost {costColumns = coverageColumns delta, costSegments = 0, costPayloadBytes = sum (map (column . snd) (coverageIntervals delta))}
+  where
+    column intervals = min (exactColumnStoredBytes levels) (sum [32 + segmentPayloadBound + exactMetadataBytes + fromIntegral (exactDetailBytes (hi - lo)) | (lo, hi) ← intervals])
+
+-- | What a segment with exact corner contents has of metadata beyond an ordinary one's 32.
+exactMetadataBytes ∷ Word64
+exactMetadataBytes = 16
+
+-- | The most one column of an extent @levels@ high is ever charged for its segments when its cells may hold exact corner contents,
+-- in whatever order loads made them known. Segments that touch are one, so a cell starts a segment only where neither neighbour is
+-- known: at most every other level does, each at 48 bytes of metadata and 15 of payload (3 for its shape, 4 for the map, 8 of
+-- lanes). A cell that joins two segments adds less than the 52 bytes the second one gives back, and is charged nothing. One that
+-- only lengthens a segment adds its 8 and at most two runs, 16 in all, and beside that many starts an even extent has one such.
+exactColumnStoredBytes ∷ Word64 → Word64
+exactColumnStoredBytes levels = 63 * ((levels + 1) `div` 2) + (if even levels then 16 else 0)
+
 -- | The most a whole-cell removal can raise the payload of the segment it edits:
 -- a segment's payload is at least 2 bytes (uniform) and at most 68 (dense, 32
 -- cells, one a corner), and the edit rebuilds exactly that one segment.
@@ -244,6 +268,13 @@ descriptionBytes n = 128 + 64 * n
 -- and the removed runs the load reads of the columns it touches ('loadRunsBytes').
 scratchBytes ∷ Word64 → Coverage → Word64
 scratchBytes levels delta = 256 + cellsScratchBytes (decodedCells levels delta) + loadRunsBytes levels (coverageColumns delta)
+
+-- | 'scratchBytes' in an arena whose cells may hold exact corner contents. Beside the ordinary scratch: 4 bytes for each cell
+-- decoded, since a rebuilt segment copies 8 bytes of lanes for each cell it keeps while the old one is still held, of which the
+-- ordinary 4 a cell covers half; and the levels and lanes of the one segment being rebuilt, as lists, 80 bytes for each of its 32.
+-- One piece is rebuilt at a time, so the lists are charged once.
+exactScratchBytes ∷ Word64 → Coverage → Word64
+exactScratchBytes levels delta = scratchBytes levels delta + 4 * decodedCells levels delta + 80 * fromIntegral maxSegmentLevels
 
 -- | The most cells a load of @delta@ decodes, in a region whose loadable extent is @levels@ high: it
 -- rebuilds the whole segment each interval merges into, not only the cells it adds. That is at most

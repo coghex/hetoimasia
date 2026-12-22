@@ -303,10 +303,11 @@ import Hetoimasia.Terrain.Runtime.Internal.Receipts (ReceiptTable, packedTiles, 
 import Hetoimasia.Terrain.Runtime.Receipt (Acknowledgment, OperationId, ReceiptRequest, receiptTableBytes)
 import Hetoimasia.Terrain.Runtime.Internal.Snapshot
 import Hetoimasia.Terrain.Runtime.Internal.Types
+import Hetoimasia.Terrain.Runtime.Store.Internal.Format (ExactCorners (..))
 import Hetoimasia.Terrain.Runtime.Settlement
 import Hetoimasia.Terrain.Generated (GeneratorSpec, heldRegions)
 import Control.DeepSeq (NFData)
-import Hetoimasia.Terrain.Runtime.Backed.Port (StoragePort (..), storagePort)
+import Hetoimasia.Terrain.Runtime.Backed.Port (ExactPort (..), StoragePort (..), storagePort)
 import Hetoimasia.Terrain.Runtime.Backed.Fault (FullWhy (..), IntegritySource (..), StorageFault (..), faultCode)
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy
   ( RegionGround (..)
@@ -416,8 +417,8 @@ withTerrainService config ports body = do
   storeConfig <- either (throwIO . ConfigStore) pure (mkStoreConfig (configStore config))
   editBank <- either throwIO pure (editBankChecked (configEditBank config) {ebsArenas = toInteger (configMaxArenas config)})
   either throwIO pure removalStagingChecked
-  either throwIO pure (queryKeepChecked config)
-  limits <- either throwIO pure (modelLimitsChecked config)
+  either throwIO pure (queryKeepChecked (exactFunded (spExact sp)) config)
+  limits <- either throwIO pure (modelLimitsChecked (spExact sp) config)
   when (configGenerationWorkers config < 1) (throwIO (ConfigGenerationWorkers (configGenerationWorkers config)))
   compileBank <- either throwIO pure (compileBankChecked (configMaxArenas config) (configConnectivity config))
   bank <- newTVarIO (newAdmission editBank)
@@ -454,7 +455,7 @@ withTerrainService config ports body = do
     acquire limits storage bank storeConfig compileBank = do
       tag <- newUnique
       var <- newTVarIO (initialState config limits)
-      pure (Service tag var config (portAdmission ports) (portLogger ports) (portProbe ports) storage bank (spDirectory sp) storeConfig compileBank (spBuildRefusal sp))
+      pure (Service tag var config (portAdmission ports) (portLogger ports) (portProbe ports) storage bank (spDirectory sp) storeConfig compileBank (spBuildRefusal sp) (spExact sp))
     -- Close admission, ask the owner to stop, and wait for both proofs: the
     -- owner's worker has published its terminal outcome, and no borrower is
     -- outstanding. There is no deadline and no detach. Any exception received
@@ -897,7 +898,7 @@ regionSnapshotReservation = regionReservation
 -- | The same for a regional snapshot of this many regions of an arena whose ground is a function: its record, the most each region can
 -- hold with its packed chunk and what holds the chunk, and one region's build scratch.
 generatedRegionSnapshotReservation ∷ Int → Word64
-generatedRegionSnapshotReservation = generatedReservation
+generatedRegionSnapshotReservation = generatedReservation RefuseExactCorners
 
 -- | The accounted bytes a regional snapshot holds, measured on the value: its charge from its settlement
 -- to its release.
@@ -1335,7 +1336,7 @@ inspectCensusSTM svc = do
             (case reqPhase req of Done → True; _ → False)
             ghost
             (case reqCmd req of CRemove {} → 1; CNarrow {} → 1; CReplace request → length (packedTiles request); _ → 0)
-            (case reqCmd req of CReplace {} → RecordReplacement; CSettledReplace → RecordReplacement; COvertaken → RecordReplacement; CReplayed {} → RecordReplay; CConflicted → RecordConflict; CAnswered → RecordDelivered; CEdited units _ → edited req units; CEditedRead units _ → edited req units; CEditedSettled units → edited req units; CCell {} → RecordRead; CColumn _ range _ → RecordColumn (columnRunsCharged (configQueryLimits (serviceConfig svc)) range); CSurface {} → RecordRead; CGeneratedSurface {} → RecordRead; CKnowledge {} → RecordRead; CGeneratedKnowledge {} → RecordRead; CRegions {} → RecordRead; CSettledRead {} → RecordRead; _ → RecordOther)
+            (case reqCmd req of CReplace {} → RecordReplacement; CSettledReplace → RecordReplacement; COvertaken → RecordReplacement; CReplayed {} → RecordReplay; CConflicted → RecordConflict; CAnswered → RecordDelivered; CEdited units _ → edited req units; CEditedRead units _ → edited req units; CEditedSettled units → edited req units; CCell {} → RecordRead; CColumn _ range _ exact → (case exact of RefuseExactCorners → RecordColumn; AcceptExactCorners → RecordExactColumn) (columnRunsCharged (configQueryLimits (serviceConfig svc)) range); CSurface {} → RecordRead; CGeneratedSurface {} → RecordRead; CKnowledge {} → RecordRead; CGeneratedKnowledge {} → RecordRead; CRegions {} → RecordRead; CSettledRead {} → RecordRead; _ → RecordOther)
         | req ← Map.elems reqs
         ]
       -- an edited read is charged for its regions and a unit more when its host prepares its settlement ('editedUnits')

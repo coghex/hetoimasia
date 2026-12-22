@@ -370,9 +370,9 @@ pauseArena svc aid condition fault = do
 
 -- | Begin an open: it waits for the session's one compilation.
 -- An open over a function compiles nothing and waits for no compilation.
-beginOpen ∷ Service → RequestId → ArenaGround → StoreConfig → STM ()
-beginOpen svc rid ground store =
-  modifySt svc (\st → if Map.member rid (stateOpens st) then st else st {stateOpens = Map.insert rid (OpenTask ground store OpenQueued) (stateOpens st)})
+beginOpen ∷ Service → RequestId → ArenaGround → ExactCorners → StoreConfig → STM ()
+beginOpen svc rid ground exact store =
+  modifySt svc (\st → if Map.member rid (stateOpens st) then st else st {stateOpens = Map.insert rid (OpenTask ground exact store OpenQueued) (stateOpens st)})
 
 -- | Opens publish in the order their incarnations were allocated (the accounting model's
 -- incarnations increase): an open waits while an earlier one is still being prepared.
@@ -511,7 +511,7 @@ stepOpen svc ops rid = do
           atomically $ do
             s ← readSt svc
             let aid = ArenaId (stateNextArena s)
-                ident = liveIdentity aid (stateNextSource s) prepared
+                ident = liveIdentity aid (stateNextSource s) (openExact task) prepared
             writeTVar (serviceState svc) s {stateNextArena = stateNextArena s + 1, stateNextSource = stateNextSource s + 1}
             setPhase task (OpenSubmitting aid ident prepared env 0 0 WakeNow)
       | stateCompiling st /= Nothing → pure ()
@@ -550,7 +550,7 @@ stepOpen svc ops rid = do
                   atomically $ do
                     s ← readSt svc
                     let aid = ArenaId (stateNextArena s)
-                        ident = liveIdentity aid (stateNextSource s) prepared
+                        ident = liveIdentity aid (stateNextSource s) (openExact task) prepared
                     writeTVar (serviceState svc) s {stateNextArena = stateNextArena s + 1, stateNextSource = stateNextSource s + 1}
                     setPhase task (OpenSubmitting aid ident prepared env shared held WakeNow)
             Right (C.Complete _ _) → failOpen held "a compiled open has no recipe"
@@ -642,10 +642,10 @@ dropOpen svc rid held = do
       }
   markFreed svc
 
--- | The identity of a live arena's store. Its runs hold no exact corner contents, over a function as over a recipe: its loads, copies and
--- edits have no form for them.
-liveIdentity ∷ ArenaId → Word64 → Either PaletteError Palette → StoreIdentity
-liveIdentity aid source prepared = StoreIdentity aid source (either (const emptyPalette) id prepared) RefuseExactCorners
+-- | The identity of a live arena's store, with whether its runs may hold exact corner contents: what the arena's open was given, never for
+-- a recipe. It is the arena's one permission; every read, charge and reservation of the arena follows it.
+liveIdentity ∷ ArenaId → Word64 → ExactCorners → Either PaletteError Palette → StoreIdentity
+liveIdentity aid source exact prepared = StoreIdentity aid source (either (const emptyPalette) id prepared) exact
 
 -- | A new arena's store: empty roots, its content, knowledge and store revisions starting at the
 -- configured first revision. The roots are the store's own empty roots with only the header's
@@ -855,17 +855,17 @@ keptRunsBytesI cap columns = cap * toInteger replacementRunBytes + columns * toI
 
 -- | What a column read holds from the last step's end to the end of its delivery: the packed runs (the chunks beside
 -- them, no step in flight), what the fold holds beside them ('gatheredColumnFoldBytes'), and the answer folded from them, at most the returned-run
--- limit of 'Q.returnedRunBytes' each. No overlay is built for it. The credit is held through the delivery, so this is
+-- limit of 'columnRunBytes' each. No overlay is built for it. The credit is held through the delivery, so this is
 -- what it must cover.
-deliveryBytesI ∷ Integer → Integer → Integer → Integer
-deliveryBytesI cap columns returned =
-  keptRunsBytesI cap columns - gatheredStepBytes + gatheredColumnFoldBytes + max 0 returned * toInteger Q.returnedRunBytes
+deliveryBytesI ∷ ExactCorners → Integer → Integer → Integer → Integer
+deliveryBytesI exact cap columns returned =
+  keptRunsBytesI cap columns - gatheredStepBytes + gatheredColumnFoldBytes + max 0 returned * toInteger (columnRunBytes exact)
 
 -- | The query limits leave every read kind the pages one read step needs beside what it keeps, and what it holds through its delivery fits the credit: each
 -- kind over the range limit (a column query, 'rangeKeep' of it with the returned-run limit's answer; a surface's window, one run more) is refused at
--- construction otherwise.
-queryKeepChecked ∷ Config → Either ConfigError ()
-queryKeepChecked config
+-- construction otherwise. Of a service that funds exact corner contents the answer's runs are counted as such an arena's.
+queryKeepChecked ∷ Bool → Config → Either ConfigError ()
+queryKeepChecked funded config
   | kept > allowed = Left (ConfigQueryKeep kept allowed)
   | delivered > toInteger A.readerPinnedCacheBytes = Left (ConfigQueryKeep delivered (toInteger A.readerPinnedCacheBytes))
   | otherwise = Right ()
@@ -876,7 +876,7 @@ queryKeepChecked config
     -- each kind of read for what it holds: a surface's window keeps one run more than its levels (the nearest run below it) while it reads; a column
     -- query holds through its delivery its runs and the answer it returns
     kept = keptRunsBytesI (levels + 1) 1
-    delivered = deliveryBytesI levels 1 (toInteger (Q.limitReturnedRuns (configQueryLimits config)))
+    delivered = deliveryBytesI (if funded then AcceptExactCorners else RefuseExactCorners) levels 1 (toInteger (Q.limitReturnedRuns (configQueryLimits config)))
     allowed = toInteger A.readerPinnedCacheBytes - toInteger readStepPages * toInteger windowPageBytes
 
 -- | What a copy's build that waits ('BWaits') waits for: that its one decision says anything else.
@@ -1405,7 +1405,7 @@ grantSlot svc host st adm contender = if not (hostOpen host) then pure False els
         Just env → txn aid arena (SlotRemoval rid) $ case target of
           TargetRemove tile → removalPlanner env (arenaStore arena) tile
           TargetNarrow tile mask → narrowingPlanner env (arenaStore arena) tile mask
-          TargetReplace entries → replacementPlanner env (arenaStore arena) entries
+          TargetReplace entries → replacementPlanner env (arenaStore arena) (heldCells svc arena entries)
           TargetClose entries → closurePlanner (arenaEnv arena) (arenaStore arena) entries
           TargetBuild → buildPlanner (maybe id (\why _ → BuildExhausted why NoWork) refusal) (arenaEnv arena) (arenaStore arena)
     ContendAbandon aid → live aid $ \arena → txn aid arena SlotAbandon (abandonPlanner (arenaStore arena))

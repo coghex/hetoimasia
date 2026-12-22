@@ -13,6 +13,7 @@ module Test.TerrainRuntime.Regional
   , buildingSpec
   , retentionFamily
   , betweenRegionsSpec
+  , fullExactSpec
   , deliveredFootprintSpec
   , replacedWindowSpec
   , settlingSpec
@@ -33,6 +34,7 @@ module Test.TerrainRuntime.Regional
 
 import Control.Concurrent.MVar
 import Control.Concurrent.STM
+import Control.DeepSeq (NFData)
 import Control.Exception (ErrorCall (..), evaluate, finally, throwIO, try)
 import Control.Monad (foldM, forM, forM_, when)
 import Data.IORef
@@ -42,12 +44,13 @@ import Data.Maybe (isJust, listToMaybe, mapMaybe)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Word (Word64)
-import Hetoimasia.Terrain.Cell (Column (..))
+import Hetoimasia.Terrain.Cell (Column (..), mkMaterialId)
 import Hetoimasia.Terrain.Changes (ChangeLimits (..), ChangeRun (..), Replacement (..), changesFromRuns)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), axisValue)
 import qualified Hetoimasia.Terrain.Discovery as D
 import qualified Hetoimasia.Terrain.Query as Q
-import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..))
+import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), maxPackedChunkBytes)
+import Hetoimasia.Terrain.Palette (emptyPalette, internMaterial)
 import Hetoimasia.Terrain.Residency (BusyReason (..), LimitsSpec (..), Revision (..), Slot (..), modelHolds, modelJobs, modelRegions, regionCoord, regionLastUse)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Settlement
@@ -56,7 +59,8 @@ import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (Errno (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (minAllowanceBytes)
 import Hetoimasia.Terrain.Runtime.Backed.Backend (Closing (..))
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (RegionCopy (..))
-import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (regionEntryBytes, shortBytes)
+import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (generatedReservation, regionEntryBytes, shortBytes, unpackTerrain, worstExactRegionBytes, worstGeneratedRegionBytes)
+import Hetoimasia.Terrain.Runtime.Backed.Port (StoragePort (..))
 import Hetoimasia.Terrain.Runtime.Backed.Regional (BProgress (..), Build, buildCopies, buildDraining, buildRegionsDone, buildVersion, endBuild, startBuild, startBuildWith, stepBuild)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Planned (..), TxClass (..))
 import qualified Data.ByteString.Short as SBS
@@ -64,12 +68,15 @@ import Test.TerrainRuntime.Heap (Retained (..), retainedBy, retainedEach, walkOf
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Io (..))
 import qualified Hetoimasia.Terrain.Runtime.Storage.Internal.Service as Storage
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (WorkClass (..))
-import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo (..))
+import Hetoimasia.Terrain.Runtime.Store.Internal.Format (ExactCorners (..), PageNo (..), StoreIdentity (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Store)
 import Test.Hspec hiding (after, before, pending)
 import Test.Support.Bounded (bounded)
 import Test.Support.Owned (withOwnedThread)
+import Test.TerrainRuntime.ExactCells (fourCorners, fundedPort, marker, placeCells, withMore)
+import Test.TerrainRuntime.ExactRegional (commitRecords)
 import Test.TerrainRuntime.Fixtures hiding (Ground (..))
+import Test.TerrainRuntime.Output (printLine)
 import Test.TerrainRuntime.Usage (usageSTM)
 import qualified Test.TerrainRuntime.Storage.Harness as H
 import Test.TerrainRuntime.Store.GroundBuild (finishOver, startOver, stepOver)
@@ -200,7 +207,7 @@ sideBySideRemovals =
     <> [(-1, 1, z) | z ← [7, 6 .. 2]]
 
 -- | Open a function arena over a ground, remove cells and let the arena's work run out.
-openWith ∷ Service → GeneratorSpec Rock → [Cell3] → IO (Client, ArenaLease)
+openWith ∷ (Bounded m, Enum m, NFData m) ⇒ Service → GeneratorSpec m → [Cell3] → IO (Client, ArenaLease)
 openWith svc over removed = do
   client ← okOf (registerClient svc)
   lease ← okOf (openGeneratedArena svc client "regional" over) >>= await svc >>= expectSuccess
@@ -972,8 +979,44 @@ betweenRegionsSpec =
         -- coordinate per region, and its own record, pin and remaining regions
         (n, bytes <= fromIntegral footprint + 64 * n + 512) `shouldBe` (n, True)
         (n, fromIntegral bytes <= regionSnapshotReservation (length regions)) `shouldBe` (n, True)
-  where
-    accounted c = regionEntryBytes + maybe 0 (shortBytes . SBS.length) (rcTerrain c) + maybe 0 (shortBytes . SBS.length) (rcKnowledge c)
+
+-- | A copied region's accounted footprint.
+accounted ∷ RegionCopy → Word64
+accounted c = regionEntryBytes + maybe 0 (shortBytes . SBS.length) (rcTerrain c) + maybe 0 (shortBytes . SBS.length) (rcKnowledge c)
+
+-- | A build of the most runs a region can hold, each at its widest, sampled while it runs.
+fullExactSpec ∷ Spec
+fullExactSpec =
+  it "holds a region whose every level of every column is a cell of four materials, unlike the one below it, within its reservation: the build at its peak, and the copy it delivers" $
+    H.withEnv $ \env → do
+      let h0 = H.newStoreH smallSpec
+          palette = foldl' (\p name → either (error . show) snd (either (error . show) (`internMaterial` p) (mkMaterialId name))) emptyPalette ["stone", "slab", "ash", "clay", "slate", "chalk"]
+          ident = (hIdent h0) {siPalette = palette, siExactCorners = AcceptExactCorners}
+          h = newH smallSpec ident
+          home = region 0 0 0
+          records = [(D.KeyRun (column x y) z, Just (D.runRecord (z + 1) (D.RunValue (D.BodyExact (fourCorners (1 + fromIntegral z `mod` 2))) Nothing))) | y ← [0 .. 15], x ← [0 .. 15], z ← [0 .. 31]]
+          batches xs = case splitAt 60 xs of ([], _) → []; (now, later) → now : batches later
+      backing ← H.openBacking env ident (hCfg h)
+      (_, store) ← foldM (commitRecords env backing) (h, hStore h) (batches records)
+      (pinned, b) ← either (fail . show) pure (startBuild store besideEnv [home])
+      quanta ← newIORef (0 ∷ Int)
+      peak ← newIORef 0
+      (b', done) ← driveBuild (Io (H.envSvc env) backing ExplicitWork) pinned b $ \_ now → do
+        n ← atomicModifyIORef' quanta (\q → (q + 1, q))
+        when (n `mod` 16 == 0) $ do
+          -- the pages a read pins are the reader's credit, not the reservation's
+          walked ← retainedBy ["Env", "Palette", "VPage"] [] now
+          modifyIORef' peak (max (retBytes walked))
+      _ ← pure (endBuild pinned b')
+      copied ← either fail pure done
+      most ← readIORef peak
+      let footprint = sum [accounted c | (_, c) ← copied]
+          reservation = generatedReservation AcceptExactCorners 1
+      printLine ("REGION of 8,192 runs of four materials: the build held at most " <> show most <> " bytes and its copy is " <> show footprint <> ", within a reservation of " <> show reservation <> " bytes (" <> show (worstGeneratedRegionBytes AcceptExactCorners) <> " a region with its chunk)")
+      [(r, SBS.length <$> rcTerrain c, isJust (rcKnowledge c)) | (r, c) ← copied] `shouldBe` [(home, Just (256 * (2 + 11 * 32)), True)]
+      [length <$> (rcTerrain c >>= unpackTerrain palette home) | (_, c) ← copied] `shouldBe` [Just 8192]
+      footprint `shouldSatisfy` (<= worstExactRegionBytes)
+      fromIntegral most + fromIntegral maxPackedChunkBytes `shouldSatisfy` (<= reservation)
 
 -- | Copies walked once they are delivered: no build runs beside the walk.
 deliveredFootprintSpec ∷ Spec
@@ -1048,14 +1091,18 @@ failureSpec ∷ Spec
 failureSpec =
   it "makes unavailable, at every cell, each part a failed page was needed for, records the failure as any read's, reads that page once, and keeps every region established without it" $ do
     storage ← H.newProbe
-    withServiceSeam quiet defaultConfig alwaysAdmitting noProbe (H.seamFor storage) $ \svc → guarded svc $ \taken → do
+    withServicePort quiet defaultConfig alwaysAdmitting noProbe (\port → fundedPort port {spSeam = H.seamFor storage}) $ \svc → guarded svc $ \taken → do
       let surface = [(x, y, 7) | x ← [0 .. 15], y ← [0 .. 3]]
+          -- a cell of four materials in each region, in place of the top of the ground there
+          mixed = [(8, 8, 7), (24, 8, 7), (-40, 8, 7)]
           damaged = region 0 0 0
           beside = region 1 0 0
           apart = region (-3) 0 0
       -- 64 removals, one run in each of 64 of the region's columns and their discovery: the store spans pages
       -- the region's build reads and a far region's does not
-      (_, lease) ← openWith svc (ground []) surface
+      (_, lease) ← openWith svc (withMore (ground [])) surface
+      was ← forM mixed (\(x, y, z) → cellValue <$> readCell svc lease (tile x y z))
+      placeCells svc lease 1 [(at, observed, marker 1) | (at, observed) ← zip mixed was]
       let pagesReadFor regions = do
             settled svc lease
             H.clearEvents storage
@@ -1076,6 +1123,7 @@ failureSpec =
           parts r = (unavailable (regionTerrain snapshot r), unavailable (regionKnowledge snapshot r))
           terrain = terrainOf [] surface
           known = knownAir terrain [damaged, beside, apart]
+          cellIn c = if c `elem` mixed then cellMaterial (fourCorners 1) else terrain c
       -- the damaged region lost at least one part
       parts damaged `shouldSatisfy` uncurry (||)
       -- a part that is unavailable is so at every cell, never air, fog or the source; a part that is
@@ -1087,7 +1135,7 @@ failureSpec =
         , c@(x, y, z) ← cellsOf r
         , let t = regionCell snapshot (tile x y z)
               k = regionCellKnowledge snapshot (tile x y z)
-        , (if noTerrain then t /= PartUnavailable else fmap cellMaterial t /= PartReady (terrain c))
+        , (if noTerrain then t /= PartUnavailable else fmap cellMaterial t /= PartReady (cellIn c))
             || (if noKnowledge then k /= PartUnavailable else maybe False (\want → k /= PartReady want) (expectedKnowledge terrain known c))
         ]
         `shouldBe` []

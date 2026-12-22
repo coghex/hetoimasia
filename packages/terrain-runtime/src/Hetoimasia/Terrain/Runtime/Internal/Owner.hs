@@ -72,7 +72,7 @@ import Hetoimasia.Terrain.Runtime.Internal.Chain
 import Hetoimasia.Terrain.Runtime.Internal.Content
 import Hetoimasia.Terrain.Runtime.Internal.Core
 import Hetoimasia.Terrain.Runtime.Internal.Publish
-import Hetoimasia.Terrain.Runtime.Internal.Receipts (emptyReceiptTable, packedReplacements, settleSlot)
+import Hetoimasia.Terrain.Runtime.Internal.Receipts (emptyReceiptTable, settleSlot)
 import Hetoimasia.Terrain.Runtime.Receipt (EditReceipt (..))
 import Hetoimasia.Terrain.Runtime.Internal.Hand (HandNeed (..), handLine, handNeed, handStepSTM)
 import Hetoimasia.Terrain.Runtime.Internal.Types
@@ -84,8 +84,8 @@ import Hetoimasia.Terrain.Runtime.Storage.Internal.Service (ReadMode (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Service (PreparedGrowth)
 import qualified Hetoimasia.Terrain.Runtime.Storage.Internal.Service as Storage
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (maxQueuedJobs)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Condition (..), GrowthDecision (..), GrowthView (..), TxnId, clearCondition, conditions, growthView, oldestPin, proposeGrowth, storeConfig, storeHeader, storeRoots, storeVersion)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Condition (..), GrowthDecision (..), GrowthView (..), TxnId, clearCondition, conditions, growthView, oldestPin, proposeGrowth, storeConfig, storeHeader, storeIdentity, storeRoots, storeVersion)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Format (ExactCorners (..), PageNo, StoreIdentity (siExactCorners))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (TxClass (..), availablePages)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (cfgAllowanceBytes, maxClaimPages)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Effects (..), Plan, plEffects)
@@ -1401,7 +1401,7 @@ delivered svc key gathered = (case key of GatherRequest rid → probe svc (Point
               held <- atomically (readTVar chunks)
               let withArrival = maybe id holdChunk (Map.lookup region (genArrived held)) (genHeld held)
                   ground = maybe chunkGround (withSkyLevel . toInteger) (R.jobSky jid (stateModel st)) (holding source withArrival)
-              evaluate (runGeneratedJob ground changes (arenaPalette arena) (arenaResident arena) region cover)
+              evaluate (runGeneratedJob (arenaExactCorners arena) ground changes (arenaPalette arena) (arenaResident arena) region cover)
           Nothing → pure (Left "arena closed while its load ran")
         _ <- pure revision
         defect <- atomically (finishJob svc jid (either (Left . SourceFailure . Text.pack) Right result))
@@ -1432,7 +1432,10 @@ stageFromRuns svc rid runs revision readAt = do
       -- hold every chunk the read named while its interest keeps them; no function of the game runs here
       FunctionSource (GenSource source _ chunks) → do
          held <- genHeld <$> readTVarIO chunks
-         case changesOfRuns config (editing (reqCmd req)) runs of
+         case reqCmd req of
+          -- A COLUMN BUILDS NO OVERLAY, as over a recipe: its answer is folded from the packed runs and the chunks
+          cmd@(CColumn column range sky _) → answer req aid (generatedColumnAnswer config aid revision source held column range sky (columnRunsGathered runs) cmd)
+          _ → case changesOfRuns config (editing (reqCmd req)) runs of
            Left why → atomically (terminate svc rid (Failed (HostFailure ("the runs a read gathered are not valid changes: " <> why))))
            Right changes → case reqCmd req of
              CGeneratedSurface column lo hi sky → case surfaceStand st rid req of
@@ -1444,8 +1447,8 @@ stageFromRuns svc rid runs revision readAt = do
              CNarrow tile expected target _ → stageEdit aid StagedEdit (prepareNarrowingOver (changeLimitsOf config) (chunkGround (holding source held)) changes tile expected target)
              -- a replacement is judged stale, unchanged or advancing, never sealing, and only the verdict is kept, as over a recipe
              CReplace request →
-               stageEdit aid (`StagedReplacement` readAt) ((\verdict → verdict `seq` Right verdict) <$> judgeReplacementOver (chunkGround (holding source held)) changes (packedReplacements (arenaPalette arena) request))
-             cmd → answer req aid (generatedAnswer config aid revision source held changes cmd)
+               stageEdit aid (`StagedReplacement` readAt) ((\verdict → verdict `seq` Right verdict) <$> judgeReplacementOver (chunkGround (holding source held)) changes (requestedCells svc arena request))
+             cmd → answer req aid (generatedAnswer aid revision source held changes cmd)
       RecipeSource source → do
        let
            -- a surface starts with a read that finds the column's last run, and then reads windows from the level above which
@@ -1501,7 +1504,7 @@ stageFromRuns svc rid runs revision readAt = do
                              _ → s
                      _ → answer req aid (surfaceAnswer aid revision column found)
         -- A COLUMN BUILDS NO OVERLAY EITHER: its answer is folded from the packed runs and the source
-        CColumn column range _ → answer req aid (columnAnswer config aid revision source column range (columnRunsGathered runs))
+        CColumn column range _ _ → answer req aid (columnAnswer config aid revision source column range (columnRunsGathered runs))
         cmd → case changesOfRuns config (editing cmd) runs of
           Left why → atomically (terminate svc rid (Failed (HostFailure ("the removed runs a read gathered are not valid changes: " <> why))))
           -- The preparation runs under the request's credits (R1): from here to its safe point nothing the
@@ -1525,7 +1528,7 @@ stageFromRuns svc rid runs revision readAt = do
             -- A REPLACEMENT is judged on the cells as the runs it read leave them, and only the verdict is kept: the
             -- arbitration settles one that is stale, unchanged or refused, and the slot plans one that advances
             CReplace request →
-              running svc rid (tryNonAsync (probe svc (PointStaging rid) >> evaluate (judgeReplacement source changes (packedReplacements (arenaPalette arena) request)))) >>= \case
+              running svc rid (tryNonAsync (probe svc (PointStaging rid) >> evaluate (judgeReplacement source changes (requestedCells svc arena request)))) >>= \case
                 Nothing → pure ()
                 Just (Left failure) → atomically (terminate svc rid (Failed (HostFailure (Text.pack ("preparation failed: " <> show failure)))))
                 Just (Right verdict) → void $ stage svc rid (Just aid) revision (StagedReplacement verdict readAt)
@@ -1776,7 +1779,7 @@ prepareReq svc rid = do
   case Map.lookup rid (stateRequests st) of
    Nothing → pure False
    Just req → case reqCmd req of
-    COpen _ source _ store → not (Map.member rid (stateOpens st)) <$ atomically (beginOpen svc rid source store)
+    COpen _ source exact _ store → not (Map.member rid (stateOpens st)) <$ atomically (beginOpen svc rid source exact store)
     CAttach {} → stage svc rid Nothing (Revision 0) StagedControl
     CAttachFrom {} → stage svc rid Nothing (Revision 0) StagedControl
     -- an outcome the command already decides needs no read: its host is told it is ready, with nothing staged for it
@@ -2125,7 +2128,7 @@ commitRead svc st rid req r = case (reqCmd req, readRevisions r, readFootprint r
 -- | The arbitration of staged work other than a read's answer.
 commitPrepared ∷ Service → St → RequestId → Req → Staged → STM CommitResult
 commitPrepared svc st rid req sg = case (reqCmd req, stagedWork sg) of
-  (COpen name source cid _, StagedOpen prepared) → commitOpen name source cid prepared
+  (COpen name source _ cid _, StagedOpen prepared) → commitOpen name source cid prepared
   (CAttach name cid, StagedControl) → commitAttach name cid
   (CAttachFrom source cid, StagedControl) → commitAttachFrom source cid
   -- AN EDIT IS DISPATCHED ON ITS EFFECT, the same 'editEffect' the staged-effect query answers: one that advances the revision takes the
@@ -2161,7 +2164,7 @@ commitPrepared svc st rid req sg = case (reqCmd req, stagedWork sg) of
         | stateNextLease st == maxBound → settleFailure (HostFailure "identities exhausted")
         | otherwise → do
             let lid = stateNextLease st
-            applyEvent svc (R.OpenArena aid (arenaRevisionOf store)) >>= \case
+            applyEvent svc ((case siExactCorners (storeIdentity store) of AcceptExactCorners → R.OpenExactArena; RefuseExactCorners → R.OpenArena) aid (arenaRevisionOf store)) >>= \case
               Left refusal → pure (CommitDefect (Text.pack ("open refused: " <> show refusal)))
               Right _ → do
                 let arena =
@@ -2403,7 +2406,7 @@ publishSlot svc task tid plan = do
       CNarrow tile expected target precondition →
         (\left → (precondition, [(tile, left)], \rev → ANarrowed (RemoveAnswer (slotArena task) rev True))) <$> narrowedCell expected target
       CReplace request →
-        (\op arena → (Just (replacePrecondition request), [(replaceTile e, replaceFinal e) | e <- packedReplacements (arenaPalette arena) request], \rev → AReplaced (ReplaceAnswer op (slotArena task) rev True)))
+        (\op arena → (Just (replacePrecondition request), [(replaceTile e, replaceFinal e) | e <- requestedCells svc arena request], \rev → AReplaced (ReplaceAnswer op (slotArena task) rev True)))
           <$> reqReceipt req <*> Map.lookup (slotArena task) (stateArenas st)
       _ → Nothing
     removalOf = \case

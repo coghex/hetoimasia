@@ -130,6 +130,10 @@ data Event
   = -- | Register an arena incarnation at a content revision. Incarnations must
     -- increase.
     OpenArena !ArenaId !Revision
+  | -- | The same for an arena whose cells may hold exact corner contents. Its loads reserve, and its regions may hold, what such
+    -- cells take ('exactReserveCost', 'exactScratchBytes', 'limitExactRegionStoredBytes'), and limits that do not fund them
+    -- ('fundExactCorners') refuse it. Every other arena's charges are the ordinary ones, whatever the limits fund.
+    OpenExactArena !ArenaId !Revision
   | -- | Begin an arena's end: withdraw its demand, release when acknowledged.
     RetireArena !ArenaId
   | -- | Accept an explicit query for regions at a revision, atomically.
@@ -258,6 +262,8 @@ data InvalidReason
   | -- | A region key naming cells outside the supported coordinate range.
     UnsupportedRegion !RegionCoord
   | ArenaNotIncreasing !ArenaId
+  | -- | An arena whose cells may hold exact corner contents, under limits that set nothing aside for them.
+    ExactCornersUnfunded !ArenaId
   | CostArithmetic
   | -- | A demand, or an entry of a camera description as submitted, asks for the region's chunk under limits whose
     -- chunk figure is zero.
@@ -410,6 +416,7 @@ data Arena = Arena
   { arPhase ∷ !ArenaPhase
   , arRevision ∷ !Revision
   , arRetained ∷ !Word64
+  , arExact ∷ !Bool
   }
   deriving stock (Eq, Show)
 
@@ -841,13 +848,10 @@ guardCharge m decision = case chargeCheck m of
 
 run ∷ Model → Event → Run
 run m = \case
-  OpenArena a rev
-    | maybe False (a <=) (mArenaHigh m) → Left (Invalid (ArenaNotIncreasing a))
-    | otherwise →
-        Right
-          ( m {mArenaHigh = Just a, mArenas = Map.insert a (Arena ArenaLive rev 0) (mArenas m)}
-          , ArenaOpened
-          )
+  OpenArena a rev → openArena a rev False m
+  OpenExactArena a rev
+    | not (limitsFundExactCorners (mLimits m)) → Left (Invalid (ExactCornersUnfunded a))
+    | otherwise → openArena a rev True m
   RetireArena a → do
     arena ← knownArena m a
     case arPhase arena of
@@ -916,6 +920,11 @@ run m = \case
       | Just r ← tgResident t, rsEvicting r → Right (releaseVictim (a, region) (putTarget (a, region) t {tgResident = Nothing, tgChunk = Nothing} m), VictimFreed)
       | Just c ← tgChunk t, chEvicting c → Right (releaseVictim (a, region) (putTarget (a, region) t {tgChunk = Nothing} m), VictimFreed)
     _ → Left (Stale (NotEvicting region))
+
+openArena ∷ ArenaId → Revision → Bool → Model → Run
+openArena a rev exact m
+  | maybe False (a <=) (mArenaHigh m) = Left (Invalid (ArenaNotIncreasing a))
+  | otherwise = Right (m {mArenaHigh = Just a, mArenas = Map.insert a (Arena ArenaLive rev 0 exact) (mArenas m)}, ArenaOpened)
 
 knownArena ∷ Model → ArenaId → Either Refusal Arena
 knownArena m a = maybe (Left (Stale (UnknownArena a))) Right (Map.lookup a (mArenas m))
@@ -1165,6 +1174,8 @@ planUnit m arena owner d@(RegionDemand region cover asks) = do
     _ → Right ()
   let have = haveCoverage m key
       delta = coverageDifference cover have
+      exact = arenaExact m arena
+      levels = let (_, _, z) = limitExtent (mLimits m) in fromIntegral z
       figure = limitChunkBytes (mLimits m)
       -- An asking job created while the chunk is not held loads it with its cells, whether or not another job loads it
       -- too, so that no job depends on another's. With no cell left to load, a job is created for the chunk alone only
@@ -1184,10 +1195,10 @@ planUnit m arena owner d@(RegionDemand region cover asks) = do
           if coverageIsEmpty delta
             then Right 0
             else do
-              bytes ← maybe (Left (Invalid CostArithmetic)) Right (costBytes (reserveCost delta))
+              bytes ← maybe (Left (Invalid CostArithmetic)) Right (costBytes (if exact then exactReserveCost levels delta else reserveCost delta))
               maybe (Left (Invalid CostArithmetic)) Right (checkedAdd bytes record)
         need ← maybe (Left (Invalid CostArithmetic)) Right (checkedAdd cells chunkBytes)
-        Right (Just (NewJob delta need (scratchBytes (let (_, _, z) = limitExtent (mLimits m) in fromIntegral z) delta) asks loads chunkBytes record))
+        Right (Just (NewJob delta need ((if exact then exactScratchBytes else scratchBytes) levels delta) asks loads chunkBytes record))
   pure (UnitPlan d (maybe True (not . Map.member owner . tgInterests) target) job)
 
 -- | The units, the funding of each new job (active bytes, deferred bytes and the
@@ -1922,16 +1933,23 @@ data CameraCount = CameraCount
 
 modelCameraCount ∷ Model → CameraCount
 modelCameraCount m =
-  let storedMax = limitRegionStoredBytes (mLimits m)
-      cameraJobs = [j | j ← Map.elems (mJobs m), jbCamera j]
+  let cameraJobs = [j | j ← Map.elems (mJobs m), jbCamera j]
       regions = heldKeys m <> Set.fromList [(jbArena j, jbRegion j) | j ← cameraJobs]
       records = Set.fromList [(jbArena j, jbRegion j) | j ← cameraJobs, jbRecordReserve j > 0]
       keptChunks = Set.fromList [(jbArena j, jbRegion j) | j ← cameraJobs, liveJob j, jbAsks j]
    in CameraCount
-        { cameraRegionBytes = storedMax * fromIntegral (Set.size regions)
+        { cameraRegionBytes = sum [regionStoredMax m arena | (arena, _) ← Set.toList regions]
         , cameraReservedBytes = sum [jbActive j + jbDeferred j | j ← cameraJobs] - regionMetadataBytes * fromIntegral (Set.size records)
         , cameraChunkBytes = sum [maybe 0 chBytes (chunkOf m key) | key ← Set.toList keptChunks]
         }
+
+-- | Whether an arena's cells may hold exact corner contents.
+arenaExact ∷ Model → ArenaId → Bool
+arenaExact m a = maybe False arExact (Map.lookup a (mArenas m))
+
+-- | The most one region of an arena can hold.
+regionStoredMax ∷ Model → ArenaId → Word64
+regionStoredMax m a = (if arenaExact m a then limitExactRegionStoredBytes else limitRegionStoredBytes) (mLimits m)
 
 -- | The camera's count, all three parts.
 cameraTotal ∷ Model → Word64
@@ -1967,11 +1985,10 @@ chargeCheck ∷ Model → [ChargeViolation]
 chargeCheck m =
   [BankOverLimit b (ledgerOccupied l + ledgerReserved l) (ledgerLimit l) | b ← allBanks, let l = bankLedger m b, ledgerOccupied l + ledgerReserved l > ledgerLimit l]
     <> [SlotOverLimit s (slotInUse m s) (limitSlot (mLimits m) s) | s ← [LoadJobSlot, CommandSlot, ViewPinSlot], slotInUse m s > limitSlot (mLimits m) s]
-    <> [RegionOverMaximum k (rsBytes r) storedMax | (k, r) ← residentTargets m, rsBytes r > storedMax]
+    <> [RegionOverMaximum k (rsBytes r) storedMax | (k, r) ← residentTargets m, let storedMax = regionStoredMax m (fst k), rsBytes r > storedMax]
     <> [CameraResidentOverShare camera (cameraResidentCap m) | camera > cameraResidentCap m]
     <> [CameraStagingOverShare (cameraStagingUsed m) (cameraStagingCap m) | cameraStagingUsed m > cameraStagingCap m]
   where
-    storedMax = limitRegionStoredBytes (mLimits m)
     camera = cameraTotal m
 
 acquireHold ∷ Model → HoldId → ArenaId → HoldKind → [RegionCoord] → Run
@@ -2042,7 +2059,7 @@ beginHandoff m a region dup = do
   -- A duplicate larger than a region can ever be is a contract-size violation by
   -- the owner, independent of the model's state; the minimum budgets guarantee a
   -- region-sized duplicate fits an otherwise empty staging bank.
-  let largest = limitRegionStoredBytes (mLimits m)
+  let largest = regionStoredMax m a
   if dup > largest then Left (Invalid (HandoffTooLarge dup largest)) else Right ()
   if dup > freeBytes staging then Left (Busy (BankFull StagingBank (ledgerLimit staging) (ledgerOccupied staging + ledgerReserved staging) dup)) else Right ()
   Right (m {mTargets = Map.insert key t {tgResident = Just r {rsHandoff = Just (dup, rsGeneration r)}} (mTargets m)}, HandoffStarted)

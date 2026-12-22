@@ -214,6 +214,9 @@ module Hetoimasia.Terrain.Residency
   , limitHoldRegions
   , limitCameraRegions
   , limitRegionStoredBytes
+  , limitExactRegionStoredBytes
+  , fundExactCorners
+  , limitsFundExactCorners
   , limitAgingQuanta
   , limitChunkBytes
   , minimumBytes
@@ -236,12 +239,14 @@ module Hetoimasia.Terrain.Residency
   , Cost (..)
   , costBytes
   , reserveCost
+  , exactReserveCost
   , regionMetadataBytes
   , interestRecordBytes
   , holdRecordBytes
   , commandRecordBytes
   , descriptionBytes
   , scratchBytes
+  , exactScratchBytes
   , removalRetainedBytes
   , removalStagingBytes
 

@@ -21,7 +21,7 @@ import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Generated (GeneratedSource, GeneratorSpec (..), GroundFailure, HeldGround, heldGround, holding, noChunks, withGenerated)
 import Hetoimasia.Terrain.Palette (Palette, PaletteError (ExactCornersNotPacked), emptyPalette, internMaterial)
 import qualified Hetoimasia.Terrain.Query as Q
-import Hetoimasia.Terrain.Resident (ResidentError (ResidentHoldsExact, ResidentPalette), emptyResident, materializeReusing, residentSegments)
+import Hetoimasia.Terrain.Resident (ResidentError (ResidentHoldsExact, ResidentPalette), emptyResident, materializeReusing, residentCell, residentSegments)
 import Hetoimasia.Terrain.Segment (segmentEnd, segmentStart)
 import Hetoimasia.Terrain.Runtime
   ( Answer (..)
@@ -35,7 +35,7 @@ import Hetoimasia.Terrain.Runtime
   )
 import Hetoimasia.Terrain.Runtime.Settlement (TakeOutcome (..), arrivalEndpoint, columnWith, takeSTM)
 import qualified Hetoimasia.Terrain.Runtime.Store.Internal.Admission as A
-import Hetoimasia.Terrain.Residency (ArenaId (..), Cost (..), Revision (..), coverageBox, coverageUnion)
+import Hetoimasia.Terrain.Residency (ArenaId (..), Cost (..), Revision (..), coverageBox, coverageUnion, exactReserveCost)
 import Hetoimasia.Terrain.Runtime.Backed.Backend (Closing (..))
 import Hetoimasia.Terrain.Runtime.Backed.Gather
 import Hetoimasia.Terrain.Runtime.Backed.LoadJob (checkPieces, columnsSegmentStats, realPieces, runGeneratedJob)
@@ -44,7 +44,7 @@ import Hetoimasia.Terrain.Runtime.Backed.Surface (changesOfGathered, columnRunsG
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Io (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (WorkClass (..))
 import Hetoimasia.Terrain.Runtime.Store.Admission (readerPinnedCacheBytes)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Format (StoreIdentity (..))
+import Hetoimasia.Terrain.Runtime.Store.Internal.Format (ExactCorners (..), StoreIdentity (..))
 import Hetoimasia.Terrain.Shape (Corner (..), CornerMask, mkCornerMask)
 import Test.Hspec
 import Test.TerrainRuntime.ExactRegional (commitRecords)
@@ -307,7 +307,7 @@ spec = describe "what a reader's overlay holds" $ do
       -- two runs of each of the eight columns: each column read once
       (snd marked, changeColumnCount (fst marked)) `shouldBe` (16, 8)
       marked `shouldBe` listed
-      (_, delivered, _) ← either fail pure (overStone (\source → runGeneratedJob (holding source noChunks) (fst marked) (siPalette ident) emptyResident region cover))
+      (_, delivered, _) ← either fail pure (overStone (\source → runGeneratedJob RefuseExactCorners (holding source noChunks) (fst marked) (siPalette ident) emptyResident region cover))
       let segmentsOf c = [(toInteger (axisValue (segmentStart s)), segmentEnd s) | s ← residentSegments delivered c]
       [segmentsOf (at c) | c ← named] `shouldBe` [if c == twice then [(32, 33), (35, 36)] else [(32, 33)] | c ← named]
 
@@ -328,13 +328,13 @@ spec = describe "what a reader's overlay holds" $ do
     let (_, payload, _) = columnsSegmentStats resident0 touched
         (_, payload', _) = columnsSegmentStats resident1 touched
     -- the segments are what the region gained over all its columns, two, not the three its gaining columns gained
-    overStone (\source → runGeneratedJob (holding source noChunks) changes palette0 resident0 region cover) `shouldBe` Right (palette1, resident1, Cost 3 2 (payload' - payload))
+    overStone (\source → runGeneratedJob RefuseExactCorners (holding source noChunks) changes palette0 resident0 region cover) `shouldBe` Right (palette1, resident1, Cost 3 2 (payload' - payload))
     -- exact corner contents, which the detail itself could hold, refuse the whole load before any detail of them is built, with
     -- nothing of the columns before them: at every level of a segment, or in a resident segment a piece joins. A load that
     -- does not reach them is as it was
     let contents = either (error . show) id (mkCornerCell [(NorthWest, material, PartialCorner 3)])
         ordinaryRuns = [(column x 0, z, masked z) | x ← [0, 1], z ← [1, 2, 7]]
-        load over from kept asked = overStone (\source → runGeneratedJob (holding source noChunks) over from kept region asked)
+        load over from kept asked = overStone (\source → runGeneratedJob RefuseExactCorners (holding source noChunks) over from kept region asked)
         whole = box 0 2 4 `coverageUnion` box 2 0 32
     filled ← packed (ordinaryRuns <> [(column 2 0, z, Exact contents) | z ← [0 .. 31]])
     either Left (const (Right ())) (load filled palette0 resident0 whole) `shouldBe` Left (show (ResidentPalette (ExactCornersNotPacked (contentsOf contents))))
@@ -342,6 +342,14 @@ spec = describe "what a reader's overlay holds" $ do
     plain ← packed ordinaryRuns
     either Left (const (Right ())) (load plain palette2 resident2 whole) `shouldBe` Left (show ResidentHoldsExact)
     load filled palette0 resident0 (box 0 2 4) `shouldSatisfy` either (const False) (const True)
+    -- an arena that may hold them loads the same coverage, its new and its joined segments, every cell as the overlay has it, at a cost no more
+    -- than what such a load reserves
+    (palette3, resident3, cost) ← either fail pure (overStone (\source → runGeneratedJob AcceptExactCorners (holding source noChunks) filled palette2 resident2 region whole))
+    [residentCell palette3 resident3 (F.tile 2 0 z) | z ← [0 .. 31]] `shouldBe` replicate 32 (Right (Just (contents)))
+    [residentCell palette3 resident3 (F.tile 0 0 z) | z ← [2, 3]] `shouldBe` [residentCell palette1 resident1 (F.tile 0 0 z) | z ← [2, 3]]
+    let Cost columns' _ bytes = cost
+        Cost reservedColumns _ reservedBytes = exactReserveCost 32 whole
+    (columns' <= reservedColumns, bytes <= reservedBytes) `shouldBe` (True, True)
 
   it "refuses for a load the coverages whose pieces cannot be made, as making them all refuses" $ do
     let cover = either (error . show) id (coverageBox 0 2 0 2 0 1)

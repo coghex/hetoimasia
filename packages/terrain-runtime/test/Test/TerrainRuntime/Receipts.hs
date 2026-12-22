@@ -51,7 +51,7 @@ materialOf = either (error . show) id . mkMaterialId
 unknownSolid ∷ Cell
 unknownSolid = CornerSolid (either (error . show) id (mkMaterialId "granite")) (either (error . show) id (mkCornerMask 15))
 
--- | Exact corner contents of two materials the arena declares, which no live arena takes.
+-- | Exact corner contents of two materials the arena declares, which no public request may name.
 exactSolid ∷ Cell
 exactSolid = either (error . show) id (mkCornerCell [(NorthWest, materialOf "stone", FullCorner), (SouthEast, materialOf "soil", PartialCorner 3)])
 

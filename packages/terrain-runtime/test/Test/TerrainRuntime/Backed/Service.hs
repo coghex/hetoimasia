@@ -29,6 +29,7 @@ import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (Errno (..))
 import Hetoimasia.Terrain.Runtime.Store (StoreSpec (..), Usage (..), defaultStoreSpec, minAllowanceBytes)
 import Test.Hspec
 import Test.Support.Bounded (bounded)
+import Test.TerrainRuntime.ExactCells (fundedPort)
 import Test.TerrainRuntime.Fixtures
 import qualified Test.TerrainRuntime.Storage.Harness as H
 
@@ -264,6 +265,15 @@ spec = describe "The backed terrain service" $ do
     withService (config (fromInteger largest)) (\_ → pure ())
     try (withService (config (fromInteger largest + 1)) (\_ → pure ())) >>= \case
       Left (ConfigQueryKeep held limit) → (toInteger held, toInteger limit) `shouldBe` (beside + (largest + 1) * 96, credit)
+      other → expectationFailure ("expected the returned-run limit refused, got " <> either show (const "acceptance") other)
+    -- a service that funds exact corner contents holds each returned run at 120 bytes, and the default limit of 1,024 still fits
+    let largestExact = (credit - beside) `div` 120
+        funded limits = withServicePort quiet limits alwaysAdmitting noProbe fundedPort (\_ → pure ())
+    (largestExact, beside + largestExact * 120, beside + (largestExact + 1) * 120) `shouldBe` (2294, 480176, 480296)
+    funded defaultConfig
+    funded (config (fromInteger largestExact))
+    try (funded (config (fromInteger largestExact + 1))) >>= \case
+      Left (ConfigQueryKeep held limit) → (toInteger held, toInteger limit) `shouldBe` (beside + (largestExact + 1) * 120, credit)
       other → expectationFailure ("expected the returned-run limit refused, got " <> either show (const "acceptance") other)
 
   it "refuses an edit bank past the largest figure as it was configured, before the service takes its own share of it" $ do
