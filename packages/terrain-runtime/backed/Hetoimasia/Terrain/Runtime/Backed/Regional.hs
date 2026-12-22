@@ -373,9 +373,10 @@ columnsOfPart source region index =
     parts = groundParts source region
     lowestCorner = rightly (mkLocalCoord 0 0 0) >>= rightly . composeTile region
 
--- | Which of a region's parts a tile of it is evaluated in: the first whose chunks are all it reads.
-partOfTile ∷ GeneratedSource s → [Part] → TileCoord → Maybe Int
-partOfTile source parts tile = partHolding parts asks
+-- | Which of a region's parts a tile of it is evaluated in: the first that holds the chunks its column is planned from and those the tile
+-- reads. So it is never a part before its column's, also for a tile outside the stated levels, which reads no chunk.
+partOfTile ∷ GeneratedSource s → RegionCoord → [Part] → TileCoord → Maybe Int
+partOfTile source region parts tile = partHolding parts (sideChunks source region local tile <> asks)
   where
     local = snd (decomposeTile tile)
     faces = sideFaces local <> [(localZ local == 0, 0, 0, -1), (localZ local == 31, 0, 0, 1)]
@@ -387,7 +388,7 @@ partOfTile source parts tile = partHolding parts asks
 planPart ∷ GeneratedSource s → D.Env → RegionCoord → Parts → Either RegionCoord (Parts, [TileCoord])
 planPart source ground region parts = do
   planned ← D.planRegionColumns ground region (psEdits parts) (columnsOfPart source region index)
-  let decided = psLater parts <> [(fromMaybe index (partOfTile source (groundParts source region) tile), tile) | tile ← concatMap D.columnTiles planned]
+  let decided = psLater parts <> [(fromMaybe index (partOfTile source region (groundParts source region) tile), tile) | tile ← concatMap D.columnTiles planned]
       (later, now) = partition ((> index) . fst) decided
       -- the plan's order: the region's columns row by row, each ascending
       tiles = sortOn (\(TileCoord x y z) → (y, x, z)) (map snd now)
@@ -405,7 +406,7 @@ answersOfParts source region plan answered = go (IntMap.fromList (zip [0 ..] ans
     go left = \case
       [] → if all null left then Just [] else Nothing
       tile : rest → do
-        index ← partOfTile source parts tile
+        index ← partOfTile source region parts tile
         answer : others ← IntMap.lookup index left
         (answer :) <$> go (IntMap.insert index others left) rest
 

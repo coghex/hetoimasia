@@ -348,6 +348,18 @@ settledLimits = do
       chunkCalls rig `shouldReturn` []
       settleChecks svc
 
+  it "copies ground whose lowest and highest stated levels lie inside the copied regions, the cells beyond them that read no chunk included" $ do
+    rig ← newRig
+    withRigService rig defaultConfig $ \svc → guarded svc $ \taken → do
+      client ← okOf (registerClient svc)
+      -- the same ground as untouched: rock lies below level 5 as above it, and level 50 is over every sky level
+      lease ← okOf (openGeneratedArena svc client "main" (generator rig) {genLowest = 5, genHighest = 50}) >>= await svc >>= expectSuccess
+      let regions = [region 0 0 0, region 0 0 1]
+      snapshot ← regionBorrowSnapshot <$> borrowOf taken lease regions
+      forM_ regions $ \r → wrong snapshot r untouched `shouldBe` []
+      knownAsService svc lease snapshot
+      settleChecks svc
+
 -- | A copy whose load another read was bringing, and the pins it gives up.
 interrupted ∷ Spec
 interrupted = do
