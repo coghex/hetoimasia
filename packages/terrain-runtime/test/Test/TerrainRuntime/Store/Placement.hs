@@ -389,7 +389,16 @@ entriesOfWork ident work = maybe (error "no form") id ((<>) <$> encodeFunctionCo
 
 -- | That the driver stops a planner at such a step.
 drivenTo ∷ H → P.Planner → (P.Step → Bool) → Expectation
-drivenTo h planner ofStep = must (driven h planner) >>= (`shouldBe` True) . ofStep
+drivenTo h planner ofStep = must (driven h planner) >>= \step → if ofStep step then pure () else expectationFailure ("the driver stopped at " <> named step)
+  where
+    named = \case
+      P.Refuse why _ → "a refusal: " <> show why
+      P.NeedMaintenance → "maintenance"
+      P.WaitsForReader _ _ → "a reader"
+      P.NothingToDo → "nothing to do"
+      P.Ready _ → "a plan"
+      P.Replan → "a replan"
+      _ → "another step"
 
 -- | A store whose work tree is this work and no more, and whose roots keep what they would of it: every checksum of the forgery agrees.
 installed ∷ FunctionWork → H → Either String H
@@ -784,8 +793,8 @@ functionSpec = describe "certified replacements through the page-resident store:
     held0 ← must (storeRecords (runH run))
     begun ← must (begunFor env (runH run) entries)
     part ← (!! 5) <$> must (stepsOf env begun)
-    -- the used space reaches the reserve: every page past it is the maintenance's
-    let more = cfgUsablePages (hCfg part) - reservePages - rHw (storeRoots (hStore part))
+    -- the used space passes the reserve by a page, the free extents counted: every page left is the maintenance's
+    let more = cfgUsablePages (hCfg part) - reservePages + rFreePages (storeRoots (hStore part)) + 1 - rHw (storeRoots (hStore part))
         using f x = x {hStore = modifyRoots (\r → r {rHw = f (rHw r) more, rLivePages = f (rLivePages r) more}) (hStore x)}
         full = using (+) part
     drivenTo full (P.functionBuildPlanner env (hStore full)) (\case P.Refuse (Capacity (DiskFull {})) _ → True; _ → False)
@@ -875,7 +884,7 @@ boundsSpec = describe "the joint edit's bounds, counted from the one explicit-ed
         units =
           [ ("begin", unit bookkeepingReserve (functionFragments + outputs) reads')
           , ("take", unit (made + bookkeepingReserve) (2 + functionFragments + made + replaced) 1)
-          , ("switch", unit 0 0 60)
+          , ("switch", unit 0 0 0)
           , ("abandon", unit 0 0 0)
           , ("reclaim", unit bookkeepingReserve 1 0)
           ]
@@ -886,13 +895,14 @@ boundsSpec = describe "the joint edit's bounds, counted from the one explicit-ed
     -- a step's boundaries of leaves: two for each of the work tree's and for the output's own key, and the allocator's
     let bound n = memoBaseBytes + memoListCellBytes + 2 * memoBoundBytes n
     (2 * leaves + 2) * bound 64 + 48 * bound 8 `shouldSatisfy` (<= maxMemoBytes)
-    -- what the switch holds at once: the work; for each cell its three run keys, which lie beside one another in a column, in the base
-    -- and in the candidate, the path to them and three leaves more, and the run after them; the obligations at the end of theirs in both; the
-    -- marks; and the held changes
-    let beside = heightMost + 3 * (heightMost - 1)
-        switchPages = workPages + 3 * (2 * beside + (heightMost - 1)) + (2 * heightMost - 1) + (3 * heightMost - 2) + 3 * heightMost + 1
-    printLine ("THREE CELLS switch at the tallest: " <> show switchPages <> " pages of " <> show maxWindowPages)
-    switchPages `shouldSatisfy` (<= maxWindowPages)
+    -- what the switch holds at once, in one window that hands nothing on: the work; for each cell its run keys in the base and in the candidate,
+    -- which lie beside one another in a column, so the path to them and three leaves more, and the run after the cell's; for each cell its
+    -- obligation in the base and in the candidate, and the mark of its region, a path each below the root; and the leaf of held changes
+    let below = heightMost - 1
+        beside = heightMost + 3 * below
+        switchPages = workPages + 3 * (2 * beside + below) + 3 * (1 + 3 * below) + 1
+    printLine ("THREE CELLS switch at the tallest: " <> show switchPages <> " pages, " <> show (switchPages * windowPageBytes) <> " of " <> show maxWindowBytes <> " B")
+    (switchPages, switchPages <= maxWindowPages, switchPages * windowPageBytes <= maxWindowBytes) `shouldBe` (277, True, True)
     -- the changes of the boundaries the records of three cells make, beside the most held when the work begins
     functionHeldCap + 14 * records `shouldSatisfy` (<= maxPendingEntries)
     -- the smallest arena holds the work beside its reserve: every page made until the switch, the work tree and a step's own claim
@@ -963,6 +973,7 @@ boundsSpec = describe "the joint edit's bounds, counted from the one explicit-ed
     let most f = maximum (map (f . snd) ms)
         ofSwitch = plMeasure p1
         chargeOf = mRam ofSwitch
+    mFactBytes ofSwitch `shouldBe` 0
     printLine ("THREE CELLS switch: window " <> show (mWindowPages ofSwitch) <> " pages, facts " <> show (mFactBytes ofSwitch) <> " B, by component " <> show [f chargeOf | f ← [Plan.ramIoBuffers, Plan.ramDecodedCopies, Plan.ramKeys, Plan.ramScratch, Plan.ramPagePins, Plan.ramRootControl, Plan.ramContinuation]])
     printLine ("THREE CELLS real: heights " <> show [heightOf h t | t ← [TreeRuns, TreeLinks, TreeTodo, TreeFree]] <> ", held " <> show (heldOf h) <> ", begin " <> show (mPagesWritten (plMeasure p0), ramTotal (mRam (plMeasure p0))) <> ", most of a take " <> show (most mPagesWritten, most (ramTotal . mRam), most mWindowPages) <> ", switch " <> show (mPagesWritten (plMeasure p1), ramTotal (mRam (plMeasure p1))))
     (mPagesWritten (plMeasure p0) <= bookkeepingReserve, most mPagesWritten <= 18 + bookkeepingReserve, mPagesWritten (plMeasure p1)) `shouldBe` (True, True, 0)
