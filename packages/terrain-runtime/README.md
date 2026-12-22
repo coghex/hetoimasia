@@ -89,7 +89,7 @@ arena's reservation and its first store and changes nothing else of an open.
 
   | Answer | The commit will |
   | --- | --- |
-  | `StagedAdvances` | advance the arena's revision by one: a removal of a cell, a narrowing that wins, a replacement that changes a cell, certified by the detour test or [sealing](#conditional-replacement) |
+  | `StagedAdvances` | advance the arena's revision by one: a removal of a cell, a narrowing that wins, a replacement that changes a cell (over a recipe, certified by the detour test or [sealing](#conditional-replacement); over a function, neither applies) |
   | `StagedUnchanged` | commit unchanged at the revision it finds: a removal of air, or a replacement asking for what its cells hold |
   | `StagedStale` | settle a failure that carries no revision: `stale_view` for a narrowing or replacement whose observed cells are not the cells now or an edit whose revision precondition the arena has moved past, or `IdentityConflict` for an operation identity held for another request |
   | `StagedReplay` | answer a receipted request by a retained receipt, advancing nothing |
@@ -730,7 +730,7 @@ limit holds is `RefusedInvalid` (`EditTooLarge`) at admission, and one that chan
 | The request is well formed, for a free identity | `RefusedInvalid`, nothing retained |
 | A receipt slot is free | `RefusedBusy BusyReceipts`, nothing reserved |
 | The incarnation, the content revision and every observed cell | `StaleView`, nothing changed |
-| The [detour test](../terrain/README.md#replacing-cells), when a cell adds solid | Not a failure: a request it does not certify seals, below |
+| In a recipe arena only: the [detour test](../terrain/README.md#replacing-cells), when a cell adds solid | Not a failure: a request it does not certify seals, below |
 
 `StaleView` releases the reservation, so the identity is fresh again, and changes no cell, knowledge, revision or receipt. A request that only adds
 void always passes the detour test. The outcome is decided on the arena as at settlement: a replacement whose revision the arena has moved past gives
@@ -739,7 +739,7 @@ back its reservations and reads nothing more (a read in progress is cancelled, a
 again, and it commits once. A limits profile whose explicit reserve cannot hold two cells ([validated limits](../terrain/README.md#validated-limits))
 refuses a two-cell replacement.
 
-**Sealing.** A replacement the detour test does not certify, of one entry or two, commits once the store has [built its
+**Sealing** (a recipe arena only). A replacement the detour test does not certify, of one entry or two, commits once the store has [built its
 closure](#preparing-a-closure), which may take several transactions. A step of the build is private: no cell, revision, knowledge, receipt or
 settlement shows it, and the request stays reserved (a second submission is `RefusedBusy BusyReceipts`, an acknowledgment `NotSettled`). The switch is
 the commit, one decision like any other edit's: it installs the candidate, patches each changed cell, advances the content revision once (the
@@ -1093,7 +1093,7 @@ owner, and release the stores only after the borrowers finish.
 | A narrowing that is no narrowing: air, a corner solid of mask 0, a target that equals or adds a corner | `RefusedInvalid` before admission |
 | A narrowing or replacement whose observed cell is not the cell now, or whose precondition is stale | `StaleView` (settled), nothing changed |
 | A replacement that is no replacement: a corner solid of mask 0, or a cell of a material the source does not declare | `RefusedInvalid` before admission |
-| A replacement that adds solid where it could sever a way through | Not a failure: it [seals](#conditional-replacement) |
+| A replacement in a recipe arena that adds solid where it could sever a way through | Not a failure: it [seals](#conditional-replacement) |
 | A removal, narrowing or replacement whose published change would not fit what is left of a discovery limit (pending obligations, retained bytes) | `AtCapacity` (settled) naming the resource: nothing changed, its credits and receipt reservation released, no pause. The service never retries it; the caller may submit the edit again. It counts as an explicit grant of the writer. Internal work that does not fit stays pending until the committed version moves |
 | Column range over 8,192 levels (refused in constant time, before any region is enumerated), a name that is empty or over 256 characters, a borrow naming more regions than a hold may, coordinates outside the extent | `RefusedInvalid` before admission |
 | A regional snapshot or an edited-regions read naming no region, a region twice, a region of unsupported coordinates or more regions than a hold may | `RefusedInvalid` before admission |
