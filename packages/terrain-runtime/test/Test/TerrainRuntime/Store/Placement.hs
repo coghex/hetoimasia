@@ -187,6 +187,14 @@ pairSpec = describe "certified replacements through the page-resident store" $ d
     (one, tokOne) ← staged [entry yardGround emptyChanges support stone, entry yardGround emptyChanges pile stone] >>= committedFor
     must (marksH one) `shouldReturn` Set.fromList [(1, 0, 0)]
     must (mapM (markedAt one tokOne) regions) `shouldReturn` [False, True, False, False]
+    -- a candidate of three cells, which the ground's staging makes, is refused by the count, and one prepared against another
+    -- revision for that, as a pair's is
+    let third = entry yardGround emptyChanges (tile 15 3 4) stone
+        planOn h cand = (\(planned, _, _) → planned) <$> must (fillWith h (\w → planEdit (hStore h) w cand))
+    triple ← staged (third : request emptyChanges)
+    pair ← staged (request emptyChanges)
+    planOn (runH yardRun) triple `shouldReturn` Refused (Invalid (Plan.TooManyCells 3))
+    forM_ [triple, pair] $ \cand → planOn one cand >>= (`shouldSatisfy` \case Refused (Stale _) → True; _ → False)
   it "stores alternating exact payloads at every level of a column, one placement after another" $ do
     let levels = [4 .. 9]
         cellAtLevel z = if even z then stone else slab

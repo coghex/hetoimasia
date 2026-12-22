@@ -555,6 +555,7 @@ classifyPlan r = case r of
     InconsistentRevisions → FailInvalid
     RevisionArithmetic → FailInvalid
     TooManyUpdates _ → FailInvalid
+    TooManyCells _ → FailInvalid
     MalformedWrite _ → FailInvalid
     VersionArithmetic → FailInvalid
     UnsupportedRecordKind → FailInvalid

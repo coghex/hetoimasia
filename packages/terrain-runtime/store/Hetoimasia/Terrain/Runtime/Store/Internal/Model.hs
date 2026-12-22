@@ -449,7 +449,8 @@ planEdit ∷ Store → Window → Candidate → Planned
 planEdit = planEditWith standardBounds
 
 -- | 'planEdit' under given bounds. The transaction also marks the region of each cell the candidate changes
--- ('Discovery.candidateEdited'): a region an explicit edit has changed a cell of stays marked while the arena is open.
+-- ('Discovery.candidateEdited'): a region an explicit edit has changed a cell of stays marked while the arena is open. A candidate that
+-- changes more than 'maxPlannedCells' is refused ('TooManyCells').
 planEditWith ∷ Bounds → Store → Window → Candidate → Planned
 planEditWith bounds s win cand = planDeltaMarking bounds (sCfg s) (sIdent s) (sRoots s) (pinnedRoots s) (map regionOfTile (Discovery.candidateEdited cand)) win Ordinary (deltaOf cand)
 
