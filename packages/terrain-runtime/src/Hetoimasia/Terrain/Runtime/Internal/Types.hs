@@ -1556,14 +1556,14 @@ data CallPhase
   | CallEnded !(Maybe GeneratorFailure)
   deriving stock (Eq, Show)
 
--- | The ground of the piece of chain work in hand (D-23): its arena's source and chunks, and the analysed chunks it holds, each a
+-- | The ground of the piece of chain work in hand: its arena's source and chunks, and the analysed chunks it holds, each a
 -- held chunk with its pockets, under the source's one brand. The chunks are a variable of their own because the service's state
 -- cannot name the brand: a generation worker that analysed a chunk writes it there under the brand it read the source with. The
 -- piece's record is the only holder of its analysed chunks ('pieceGround'), and the piece's end empties it; the generator keeps
 -- none.
 data PieceGround = ∀ s. PieceGround !(GeneratedSource s) !(TVar (GenChunks s)) !(TVar (Map RegionCoord (D.GroundChunk s)))
 
--- | An analysis of one held chunk of a function arena for the piece of chain work in hand (D-23): the pockets of the chunk, worked
+-- | An analysis of one held chunk of a function arena for the piece of chain work in hand: the pockets of the chunk, worked
 -- out on a generation worker whole before it reports, as a chunk is packed. At most two exist in the service at any time, one
 -- being made counted ('analysedChunkLimit'); their memory is reserved from the staging bank at construction. Each belongs to the
 -- piece that named its chunk and goes at that piece's end: the owner removes one that is not claimed, and a worker's report
@@ -1602,7 +1602,7 @@ data AnalysisResult
   | AnalysisNoChunk
   deriving stock (Eq, Show)
 
--- | THE REQUEST IN HAND (D-23 as amended): the one knowledge read, edit or regional copy over a function arena that may hold analysed
+-- | THE REQUEST IN HAND: the one knowledge read, edit or regional copy over a function arena that may hold analysed
 -- chunks, its arena, the chunks it reads (at most four; a copy's those of the part its build is in), its attempt (a serial from
 -- 'stateNextCall', which its analyses carry) and its ground, which is the only holder of its analysed chunks: a pinned read is given them for each of its steps and keeps none.
 --
@@ -1618,7 +1618,7 @@ data ReadHand = ReadHand
   , handGround ∷ !PieceGround
   }
 
--- | A function arena's reveal chain (D-13, D-15): the work it owes, read from the arena's own state, and its pass through that
+-- | A function arena's reveal chain ("The reveal chain" in the package README): the work it owes, read from the arena's own state, and its pass through that
 -- work.
 --
 -- It owes three kinds of work: the staging of a held chunk that has not been staged since it arrived ('chainUnstaged'), the
@@ -1699,7 +1699,7 @@ data ChainTarget
     ChainBatch
   deriving stock (Eq, Ord, Show)
 
--- | THE ONE PIECE OF CHAIN WORK IN HAND in the service (D-24), from its choice to its end: its arena and target, the chunks its
+-- | THE ONE PIECE OF CHAIN WORK IN HAND in the service, from its choice to its end: its arena and target, the chunks its
 -- plan named in order (at most two, each with an analysis), whether its batch is planned as one structural update, its asks in
 -- the order it made them (at most three: the wanted chunk and the two the plan named), what ended it where that was recorded
 -- outside its own step (a dropped ask or a failed load, in the transaction that reported it), its attempt (a serial from
@@ -2185,7 +2185,7 @@ data St = St
     stateHandLine ∷ !(Map RequestId Word64)
   , -- | Each function arena's reveal chain.
     stateChains ∷ !(Map ArenaId Chain)
-  , -- | The one piece of chain work in hand in the service (D-24). See 'Piece'.
+  , -- | The one piece of chain work in hand in the service. See 'Piece'.
     statePiece ∷ !(Maybe Piece)
   , -- | The head of the chains' one line for room. See 'LineHead'.
     stateLineHead ∷ !(Maybe LineHead)
