@@ -1813,7 +1813,8 @@ editSpec = describe "retained edits" $ do
     [held, released] ← forM [m6, m7] $ \m → do
       [record] ← mapM evaluate (Map.elems (fst (modelRequestRecord (RequestId 3) m)))
       reachBeside () record
-    putStrLn ("      a removal's model request: " <> show (reachBytes held) <> " bytes awaiting one victim, " <> show (reachBytes released) <> " once it is released; unevaluated " <> show (reachUnevaluated held, reachUnevaluated released))
+    -- a map node, its bytes and the victim's key: 136, as the README of the terrain runtime states
+    (reachBytes held - reachBytes released, reachUnevaluated held, reachUnevaluated released) `shouldBe` (136, 0, 0)
   it "admits a replacement across two regions as one request and commits both at one revision" $ do
     m0 ← opened defaultLimits
     (m1, accepted) ← stepOk m0 (SubmitReplacement (RequestId 1) a1 rev0 [(tileAt 15 0 0, False), (tileAt 16 0 0, False)])
