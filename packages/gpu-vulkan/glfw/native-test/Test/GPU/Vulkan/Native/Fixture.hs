@@ -59,7 +59,9 @@ module Test.GPU.Vulkan.Native.Fixture
   , createWindow
   , commandWindow
   , publishObservation
+  , publishObserved
   , readObservation
+  , awaitObservation
   , closeWindow
   , awaitWithin
   ) where
@@ -500,6 +502,21 @@ readObservation fixture window = do
     Nothing → throwIO (userError "the window has no client")
     Just client → preparedValue . observedValue <$> atomically (readSnapshot (clientObservations client))
 
+-- | Wait until the window's published observation is one the predicate accepts,
+-- and answer that observation. A control command settles once its native call has
+-- returned, which does not say the platform has applied it: an X11 window manager
+-- does so later, and the window's observation follows on a later turn of the main
+-- thread's loop.
+awaitObservation ∷ Fixture → Text → WindowId → (WindowObservation → Bool) → IO WindowObservation
+awaitObservation fixture what window accepted = do
+  vulkan ← sharedHost fixture
+  awaitWithin 10 what $
+    hostWindowClient (vulkanWindowHost vulkan) window >>= \case
+      Nothing → pure Nothing
+      Just client → do
+        observation ← preparedValue . observedValue <$> readSnapshot (clientObservations client)
+        pure (if accepted observation then Just observation else Nothing)
+
 -- | Publish the window's latest observation for its target to the graphics
 -- owner, on the main thread, with the eligibility the main thread classifies
 -- it as, as an application that drives its own loop does: the fixture's loop
@@ -507,8 +524,11 @@ readObservation fixture window = do
 -- 'runVulkanOwnerLoop' would publish it every turn. The attachment's revisions
 -- start after the slot's initial zero and rise with the window's own.
 publishObservation ∷ Fixture → GraphicsService → WindowId → IO ObservationPublication
-publishObservation fixture service window = do
-  observation ← readObservation fixture window
+publishObservation fixture service window = readObservation fixture window >>= publishObserved fixture service
+
+-- | 'publishObservation' for an observation the example already holds.
+publishObserved ∷ Fixture → GraphicsService → WindowObservation → IO ObservationPublication
+publishObserved fixture service observation =
   onMain fixture $ \vulkan →
     publishGraphicsObservation
       (vulkanGraphicsOwner vulkan)
