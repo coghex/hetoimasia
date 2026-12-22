@@ -140,10 +140,10 @@
 -- never merges work across incarnations or revisions. Revisions change only at
 -- 'RemovalCommitted' and 'ReplacementCommitted'. A committed removal changes
 -- exactly one region (a removal reshapes no neighbour); a replacement changes the
--- one or two regions its cells lie in, together, at one revision. Both are
+-- one to three regions its cells lie in, together, at one revision. Both are
 -- admitted for all of their regions or for none. 'SubmitReplacement' reserves a
--- removal's figures for each cell, and two cells are admitted only under limits
--- whose edit bank and explicit reserve, without the chunk figure, hold both ('limitEditCells'), whatever
+-- removal's figures for each cell, and two or three cells are admitted only under limits
+-- whose edit bank and explicit reserve, without the chunk figure, hold them all ('limitEditCells'), whatever
 -- the query cap; other limits refuse them ('EditTooLarge'). An edit may ask for the generated chunks of its
 -- cells' regions. It is then admitted with those chunks or not at all, its interest keeps them as a query's
 -- does, and its commit needs every chunk it asked for held, as it needs its cells resident

@@ -1,4 +1,4 @@
--- | Examples for exact replacement cells: the conditional exchange of one or two
+-- | Examples for exact replacement cells: the conditional exchange of one to three
 -- observed cells for exact final cells, including a solid in a long source-air
 -- span, a material the source lacks, restoration to the source cell, the runs,
 -- charges and limits of exact cells, the refusal to merge one, the cell,
@@ -8,17 +8,18 @@
 -- Every example that reads or edits terrain stands on a function source built
 -- from ground stated as data ("Test.Terrain.StatedSource"), held with every
 -- chunk its reads and edits need; a read or an edit that answers 'Left' for the
--- ground fails the example. Expected values are literals, this module's own
+-- ground fails the example, but for those about ground that is not held. Expected values are literals, this module's own
 -- statement of column (0, 0), level by level, or, for the list form of the
 -- highest occupied read, the overlay form's answer.
 module Test.Terrain.Replacement (spec) where
 
 import Control.Monad (forM_)
+import Data.List (permutations)
 import Data.Maybe (fromMaybe)
 import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Changes
-import Hetoimasia.Terrain.Coordinate (TileCoord, axisValue)
-import Hetoimasia.Terrain.Generated (GroundFailure, HeldSource)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, axisValue)
+import Hetoimasia.Terrain.Generated (GroundFailure (..), HeldSource)
 import Hetoimasia.Terrain.Palette
 import Hetoimasia.Terrain.Query
 import Hetoimasia.Terrain.Resident
@@ -70,6 +71,20 @@ twoMaterialsStacked = StatedGround ["a", "b", "c"] 4 [(lowest, "a", 15), (0, "a"
 -- read and edited below the sky lie in: levels −32 to 63.
 onHeld ∷ StatedGround → (∀ s. HeldSource s → r) → r
 onHeld ground = withStatedHeld ground [(0, 0, -1), (0, 0, 0), (0, 0, 1)]
+
+-- | A step of granite: granite at every level below 1, and one full granite block standing on it at (15, 15, 1); the sky at
+-- level 2. Gravel is declared and no cell holds it.
+granite ∷ StatedGround
+granite = StatedGround ["granite", "gravel"] 2 [(1, "granite", 15), (2, "granite", 0)] [((15, 15, 1), Just ("granite", 15))]
+
+-- | The strike of the design: the block loses one corner, and the cells east and south of it take the rubble, one of them
+-- as a corner partly filled. The three cells lie in three regions.
+strike ∷ [CellReplacement]
+strike =
+  [ CellReplacement (mustTile 15 15 1) (corner "granite" 15) (corner "granite" 14)
+  , CellReplacement (mustTile 16 15 1) Air (corner "gravel" 8)
+  , CellReplacement (mustTile 15 16 1) Air (contents [(NorthEast, "gravel", PartialCorner 1)])
+  ]
 
 -- | What a long gap holds at a level of column (0, 0).
 base ∷ Integer → Cell
@@ -236,11 +251,11 @@ runSpec = describe "runs" $ do
       readsAgree ground mixed [(2, corner "a" 12), (3, corner "a" 12), (4, corner "c" 13), (5, corner "c" 13)]
 
 pairSpec ∷ Spec
-pairSpec = describe "a pair of cells" $ do
+pairSpec = describe "cells exchanged together" $ do
   let one = entry 20 Air (corner "c" 13)
       two = entry 0 (corner "a" 15) (corner "b" 6)
       far = CellReplacement (mustTile 5 5 7) Air (corner "b" 2)
-  it "applies both cells together, whatever the order of the entries" $
+  it "applies a pair together, whatever the order of the entries" $
     onHeld longGap $ \ground → do
       let forward = exchange ground [one, two] emptyChanges
           backward = exchange ground [two, one] emptyChanges
@@ -252,6 +267,42 @@ pairSpec = describe "a pair of cells" $ do
       let apart = exchange ground [one, far] emptyChanges
       apart `shouldBe` exchange ground [far, one] emptyChanges
       held (cellAt ground (replaceResult (must apart)) (mustTile 5 5 7)) `shouldBe` corner "b" 2
+  it "strikes one cell and fills two others across three regions whatever the order of the entries, and resident detail holds the same cells" $
+    withStatedHeld granite [(0, 0, 0), (1, 0, 0), (0, 1, 0)] $ \ground → do
+      let finals' = [(replaceTile e, replaceFinal e) | e ← strike]
+          columns = [(15, 15), (16, 15), (15, 16)]
+          resident changes (x, y) =
+            let (palette, detail) = must (held (materialize 8192 ground changes emptyPalette emptyResident (mustColumn x y) (mustRange 0 3)))
+             in [must (residentCell palette detail (mustTile x y z)) | z ← [0 .. 2]]
+      forM_ (permutations strike) $ \request → do
+        let outcome = must (exchange ground request emptyChanges)
+            changes = replaceResult outcome
+        outcome `shouldBe` must (exchange ground strike emptyChanges)
+        replaceChanged outcome `shouldBe` True
+        [(t, held (cellAt ground changes t)) | (t, _) ← finals'] `shouldBe` finals'
+        map (resident changes) columns `shouldBe` [[Just (corner "granite" 15), Just final, Just Air] | (_, final) ← finals']
+      -- a request that repeats what the three cells hold changes nothing
+      let struck = replaceResult (must (exchange ground strike emptyChanges))
+          repeated = [CellReplacement t final final | (t, final) ← finals']
+      exchange ground repeated struck `shouldBe` Right (ReplaceOutcome False struck)
+      -- one destination's fill has changed since it was observed: the strike is stale whole, in every order
+      let topUp = [CellReplacement (mustTile 15 16 1) (contents [(NorthEast, "gravel", PartialCorner 2)]) (corner "gravel" 2)]
+          rest = [CellReplacement (mustTile 15 15 1) (corner "granite" 14) (corner "granite" 12), CellReplacement (mustTile 16 15 1) (corner "gravel" 8) (corner "gravel" 9)]
+      forM_ (permutations (topUp <> rest)) $ \request → exchange ground request struck `shouldBe` Left StaleReplacement
+  it "keeps every one of three edits of one segment, splitting its run and restoring a source level among them, within the exact number of runs the result holds" $
+    onHeld longGap $ \ground → do
+      let run = placeAll ground emptyChanges [(z, corner "c" 13) | z ← [18 .. 22]]
+          request = [entry 19 (corner "c" 13) (corner "b" 3), entry 20 (corner "c" 13) Air, entry 21 (corner "c" 13) (corner "b" 3)]
+          expected = [(18, corner "c" 13), (19, corner "b" 3), (21, corner "b" 3), (22, corner "c" 13)]
+      forM_ (permutations request) $ \entries → do
+        let changes = replaceResult (must (exchange ground entries run))
+        exactOf changes `shouldBe` [(z, z + 1, c) | (z, c) ← expected]
+        readsAgree ground changes expected
+        held (replaceCells (ChangeLimits 4) ground entries run) `shouldBe` Right (ReplaceOutcome True changes)
+        held (replaceCells (ChangeLimits 3) ground entries run) `shouldBe` Left (ReplaceTooManyRuns 3)
+      -- two of the three change nothing: the third still does, above the source's top
+      let above = replaceResult (must (exchange ground [entry 19 (corner "c" 13) (corner "c" 13), entry 100 Air (corner "b" 6), entry 4 Air Air] run))
+      exactOf above `shouldBe` [(18, 23, corner "c" 13), (100, 101, corner "b" 6)]
 
 -- | The cell of a set of corner assignments that must be accepted.
 contents ∷ [(Corner, String, CornerFill)] → Cell
@@ -313,17 +364,23 @@ refusalSpec = describe "refusals" $ do
       overlay30 = onHeld longGap $ \ground → placeAll ground emptyChanges [(30, corner "c" 1)]
       refused ∷ HeldSource s → [CellReplacement] → Either ReplaceError ReplaceOutcome
       refused ground request = exchange ground request overlay30
-  it "refuses an empty request, three entries and a repeated position as invalid, however the cells compare" $
+  it "refuses an empty request, a fourth entry and a repeated position as invalid, however the cells compare" $
     onHeld longGap $ \ground → do
       refused ground [] `shouldBe` Left InvalidReplacement
-      refused ground [one, entry 21 Air Air, entry 22 Air Air] `shouldBe` Left InvalidReplacement
+      refused ground [one, entry 21 Air Air, entry 22 Air Air, entry 23 Air Air] `shouldBe` Left InvalidReplacement
+      forM_ (permutations [one, entry 21 Air Air, entry 20 Air (corner "c" 4)]) $ \request → refused ground request `shouldBe` Left InvalidReplacement
       refused ground [one, entry 20 Air (corner "c" 4)] `shouldBe` Left InvalidReplacement
       refused ground [entry 20 (corner "a" 7) (corner "c" 13), entry 20 (corner "a" 9) (corner "c" 4)] `shouldBe` Left InvalidReplacement
-  it "refuses a request of three or more entries without traversing it" $
-    onHeld longGap $ \ground → do
-      let three = [one, entry 21 Air Air, entry 22 Air Air]
-      exchange ground (take 3 three ++ error "the tail is never read") overlay30 `shouldBe` Left InvalidReplacement
-      exchange ground (cycle three) overlay30 `shouldBe` Left InvalidReplacement
+  it "refuses a request over the cap without traversing it, and before it asks for any ground" $ do
+    let four = [one, entry 21 Air Air, entry 22 Air Air, entry 23 Air Air]
+    withStatedHeld longGap [] $ \ground → do
+      exchange ground (four ++ error "the tail is never read") overlay30 `shouldBe` Left InvalidReplacement
+      exchange ground (cycle four) overlay30 `shouldBe` Left InvalidReplacement
+      exchange ground (repeat one) overlay30 `shouldBe` Left InvalidReplacement
+  it "asks for the one chunk of three it does not hold, and changes nothing without it" $
+    withStatedHeld granite [(0, 0, 0), (1, 0, 0)] $ \ground →
+      forM_ (permutations strike) $ \request →
+        replaceCells limitless ground request emptyChanges `shouldBe` Left (ChunkNeeded (RegionCoord 0 1 0))
   it "treats an observed material the overlay holds but the source does not declare as stale" $
     onHeld longGap $ \ground → onHeld longGapWithoutC $ \withoutC → do
       let placed = placeAll ground emptyChanges [(20, corner "c" 13)]

@@ -1502,7 +1502,7 @@ candidateReport ∷ Candidate → Report
 candidateReport = cReport
 
 -- | The tiles whose cells the candidate changes, when it is an explicit edit (a removal, a narrowing, a placement or a
--- replacement), in tile order: at most two, and none for discovery. An entry of a replacement whose final cell equals the cell
+-- replacement), in tile order: at most three, and none for discovery. An entry of a replacement whose final cell equals the cell
 -- it replaces is no change.
 candidateEdited ∷ Candidate → [TileCoord]
 candidateEdited = cEdited
@@ -1580,18 +1580,20 @@ capsOf limits allow hdr =
     }
 
 -- | The operation a capacity figure is for.
-data Work = WorkRemoval | WorkNarrowing | WorkEdge | WorkReplacement
+data Work = WorkRemoval | WorkNarrowing | WorkEdge
+  | -- | A replacement of this many cells.
+    WorkReplacement !Int
 
 -- | The figure a resource needs for one minimal step (a removal, a narrowing or
 -- one update) and the figure available, for a typed refusal. A removal's figures
 -- are those of a history without narrowed cells; one that holds them needs at
--- most the narrowing's.
+-- most the narrowing's. A replacement of one cell is held to a pair's figures.
 capacityFigures ∷ Work → DiscoveryLimits → Caps → Capacity → (Int, Int)
 capacityFigures work limits caps cap = case cap of
-  CapacityReads → (figure worstEditReads worstNarrowReads worstEdgeReads worstPlaceReads, capReads caps)
-  CapacityWrites → (figure worstEditWrites worstNarrowWrites worstEdgeWrites worstPlaceWrites, capWrites caps)
-  CapacityDeltaBytes → (figure (worstEditBytes + headerBytes) minimumDeltaBytes (headerBytes + worstEdgeBytes) (headerBytes + worstPlaceWrites * maxRecordBytes), capDelta caps)
-  CapacityScratchBytes → (figure worstEditScratch worstNarrowScratch worstEdgeScratch worstPlaceScratch, capScratch caps)
+  CapacityReads → (figure worstEditReads worstNarrowReads worstEdgeReads placeReadsOf, capReads caps)
+  CapacityWrites → (figure worstEditWrites worstNarrowWrites worstEdgeWrites placeWritesOf, capWrites caps)
+  CapacityDeltaBytes → (figure (worstEditBytes + headerBytes) minimumDeltaBytes (headerBytes + worstEdgeBytes) placeDeltaBytesOf, capDelta caps)
+  CapacityScratchBytes → (figure worstEditScratch worstNarrowScratch worstEdgeScratch placeScratchOf, capScratch caps)
   CapacityRetainedBytes → (minimumRetainedBytes, capRetained caps)
   CapacityObligations → (1, limitPendingObligations limits)
   where
@@ -1599,7 +1601,7 @@ capacityFigures work limits caps cap = case cap of
       WorkRemoval → removal
       WorkNarrowing → narrowing
       WorkEdge → edge
-      WorkReplacement → place
+      WorkReplacement cells → place (max 2 cells)
 
 -- ---------------------------------------------------------------------------
 -- Staging an edit
@@ -1917,11 +1919,11 @@ stageEdit work decide env hdr prov0 allow tile@(TileCoord ax ay az) =
 -- ---------------------------------------------------------------------------
 -- Replacing observed cells
 
--- | The result of staging a replacement of one or two observed cells.
+-- | The result of staging a replacement of observed cells.
 data PlaceOutcome
   = -- | The request is malformed. Decided from the request and the source's declared materials alone.
     PlaceInvalid
-  | -- | Some observed cell differs from the cell the records resolve there. Neither cell changes.
+  | -- | Some observed cell differs from the cell the records resolve there. No cell changes.
     PlaceStale
   | -- | Every final cell equals the cell resolved there: no candidate, obligation or revision.
     PlaceUnchanged
@@ -1934,13 +1936,14 @@ data PlaceOutcome
     PlaceSuspended !Lookup
   deriving stock (Eq, Show)
 
--- | Stage the replacement of one or two observed cells by exact final cells, in one candidate.
+-- | Stage the replacement of observed cells by exact final cells, in one candidate: one to three over a function source
+-- ('Hetoimasia.Terrain.Changes.maxReplacedCells'), one or two over a recipe.
 --
--- Both entries are resolved against the one base, in tile order, whatever order the request names
+-- All entries are resolved against the one base, in tile order, whatever order the request names
 -- them. The outcome order is fixed: a malformed request is refused from the request alone, an observed
 -- cell that differs from the resolved cell is stale, a request whose final cells all equal the resolved
 -- ones is unchanged, and only a matched request that changes a cell and adds solid is put to the
--- detour test ('MaySeal'). A cell the provider has not supplied suspends the request; it is never read
+-- detour test ('MaySeal'), which a function source never is. A cell the provider has not supplied suspends the request; it is never read
 -- as air or solid. A resource too small is the typed 'CapacityBlocked'.
 --
 -- A surviving void keeps its node, a newly opened void with no old void to keep starts unknown under a
@@ -1968,7 +1971,8 @@ stageReplacementTraced env hdr prov0 allow entries = case resolvedOver env entri
     limits = envLimitsField env
     prov = prov0 {providerRebuilt = hRebuilt hdr}
     caps = capsOf limits allow hdr
-    figures cap = capacityFigures WorkReplacement limits caps cap
+    -- asked only of a request that resolved, so of at most three entries
+    figures cap = capacityFigures (WorkReplacement (length entries)) limits caps cap
 
 -- | What a replacement read from the provider, as facts to replay it from: the floor answers and the
 -- records it reached through the forest. The run record a floor answer names is derived from that answer
@@ -2079,7 +2083,7 @@ shapeTag cell = case [i | (i, key) ← zip [0 ..] (elems shapeTable), key == cel
   i : _ → i
   [] → 0
 
--- | The rows of a window: the cells of at most two boxes of 3 x 3 x 3 around the entries, 27 rows to a box. A row holds
+-- | The rows of a window, a recipe's alone: the cells of at most two boxes of 3 x 3 x 3 around the entries, 27 rows to a box. A row holds
 -- no tile: the tile of a row is its box's centre and the offset its number gives, a row that falls outside the world or
 -- inside an earlier box is not valid, and rows are found by arithmetic on the offsets, with no index and no list. What a
 -- row keeps is a validity bit and the shape tag of the cell before and of the cell after (a byte each), and, while it is
@@ -2228,7 +2232,8 @@ certify entryTiles changes = do
 -- | Whether the replacement of these resolved entries would answer 'MaySeal' over the cells as the function
 -- gives them: some changed cell adds solid and the detour test fails. It is the test 'stageReplacement' applies,
 -- for a caller that holds the cells of the window itself and decides before it plans anything. The function is
--- asked for the entry tiles and the cells of their 3 x 3 x 3 windows. It does not judge the observations: a
+-- asked for the entry tiles and the cells of their 3 x 3 x 3 windows. The entries are a recipe's, so at most two: the window has room
+-- for no more. It does not judge the observations: a
 -- caller compares them first.
 replacementSeals ∷ (TileCoord → Cell) → [CellReplacement] → Bool
 replacementSeals cellOf entries =

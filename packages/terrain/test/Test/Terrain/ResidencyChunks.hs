@@ -16,8 +16,8 @@
 --   chunk and no cell reserves 400 resident bytes and 256 + 400 of staging.
 module Test.Terrain.ResidencyChunks (spec) where
 
-import Control.Monad (forM_)
-import Data.List (sort)
+import Control.Monad (foldM, forM_)
+import Data.List (permutations, sort)
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord, tileCoord)
 import Hetoimasia.Terrain.Generated (maxPackedChunkBytes)
@@ -895,6 +895,91 @@ editExamples = describe "edits that ask for their chunks" $ do
       chunkOf m4 r0 `shouldBe` Just 250
       stepRefused m0 (replacing first (tileAt 0 0 0)) `shouldReturn` Invalid EmptyDemand
 
+  it "demands a region once for the cells of a replacement that lie in it, with its chunk when any of them asks, and takes one growth for each region" $ do
+    -- six regions a query: the reserves hold three cells, with their chunks or without
+    limits ← mk (chunkySpec (\s → s {specQueryRegions = 6}))
+    m0 ← opened limits
+    forM_ (permutations [(tileAt 0 0 0, False), (tileAt 16 0 0, False), (tileAt 1 0 0, True)]) $ \cells → do
+      (m1, a) ← stepOk m0 (SubmitReplacement (RequestId 1) a1 rev0 cells)
+      jobs ← mapM (jobInfo m1) (jobsOf a)
+      sort [(jobRegion x, jobCoverage x == both, jobLoadsChunk x) | x ← jobs] `shouldBe` [(r0, True, True), (r1, False, False)]
+      m2 ← drain m1
+      let commit growths = ReplacementCommitted (RequestId 1) (Revision 1) 216 growths
+      forM_ [[(r0, 0)], [(r0, 0), (r0, 0), (r1, 0)], [(r0, 0), (r1, 0), (r2, 0)]] $ \growths →
+        stepRefused m2 (commit growths) `shouldReturn` ContractFailure (EditRegionsMismatch (RequestId 1))
+      (m3, _) ← stepOk m2 (commit [(r1, 0), (r0, 0)])
+      (chunkOf m3 r0, chunkOf m3 r1) `shouldBe` (Just 1, Nothing)
+
+  it "holds three cells in three regions with the largest chunks on the default banks, whichever kind the arena, and gives everything back" $ do
+    funded ← either (fail . show) pure (fundExactCorners defaultLimits)
+    forM_ [(defaultLimits, OpenArena), (funded, OpenArena), (funded, OpenExactArena)] $ \(limits, open) → do
+      m0 ← fst <$> stepOk (newModel limits) (open a1 rev0)
+      let regions = [reg 0 0 0, reg 0 1 0, reg 1 0 0]
+          commit growths = ReplacementCommitted (RequestId 1) (Revision 1) 216 growths
+          whole = commit [(r, 0) | r ← regions]
+          nothing = Ledgers (0, 0) (0, 0) (0, 0)
+      (m1, a) ← stepOk m0 (replacementAsking 1 [tileAt 15 15 1, tileAt 16 15 1, tileAt 15 16 1])
+      sort (map snd (admissionJobs (admission a))) `shouldBe` regions
+      fundedAll m1 (jobsOf a)
+      withinReserve limits m1
+      -- withdrawn before a load starts, it leaves nothing
+      withdraw m1 1 >>= (`shouldBe` nothing) . ledgersOf . fst
+      m2 ← foldM dispatchUntil m1 (jobsOf a)
+      -- two loads complete with the largest chunk there is; without the third nothing commits
+      let (missing, others) = splitAt 1 (jobsOf a)
+      m3 ← foldM (\m j → fst <$> complete m j (limitChunkBytes limits)) m2 others
+      stepRefused m3 whole `shouldReturn` ContractFailure (EditBeforeResident (RequestId 1))
+      -- withdrawn then, the edit keeps no reservation once its running load is acknowledged
+      (cancelled, _) ← withdraw m3 1
+      settled ← foldM (\m j → fst <$> stepOk m (JobAcknowledged j)) cancelled missing
+      (snd (residentOf settled), edit (ledgersOf settled), stagingOf settled) `shouldBe` (0, (0, 0), (0, 0))
+      -- complete, it commits every cell at one revision, and the arena's retirement releases it all
+      m4 ← foldM (\m j → fst <$> complete m j (limitChunkBytes limits)) m3 missing
+      (m5, _) ← stepOk m4 whole
+      map (chunkOf m5) regions `shouldBe` replicate 3 (Just (limitChunkBytes limits))
+      [arenaRevision x | x ← modelArenas m5] `shouldBe` [Revision 1]
+      (snd (residentOf m5), edit (ledgersOf m5), stagingOf m5) `shouldBe` (0, (216, 0), (0, 0))
+      (m6, retired) ← stepOk m5 (RetireArena a1)
+      (reportSettled retired, ledgersOf m6) `shouldBe` ([a1], nothing)
+
+  it "takes three cells in three regions up to the figure whose reserve holds them, and past it refuses them whole from an idle model and takes two" $ do
+    let atMinimum s = s {specResidentBytes = minimumBytes s ResidentBank, specStagingBytes = minimumBytes s StagingBank}
+        small n = atMinimum baseSpec {specQueryRegions = n}
+        whole figure = atMinimum baseSpec {specExtentX = 16, specExtentY = 16, specExtentZ = 32, specChunkBytes = figure}
+        tiles = [tileAt 0 0 0, tileAt 16 0 0, tileAt 32 0 0]
+        replacing asks n = SubmitReplacement (RequestId 1) a1 rev0 [(t, asks) | t ← take n tiles]
+        -- limits that hold three cells, the same one step below, and whether the cells ask for their chunks
+        boundary asks holds below = do
+          let ceiling' l = if asks then min (limitEditCells l) (limitEditChunkCells l) else limitEditCells l
+          enough ← mk holds
+          short ← mk below
+          (ceiling' enough, ceiling' short) `shouldBe` (3, 2)
+          m0 ← opened enough
+          (m1, a) ← stepOk m0 (replacing asks 3)
+          fundedAll m1 (jobsOf a)
+          withinReserve enough m1
+          m2 ← drain m1
+          (m3, _) ← stepOk m2 (ReplacementCommitted (RequestId 1) (Revision 1) 216 [(r, 0) | r ← [r0, r1, r2]])
+          edit (ledgersOf m3) `shouldBe` (216, 0)
+          s0 ← opened short
+          stepRefused s0 (replacing asks 3) `shouldReturn` Invalid (EditTooLarge 3 2)
+          (s1, pair) ← stepOk s0 (replacing asks 2)
+          fundedAll s1 (jobsOf pair)
+          withinReserve short s1
+          pure m1
+    -- without chunks: one-cell regions, a staging reserve of 3,552 for eight of them a query and of 3,124 for seven, and three cells
+    -- take a command of 224 and 3 x (64 + 332 + 576)
+    map (\n → explicitMinimumBytes (small n) StagingBank) [8, 7] `shouldBe` [3552, 3124]
+    m ← boundary False (small 8) (small 7)
+    uncurry (+) (stagingOf m) `shouldBe` 3140
+    -- and an edit bank of 72 for each cell, or one byte less
+    _ ← boundary False (small 8) (small 8) {specEditBytes = 215}
+    -- with them: whole regions, two a query, so that the edit names more regions than a query may; their staging reserve is 484,160
+    -- and two chunks, and three cells need 224, 3 x (576 + 64 + 256 + 128 + 816) and three chunks
+    map (\figure → explicitMinimumBytes (whole figure) StagingBank) [0, 478416] `shouldBe` [484160, 484160 + 2 * 478416]
+    _ ← boundary True (whole 478416) (whole 478417)
+    pure ()
+
   it "refuses an asking edit of more cells than the limits hold with their chunks, whatever the arena's state" $ do
     let removing = SubmitRemoval (RequestId 1) a1
         cell0 = tileAt 0 0 0
@@ -935,7 +1020,13 @@ editExamples = describe "edits that ask for their chunks" $ do
     -- Every written cell counts, not only those that ask: two cells of one region, one asking.
     w0 ← opened wide
     stepRefused w0 (SubmitReplacement (RequestId 1) a1 rev0 [(cell0, True), (tileAt 1 0 0, False)]) `shouldReturn` Invalid (EditTooLarge 2 1)
-    figures defaultLimits `shouldBe` (2, 2)
+    figures defaultLimits `shouldBe` (3, 3)
+
+-- | What an edit alone in a model holds and reserves lies within the reserve camera work and holds leave free.
+withinReserve ∷ HasCallStack ⇒ Limits → Model → IO ()
+withinReserve limits m = do
+  uncurry (+) (residentOf m) `shouldSatisfy` (<= fromIntegral (limitExplicitResidentBytes limits))
+  uncurry (+) (stagingOf m) `shouldSatisfy` (<= fromIntegral (limitExplicitStagingBytes limits))
 
 -- | Every job of an admission funded: none waits for a victim.
 fundedAll ∷ HasCallStack ⇒ Model → [JobId] → IO ()

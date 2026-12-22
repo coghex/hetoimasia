@@ -28,8 +28,9 @@
 -- cell or an exact cell included, is gone. It does not reshape a neighbour.
 -- 'narrowCell' is the conditional edit: it clears corners of a cell the caller
 -- observed, and only while that cell is still current; the result keeps what
--- every surviving corner held. 'replaceCells' is the conditional exchange: it gives one or
--- two observed cells their exact final cells together, and only while every
+-- every surviving corner held. 'replaceCells' is the conditional exchange: it gives up to
+-- three observed cells over a function source ('maxReplacedCells'), or two over a
+-- recipe ('maxRecipeReplacedCells'), their exact final cells together, and only while every
 -- observation is still current. All three return a complete new value or a
 -- typed refusal, and the previous 'Changes' is untouched either way. The
 -- revision counter, admission reservation and cancellation arbitration that
@@ -128,6 +129,8 @@ module Hetoimasia.Terrain.Changes
   , ReplaceError (..)
   , ReplaceOutcome (..)
   , replaceCells
+  , maxReplacedCells
+  , maxRecipeReplacedCells
   , resolveReplacements
   , resolveReplacementsOver
   , observationStale
@@ -155,7 +158,7 @@ import Control.Monad (guard)
 import Control.Monad.ST (ST, runST)
 import Data.Bits (complement, (.&.))
 import Data.Int (Int64)
-import Data.List (find, sortOn)
+import Data.List (find, nub, sortOn)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, isNothing)
 import Hetoimasia.Terrain.Cell
@@ -413,7 +416,8 @@ data CellReplacement = CellReplacement
 -- | Why an exchange changed nothing. The first depends only on the request and
 -- the source's declared materials; the second on the observations.
 data ReplaceError
-  = -- | The request is malformed: no entry, more than two, two entries naming
+  = -- | The request is malformed: no entry, more than the ground takes
+    -- ('maxReplacedCells', or 'maxRecipeReplacedCells' over a recipe), two entries naming
     -- one tile, a corner solid with mask 0 as an observed or a final cell, a
     -- final cell naming at any corner a material the source does not declare,
     -- or, over a recipe, exact corner contents as any observed or final cell.
@@ -438,15 +442,16 @@ data ReplaceOutcome = ReplaceOutcome
   }
   deriving stock (Eq, Show)
 
--- | Give one or two observed cells their final cells together, while every
+-- | Give one to three observed cells ('maxReplacedCells'; over a recipe at most
+-- 'maxRecipeReplacedCells') their final cells together, while every
 -- observation still holds. The final cell is air, a solid of a material the
 -- source declares with a corner mask, or, over a function source, exact corner
 -- contents of materials it declares; the materials and shape need not be the
 -- source's. The entries are
 -- a set: their order changes neither the outcome nor the result. An invalid
 -- request is refused first, then a stale observation, then a result over the
--- limit; each leaves the previous value untouched, and a refusal never applies
--- one entry alone. A final cell equal to its observed cell changes nothing, and
+-- limit, which only the finished result is held to; each leaves the previous
+-- value untouched, and a refusal never applies some of the entries alone. A final cell equal to its observed cell changes nothing, and
 -- the value passed in is then the result, which the limit still bounds; a final
 -- cell equal to the source cell of its level leaves no run there. An exact run
 -- keeps the source's own identifier for each material it names. Over a function source it
@@ -484,7 +489,7 @@ replaceCells limits ground entries changes = readingGround ground $ \cellOf → 
 
 -- | The entries of a request over a recipe, each cell naming the source's own identifier for its material (an observed
 -- cell of a material the source does not declare is left as it is, and is stale),
--- or 'Nothing' when the request is malformed: no entry, more than two, two entries naming one tile, a
+-- or 'Nothing' when the request is malformed: no entry, more than 'maxRecipeReplacedCells', two entries naming one tile, a
 -- corner solid with mask 0 or exact corner contents as an observed or a final cell, or a final cell naming a material the
 -- source does not declare. Decided from the request and the source's declared materials alone,
 -- before any current cell is read. The one rule 'replaceCells' and the discovery model share.
@@ -493,22 +498,22 @@ resolveReplacements source = resolveWith False (sourceMaterialList source)
 
 -- | 'resolveReplacements' over a function source, against the materials it declares. Its ground takes exact corner contents, so
 -- a cell may hold them: each corner's material becomes the source's own identifier, and a final cell with a corner of an
--- undeclared material is malformed.
+-- undeclared material is malformed. It takes up to 'maxReplacedCells' entries; a caller that serves fewer refuses the rest itself.
 resolveReplacementsOver ∷ [MaterialId] → [CellReplacement] → Maybe [CellReplacement]
 resolveReplacementsOver = resolveWith True
 
--- | The rule of both, given whether the ground takes exact corner contents.
+-- | The rule of both, given whether the ground is a function source, which takes exact corner contents and a third entry.
 resolveWith ∷ Bool → [MaterialId] → [CellReplacement] → Maybe [CellReplacement]
 resolveWith takesExact declared entries = case (shaped, traverse own entries) of
   (True, Just resolved) | not (any malformed resolved) → Just resolved
   _ → Nothing
   where
-    -- One entry, or two naming distinct tiles. Reads at most three list cells,
+    -- Entries naming distinct tiles, at least one and at most the cap. Reads one list cell past the cap,
     -- so a long or endless request is refused without being traversed.
-    shaped = case entries of
-      [_] → True
-      [a, b] → replaceTile a /= replaceTile b
-      _ → False
+    shaped = not (null prefix) && length prefix <= most && length (nub tiles) == length prefix
+    prefix = take (most + 1) entries
+    tiles = map replaceTile prefix
+    most = if takesExact then maxReplacedCells else maxRecipeReplacedCells
     malformed e = unaccepted (replaceObserved e) || unaccepted (replaceFinal e)
     unaccepted = \case
       Air → False

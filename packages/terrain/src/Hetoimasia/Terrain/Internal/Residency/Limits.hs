@@ -65,6 +65,7 @@ import Hetoimasia.Terrain.Internal.Residency.Coverage
   , removalRetainedBytes
   , removalStagingBytes
   )
+import Hetoimasia.Terrain.Changes (maxReplacedCells)
 import Hetoimasia.Terrain.Generated (maxPackedChunkBytes)
 import Hetoimasia.Terrain.Segment (maxSegmentLevels)
 
@@ -179,7 +180,7 @@ data Limits = Limits
   , lExplicitResident ∷ !Word64
   , lHold ∷ !Word64
   , lCamera ∷ !Word64
-  , -- | The most cells one edit may write under these limits: two when the explicit reserve holds a two-cell edit.
+  , -- | The most cells one edit may write under these limits: the most, of 'maxReplacedCells', the explicit reserve holds.
     lEditCells ∷ !Word64
   , -- | The most cells an edit that asks for a chunk may write: none under a chunk figure of zero.
     lEditChunkCells ∷ !Word64
@@ -447,10 +448,10 @@ defaultLimits =
     , lExplicitResident = fromInteger (explicitMinimumBytes defaultSpec ResidentBank)
     , lHold = 256
     , lCamera = 16384
-    , lEditCells = 2
-    , lEditChunkCells = 2
-    , lExactEditCells = 2
-    , lExactEditChunkCells = 2
+    , lEditCells = editCells Ordinary defaultSpec (64 * mib)
+    , lEditChunkCells = editChunkCells Ordinary defaultSpec (64 * mib)
+    , lExactEditCells = editCells Ordinary defaultSpec (64 * mib)
+    , lExactEditChunkCells = editChunkCells Ordinary defaultSpec (64 * mib)
     , lChunk = fromIntegral maxPackedChunkBytes
     , lExact = False
     }
@@ -498,22 +499,27 @@ holdsCells detail spec edit cells =
     y = specExtentY spec
     z = specExtentZ spec
 
--- | The most cells an edit that asks for no chunk may write under this specification, one or two.
+-- | The most cells, of 'maxReplacedCells', these limits hold at once ('holdsCells', which grows with the cells).
+fundedCells ∷ Detail → LimitsSpec → Word64 → Word64
+fundedCells detail spec edit = fromIntegral (length (takeWhile (holdsCells detail spec edit) [1 .. fromIntegral maxReplacedCells]))
+
+-- | The most cells an edit that asks for no chunk may write under this specification, one to three: the minimum budgets hold one.
 editCells ∷ Detail → LimitsSpec → Word64 → Word64
-editCells detail spec edit = if holdsCells detail spec {specChunkBytes = 0} edit 2 then 2 else 1
+editCells detail spec edit = max 1 (fundedCells detail spec {specChunkBytes = 0} edit)
 
 -- | The most cells an edit that asks for a chunk may write under this specification: none when no arena holds chunks,
--- otherwise the most, of two, that the limits hold with their chunks ('holdsCells').
+-- otherwise the most that the limits hold with their chunks.
 editChunkCells ∷ Detail → LimitsSpec → Word64 → Word64
 editChunkCells detail spec edit
   | specChunkBytes spec == 0 = 0
-  | otherwise = fromIntegral (length (takeWhile (holdsCells detail spec edit) [1, 2]))
+  | otherwise = fundedCells detail spec edit
 
--- | The most cells one edit may write: one or two, reckoned without the chunk figure.
+-- | The most cells one edit may write: one to three, reckoned without the chunk figure. The model knows no ground, so it holds a
+-- recipe's edits to this too; what serves a recipe refuses its third cell before it asks the model.
 limitEditCells ∷ Limits → Word64
 limitEditCells = lEditCells
 
--- | A second ceiling, beside 'limitEditCells', on the cells of an edit that asks for a chunk: 0, 1 or 2, reckoned with
+-- | A second ceiling, beside 'limitEditCells', on the cells of an edit that asks for a chunk: 0 to 3, reckoned with
 -- the chunk figure, and 0 when that is zero. Either may be the smaller, and such an edit may write the smaller of the two.
 limitEditChunkCells ∷ Limits → Word64
 limitEditChunkCells = lEditChunkCells

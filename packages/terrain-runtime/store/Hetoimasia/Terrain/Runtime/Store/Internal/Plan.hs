@@ -338,6 +338,9 @@ data InvalidWhy
   | InconsistentRevisions
   | RevisionArithmetic
   | TooManyUpdates !Int
+  | -- | The candidate of an explicit edit changes more cells than one transaction's figures are reckoned for ('maxPlannedCells'): how
+    -- many it changes. The staging of a function source makes such candidates. Nothing was planned.
+    TooManyCells !Int
   | MalformedWrite !RecordKey
   | VersionArithmetic
   | -- | The candidate holds a record this arena's pages cannot encode: an exact cell of a material the arena's palette does not
@@ -836,7 +839,8 @@ planDeltaWith bounds cfg ident roots = planDeltaPinned bounds cfg ident roots []
 planDeltaPinned ∷ Bounds → StoreConfig → StoreIdentity → Roots → [Pins] → Window → TxClass → Delta → Planned
 planDeltaPinned bounds cfg ident roots pins = planDeltaMarking bounds cfg ident roots pins []
 
--- | 'planDeltaPinned' of an explicit edit, which also marks the regions of the cells it changes ('markRegions').
+-- | 'planDeltaPinned' of an explicit edit, which also marks the regions of the cells it changes ('markRegions'): one region for each
+-- cell, and at most 'maxPlannedCells' of them.
 planDeltaMarking ∷ Bounds → StoreConfig → StoreIdentity → Roots → [Pins] → [RegionCoord] → Window → TxClass → Delta → Planned
 planDeltaMarking bounds cfg ident roots pins marks = planRecords bounds cfg ident roots pins (ApplyWrites marks)
 
@@ -883,6 +887,10 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
   -- every write is held to the rule its reads hold records to before any value of the delta reaches the encoder ('storableDelta' encodes one)
   if hRebuilt next /= hRebuilt hdr || hConsumed next > hConsumed hdr || any (not . heldBy next) (dlWrites cand) || any (not . storableDelta cells) (dlWrites cand) || any (not . madeHere next) (dlWrites cand) then refuse (Invalid UnsupportedRecordKind) else pure ()
   if dlUpdates cand > maxBatchUpdates then refuse (Invalid (TooManyUpdates (dlUpdates cand))) else pure ()
+  -- an explicit edit names the region of each cell it changes, one for each
+  case staging of
+    ApplyWrites regions | length regions > maxPlannedCells → refuse (Invalid (TooManyCells (length regions)))
+    _ → pure ()
   expected ← maybe (refuse (Invalid RevisionArithmetic)) pure (nextAuthority base (dlTerrain cand) (dlKnowledge cand))
   if hAuthority next /= expected then refuse (Invalid InconsistentRevisions) else pure ()
   version' ← maybe (refuse (Invalid VersionArithmetic)) pure (bumpWord (rVersion roots))
