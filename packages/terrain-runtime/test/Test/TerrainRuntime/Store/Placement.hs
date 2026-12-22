@@ -9,13 +9,15 @@ module Test.TerrainRuntime.Store.Placement (spec) where
 
 import Control.Monad (foldM, forM_)
 import Data.ByteString (ByteString)
+import Data.ByteString.Short (toShort)
 import Data.List (isInfixOf, maximumBy, sortOn)
+import Data.Maybe (listToMaybe)
 import Data.Ord (comparing)
 import Data.Word (Word64)
-import Hetoimasia.Terrain.Cell (Cell (..), Column, CornerFill (..), mkColumn, mkCornerCell, mkMaterialId, mkZRange)
-import Hetoimasia.Terrain.Residency (Revision (..))
+import Hetoimasia.Terrain.Cell (Cell (..), Column (..), CornerFill (..), mkColumn, mkCornerCell, mkMaterialId, mkZRange)
+import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Changes (CellReplacement (..), ChangeLimits (..), ChangeRun (..), Changes, ReplaceOutcome (..), changesFromRuns, emptyChanges, narrowedCell, replaceCells)
-import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, tileCoord)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord (..), axisValue, tileCoord, translateTile)
 import Hetoimasia.Terrain.Discovery
 import Hetoimasia.Terrain.Runtime.Backed.Gather (startGather)
 import Hetoimasia.Terrain.Runtime.Backed.Query (startQuery)
@@ -24,14 +26,17 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Format (ExactCorners (..), Page
 import Hetoimasia.Terrain.Runtime.Store.Internal.FunctionBuild
 import Hetoimasia.Terrain.Runtime.Store.Internal.FunctionWork
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
+import qualified Hetoimasia.Terrain.Runtime.Store.Internal.Protocol as P
+import Hetoimasia.Terrain.Runtime.Store.Internal.Ranges (le32)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Page (Page (..), Body (..))
-import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Bounds (..), CapacityWhy (..), Measure (..), PlanRefusal (..), Plan (..), Planned (..), ramTotal, standardBounds)
-import Hetoimasia.Terrain.Runtime.Store.Internal.State (Pins (..), Private (..), Roots (..), bookkeepingReserve, functionHeldCap, maxMemoBytes, maxPendingEntries, mkStoreConfig, cfgUsablePages, maxClaimPages, maxEditReads, maxEditWrites, maxRetiredPages, maxWindowBytes, reservePages, txnRamLimit, windowPageBytes)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (Window, emptyWindow, memoBaseBytes, memoBoundBytes, memoListCellBytes, readFactOverheadBytes, recordFactBytes, windowInsert, windowSize)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Bounds (..), CapacityWhy (..), Effects (..), Measure (..), PlanRefusal (..), Plan (..), Planned (..), ramTotal, standardBounds)
+import Hetoimasia.Terrain.Runtime.Store.Internal.State (Private (..), Roots (..), bookkeepingReserve, functionHeldCap, maxMemoBytes, maxPendingEntries, mkStoreConfig, cfgUsablePages, maxClaimPages, maxEditReads, maxEditWrites, maxRetiredPages, maxWindowBytes, maxWindowPages, reservePages, txnRamLimit, windowPageBytes)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (Facts, Window, emptyWindow, memoBaseBytes, memoBoundBytes, memoListCellBytes, readFactOverheadBytes, recordFactBytes, windowCheckpoint, windowInsert, windowSize)
 import Hetoimasia.Terrain.Shape (Corner (..), CornerMask, mkCornerMask)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Delta (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records (decodeKey)
 import qualified Hetoimasia.Terrain.Runtime.Store.Internal.Plan as Plan
+import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Test.Hspec
 import Test.TerrainRuntime.Output (printLine)
@@ -312,27 +317,62 @@ stagingWork env h entries = do
   Right (functionWork standardBounds env (hStore h) win entries)
 
 -- | A plan of the private work, made through a window filled from the disk.
-beginning, taking ∷ Bounds → H → FunctionWork → Either String Planned
+beginning ∷ Bounds → H → FunctionWork → Either String Planned
 beginning bounds h work = (\(p, _, _) → p) <$> fillWith h (planFunctionBegin bounds (hStore h) work)
-taking bounds h _ = (\(p, _, _) → p) <$> fillWith h (planFunctionTake bounds (hStore h))
 
--- | The switch to the candidate the work has made.
-switching ∷ Bounds → H → FunctionWork → Either String Planned
-switching bounds h work = case rPrivate (storeRoots (hStore h)) of
-  Building _ next _ | Just hdr ← functionHeader (pinHeader next) work →
-    (\(p, _, _) → p) <$> fillWith h (Plan.planSwitch bounds (hIdent h) (storeRoots (hStore h)) (pinnedRoots (hStore h)) next (functionGrown (functionControl work)) hdr)
-  _ → Left "no build is live"
+-- | The plan of the next step of the live build, its switch the last, or the refusal of one the backing has no room for.
+taking ∷ Env → Bounds → H → Either String Planned
+taking env bounds h = (\(p, _, _) → p) <$> fillWith h (stepOf env bounds h)
+
+stepOf ∷ Env → Bounds → H → Window → Planned
+stepOf env bounds h w = case planFunctionStepWith bounds env (hStore h) w of
+  BuildBy p → p
+  BuildExhausted why _ → Refused (Capacity why)
+  BuildEnded → NoWork
+
+-- | A plan that begins the build of a request, as the planner answers.
+asking ∷ Env → H → [CellReplacement] → Either String Placed
+asking env h entries = placeUnplanned h (\w → planFunction env (hStore h) w entries)
+
+-- | A store that has begun a request, and one that has carried its build to the switch.
+begunFor, builtFor ∷ Env → H → [CellReplacement] → Either String H
+begunFor env h entries = asking env h entries >>= \case
+  PlacedBy planned → committing h (Right planned)
+  other → Left ("not begun: " <> show other)
+builtFor env h entries = begunFor env h entries >>= stepsOf env >>= \steps → committing (last steps) (taking env standardBounds (last steps))
+
+-- | A planner through the protocol's own driver, its pages read from the disk, to the step it stops at.
+driven ∷ H → P.Planner → Either String P.Step
+driven h = go (0 ∷ Int) . P.newDriver (hStore h)
+  where
+    go n d
+      | n > 40000 = Left "the driver did not settle"
+      | otherwise = case P.advance d of
+          (d', P.Continue) → go (n + 1) d'
+          (d', P.NeedPages ps) → foldM (give P.supplyPage) d' ps >>= go (n + 1)
+          (d', P.NeedProbes ps) → foldM (give P.supplyProbe) d' ps >>= go (n + 1)
+          (_, step) → Right step
+    give supply d p = either (Left . show) Right (supply p (maybe "" id (diskRead (hDisk h) p)) d)
 
 committing ∷ H → Either String Planned → Either String H
 committing h plan = plan >>= \case
   Planned p → commitPlan h p >>= \h' → h' <$ checkH h'
   other → Left ("not planned: " <> take 300 (show other))
 
--- | Every store of the work, from the one that has begun to the one whose work is complete.
-stepsOf ∷ H → FunctionWork → Either String [H]
-stepsOf h work = taking standardBounds h work >>= \case
-  NoWork → Right [h]
-  planned → committing h (Right planned) >>= \h' → (h :) <$> stepsOf h' work
+-- | Every store of a build, from the one that has begun to the one whose next step is the switch.
+stepsOf ∷ Env → H → Either String [H]
+stepsOf env h = taking env standardBounds h >>= \case
+  Planned p | effTerrain (plEffects p) → Right [h]
+  planned → committing h (Right planned) >>= \h' → (h :) <$> stepsOf env h'
+
+-- | The facts a plan first hands on.
+firstFacts ∷ H → (Window → Planned) → Either String Facts
+firstFacts h f = go (storeWindow (hStore h))
+  where
+    go w = case f w of
+      Checkpoint facts → Right facts
+      Plan.Pending p → maybe (Left "missing page") Right (diskRead (hDisk h) p) >>= \bs → either (Left . show) Right (windowInsert (cfgUsablePages (hCfg h)) p bs w) >>= go
+      other → Left ("no facts: " <> take 300 (show other))
 
 -- | A work with another control record, which only a forgery has.
 recontrolled ∷ (FunctionControl → FunctionControl) → FunctionWork → FunctionWork
@@ -348,59 +388,202 @@ checksummed ident work outputs = forgedFunctionWork work (functionControl work) 
 entriesOfWork ∷ StoreIdentity → FunctionWork → [(ByteString, ByteString)]
 entriesOfWork ident work = maybe (error "no form") id ((<>) <$> encodeFunctionControl (siPalette ident) (functionControl work) <*> traverse (encodeFunctionOutput (storeCells ident)) (functionTakes work))
 
+-- | That the driver stops a planner at such a step.
+drivenTo ∷ H → P.Planner → (P.Step → Bool) → Expectation
+drivenTo h planner ofStep = must (driven h planner) >>= \step → if ofStep step then pure () else expectationFailure ("the driver stopped at " <> named step)
+  where
+    named = \case
+      P.Refuse why _ → "a refusal: " <> show why
+      P.NeedMaintenance → "maintenance"
+      P.WaitsForReader _ _ → "a reader"
+      P.NothingToDo → "nothing to do"
+      P.Ready _ → "a plan"
+      P.Replan → "a replan"
+      _ → "another step"
+
+-- | A store whose work tree is this work and no more, and whose roots keep what they would of it: every checksum of the forgery agrees.
+installed ∷ FunctionWork → H → Either String H
+installed work h = do
+  root ← maybe (Left "no work tree") Right (rWork (storeRoots (hStore h)))
+  let palette = siPalette (hIdent h)
+      c = functionControl work
+  request ← maybe (Left "no request") Right (packFunctionRequest palette (functionRequest c))
+  control ← maybe (Left "no control record") Right (encodeFunctionControl palette c)
+  let kept = toShort (request <> le32 (functionDigest control))
+      keeping r = r {rPrivate = case rPrivate r of Building _ next at → Building kept next at; other → other}
+  (\x → x {hStore = modifyRoots keeping (hStore x)}) <$> forgePage h root (Page TreeWork 0 root (Leaf (entriesOfWork (hIdent h) work)))
+
+-- | The design's strike: a block loses a corner, and the cells east and south of it, in two other regions, take the rubble, one of them as a corner
+-- partly filled.
+theStrike ∷ (Run, [CellReplacement])
+theStrike = (openRun stepGround, [entry stepGround emptyChanges (tile x y 4) final | (x, y, final) ← [(15, 15, stoneCorner 14), (16, 15, one FullCorner), (15, 16, one (PartialCorner 1))]])
+  where
+    one fill = either (error . show) id (mkCornerCell [(NorthEast, either (error . show) id (mkMaterialId "slab"), fill)])
+
+-- | Edits far from the cells of a request until more boundary changes are held than some number, or as many as fit under it.
+pressed ∷ (Int → Bool) → H → Either String H
+pressed enough = go 0
+  where
+    go i h
+      | i > (40 ∷ Integer) = Left "the held changes never came to the number asked for"
+      | enough (rHeld (storeRoots (hStore h))) = Right h
+      | otherwise = commitDelta h Plan.Ordinary (deltaFor (hStore h) True False 1 [(runKey (900 + i) (300 + i) (1000 + 7 * i), Just (runRec (1003 + 7 * i)))]) >>= \case
+          (h', Committed _) → go (i + 1) h'
+          (_, other) → Left ("held: " <> show other)
+
 functionSpec ∷ Spec
-functionSpec = describe "certified replacements through the page-resident store: the private work of three cells over function ground, which nothing plans yet" $ do
-  let liveOf h = case rPrivate (storeRoots (hStore h)) of Building {} → True; _ → False
+functionSpec = describe "certified replacements through the page-resident store: the private build of three cells over function ground, which no request reaches" $ do
+  let switchedOr = \case Right (Planned p) | effTerrain (plEffects p) → Nothing; other → Just other
+      liveOf h = case rPrivate (storeRoots (hStore h)) of Building {} → True; _ → False
       contradiction = Refused (Integrity (Plan.RecordsContradict TreeWork))
       reclaimed h = must (reclaimAll h) >>= \(h', _) → h' <$ must (checkH h')
-  it "begins, takes the widest work an output at a time and switches to the reference's records and header, the committed version and a reader of it unchanged before and after" $ do
+      -- the store revision counts the private steps too
+      sameHeader ref h = storeHeader (hStore h) `shouldBe` (retainedHeader ref) {hAuthority = (hAuthority (retainedHeader ref)) {authStore = authStore (hAuthority (storeHeader (hStore h)))}}
+  it "carries the widest work and the design's strike through the planners to the reference's records, header, marks and knowledge, the committed version and a reader of it unchanged until the switch and the reader after it" $ do
+    stacks ← threeStacks
+    forM_ [("the widest" ∷ String, yardGround, stacks), ("the strike", stepGround, theStrike)] $ \(what, ground, (run, entries)) → do
+      (work, applied) ← stagedWork run entries
+      -- the widest there is: three runs and an obligation at every cell, and a mark in each of three regions
+      if what == "the widest" then (length [() | OutputRecord _ _ ← functionTakes work], length [() | OutputMark _ ← functionTakes work]) `shouldBe` (placeWritesOf 3, 3) else pure ()
+      -- the same request in another order is the same work
+      (again, _) ← stagedWork run (reverse entries)
+      again `shouldBe` work
+      let env = runEnv run
+          overlay = overlayOfRef (runRef run)
+      held0 ← must (storeRecords (runH run))
+      marksBefore ← must (marksH (runH run))
+      (tok, store) ← must (either (Left . show) Right (acquireReader (hStore (runH run))))
+      let h0 = (runH run) {hStore = store}
+          old h = [through h tok (\win → readerFloorRun (hStore h) tok win (either (error . show) id (mkColumn x y)) 5) | (x, y) ← threeColumns]
+      begun ← must (begunFor env h0 entries)
+      steps ← must (stepsOf env begun)
+      forM_ steps $ \h → do
+        must (compareRecords held0 h)
+        storeHeader (hStore h) `shouldBe` (storeHeader store) {hAuthority = (hAuthority (storeHeader store)) {authStore = authStore (hAuthority (storeHeader (hStore h)))}}
+        must (marksH h) >>= (`shouldBe` marksBefore)
+      let complete = last steps
+      old complete `shouldBe` old h0
+      switched ← must (committing complete (taking env standardBounds complete))
+      -- every read is from an empty window over the disk
+      must (compareRecords (retainedRecords applied) switched)
+      sameHeader applied switched
+      must (storeChanges run {runH = switched}) >>= (`shouldBe` oracle ground overlay entries)
+      must (marksH switched) >>= (`shouldBe` (marksBefore <> Set.fromList [(0, 0, 0), (1, 0, 0), (0, 1, 0)]))
+      old switched `shouldBe` old h0
+      kept ← reclaimed switched
+      old kept `shouldBe` old h0
+      -- the pages the switch replaced wait for the reader and go with it; the next build takes pages given back
+      let released = kept {hStore = snd (releaseReader tok (hStore kept))}
+      rPrivate (storeRoots (hStore kept)) `shouldNotBe` NoBuild
+      clean ← reclaimed released
+      rPrivate (storeRoots (hStore clean)) `shouldBe` NoBuild
+      must (compareRecords (retainedRecords applied) clean)
+      let next = run {runH = clean, runRef = applied}
+          back = [entry ground (overlayOfRef applied) (replaceTile e) (replaceObserved e) | e ← entries]
+      (_, undone) ← stagedWork next back
+      must (builtFor env clean back) >>= must . compareRecords (retainedRecords undone)
+      -- the work the switch left is the reference's, and drains to its knowledge
+      pendingObligations (storeHeader (hStore clean)) `shouldSatisfy` (> 0)
+      (drained, _) ← must (drain next)
+      must (compareKnowledge drained [t' | e ← entries, let t0 = replaceTile e, t' ← [t0, either (error . show) id (translateTile 0 0 1 t0)]])
+  it "keeps its last step through a failed write and a cancellation, ends after any step without its candidate, gives back every page it made and lets another build begin" $ do
     (run, entries) ← threeStacks
-    (work, applied) ← stagedWork run entries
-    -- the widest there is: three runs and an obligation at every cell, and a mark in each of three regions
-    (length [() | OutputRecord _ _ ← functionTakes work], length [() | OutputMark _ ← functionTakes work]) `shouldBe` (placeWritesOf 3, 3)
-    -- the same request in another order is the same work
-    (again, _) ← stagedWork run (reverse entries)
-    again `shouldBe` work
-    held0 ← must (storeRecords (runH run))
-    marksBefore ← must (marksH (runH run))
-    (tok, store) ← must (either (Left . show) Right (acquireReader (hStore (runH run))))
-    let h0 = (runH run) {hStore = store}
-        old h = through h tok (\win → readerFloorRun (hStore h) tok win (either (error . show) id (mkColumn 15 15)) 5)
-    begun ← must (committing h0 (beginning standardBounds h0 work))
-    steps ← must (stepsOf begun work)
-    forM_ steps $ \h → do
-      must (compareRecords held0 h)
-      (storeHeader (hStore h)) `shouldBe` (storeHeader store) {hAuthority = hAuthority (storeHeader (hStore h))}
-      must (marksH h) >>= (`shouldBe` marksBefore)
-    let complete = last steps
-    old complete `shouldBe` old h0
-    switched ← must (committing complete (switching standardBounds complete work))
-    must (compareRecords (retainedRecords applied) switched)
-    let ours = storeHeader (hStore switched)
-        Authority a c k _ = hAuthority (retainedHeader applied)
-        Authority _ _ _ st = hAuthority ours
-    -- the store revision counts the private steps too
-    ours `shouldBe` (retainedHeader applied) {hAuthority = Authority a c k st}
-    old switched `shouldBe` old h0
-    kept ← reclaimed switched
-    old kept `shouldBe` old h0
-    let released = kept {hStore = snd (releaseReader tok (hStore kept))}
-    clean ← reclaimed released
-    rPrivate (storeRoots (hStore clean)) `shouldBe` NoBuild
-    must (compareRecords (retainedRecords applied) clean)
-  it "ends after any step without its candidate, and gives back every page it made" $ do
-    (run, entries) ← threeStacks
-    (work, _) ← stagedWork run entries
+    (_, applied) ← stagedWork run entries
+    let env = runEnv run
     held0 ← must (storeRecords (runH run))
     -- the same store with no build in it, cleaned the same way
     plain ← reclaimed (runH run)
-    begun ← must (committing (runH run) (beginning standardBounds (runH run) work))
-    steps ← must (stepsOf begun work)
+    begun ← must (begunFor env (runH run) entries)
+    steps ← must (stepsOf env begun)
     forM_ (take 1 steps <> [steps !! (length steps `div` 2), last steps]) $ \h → do
+      -- the claims of a step whose write failed, or that was cancelled, stay until every write has drained, and go with nothing published
+      must (taking env standardBounds h) >>= \case
+        Planned p | (p1, _) : (p2, _) : _ ← plPages p → forM_ [WriteFailed, WriteDone] $ \outcome → do
+          (tid, s1) ← must (either (Left . show) Right (admit p (hStore h)))
+          let s2 = snd (dispatchWrite tid p2 (snd (dispatchWrite tid p1 s1)))
+              s3 = snd (requestCancel tid (snd (completeWrite tid p1 outcome s2)))
+          either Just (const Nothing) (abortTransaction tid s3) `shouldBe` Just (AbortStillInFlight 1)
+          s4 ← must (either (Left . show) Right (abortTransaction tid (snd (completeWrite tid p2 outcome s3))))
+          (storeRoots s4, usage s4) `shouldBe` (storeRoots (hStore h), usage (hStore h))
+        -- the switch writes no page
+        Planned p → plPages p `shouldBe` []
+        other → expectationFailure (take 300 (show other))
       ended ← must (committing h ((\(p, _, _) → p) <$> fillWith h (planAbandon (hStore h))))
+      planFunctionStep env (hStore ended) (storeWindow (hStore ended)) `shouldBe` BuildEnded
+      asking env ended entries `shouldBe` Right (PlacedBy (Refused (Capacity MaintenanceDue)))
       clean ← reclaimed ended
       (rPrivate (storeRoots (hStore clean)), rLivePages (storeRoots (hStore clean))) `shouldBe` (NoBuild, rLivePages (storeRoots (hStore plain)))
       must (compareRecords held0 clean)
+      must (builtFor env clean entries) >>= must . compareRecords (retainedRecords applied)
+  it "ends when another publication overtakes it: an edit wins whole and makes the request stale, and a discovery batch leaves the content, so the request is built over the newer records" $ do
+    (run, entries) ← threeStacks
+    let env = runEnv run
+        observed = replaceTile (head' entries)
+        head' = maybe (error "no entry") id . listToMaybe
+    begun ← must (begunFor env (runH run) entries)
+    part ← (!! 5) <$> must (stepsOf env begun)
+    let was = hAuthority (storeHeader (hStore begun))
+        over = run {runH = part}
+        ended x = planFunctionStep env (hStore x) (storeWindow (hStore x)) `shouldBe` BuildEnded
+    -- what the request was answered over the first version, which a window of a later one is given
+    told ← must (firstFacts (runH run) (\w → case planFunctionWith standardBounds {bdReadResidue = 0} env (hStore (runH run)) w entries of PlacedBy p → p; _ → NoWork))
+    -- an edit of an observed cell
+    cut ← must (removeCell over observed)
+    ended (runH cut)
+    contentSince was (hStore (runH cut)) `shouldBe` ContentChanged
+    asking env (runH cut) entries `shouldBe` Right PlacedStale
+    let foreign' w = planFunction env (hStore (runH cut)) (if windowSize w == 0 then windowCheckpoint told w else w) entries
+    placeUnplanned (runH cut) foreign' `shouldBe` Right PlacedStale
+    clean ← reclaimed (runH cut)
+    must (compareRecords (retainedRecords (runRef cut)) clean)
+    -- an edit elsewhere is a change of content too, which the cells alone do not say
+    far ← must (removeCell over (tile 3 3 3))
+    contentSince was (hStore (runH far)) `shouldBe` ContentChanged
+    -- a discovery batch
+    (found, progressed) ← must (batchStep over)
+    progressed `shouldBe` True
+    ended (runH found)
+    contentSince was (hStore (runH found)) `shouldBe` ContentSame
+    contentSince was {authArena = ArenaId 99} (hStore (runH found)) `shouldBe` ContentChanged
+    again ← reclaimed (runH found)
+    (_, applied) ← stagedWork found {runH = again} entries
+    built ← must (builtFor env again entries)
+    must (compareRecords (retainedRecords applied) built)
+    sameHeader applied built
+  it "names each chunk it lacks where it begins and where it compares its cells with the ground, goes on in a fresh driver with those named so far, and needs none between" $ do
+    -- two holes given back to the ground and a cell of it left as it is, each in a region of its own
+    dug ← foldM (\r t' → must (removeCell r t')) (openRun yardGround) [tile 15 15 3, tile 16 15 3]
+    let full = runEnv dug
+        final = [(tile 15 15 3, stone), (tile 16 15 3, stone), (tile 15 16 3, stone)]
+        entries = [entry yardGround (overlayOfRef (runRef dug)) t' cell | (t', cell) ← final]
+        three = [RegionCoord 0 0 0, RegionCoord 0 1 0, RegionCoord 1 0 0]
+        given held = groundEnv (limitsWith 64) (yardWith [(toInteger x, toInteger y, toInteger z) | RegionCoord x y z ← held])
+        -- the chunks a planner names, in turn, and what it comes to with them
+        supplied h planner held = driven h (planner (given held)) >>= \case
+          P.Stuck (P.ChunkUnsupplied region)
+            | region `elem` held → Left "a chunk it was given"
+            | otherwise → supplied h planner (region : held)
+          P.Ready p → Right (held, p)
+          _ → Left "neither a chunk nor a plan"
+        whole h planner = driven h (planner full) >>= \case P.Ready p → Right p; _ → Left "no plan"
+        begins h env = P.functionPlanner env (hStore h) entries
+        steps' h env = P.functionBuildPlanner env (hStore h)
+    (_, applied) ← stagedWork dug entries
+    (asked, p0) ← must (supplied (runH dug) (begins (runH dug)) [])
+    Set.fromList asked `shouldBe` Set.fromList three
+    must (whole (runH dug) (begins (runH dug))) >>= (`shouldBe` p0)
+    begun ← must (committing (runH dug) (Right (Planned p0)))
+    -- no step between reads ground: with none, each is planned until the first that needs a chunk
+    let onward x = taking (given []) standardBounds x >>= \case
+          ChunkNeeded _ → Right x
+          planned → committing x (Right planned) >>= onward
+    complete ← must (onward begun)
+    (compared, p1) ← must (supplied complete (steps' complete) [])
+    Set.fromList compared `shouldBe` Set.fromList three
+    switched ← must (committing complete (Right (Planned p1)))
+    must (compareRecords (retainedRecords applied) switched)
+    -- a page it lacks is asked for and is no chunk and no absence
+    [stepOf full standardBounds complete (storeWindow (hStore complete)), stepOf (given []) standardBounds complete (storeWindow (hStore complete))] `shouldSatisfy` all (\case Plan.Pending _ → True; _ → False)
   it "makes work only of three cells staging answers for, as they were observed, and in a store whose cells hold exact corner contents" $ do
     (run, entries) ← threeStacks
     (work, _) ← stagedWork run entries
@@ -420,7 +603,7 @@ functionSpec = describe "certified replacements through the page-resident store:
       , ("two cells", runEnv run, h, take 2 entries, PlacedInvalid)
       , ("a store that takes no exact corner contents", runEnv closedRun, runH closedRun, entries, refused)
       ]
-      $ \(what, env, x, es, answer) → (what, stagingWork env x es) `shouldBe` (what, Right (Left answer))
+      $ \(what, env, x, es, answer) → (what, stagingWork env x es, asking env x es) `shouldBe` (what, Right (Left answer), Right answer)
     -- a work of one store is not begun in another
     let other = newH smallSpec ident {siSource = siSource ident + 1}
     beginning standardBounds other work `shouldBe` Right (Refused (Invalid Plan.ForeignArena))
@@ -446,19 +629,22 @@ functionSpec = describe "certified replacements through the page-resident store:
     (run, entries) ← threeStacks
     (work, _) ← stagedWork run entries
     begun ← must (committing (runH run) (beginning standardBounds (runH run) work))
-    complete ← last <$> must (stepsOf begun work)
-    forM_ [("no build" ∷ String, runH run), ("begun", begun), ("complete", complete)] $ \(what, h) → do
+    complete ← last <$> must (stepsOf (runEnv run) begun)
+    -- ended with its candidate, and without it
+    switched ← must (committing complete (taking (runEnv run) standardBounds complete))
+    discarded ← must (committing begun ((\(p, _, _) → p) <$> fillWith begun (planAbandon (hStore begun))))
+    forM_ [("no build" ∷ String, runH run), ("begun", begun), ("complete", complete), ("switched", switched), ("discarded", discarded)] $ \(what, h) → do
       let roots = storeRoots (hStore h)
-          take' bounds = planFunctionTake bounds (hStore h)
+          take' bounds = stepOf (runEnv run) bounds h
           other = (hIdent h) {siSource = siSource (hIdent h) + 1}
           later = rVersion roots + 1
       (what, take' standardBounds (emptyWindow other (rVersion roots))) `shouldBe` (what, Refused (Stale Plan.ForeignWindow))
       (what, take' standardBounds (emptyWindow (hIdent h) later)) `shouldBe` (what, Refused (Stale (Plan.StaleWindow later (rVersion roots))))
-    -- a window that holds the work's pages, planned under fewer than it holds
-    (_, win, _) ← must (fillWith complete (planFunctionTake standardBounds (hStore complete)))
-    let held = windowSize win
-    held `shouldSatisfy` (> 0)
-    planFunctionTake standardBounds {Plan.bdWindowPages = held - 1} (hStore complete) win `shouldBe` Refused (Capacity (Plan.WindowExceeded held (held - 1)))
+      -- a window that holds a page, planned under none
+      page ← maybe (fail "no runs") pure (rRuns roots)
+      bytes ← maybe (fail "no page") pure (diskRead (hDisk h) page)
+      win ← must (either (Left . show) Right (windowInsert (cfgUsablePages (hCfg h)) page bytes (storeWindow (hStore h))))
+      (what, take' standardBounds {Plan.bdWindowPages = 0} win) `shouldBe` (what, Refused (Capacity (Plan.WindowExceeded 1 0)))
   it "makes work of every kind of answer staging gives, and carries each to the reference's records" $ do
     let over = foldM (\r (t, final) → placed r [entry yardGround (overlayOfRef (runRef r)) t final]) (openRun yardGround)
     (stacks, _) ← threeStacks
@@ -466,6 +652,7 @@ functionSpec = describe "certified replacements through the page-resident store:
     -- a stack with a gap in it, and a hole in the ground below another column
     gapped ← over [(tile 15 15 4, slab), (tile 15 15 5, slab), (tile 15 15 7, slab), (tile 3 3 3, Air), (tile 3 3 2, Air)]
     (known, _) ← must (drain gapped)
+    filled ← over [(tile x y 4, mixedCorners 3) | (x, y) ← threeColumns]
     forM_
       [ ("a whole stack gone", stacks, [(tile 15 15 4, Air), (tile 15 15 5, Air), (tile 15 15 6, Air)])
       , ("three in a column, one as it was", stacks, [(tile 15 15 4, stone), (tile 15 15 5, slab), (tile 15 15 6, mixedCorners 3)])
@@ -475,17 +662,17 @@ functionSpec = describe "certified replacements through the page-resident store:
       , ("apart in one column", flat, [(tile 3 3 0, Air), (tile 3 3 3, Air), (tile 3 3 9, slab)])
       , ("a gap filled and a hole given back to the ground", gapped, [(tile 15 15 6, slab), (tile 3 3 2, stone), (tile 3 3 3, stone)])
       , ("the same where the voids are known", known, [(tile 15 15 6, slab), (tile 3 3 2, stone), (tile 3 3 3, stone)])
+      , ("only fills", filled, [(tile 15 15 4, mixedCorners 4), (tile 16 15 4, mixedCorners 5), (tile 15 16 4, mixedCorners 6)])
       , ("a known void cut and widened", known, [(tile 3 3 2, mixedCorners 2), (tile 3 3 1, Air), (tile 4 3 3, Air)])
       ]
       $ \(what, run, asked) → do
         let changes = overlayOfRef (runRef run)
             entries = [entry yardGround changes t final | (t, final) ← asked]
         printLine ("THREE CELLS answer: " <> what)
-        (work, applied) ← stagedWork run entries
-        begun ← must (committing (runH run) (beginning standardBounds (runH run) work))
-        complete ← last <$> must (stepsOf begun work)
-        switched ← must (committing complete (switching standardBounds complete work))
+        (_, applied) ← stagedWork run entries
+        switched ← must (builtFor (runEnv run) (runH run) entries)
         must (compareRecords (retainedRecords applied) switched)
+        sameHeader applied switched
   it "begins only over the version it was made over, with no other build and no more boundary changes held than leave the candidate its room" $ do
     (run, entries) ← threeStacks
     (work, _) ← stagedWork run entries
@@ -502,19 +689,43 @@ functionSpec = describe "certified replacements through the page-resident store:
     beginning standardBounds begun current `shouldBe` Right (Refused (Capacity BuildActive))
     -- a work no page could hold is that before it is stale
     beginning standardBounds begun (forgedFunctionWork work (functionControl work) [OutputRecord (KeyArea (tile 0 0 0)) Nothing]) `shouldBe` Right (Refused (Invalid Plan.UnsupportedRecordKind))
+    -- a second request is answered by its cells first, and only one that needs a build waits for the one there is
+    let env = runEnv run
+        second f = asking env begun (map f entries)
+    [second id, second (\e → e {replaceFinal = replaceObserved e}), second (\e → e {replaceObserved = stone})] `shouldBe` map Right [PlacedBy (Refused (Capacity BuildActive)), PlacedBy NoWork, PlacedStale]
+    -- more held than the work begins over and no more than an edit does: other maintenance leaves them, and the request's own folds them
+    crowded ← must (pressed (> functionHeldCap) h) >>= reclaimed
+    (rHeld (storeRoots (hStore crowded)) > functionHeldCap, upkeepOwed (hStore crowded), functionReady (hStore crowded)) `shouldBe` (True, False, False)
+    drivenTo crowded (P.functionPlanner env (hStore crowded) entries) (\case P.NeedMaintenance → True; _ → False)
+    let room n x
+          | functionReady (hStore x) = Right x
+          | n > (40 ∷ Int) = Left "no maintenance made room"
+          | otherwise = driven x (P.functionRoomPlanner (hStore x)) >>= \case P.Ready p → committing x (Right (Planned p)) >>= room (n + 1); _ → Left "no maintenance was planned"
+    ready ← must (room 0 crowded)
+    heldThen ← must (storeRecords crowded)
+    must (compareRecords heldThen ready)
+    _ ← must (builtFor env ready entries)
+    -- a step that would leave too few versions to end the build and give its pages back is not planned, and the end still is
+    let late x = x {hStore = modifyRoots (\r → r {rVersion = maxBound - 100}) (hStore x)}
+        spent = \case P.Refuse (Invalid Plan.RevisionArithmetic) _ → True; _ → False
+    drivenTo (late h) (P.functionPlanner env (hStore (late h)) entries) (spent)
+    drivenTo (late begun) (P.functionBuildPlanner env (hStore (late begun))) (spent)
+    drivenTo (late begun) (P.abandonPlanner (hStore (late begun))) (\case P.Ready _ → True; _ → False)
   it "refuses stored work that contradicts the roots, the base or itself, and waits for a page of it that is not there" $ do
     (run, entries) ← threeStacks
     (work, _) ← stagedWork run entries
+    heldBefore ← Map.fromList <$> must (storeRecords (runH run))
     h ← must (committing (runH run) (beginning standardBounds (runH run) work))
     root ← maybe (fail "no work tree") pure (rWork (storeRoots (hStore h)))
     let ident = hIdent h
+        env = runEnv run
         stored = entriesOfWork ident
         forged es = must (forgePage h root (Page TreeWork 0 root (Leaf es)))
         digested w = checksummed ident w (functionTakes w)
         oneFill body = if body == BodyExact (mixedCorners 3) then BodyExact (mixedCorners 4) else body
         retaken f w = forgedFunctionWork w (functionControl w) (f (functionTakes w))
         refilled = retaken $ \os → [case o of OutputRecord k (Just (RecRunWith hi v)) → OutputRecord k (Just (RecRunWith hi v {rvBody = oneFill (rvBody v)})); _ → o | o ← os]
-        asking = recontrolled $ \x → x {functionRequest = [if replaceFinal e == mixedCorners 3 then e {replaceFinal = mixedCorners 4} else e | e ← functionRequest x]}
+        reasked = recontrolled $ \x → x {functionRequest = [if replaceFinal e == mixedCorners 3 then e {replaceFinal = mixedCorners 4} else e | e ← functionRequest x]}
         Revision now = authContent (hAuthority (storeHeader (hStore h)))
         -- the run that opens a void at (15, 16, 5), and the work with it changed and every checksum of its own made to agree
         column = either (error . show) id (mkColumn 15 16)
@@ -524,12 +735,12 @@ functionSpec = describe "certified replacements through the page-resident store:
     refilled work `shouldNotBe` work
     lookup opens [(k, r) | OutputRecord k r ← functionTakes work] `shouldBe` Just (Just (RecRunWith 6 (RunValue BodySource (Just (BornNode (Revision (now + 1)) (tile 15 16 5))))))
     -- as it was written, it is taken
-    forged plain >>= \x → taking standardBounds x work `shouldSatisfy` (\case Right (Planned _) → True; _ → False)
+    forged plain >>= \x → taking env standardBounds x `shouldSatisfy` (\case Right (Planned _) → True; _ → False)
     forM_
-      [ ("a request one fill from the roots' copy", stored (asking work))
+      [ ("a request one fill from the roots' copy", stored (reasked work))
       , ("an output one fill from the request", stored (refilled work))
       , ("the same, its checksum made to agree", stored (digested (refilled work)))
-      , ("both, which agree with each other and not with the roots", stored (digested (refilled (asking work))))
+      , ("both, which agree with each other and not with the roots", stored (digested (refilled (reasked work))))
       , ("another base", stored (recontrolled (\x → x {functionBase = (functionBase x) {authContent = Revision 77}}) work))
       , ("another change in retained bytes", stored (recontrolled (\x → x {functionGrown = functionGrown x + 1}) work))
       , ("knowledge it does not change", stored (recontrolled (\x → x {functionKnown = not (functionKnown x)}) work))
@@ -547,30 +758,76 @@ functionSpec = describe "certified replacements through the page-resident store:
       , ("the outputs begun before the clears", stored (recontrolled (\x → x {functionStage = WritingOutput 0}) work))
       , ("a clear past the runs", stored (recontrolled (\x → x {functionStage = ClearingRun 14}) work))
       ]
-      $ \(what, es) → forged es >>= \x → (what, taking standardBounds x work) `shouldBe` (what ∷ String, Right contradiction)
+      $ \(what, es) → forged es >>= \x → (what, taking env standardBounds x) `shouldBe` (what ∷ String, Right contradiction)
     -- nor is it taken from another place than the last step left it at, once it is part way or whole: behind it, or past an obligation
-    steps ← must (stepsOf h work)
+    steps ← must (stepsOf env h)
     let places = map (\n → recontrolled (\x → x {functionStage = n}) work) [ClearingRun 0, WritingOutput 0, WritingOutput (length (functionTakes work) - 1), FunctionComplete]
     forM_ [(n, steps !! n, w) | n ← [length steps `div` 2, length steps - 1], w ← places] $ \(n, at, w) → do
       top ← maybe (fail "no work tree") pure (rWork (storeRoots (hStore at)))
       moved ← must (forgePage at top (Page TreeWork 0 top (Leaf (stored w))))
       let itsOwn = n == length steps - 1 && functionStage (functionControl w) == FunctionComplete
-      (n, functionStage (functionControl w), taking standardBounds moved work) `shouldBe` (n, functionStage (functionControl w), Right (if itsOwn then NoWork else contradiction))
+      (n, functionStage (functionControl w), switchedOr (taking env standardBounds moved)) `shouldBe` (n, functionStage (functionControl w), if itsOwn then Nothing else Just (Right contradiction))
+    -- with every checksum in order, the roots' among them, the switch still compares: the work with what
+    -- the request makes, nothing left out of it, the outputs with the candidate, the fills with the request, and a cell left to the ground with the ground
+    let complete = last steps
+        finished = recontrolled (\x → x {functionStage = FunctionComplete})
+        -- the finished work without the last output of a kind, which the candidate holds: its counts, its bytes and its checksums are those
+        -- of the outputs that are left
+        without kind =
+          let outputs = functionTakes work
+              (at, gone) = maximumBy (\(i, _) (j, _) → compare i j) [(i, o) | (i, o) ← zip [0 ∷ Int ..] outputs, kind o]
+              bytes = \case
+                OutputRecord key record → maybe 0 (entryBytes key) record - maybe 0 (entryBytes key) (Map.lookup key heldBefore)
+                OutputMark _ → 0
+           in recontrolled (\x → x {functionGrown = functionGrown x - bytes gone}) (digested (finished (retaken (const [o | (i, o) ← zip [0 ..] outputs, i /= at]) work)))
+        moving = retaken (map (\case OutputRecord k@(KeyTodo _) (Just (RecTodo (Todo at _))) → OutputRecord k (Just (RecTodo (Todo at 2))); o → o))
+    dug ← foldM (\r t' → must (removeCell r t')) (openRun yardGround) [tile 15 15 3, tile 16 15 3]
+    let filling = [entry yardGround (overlayOfRef (runRef dug)) t' stone | t' ← [tile 15 15 3, tile 16 15 3, tile 15 16 3]]
+        another = recontrolled (\x → x {functionRequest = [if replaceTile e == tile 15 15 3 then e {replaceFinal = slab} else e | e ← functionRequest x]})
+    (restoring, _) ← stagedWork dug filling
+    restored ← last <$> must (begunFor (runEnv dug) (runH dug) filling >>= stepsOf (runEnv dug))
+    forM_
+      [ ("as it is" ∷ String, complete, finished work, Nothing)
+      , ("complete before an output is taken", h, finished work, Just (Right contradiction))
+      , ("an obligation left out", complete, without (\case OutputRecord (KeyTodo _) _ → True; _ → False), Just (Right contradiction))
+      , ("a run left out", complete, without (\case OutputRecord (KeyRun col lo) _ → all (\e → let TileCoord x y z = replaceTile e in (col, lo) /= (Column x y, axisValue z)) entries; _ → False), Just (Right contradiction))
+      , ("a region's mark left out", complete, without (\case OutputMark _ → True; _ → False), Just (Right contradiction))
+      , ("a change of knowledge the request does not make", complete, recontrolled (\x → x {functionKnown = not (functionKnown x)}) (finished work), Just (Right contradiction))
+      , ("another obligation than the candidate's", complete, digested (moving (finished work)), Just (Right contradiction))
+      , ("another change in retained bytes", complete, recontrolled (\x → x {functionGrown = functionGrown x + 1}) (finished work), Just (Right contradiction))
+      , ("a fill the request does not ask for", complete, digested (refilled (finished work)), Just (Right contradiction))
+      , ("given back to the ground, as it is", restored, finished restoring, Nothing)
+      , ("another cell than the ground's", restored, another (finished restoring), Just (Right contradiction))
+      ]
+      $ \(what, at, w, answer) → must (installed w at) >>= \x → (what, switchedOr (taking env standardBounds x)) `shouldBe` (what, answer)
     -- a page of it that is not held is asked for
-    planFunctionTake standardBounds (hStore h) (storeWindow (hStore h)) `shouldBe` Plan.Pending root
+    stepOf env standardBounds h (storeWindow (hStore h)) `shouldBe` Plan.Pending root
     -- the recipe's steps refuse function ground before they read a record of it
     let recipe w = case planBuildStep (runEnv run) (hStore h) w of BuildBy p → p; other → error (show other)
     (\(p, _, _) → p) <$> fillWith h recipe `shouldBe` Right (Refused (Integrity (Plan.DiscoveryCorrupt RecipeOnly)))
     liveOf h `shouldBe` True
-  it "refuses a step the disk has no room for with its candidate as it was, and the work can still be ended" $ do
+  it "ends at a step the disk has no room for, with a plan that writes no page, and gives back what it made" $ do
     (run, entries) ← threeStacks
-    (work, _) ← stagedWork run entries
-    begun ← must (committing (runH run) (beginning standardBounds (runH run) work))
-    -- the used space reaches the reserve: every page past it is the maintenance's
-    let full = begun {hStore = modifyRoots (\r → let more = cfgUsablePages (hCfg begun) - reservePages - rHw r in r {rHw = rHw r + more, rRetiredPages = rRetiredPages r, rLivePages = rLivePages r + more}) (hStore begun)}
-    taking standardBounds full work `shouldSatisfy` (\case Right (Refused (Capacity (DiskFull {}))) → True; _ → False)
-    ended ← must ((\(p, _, _) → p) <$> fillWith full (planAbandon (hStore full)))
-    ended `shouldSatisfy` (\case Planned _ → True; _ → False)
+    let env = runEnv run
+    held0 ← must (storeRecords (runH run))
+    begun ← must (begunFor env (runH run) entries)
+    part ← (!! 5) <$> must (stepsOf env begun)
+    -- the used space passes the reserve by a page, the free extents counted: every page left is the maintenance's
+    let more = cfgUsablePages (hCfg part) - reservePages + rFreePages (storeRoots (hStore part)) + 1 - rHw (storeRoots (hStore part))
+        using f x = x {hStore = modifyRoots (\r → r {rHw = f (rHw r) more, rLivePages = f (rLivePages r) more}) (hStore x)}
+        full = using (+) part
+    drivenTo full (P.functionBuildPlanner env (hStore full)) (\case P.Refuse (Capacity (DiskFull {})) _ → True; _ → False)
+    (_, win, _) ← must (fillWith full (stepOf env standardBounds full))
+    end ← case planFunctionStep env (hStore full) win of
+      BuildExhausted (DiskFull {}) (Planned p) → pure p
+      other → fail (take 300 (show other))
+    plPages end `shouldBe` []
+    ended ← must (commitPlan full end)
+    must (compareRecords held0 ended)
+    -- the pages the forgery used are free again, and the build's own go back
+    clean ← reclaimed (using (-) ended)
+    rPrivate (storeRoots (hStore clean)) `shouldBe` NoBuild
+    must (compareRecords held0 clean)
 
 -- | The overlay a reference's runs make: exact cells and tagged runs together.
 overlayOfRef ∷ Retained → Changes
@@ -646,7 +903,7 @@ boundsSpec = describe "the joint edit's bounds, counted from the one explicit-ed
         units =
           [ ("begin", unit bookkeepingReserve (functionFragments + outputs) reads')
           , ("take", unit (made + bookkeepingReserve) (2 + functionFragments + made + replaced) 1)
-          , ("switch", unit 0 0 60)
+          , ("switch", unit 0 0 reads')
           , ("abandon", unit 0 0 0)
           , ("reclaim", unit bookkeepingReserve 1 0)
           ]
@@ -657,6 +914,14 @@ boundsSpec = describe "the joint edit's bounds, counted from the one explicit-ed
     -- a step's boundaries of leaves: two for each of the work tree's and for the output's own key, and the allocator's
     let bound n = memoBaseBytes + memoListCellBytes + 2 * memoBoundBytes n
     (2 * leaves + 2) * bound 64 + 48 * bound 8 `shouldSatisfy` (<= maxMemoBytes)
+    -- what the switch holds at once: the read pages staging may leave in the window, past which it hands its facts on and is planned again; the
+    -- work; for each cell its run keys in the candidate, which lie beside one another in a column, so the path to them and three leaves more, and
+    -- the run after the cell's; for each cell its obligation and the mark of its region, a path each below the root; and the leaf of held changes
+    let below = heightMost - 1
+        beside = heightMost + 3 * below
+        switchPages = Plan.bdReadResidue standardBounds + workPages + 3 * (beside + below) + 2 * (1 + 3 * below) + 1
+    printLine ("THREE CELLS switch at the tallest: " <> show switchPages <> " pages, " <> show (switchPages * windowPageBytes) <> " of " <> show maxWindowBytes <> " B, " <> show (Plan.bdReadResidue standardBounds) <> " of them staging's")
+    (switchPages <= maxWindowPages, switchPages * windowPageBytes <= maxWindowBytes) `shouldBe` (True, True)
     -- the changes of the boundaries the records of three cells make, beside the most held when the work begins
     functionHeldCap + 14 * records `shouldSatisfy` (<= maxPendingEntries)
     -- the smallest arena holds the work beside its reserve: every page made until the switch, the work tree and a step's own claim
@@ -673,13 +938,8 @@ boundsSpec = describe "the joint edit's bounds, counted from the one explicit-ed
     noTail ← must (noTailWithOldLeaves TreeRuns 20 loaded)
     (pinned, _) ← must (withPins (\i → (runKey (toInteger (500 + 3 * i)) (toInteger (7 * i)) 10, runRec 30)) 16 noTail)
     let heldOf = rHeld . storeRoots . hStore
-        pressed h i
-          | i > (40 ∷ Integer) = Left "the held changes never came near the most the work begins over"
-          | heldOf h <= functionHeldCap, heldOf h + 4 > functionHeldCap = Right h
-          | otherwise = commitDelta h Plan.Ordinary (deltaFor (hStore h) True False 1 [(runKey (900 + i) (300 + i) (1000 + 7 * i), Just (runRec (1003 + 7 * i)))]) >>= \case
-              (h', Committed _) → pressed h' (i + 1)
-              (_, other) → Left ("held: " <> show other)
-    h ← must (pressed pinned 0)
+        env = runEnv run
+    h ← must (pressed (\n → n <= functionHeldCap && n + 4 > functionHeldCap) pinned)
     here ← must (stagingWork (runEnv run) h entries) >>= either (fail . show) pure
     let plannedOf what = \case
           Planned p → pure p
@@ -691,13 +951,13 @@ boundsSpec = describe "the joint edit's bounds, counted from the one explicit-ed
           (what, plan standardBounds {bdRamBytes = need - 1}) `shouldBe` (what, Right (Refused (Capacity (TxnRamExceeded need (need - 1)))))
           pure p
         isPlan = \case Planned _ → True; _ → False
-        takeAll x acc = must (taking standardBounds x here) >>= \case
-          NoWork → pure (x, acc)
+        takeAll x acc = must (taking env standardBounds x) >>= \case
+          Planned p | effTerrain (plEffects p) → pure (x, acc)
           planned → plannedOf "take" planned >>= \p → must (commitPlan x p) >>= \x' → takeAll x' ((x, plMeasure p) : acc)
     p0 ← charged "begin" (\b → beginning b h here)
     begun ← must (commitPlan h p0)
     (complete, ms) ← takeAll begun []
-    p1 ← charged "switch" (\b → switching b complete here)
+    p1 ← charged "switch" (\b → taking env b complete)
     switched ← must (committing complete (Right (Planned p1)))
     ended ← must (committing complete ((\(p, _, _) → p) <$> fillWith complete (planAbandon (hStore complete))))
     forM_ [("switched", switched), ("ended", ended)] $ \(what, x) → do
@@ -706,15 +966,30 @@ boundsSpec = describe "the joint edit's bounds, counted from the one explicit-ed
     -- the widest step again through smaller windows: it goes on from checkpoints that carry the facts it has proven, to the same roots, until
     -- what it must hold at once does not fit, which is the typed refusal
     let (wide, widest) = maximumBy (comparing (mWindowPages . snd)) ms
-        through' n = (\(p, _, _, cps) → (p, cps)) <$> fillCounting wide (storeWindow (hStore wide)) (planFunctionTake standardBounds {bdWindowPages = n, bdWindowBytes = n * windowPageBytes} (hStore wide))
+        within n = standardBounds {bdWindowPages = n, bdWindowBytes = n * windowPageBytes}
+        through' n = (\(p, _, _, cps) → (p, cps)) <$> fillCounting wide (storeWindow (hStore wide)) (stepOf env (within n) wide)
+        beginThrough n = (\(p, _, _, cps) → (p, cps)) <$> fillCounting h (storeWindow (hStore h)) (\win → case planFunctionWith (within n) env (hStore h) win entries of PlacedBy p → p; _ → NoWork)
         -- between a window that does not hold the step and one that does
-        narrowed no yes
+        narrowed run' no yes
           | yes - no <= 1 = pure (no, yes)
-          | otherwise = let n = (no + yes) `div` 2 in must (through' n) >>= \case
-              (Planned _, _) → narrowed no n
-              _ → narrowed n yes
-    p ← charged "take" (\b → taking b wide here)
-    (tooFew, least) ← narrowed 0 (mWindowPages widest)
+          | otherwise = let n = (no + yes) `div` 2 in must (run' n) >>= \case
+              (Planned _, _) → narrowed run' no n
+              _ → narrowed run' n yes
+    p ← charged "take" (\b → taking env b wide)
+    -- a beginning whose window fills while it stages hands on what it read, and plans the same work
+    (_, leastBegin) ← narrowed beginThrough 0 (mWindowPages (plMeasure p0))
+    (begins, cpsBegin) ← must (beginThrough leastBegin)
+    pBegin ← plannedOf "the beginning through the smallest window" begins
+    printLine ("THREE CELLS begin window: least " <> show leastBegin <> " of " <> show (mWindowPages (plMeasure p0)) <> " pages, " <> show cpsBegin <> " checkpoints")
+    (plNext pBegin == plNext p0, cpsBegin > 0) `shouldBe` (True, True)
+    -- the switch stages the request again, and hands on what it read the same way
+    let switchThrough n = (\(p', _, _, cps) → (p', cps)) <$> fillCounting complete (storeWindow (hStore complete)) (stepOf env (within n) complete)
+    (_, leastSwitch) ← narrowed switchThrough 0 (mWindowPages (plMeasure p1))
+    (switches, cpsSwitch) ← must (switchThrough leastSwitch)
+    pSwitch ← plannedOf "the switch through the smallest window" switches
+    printLine ("THREE CELLS switch window: least " <> show leastSwitch <> " of " <> show (mWindowPages (plMeasure p1)) <> " pages, " <> show cpsSwitch <> " checkpoints")
+    (plNext pSwitch == plNext p1, cpsSwitch > 0) `shouldBe` (True, True)
+    (tooFew, least) ← narrowed through' 0 (mWindowPages widest)
     (smallest, cps) ← must (through' least)
     p' ← plannedOf "the smallest window" smallest
     printLine ("THREE CELLS window: least " <> show least <> " of " <> show (mWindowPages widest) <> " pages, " <> show cps <> " checkpoints")
@@ -722,6 +997,9 @@ boundsSpec = describe "the joint edit's bounds, counted from the one explicit-ed
     (past, _) ← must (through' tooFew)
     past `shouldSatisfy` (\case Refused (Capacity (WindowExceeded _ _)) → True; Refused (Capacity (WindowBytesExceeded _ _)) → True; _ → False)
     let most f = maximum (map (f . snd) ms)
+        ofSwitch = plMeasure p1
+        chargeOf = mRam ofSwitch
+    printLine ("THREE CELLS switch: window " <> show (mWindowPages ofSwitch) <> " pages, facts " <> show (mFactBytes ofSwitch) <> " B, by component " <> show [f chargeOf | f ← [Plan.ramIoBuffers, Plan.ramDecodedCopies, Plan.ramKeys, Plan.ramScratch, Plan.ramPagePins, Plan.ramRootControl, Plan.ramContinuation]])
     printLine ("THREE CELLS real: heights " <> show [heightOf h t | t ← [TreeRuns, TreeLinks, TreeTodo, TreeFree]] <> ", held " <> show (heldOf h) <> ", begin " <> show (mPagesWritten (plMeasure p0), ramTotal (mRam (plMeasure p0))) <> ", most of a take " <> show (most mPagesWritten, most (ramTotal . mRam), most mWindowPages) <> ", switch " <> show (mPagesWritten (plMeasure p1), ramTotal (mRam (plMeasure p1))))
     (mPagesWritten (plMeasure p0) <= bookkeepingReserve, most mPagesWritten <= 18 + bookkeepingReserve, mPagesWritten (plMeasure p1)) `shouldBe` (True, True, 0)
   it "refuses with the typed disk-allowance and retirement-backlog results, each leaving the committed root, the pending work and a pinned reader's answers as they were" $ do

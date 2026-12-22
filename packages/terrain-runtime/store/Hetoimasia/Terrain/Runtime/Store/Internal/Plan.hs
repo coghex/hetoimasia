@@ -314,8 +314,8 @@ data Planned
     -- that cannot hold the plan's edit and one proof is the typed 'WindowExceeded', never a checkpoint.
     Checkpoint !Facts
   | -- | The plan reached a chunk of a function source's ground the environment was not given: supply that region's chunk
-    -- ('Hetoimasia.Terrain.Discovery.withChunk') and plan again. Nothing was planned or claimed, and the store and the window are
-    -- as they were. Every planner answers so where the model suspends on a chunk, whatever the plan.
+    -- ('Hetoimasia.Terrain.Discovery.withChunk') and plan again, with every chunk an earlier answer named beside it. Nothing was planned
+    -- or claimed, and the store and the window are as they were. Every planner answers so where the model suspends on a chunk, whatever the plan.
     ChunkNeeded !RegionCoord
   | Refused !PlanRefusal
   deriving stock (Eq, Show)
@@ -1500,10 +1500,11 @@ data Duty
   deriving stock (Eq, Show)
 
 -- | What maintenance has to do, first things first: the one definition both of whether it is owed and of what it plans next. A loose list past
--- its soft cap is drained before a build's pages are added to it; a fold takes at least what it adds.
-maintenanceDuties ∷ Roots → [Pins] → [Duty]
-maintenanceDuties roots pins =
-  [FoldChanges next | rHeld roots > pendingSoftCap, not building, Just next ← [nextAuthority (hAuthority (rHeader roots)) False False]]
+-- its soft cap is drained before a build's pages are added to it; a fold takes at least what it adds. The first argument is the most boundary
+-- changes that may stay held: 'pendingSoftCap', or 'functionHeldCap' where three cells of function ground wait to begin.
+maintenanceDuties ∷ Int → Roots → [Pins] → [Duty]
+maintenanceDuties most roots pins =
+  [FoldChanges next | rHeld roots > most, not building, Just next ← [nextAuthority (hAuthority (rHeader roots)) False False]]
     ++ [SpillLoose | length (rLoose roots) > looseSoftCap]
     ++ case rPrivate roots of
       Discarded → [GiveBack PageMade]
@@ -1517,8 +1518,8 @@ maintenanceDuties roots pins =
 
 -- | Plan one maintenance transaction: the first duty. A fold the retirement backlog has no room for waits for a reclamation, as an edit does.
 -- With no duty the retirement tree is still looked at, so one that holds an entry the roots do not count is found.
-planMaintenancePinned ∷ Bounds → StoreConfig → StoreIdentity → Roots → [Pins] → Window → Planned
-planMaintenancePinned bounds cfg ident roots pins win0 = case listToMaybe (maintenanceDuties roots pins) of
+planMaintenancePinned ∷ Bounds → Int → StoreConfig → StoreIdentity → Roots → [Pins] → Window → Planned
+planMaintenancePinned bounds most cfg ident roots pins win0 = case listToMaybe (maintenanceDuties most roots pins) of
   Just (FoldChanges next) → case smaller (folded next) of
     Refused (Capacity (RetirementBacklog _ _)) → reclaim
     planned → planned
