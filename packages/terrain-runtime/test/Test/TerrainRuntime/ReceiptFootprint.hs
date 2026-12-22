@@ -87,7 +87,7 @@ spec = describe "An arena's full receipt table, measured" $ do
       forM_ waiting $ \request → cancel svc request >>= (`shouldBe` CancelWon)
       -- cancelled with no preparation running, they leave nothing in either record
       atomically (inspectReceiptsSTM svc lease) >>= (`shouldBe` Just (0, 0))
-      atomically (mapM (fmap isJust . inspectRequestSTM svc) waiting) >>= (`shouldBe` map (const False) waiting)
+      atomically (mapM (fmap length . inspectRequestEntrySTM svc) waiting) >>= (`shouldBe` map (const 0) waiting)
       waitingEdits <$> inspectModel svc >>= (`shouldBe` [])
       -- and every slot settled
       forM_ rows $ \n → void (okOf (replaceAt svc lease (identity n) (asked (revision + fromInteger n) n (largest 1) (largest 2))) >>= await svc >>= expectSuccess)
@@ -190,23 +190,23 @@ spec = describe "An arena's full receipt table, measured" $ do
             ]
       forM_ (zip [100, 102 ..] edits) $ \(n, (label, stated, andStaged, ask ∷ Integer → Endpoint → ArenaView → IO (Either Refused Request))) → do
         arena ← inspectArena svc lease >>= maybe (fail "the arena is not live") pure
-        let table = inspectReceiptTableSTM svc lease >>= maybe retry pure
         gate ← newGate
-        atomically (writeTVar held (Just gate))
         host ← newHost False
-        request ← okOf (ask n (hostEndpoint svc Nothing host) arena)
-        (`finally` openGate gate) $ do
+        -- the gate is opened however this ends: the owner held at it would keep the service from ending
+        request ← (`finally` (atomically (writeTVar held Nothing) >> openGate gate)) $ do
+          atomically (writeTVar held (Just gate))
+          request ← okOf (ask n (hostEndpoint svc Nothing host) arena)
           awaitReached gate
           -- its preparation runs, and nothing is staged
-          (whole, receipts, model) ← atomically ((,,) <$> (inspectRequestSTM svc request >>= maybe retry (pure . snd)) <*> table <*> inspectModelSTM svc)
-          record ← evaluate whole
-          holdBoth (label <> ", admitted") (statedAdmitted stated) (statedNodes stated) 0 record receipts model
-          -- cancelled: the service keeps this same record behind the preparation, its receipt slot given back, and the model its own
+          atomically (recordsSTM svc lease request) >>= holdBoth (label <> ", admitted") (statedAdmitted stated) (statedNodes stated) 0
+          -- cancelled: the service keeps the record behind the preparation, its receipt slot given back, and the model its own
           cancel svc request >>= (`shouldBe` CancelWon)
-          (receipts', model') ← atomically ((,) <$> table <*> inspectModelSTM svc)
-          holdBoth (label <> ", cancelled") (statedCancelled stated) (statedNodes stated) 0 record receipts' model'
-          atomically (writeTVar held Nothing)
+          isJust <$> atomically (inspectRequestSTM svc request) >>= (`shouldBe` False)
+          atomically (recordsSTM svc lease request) >>= holdBoth (label <> ", cancelled") (statedCancelled stated) (statedNodes stated) 0
+          pure request
+        -- and at the owner's safe point both are gone
         waitFor (inspectModelSTM svc >>= check . null . waitingEdits)
+        length <$> atomically (inspectRequestEntrySTM svc request) >>= (`shouldBe` 0)
         when andStaged $ do
           staged ← okOf (ask (n + 1) (hostEndpoint svc Nothing host) arena)
           measureStaged svc lease label stated 0 staged
@@ -320,12 +320,18 @@ waitingEdits model = [requestId info | info ← modelRequests model, requestRemo
 -- | Both records of a staged edit, the nth of those waiting, are within what is stated. Read with the edit staged, never while it is
 -- prepared again.
 measureStaged ∷ Service → ArenaLease → String → Stated → Int → Request → IO ()
-measureStaged svc lease label stated nth request = do
-  (whole, table, model) ← waitFor $ do
-    stagedEditEffect svc request >>= check . isJust
-    (,,) <$> (inspectRequestSTM svc request >>= maybe retry (pure . snd)) <*> (inspectReceiptTableSTM svc lease >>= maybe retry pure) <*> inspectModelSTM svc
-  record ← evaluate whole
-  holdBoth (label <> ", staged") (statedStaged stated) (statedNodes stated) nth record table model
+measureStaged svc lease label stated nth request =
+  waitFor ((stagedEditEffect svc request >>= check . isJust) >> recordsSTM svc lease request)
+    >>= holdBoth (label <> ", staged") (statedStaged stated) (statedNodes stated) nth
+
+-- | One reading of what a request's records are measured from: the service's own entry of it, live or behind its preparation, the
+-- arena's receipt table, and the accounting model.
+recordsSTM ∷ Service → ArenaLease → Request → STM (Any, [Any], Any, Model)
+recordsSTM svc lease request = do
+  entry ← inspectRequestEntrySTM svc request
+  table ← inspectReceiptTableSTM svc lease >>= maybe (throwSTM (userError "no receipt table")) pure
+  model ← inspectModelSTM svc
+  pure (unsafeCoerce entry, map unsafeCoerce (Map.elems entry), unsafeCoerce table, model)
 
 -- | The two records of the nth waiting edit, walked in turn after one collection with every closure they share counted once, are
 -- within these figures, and nothing of them is unevaluated. Counted: the service's record; the model's request with its reservation
@@ -333,19 +339,19 @@ measureStaged svc lease label stated nth request = do
 -- Not counted, since another charge pays for them: what the arena's receipt table still holds (the packed request and operation
 -- identity, while the edit has its slot), the regions' own records, jobs, and what the preparation decodes and builds. Nor are the
 -- constructors a whole program shares, small integers (a coverage's are at most 32) among them.
-holdBoth ∷ String → Int → Int → Int → record → table → Model → IO ()
-holdBoth label records nodes nth record table model = do
+holdBoth ∷ String → Int → Int → Int → (Any, [Any], Any, Model) → IO ()
+holdBoth label records nodes nth (entry, held, table, model) = do
+  length held `shouldBe` 1
   rid ← case drop nth (waitingEdits model) of
     found : _ → pure found
     [] → fail "the model holds no such edit"
   let (requests, interests) = modelRequestRecord rid model
-  receipts ← evaluate table
+  record ← mapM evaluate held
   request ← mapM evaluate (Map.elems requests)
   interest ← mapM evaluate (concatMap Map.elems interests)
-  entry ← evaluate (Map.singleton rid record)
-  let own = root record : map root request <> map root interest
-      entries = root entry : root requests : map root interests
-  measured ← retainedInTurn (["Tip", "True", "I#"] <> shared) (root receipts : own <> entries)
+  let own = record <> map root request <> map root interest
+      entries = entry : root requests : map root interests
+  measured ← retainedInTurn (["Tip", "True", "I#"] <> shared) (table : own <> entries)
   let (ofOwn, ofEntries) = splitAt (length own) (drop 1 measured)
       bytes = sum . map retBytes
   putStrLn ("      " <> label <> ": " <> show (bytes ofOwn) <> " bytes in both records, " <> show (bytes ofEntries) <> " of map nodes and keys")
