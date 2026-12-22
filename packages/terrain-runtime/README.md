@@ -457,8 +457,8 @@ arena's, in its order, and these differences (WGS-5 and WGS-34):
   levels, whatever its column's sky level: a cell of open sky between them asks too, and a tile below the lowest or at or above the
   highest asks for none. A replacement's demand is its cells', each asking by the same rule; two cells of one region ask for one
   chunk. The asks go to the model at admission and wherever the edit is admitted again, and the whole demand is admitted or refused at
-  once; an edit that asks and writes more cells than the limits hold with their chunks (`limitEditChunkCells`, two under the default
-  configuration) is `RefusedInvalid` and creates nothing.
+  once; an edit that asks and writes more cells than the limits hold with their chunks (`limitEditChunkCells`, three under the default
+  configuration, where a request holds at most two) is `RefusedInvalid` and creates nothing.
 * **A replacement's checks.** Before admission they are a recipe arena's, in its order: the receipt table; for a free identity, that
   the request is well formed, its final materials checked against those the generator declares; `EditTooLarge` by its shape changes;
   a free receipt slot. Replay, an identity conflict, a busy table, a stale view, cancellation, acknowledgment and what a receipt
@@ -1616,7 +1616,7 @@ mark of the region of each cell its candidate changes (a pair's one or two) and 
 `maxEditWrites` (10) and `maxEditReads`; a sealing replacement writes its marks into its private candidate at its first step. No other
 transaction writes or deletes one.
 
-`planReplacement` plans the replacement of one or two observed cells by their exact final cells as one candidate, in one transaction, so one
+`planReplacement` plans the replacement of one or two observed cells (`maxPlannedCells`; more is `PlacedInvalid`, over a function source too, whose staging takes three) by their exact final cells as one candidate, in one transaction, so one
 committed version carries the pair and no pinned reader sees half of it. It resolves both entries against one committed version, decides the local
 detour test and answers `PlacedMaySeal` for a matched request that adds solid and fails it: nothing was planned, no page was claimed, the root, the
 pending work and the cells are as they were, and the answer is distinct from `NoWork` (a request that changes no cell), from `PlacedStale` and
