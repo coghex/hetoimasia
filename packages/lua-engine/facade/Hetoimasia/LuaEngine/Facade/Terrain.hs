@@ -27,7 +27,7 @@
 -- schema lacks, before admission, and nothing maps it to a corner mask; a layer or patch value that supplies no @corner_mask@, a narrowing's
 -- observed solid whose @corner_mask@ is not @1..15@, a narrowing's target mask outside @0..15@, equal to the observed corners
 -- or setting a corner they do not, a replacement whose operation identity is below @1@, whose
--- incarnation or revision is negative or is missing without a pick or present with one, or whose entries are not one or two at
+-- incarnation or revision is negative or is missing without a pick or present with one, or whose entries are not one to three at
 -- distinct cells, an acknowledged operation identity below @1@, a @corner_mask@ without a @material@, an air patch
 -- value that carries a @material@ or @corner_mask@, an open's
 -- options that are not @nil@ or a record of at most @storage_bytes@, an allowance (@storage_bytes@, @grow_storage@'s @new_bytes@)
@@ -53,6 +53,7 @@ module Hetoimasia.LuaEngine.Facade.Terrain
 import qualified Data.ByteString as ByteString
 import Data.Bits (complement, (.&.))
 import Data.Int (Int64)
+import Data.List (tails)
 import Data.Maybe (isJust)
 import Data.Text (Text)
 import qualified Data.Text as Text
@@ -159,6 +160,11 @@ expectedSchema = SRecord [("material", SOptional SText), ("corner_mask", SOption
 -- error here, decided before any temporary bank is asked.
 terrainColumnLevels ∷ Int
 terrainColumnLevels = 8192
+
+-- | The most cells one replacement may name, the source among them: the service's own bound on a request. Which arena takes a third is the
+-- service's to say, as a permanent refusal of the call.
+terrainReplacementCells ∷ Int
+terrainReplacementCells = 3
 
 -- | A field a record may leave out: absent, or nil.
 optionalField ∷ Text → [(Text, Value)] → Maybe Value
@@ -334,13 +340,14 @@ decodeReplacement valid picked = \case
       (False, Just incarnation, Just revision) → Just <$> ((,) <$> counter "incarnation" incarnation <*> counter "revision" revision)
       (False, _, _) → Left "a replacement needs the observed incarnation and revision, or a pick"
     entries ← requiredField "cells" fields >>= \case
-      VList found@[_] → traverse decodeChange found
-      VList found@[_, _] → traverse decodeChange found
-      VList _ → Left "a replacement has one or two cells"
+      VList found
+        | null found || not (null (drop terrainReplacementCells found)) → Left "a replacement has one to three cells"
+        | otherwise → traverse decodeChange found
       _ → Left "cells must be a list"
-    case entries of
-      [TerrainChange a _ _, TerrainChange b _ _] | a == b → Left "a replacement names one cell twice"
-      _ → Right (TerrainReplacement operation observed entries)
+    let cells = [cell | TerrainChange cell _ _ ← entries]
+    if or [cell `elem` later | cell : later ← tails cells]
+      then Left "a replacement names one cell twice"
+      else Right (TerrainReplacement operation observed entries)
   _ → Left "a replacement must be a table"
   where
     counter name value = do

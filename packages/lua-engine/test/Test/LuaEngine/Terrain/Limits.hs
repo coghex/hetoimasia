@@ -4,20 +4,26 @@
 -- removal, an expected failure nobody reads, and the unavailable-state guard after a terrain call.
 module Test.LuaEngine.Terrain.Limits (spec) where
 
-import Control.Monad (when)
+import Control.Monad (forM_, when)
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import qualified Data.Text as Text
-import Hetoimasia.LuaEngine.Profile (fixedM1Profile)
-import Hetoimasia.Terrain.Cell (CornerFill (..), mkZRange)
+import Hetoimasia.LuaEngine.Profile (ByteLimit (CopiedValueBytes, DataBytes, MessageBytes, PrintWarnBytes, RoleFailureRecordBytes, SceneInputBytes, TracebackBytes), CountLimit (CopiedValueDepth, CopiedValueElements, SceneDepth, SceneSprites), fixedM1Profile)
+import Hetoimasia.LuaEngine.Terrain (issuePick)
+import Hetoimasia.Terrain.Cell (Cell (CornerSolid), CornerFill (..), mkMaterialId, mkZRange)
+import Hetoimasia.Terrain.Coordinate (tileCoord)
 import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec)
 import Hetoimasia.Terrain.Query (QueryLimits (..), Run (..), defaultQueryLimits)
-import Hetoimasia.Terrain.Runtime (Answer (..), ColumnAnswer (..), Config (..), Point (..), Probe (..), defaultConfig)
+import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
+import Hetoimasia.Terrain.Runtime (Answer (..), ColumnAnswer (..), Config (..), Point (..), Precondition (..), Probe (..), ReplaceAnswer (..), await, defaultConfig, inspectReceiptsSTM, replaceAt)
+import Hetoimasia.Terrain.Runtime.Receipt (ReceiptEntry (..), mkOperationId, mkReceiptRequest)
+import Hetoimasia.Terrain.Shape (mkCornerMask)
 import System.IO.Unsafe (unsafePerformIO)
 import Hetoimasia.Scripting.Lua.Scheduled (AccountingWait (AccountingComplete), awaitScheduledAccounting)
 import Test.Hspec
-import Control.Concurrent.STM (readTVar)
+import Control.Concurrent.STM (atomically, readTVar)
 import Test.Support.Bounded (bounded)
 import Test.LuaEngine.Facade.Support
+import Test.LuaEngine.Request.Profiles (bytesOf, counts)
 import Test.LuaEngine.Terrain.Support
 
 -- | One instance: fill the request bank with untaken reads and find the next call busy with exactly two values and no handle, take them
@@ -187,7 +193,7 @@ spec = describe "Terrain limits" $ do
           readIORef left `shouldReturn` []
           readIORef evaluated >>= (`shouldSatisfy` (>= 1024 + 100))
 
-  it "answers a column of 1,024 exact runs of the longest materials, and takes such contents in both cells of both sides of a pair" $
+  it "answers a column of 1,024 exact runs of the longest materials, and takes such contents on both sides of three cells" $
     -- the production settlement of a column whose every level is such a run: the probe alone states the levels, which no edit wrote
     withRigProbe (accepting defaultConfig) (ProbeWith (\_ → pure ()) id widestRuns) $ \rig → do
       _ ← openAccepting rig (arenaName rig "modules-test" "main") (widestGround 1024)
@@ -197,8 +203,8 @@ spec = describe "Terrain limits" $ do
               (exactPrelude <> ["local function bare(c, fill) local held = {} for k, v in pairs(c.corners) do held[k] = {material = v.material, fill = v.fill} end if fill then held.sw.fill = fill end return {corner_mask = c.corner_mask, corners = held} end", "local GROUND = {material = string.rep('m', 63) .. '0', corner_mask = 15}"])
               [ Step "column" "return api.terrain.column(A, {x = 0, y = 0, z_min = 0, z_max = 1024})" "local least = 1000 for _, r in ipairs(v.runs) do least = math.min(least, #exact(r)) end return #v.runs .. ' ' .. least"
               , Step "inc" "return api.terrain.incarnation(A)" "return ''"
-              , Step "pair" "local r = V.column.runs return api.terrain.replace(A, {operation = 1000, incarnation = V.inc.incarnation, revision = V.column.revision, cells = {{x = 0, y = 0, z = 0, observed = GROUND, final = bare(r[1])}, {x = 0, y = 0, z = 1, observed = GROUND, final = bare(r[2])}}})" "return tostring(v.changed)"
-              , Step "back" "local r = V.column.runs return api.terrain.replace(A, {operation = 1001, incarnation = V.inc.incarnation, revision = V.pair.revision, cells = {{x = 0, y = 0, z = 0, observed = bare(r[1]), final = bare(r[1], 7)}, {x = 0, y = 0, z = 1, observed = bare(r[2]), final = bare(r[2], 7)}}})" "return tostring(v.changed)"
+              , Step "three" "local r = V.column.runs return api.terrain.replace(A, {operation = 1000, incarnation = V.inc.incarnation, revision = V.column.revision, cells = {{x = 0, y = 0, z = 0, observed = GROUND, final = bare(r[1])}, {x = 0, y = 0, z = 1, observed = GROUND, final = bare(r[2])}, {x = 0, y = 0, z = 2, observed = GROUND, final = bare(r[3])}}})" "return tostring(v.changed)"
+              , Step "back" "local r = V.column.runs return api.terrain.replace(A, {operation = 1001, incarnation = V.inc.incarnation, revision = V.three.revision, cells = {{x = 0, y = 0, z = 0, observed = bare(r[1]), final = bare(r[1], 7)}, {x = 0, y = 0, z = 1, observed = bare(r[2]), final = bare(r[2], 7)}, {x = 0, y = 0, z = 2, observed = bare(r[3]), final = bare(r[3], 7)}}})" "return tostring(v.changed)"
               ]
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource steps)]) $ \world _ runtime →
         withFvm world runtime (presentationOver rig) $ \fvm → do
@@ -207,7 +213,48 @@ spec = describe "Terrain limits" $ do
           printed ← outLines world
           -- four names of 64 bytes, each with its corner and fill
           printed `shouldContain` ["column\tsuccess\t1024 " <> Text.pack (show (4 * (3 + 64) + 3 * 5 + 2 + 3 ∷ Int))]
-          printed `shouldContain` ["pair\tsuccess\ttrue", "back\tsuccess\ttrue"]
+          printed `shouldContain` ["three\tsuccess\ttrue", "back\tsuccess\ttrue"]
+
+  it "takes the widest three cells through a profile that carries exactly their bytes, elements and depth, with an observation or a pick, and refuses them one below any as an ordinary error that keeps nothing" $ do
+    let explicit = ("incarnation = 0, revision = 1, ", "nil") ∷ (Text.Text, Text.Text)
+        picked = ("", "TEST_PICK(1)")
+        -- the limits validation ties to the bytes of a copied value, each well within them
+        ofBytes n = bytesOf [(CopiedValueBytes, n), (DataBytes, 1024), (SceneInputBytes, 1024), (PrintWarnBytes, 1024), (MessageBytes, 256), (TracebackBytes, 256), (RoleFailureRecordBytes, 512)]
+    forM_
+      [ (explicit, ofBytes 3328, True)
+      , (explicit, ofBytes 3327, False)
+      , (picked, ofBytes 3301, True)
+      , (picked, ofBytes 3300, False)
+      , (explicit, counts [(CopiedValueElements, 109), (SceneSprites, 1)], True)
+      , (explicit, counts [(CopiedValueElements, 108), (SceneSprites, 1)], False)
+      , (explicit, counts [(CopiedValueDepth, 6), (SceneDepth, 4)], True)
+      , (explicit, counts [(CopiedValueDepth, 5), (SceneDepth, 4)], False)
+      ] $ \((observation, pick), profile, carried) →
+      withRigConfig (accepting defaultConfig) $ \rig → do
+        let service = rgService rig
+        host ← openAccepting rig (arenaName rig "modules-test" "main") (widestGround 1)
+        _ ← issuePick (rgPicks rig) "inst-1" (Precondition (ArenaId 0) (Revision 1))
+        -- the three cells already hold four corners each, so both sides of every entry are the widest
+        let ground = CornerSolid (either (error . show) id (mkMaterialId (replicate 63 'm' <> "0"))) (either (error . show) id (mkCornerMask 15))
+            entries = [ReceiptEntry (either (error . show) id (tileCoord x 0 0)) ground (widestCell FullCorner) | x ← [0, 16, 32]]
+            placing = either (error . show) id (mkReceiptRequest (ArenaId 0) (Revision 0) entries)
+        placed ← replaceAt service (hostLease host) (maybe (error "not an operation identity") id (mkOperationId 1)) placing >>= either (fail . show) pure
+        await service placed >>= either (fail . show) ((`shouldBe` True) . replacedChanged)
+        let steps =
+              stepsScript
+                (attachNamed "main")
+                [ "local function name(i) return string.rep('m', 63) .. i end"
+                , "local function wide(fill) return {corner_mask = 15, corners = {nw = {material = name(0), fill = 'full'}, ne = {material = name(1), fill = 'full'}, se = {material = name(2), fill = 'full'}, sw = {material = name(3), fill = fill}}} end"
+                , "local function cell(x) return {x = x, y = 0, z = 0, observed = wide('full'), final = wide(7)} end"
+                ]
+                [Step "widest" ("local ok, r = pcall(api.terrain.replace, A, {operation = 2, " <> observation <> "cells = {cell(0), cell(16), cell(32)}}, " <> pick <> ") if ok then return r end print('refused', string.find(tostring(r), 'busy', 1, true) == nil) return nil") "return v.revision .. ' ' .. tostring(v.changed)"]
+        withWorld profile (Layout [("lua/main.lua", scriptSource steps)]) $ \world _ runtime →
+          withFvm world runtime (presentationOver rig) $ \fvm → do
+            spawned ← spawn world fvm "modules-test" mainPath
+            untilPrintedBy world spawned "done"
+            printed ← outLines world
+            printed `shouldContain` [if carried then "widest\tsuccess\t2 true" else "refused\ttrue"]
+            atomically (inspectReceiptsSTM service (hostLease host)) `shouldReturn` Just (if carried then 2 else 1, 0)
 
   it "refuses at composition a service configured above 1,024 returned runs, so that no column of more runs can be answered" $
     refusesComposition defaultConfig {configQueryLimits = defaultQueryLimits {limitReturnedRuns = 2048}} "limitReturnedRuns"

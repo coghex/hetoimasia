@@ -737,7 +737,7 @@ data TerrainFill = TerrainFull | TerrainPartial !Int64
   deriving (Eq, Show)
 
 -- | A replacement as the facade decoded it: an operation identity of at least 1, the observation it was made under (the arena's
--- incarnation and content revision, both at least 0), and one or two changes at distinct cells. The observation is 'Nothing'
+-- incarnation and content revision, both at least 0), and one to three changes at distinct cells. The observation is 'Nothing'
 -- exactly when the call carries a pick authority, which then supplies it.
 data TerrainReplacement = TerrainReplacement
   { trOperation ∷ !Int64

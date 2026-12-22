@@ -213,7 +213,7 @@ import Hetoimasia.Terrain.Runtime
   , releaseRegionBorrowSTM
   )
 import qualified Hetoimasia.Terrain.Runtime as Terrain
-import Hetoimasia.Terrain.Runtime.Receipt (Acknowledgment (..), OperationId, ReceiptEntry (..), ReceiptRequest, mkOperationId, mkReceiptRequest, operationIdValue)
+import Hetoimasia.Terrain.Runtime.Receipt (Acknowledgment (..), OperationId, ReceiptEntry (..), ReceiptRequest, maxReceiptEntries, mkOperationId, mkReceiptRequest, operationIdValue)
 import Hetoimasia.Terrain.Runtime.Settlement
   ( Endpoint (..)
   , PreparedSettlement (..)
@@ -1219,12 +1219,15 @@ cornersOf contents =
   | (corner, material, fill) ← contentsCorners contents
   ]
 
+-- | The native entries of a replacement, and of one with more changes than a request may have only as many as show it: the native
+-- constructor refuses those, and the rest, however many there are, are never looked at.
 entriesOf ∷ TerrainReplacement → Either Text [ReceiptEntry]
-entriesOf = traverse entry . trChanges
+entriesOf = traverse entry . take (maxReceiptEntries + 1) . trChanges
   where
     entry (TerrainChange cell observed final) = ReceiptEntry <$> tileOf cell <*> cellOfEdit observed <*> cellOfEdit final
 
--- | The operation and the exact request of a replacement: its observation is the record's or the pick's, never both.
+-- | The operation and the exact request of a replacement: its observation is the record's or the pick's, never both. However the
+-- replacement was built, the native constructor bounds its cells: one to three, at distinct positions.
 replacementOf ∷ Maybe Precondition → TerrainReplacement → Either Text (OperationId, ReceiptRequest)
 replacementOf picked replacement = do
   operation ← maybe (Left "the operation identity must be at least 1") Right (mkOperationId (toInteger (trOperation replacement)))
@@ -1232,8 +1235,6 @@ replacementOf picked replacement = do
     (Just (Precondition incarnation revision), Nothing) → Right (incarnation, revision)
     (Nothing, Just (incarnation, revision)) → Right (ArenaId (fromIntegral incarnation), Revision (fromIntegral revision))
     _ → Left "a replacement takes its observation from the record or from the pick"
-  -- the engine takes three cells of some arenas; a script's replacement, however it was built, has two at most
-  if null (drop 2 (trChanges replacement)) then Right () else Left "a replacement has one or two cells"
   entries ← entriesOf replacement
   request ← either (\why → Left (Text.pack (show why))) Right (mkReceiptRequest incarnation revision entries)
   Right (operation, request)
