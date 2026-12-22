@@ -591,7 +591,8 @@ data Placed
     PlacedMaySeal
   | -- | An observed cell is not the cell the committed records resolve: nothing was planned.
     PlacedStale
-  | -- | The request is malformed (a cell the source cannot hold, a duplicate position, an empty request): nothing was planned.
+  | -- | The request is malformed (a cell the source cannot hold, a duplicate position, an empty request) or names more than
+    -- 'maxPlannedCells' cells: nothing was planned.
     PlacedInvalid
   | -- | Everything else, as every planner reports it: a plan, no work (the request changes nothing), a page to fetch, a
     -- checkpoint, or a typed refusal (capacity, integrity, stale window).
@@ -608,7 +609,8 @@ planReplacement = planReplacementWith standardBounds
 -- | 'planReplacement' under given bounds.
 planReplacementWith ∷ Bounds → Env → Store → Window → [CellReplacement] → Placed
 planReplacementWith bounds env s win0 entries = inPhase s win0 $ \phase@(_, _, prov) →
-  case stageReplacementTraced env (rHeader (sRoots s)) prov (readCapped bounds (editAllowance env)) entries of
+  -- the staging of a function source takes three cells; the bounds of a transaction are a pair's
+  if not (null (drop maxPlannedCells entries)) then PlacedInvalid else case stageReplacementTraced env (rHeader (sRoots s)) prov (readCapped bounds (editAllowance env)) entries of
     (Left refusal, _) → PlacedBy (Refused (refusalOf refusal))
     (Right outcome, rs) → placed bounds s phase rs outcome
 

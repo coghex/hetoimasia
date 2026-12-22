@@ -79,6 +79,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.State
   , looseGrowthOrdinary
   , workOneProbeBytes
   , maxEditWrites
+  , maxPlannedCells
   , maxEditReads
   , removalWindowPages
   , editWindowPages
@@ -435,6 +436,11 @@ workOneProbeBytes hr hf = (3 * hr + 3 * hf + 2 + maxSpillPages) * probeBytes
 -- region (9) and the worst certified replacement 'worstPlaceWrites' (8) and the marks of its two regions (10).
 maxEditWrites ∷ Int
 maxEditWrites = 10
+
+-- | The most cells of one replacement the planners take, the pair 'maxEditWrites' and 'maxEditReads' are worked out for. The
+-- staging they call takes a third over a function source, so they refuse it themselves ('planReplacementWith').
+maxPlannedCells ∷ Int
+maxPlannedCells = 2
 
 -- | The pages an edit writes beside its records' own paths: the leaf of boundary changes ('maxPendingEntries').
 upkeepPages ∷ Int

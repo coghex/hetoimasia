@@ -288,6 +288,14 @@ spec = describe "discovery over a function source" $ do
       case closure of
         Right (ClosureDecided (PlaceStaged _)) → pure ()
         other → expectationFailure ("a preparation began: " <> show other)
+      -- a closure takes two cells: a third is staged by a replacement alone, and refused here before its ground is asked for
+      let three = entry : [CellReplacement (tile x 5 20) Air stone15 | x ← [3, 4]]
+      case stageReplacement env (hdr fresh) (prov fresh) full three of
+        Right (PlaceStaged _) → pure ()
+        other → expectationFailure ("the replacement of three: " <> show other)
+      forM_ [env, envsOf caves []] $ \over → do
+        beginClosure over (hdr fresh) (prov fresh) full three `shouldBe` Right (ClosureDecided PlaceInvalid)
+        beginClosure over (hdr fresh) (prov fresh) full (cycle three) `shouldBe` Right (ClosureDecided PlaceInvalid)
       voidAt env blocked (tile 4 8 12) `shouldBe` Right VoidKnown
       voidAt env blocked (tile 6 8 12) `shouldBe` Right VoidKnown
       [k | (k@(KeyArea _), _) ← retainedRecords blocked] `shouldBe` []
@@ -342,13 +350,13 @@ spec = describe "discovery over a function source" $ do
       [classAt env drained (tile 3 y 20) | y ← [3, 4]] `shouldBe` replicate 2 (Right (Just SkyNode))
       namesSky drained `shouldBe` False
     it "admits a replacement in the sky against the obligations it allocates" $ do
-      let entries = [CellReplacement (tile 3 y 20) Air (solid "stone" 6) | y ← [3, 4]]
+      let entries = [CellReplacement (tile 3 y 20) Air (solid "stone" 6) | y ← [3, 4, 5]]
           pendingLimit n = must (mkDiscoveryLimits (limitsSpec {specPendingObligations = n}))
           stage n = let e = envsWith (pendingLimit n) caves [c0, c1] in stageReplacement e (hdr fresh) (prov fresh) (allowanceOf (pendingLimit n)) entries
-      stage 1 `shouldBe` Left (CapacityBlocked CapacityObligations 2 1)
-      case stage 2 of
-        Right (PlaceStaged c) → reportPendingAfter (candidateReport c) `shouldBe` 2
-        other → expectationFailure ("the replacement under a limit of two: " <> show other)
+      stage 2 `shouldBe` Left (CapacityBlocked CapacityObligations 3 2)
+      case stage 3 of
+        Right (PlaceStaged c) → reportPendingAfter (candidateReport c) `shouldBe` 3
+        other → expectationFailure ("the replacement under a limit of three: " <> show other)
     it "marks a covered pocket known through a ramp placed in the sky, which stays open sky and joins nothing" $ do
       -- open sky from level 15 but in column x 9, which is rock to level 30 with air carved at (9, 8, 20)
       let beside = shapeGen "a covered cell beside the sky" 0 64 (\x _ → if x == 9 then 30 else 15) (carved [((9, 8, 20), air)])
@@ -439,6 +447,12 @@ spec = describe "discovery over a function source" $ do
       stageNarrowing only (hdr fresh) (prov fresh) full t (must (mkCornerMask 6)) `shouldBe` stageNarrowing both (hdr fresh) (prov fresh) full t (must (mkCornerMask 6))
       stageReplacement only (hdr fresh) (prov fresh) full replace `shouldBe` stageReplacement both (hdr fresh) (prov fresh) full replace
       knowledge only fresh t `shouldBe` knowledge both fresh t
+      -- one entry of three over the missing chunk suspends the three of them
+      let three = [CellReplacement (tile 5 3 10) stone15 Air, CellReplacement (tile 6 3 10) stone15 (solid "stone" 6)] <> replace
+      stageReplacement without (hdr fresh) (prov fresh) full three `shouldBe` Right (PlaceSuspended (missing c1))
+      case stageReplacement both (hdr fresh) (prov fresh) full three of
+        Right (PlaceStaged c) → length (candidateEdited c) `shouldBe` 3
+        other → expectationFailure ("the replacement of three over its ground: " <> show other)
     it "stalls a batch naming the chunk, with no candidate, and gives the supplied result once it is" $ do
       let queued = remove both t fresh
       stepDiscovery without (hdr queued) (prov queued) full `shouldBe` Right (Stalled (missing c1))

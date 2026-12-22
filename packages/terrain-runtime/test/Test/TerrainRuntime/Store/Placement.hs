@@ -127,6 +127,18 @@ pairSpec = describe "certified replacements through the page-resident store" $ d
     cellsIn yardGround changes window `shouldBe` cellsIn yardGround (oracle yardGround emptyChanges (request emptyChanges)) window
     groundCell yardGround changes pile `shouldBe` stone
     groundCell yardGround changes support `shouldBe` stoneCorner 7
+  it "plans no third cell, which the staging of the same ground takes, for a replacement or a closure, and plans the pair" $
+    forM_ [yardRun, openRun yardGround] $ \run → do
+      let h = runH run
+          third = entry yardGround emptyChanges (tile 15 3 4) stone
+          planning plan entries = must (placeUnplanned h (\w → plan (runEnv run) (hStore h) w entries))
+      case stageReplacement (runEnv run) (retainedHeader (runRef run)) (retainedProvider (runRef run)) (allowanceOf (envLimits (runEnv run))) (third : request emptyChanges) of
+        Right (PlaceStaged _) → pure ()
+        other → expectationFailure ("the three cells were not staged: " <> show other)
+      forM_ [third : request emptyChanges, cycle (third : request emptyChanges)] $ \entries → do
+        planning planReplacement entries `shouldReturn` PlacedInvalid
+        planning planClosure entries `shouldReturn` PlacedInvalid
+      planning planReplacement (request emptyChanges) >>= (`shouldSatisfy` \case PlacedBy (Planned _) → True; _ → False)
   it "reloads the same cells, origins, knowledge and pending work after eviction, and replays one more ordinary edit of each kind" $ do
     run1 ← placed yardRun (request emptyChanges)
     pendingAfterPair ← pure (pendingObligations (retainedHeader (runRef run1)))

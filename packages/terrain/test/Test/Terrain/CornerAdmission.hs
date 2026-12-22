@@ -343,6 +343,14 @@ exactContents = describe "exact corner contents" $ do
         request = [CellReplacement (mustTile 0 0 5) Air ordinary, CellReplacement (mustTile 0 0 1) Air exact]
     stageReplacement recipeEnv hdr (recordProvider hdr mempty) (allowanceOf defaultDiscoveryLimits) request `shouldBe` Right PlaceInvalid
     beginClosure recipeEnv hdr (recordProvider hdr mempty) (allowanceOf defaultDiscoveryLimits) request `shouldBe` Right (ClosureDecided PlaceInvalid)
+    -- as is a third entry of ordinary cells, which function ground takes: a recipe takes the first two
+    let cells = [CellReplacement (mustTile x 0 5) Air ordinary | x ← [0, 1, 2]]
+        overRecipe entries = stageReplacement recipeEnv hdr (recordProvider hdr mempty) (allowanceOf defaultDiscoveryLimits) entries
+    overRecipe cells `shouldBe` Right PlaceInvalid
+    overRecipe (take 2 cells) `shouldNotBe` Right PlaceInvalid
+    beginClosure recipeEnv hdr (recordProvider hdr mempty) (allowanceOf defaultDiscoveryLimits) cells `shouldBe` Right (ClosureDecided PlaceInvalid)
+    replaceCells (ChangeLimits 8) airRecipe cells emptyChanges `shouldBe` Left InvalidReplacement
+    fmap replaceChanged (replaceCells (ChangeLimits 8) airRecipe (take 2 cells) emptyChanges) `shouldBe` Right True
   it "are refused when a resumed preparation's private records hold them, in its control record or its outputs, while ordinary ones are read" $ do
     let column = mustColumn 0 0
         tile = mustTile 0 0 1

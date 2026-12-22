@@ -254,10 +254,11 @@ limitSpec = describe "validated limits" $ do
           pure (ledgerReserved (bankLedger m1 ResidentBank))
     growthOfRemoval funded OpenArena `shouldReturn` fst plain + 66
     growthOfRemoval funded OpenExactArena `shouldReturn` fst plain + 28 + 66 + 28
-    -- two cells of one segment: what the segment grew by is taken up to both cells' reservation, and no byte past it
-    twice ← fst <$> stepOk (newModel funded) (OpenExactArena a1 rev0) >>= \m0 → fst <$> stepOk m0 (SubmitReplacement (RequestId 1) a1 rev0 [(tileAt 0 0 0, False), (tileAt 0 0 1, False)]) >>= loadAll
-    stepRefused twice (ReplacementCommitted (RequestId 1) (Revision 1) 0 [(reg 0 0 0, 189)]) `shouldReturn` ContractFailure (ResidentGrowthExceedsReservation 188 189)
-    _ ← stepOk twice (ReplacementCommitted (RequestId 1) (Revision 1) 0 [(reg 0 0 0, 188)])
+    -- two or three cells of one segment: what the segment grew by is taken up to every cell's reservation, and no byte past it
+    forM_ [(2, 188), (3, 282)] $ \(cells, most) → do
+      segment ← fst <$> stepOk (newModel funded) (OpenExactArena a1 rev0) >>= \m0 → fst <$> stepOk m0 (SubmitReplacement (RequestId 1) a1 rev0 [(tileAt 0 0 z, False) | z ← [0 .. cells - 1]]) >>= loadAll
+      stepRefused segment (ReplacementCommitted (RequestId 1) (Revision 1) 0 [(reg 0 0 0, most + 1)]) `shouldReturn` ContractFailure (ResidentGrowthExceedsReservation most (most + 1))
+      stepOk segment (ReplacementCommitted (RequestId 1) (Revision 1) 0 [(reg 0 0 0, most)])
     -- the cells an edit may write are the arena's own as well: these limits hold two of an ordinary arena, funded or not, and one of an
     -- arena that may hold exact corner contents, open beside it
     let narrow = defaultSpec {specQueryRegions = 1, specExtentX = 1, specExtentY = 4, specExtentZ = 20, specChunkBytes = 0}
@@ -265,8 +266,8 @@ limitSpec = describe "validated limits" $ do
     unfunded ← either (fail . show) pure (mkLimits narrow)
     both ← either (fail . show) pure (fundExactCorners unfunded)
     (limitEditCells unfunded, limitEditCells both, limitExactEditCells both) `shouldBe` (2, 2, 1)
-    -- the default limits hold two in either, with their chunks or without
-    [f funded | f ← [limitEditCells, limitEditChunkCells, limitExactEditCells, limitExactEditChunkCells]] `shouldBe` [2, 2, 2, 2]
+    -- the default limits hold three in either, with their chunks or without
+    forM_ [defaultLimits, funded] $ \limits → [f limits | f ← [limitEditCells, limitEditChunkCells, limitExactEditCells, limitExactEditChunkCells]] `shouldBe` [3, 3, 3, 3]
     beside ← fst <$> (stepOk (newModel both) (OpenArena a1 rev0) >>= \(m, _) → stepOk m (OpenExactArena (ArenaId 2) rev0))
     _ ← stepOk beside (SubmitReplacement (RequestId 1) a1 rev0 pair)
     stepRefused beside (SubmitReplacement (RequestId 1) (ArenaId 2) rev0 pair) `shouldReturn` Invalid (EditTooLarge 2 1)
@@ -1852,6 +1853,11 @@ editSpec = describe "retained edits" $ do
     modelRequests m2 `shouldBe` []
     (_, again) ← stepOk m2 (SubmitReplacement (RequestId 2) a1 rev0 [(tileAt 32 0 0, False), (tileAt 48 0 0, False)])
     length (jobsOf again) `shouldBe` 2
+  it "refuses a replacement of no cell, of a cell twice or of four cells whatever the limits hold, reading no further" $ do
+    m0 ← opened defaultLimits
+    let cells = [(tileAt (16 * x) 0 0, False) | x ← [0 ..]]
+    forM_ [[], [cells !! 0, cells !! 1, (tileAt 0 0 0, True)], take 4 cells, take 4 cells <> error "the tail is never read", cells] $ \request →
+      stepRefused m0 (SubmitReplacement (RequestId 1) a1 rev0 request) `shouldReturn` Invalid EmptyDemand
   it "admits one-cell edits only under limits whose explicit reserve does not hold two cells" $ do
     m0 ← opened tiny
     stepRefused m0 (SubmitReplacement (RequestId 1) a1 rev0 [(tileAt 0 0 0, False), (tileAt 16 0 0, False)])
