@@ -12,7 +12,7 @@ import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, isJust)
 import GHC.Exts (Any)
 import Hetoimasia.Terrain.Cell (Cell (..), CornerFill (..), MaterialId, mkCornerCell, mkMaterialId)
-import Hetoimasia.Terrain.Residency (ArenaId (..), Model, RequestId, RequestInfo (..), Revision (..), modelRequestRecord, modelRequests)
+import Hetoimasia.Terrain.Residency (ArenaId (..), Model, RequestId, RequestInfo (..), Revision (..), coverageCells, modelRequestRecord, modelRequests)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Receipt
 import Hetoimasia.Terrain.Runtime.Settlement
@@ -83,7 +83,7 @@ spec = describe "An arena's full receipt table, measured" $ do
         kept ← evaluate command >>= retainedBy [] []
         (retThunks kept, retBytes kept <= 192) `shouldBe` (0, True)
       -- and, once each is staged, both its records: its cells, two or three, lie in two regions
-      forM_ (zip3 [0 ..] rows waiting) $ \(nth, n, request) → measureStaged svc lease ("replacement, " <> show (width n) <> " cells, 2 regions") (ofReplacement (width n) 2) nth request
+      forM_ (zip rows waiting) $ \(n, request) → measureStaged svc lease ("replacement, " <> show (width n) <> " cells, 2 regions") (ofReplacement (width n) 2) request
       forM_ waiting $ \request → cancel svc request >>= (`shouldBe` CancelWon)
       -- cancelled with no preparation running, they leave nothing in either record
       atomically (inspectReceiptsSTM svc lease) >>= (`shouldBe` Just (0, 0))
@@ -124,7 +124,7 @@ spec = describe "An arena's full receipt table, measured" $ do
         (command, _) ← atomically (inspectRequestSTM svc request) >>= maybe (fail "no request") pure
         kept ← evaluate command >>= retainedBy [] []
         (retThunks kept, retBytes kept <= 160) `shouldBe` (0, True)
-        measureStaged svc lease label stated 0 request
+        measureStaged svc lease label stated request
         grant host
         waitFor (readTVar (hostSettled host) >>= check . not . null)
         when (effect == StagedAdvances) $ measureWhole svc request 160 >> retire svc request
@@ -150,7 +150,7 @@ spec = describe "An arena's full receipt table, measured" $ do
       host ← newHost False
       request ← okOf (replaceWith svc (hostEndpoint svc Nothing host) lease identity asked)
       record request >>= \(command, _) → evaluate command >>= measure []
-      measureStaged svc lease ("replacement, " <> label) (if pair then ofReplacement 2 2 else ofReplacement 1 1) 0 request
+      measureStaged svc lease ("replacement, " <> label) (if pair then ofReplacement 2 2 else ofReplacement 1 1) request
       grant host
       waitFor (readTVar (hostSettled host) >>= check . not . null)
       acknowledgeReceipt svc lease identity >>= (`shouldBe` Right Acknowledged)
@@ -198,18 +198,18 @@ spec = describe "An arena's full receipt table, measured" $ do
           request ← okOf (ask n (hostEndpoint svc Nothing host) arena)
           awaitReached gate
           -- its preparation runs, and nothing is staged
-          atomically (recordsSTM svc lease request) >>= holdBoth (label <> ", admitted") (statedAdmitted stated) (statedNodes stated) 0
+          atomically (recordsSTM svc lease request) >>= holdBoth (label <> ", admitted") stated statedAdmitted 0
           -- cancelled: the service keeps the record behind the preparation, its receipt slot given back, and the model its own
           cancel svc request >>= (`shouldBe` CancelWon)
           isJust <$> atomically (inspectRequestSTM svc request) >>= (`shouldBe` False)
-          atomically (recordsSTM svc lease request) >>= holdBoth (label <> ", cancelled") (statedCancelled stated) (statedNodes stated) 0
+          atomically (recordsSTM svc lease request) >>= holdBoth (label <> ", cancelled") stated statedCancelled (statedPacked stated)
           pure request
         -- and at the owner's safe point both are gone
         waitFor (inspectModelSTM svc >>= check . null . waitingEdits)
         length <$> atomically (inspectRequestEntrySTM svc request) >>= (`shouldBe` 0)
         when andStaged $ do
           staged ← okOf (ask (n + 1) (hostEndpoint svc Nothing host) arena)
-          measureStaged svc lease label stated 0 staged
+          measureStaged svc lease label stated staged
           cancel svc staged >>= (`shouldBe` CancelWon)
       settleChecks svc
 
@@ -291,7 +291,11 @@ measureWhole svc request charged = do
 -- request is charged for"): more than the edit is charged for them, which is a figure for admission. And, beside them, the map nodes
 -- and keys that exist only for the edit.
 data Stated = Stated
-  { statedAdmitted ∷ !Int
+  { statedPacked ∷ !Int
+  -- ^ The packed requests its record holds: a replacement's one.
+  , statedCells ∷ !Int
+  , statedRegions ∷ !Int
+  , statedAdmitted ∷ !Int
   , statedStaged ∷ !Int
   , statedCancelled ∷ !Int
   -- ^ Cancelled while its preparation runs, which keeps both records until the owner's safe point.
@@ -299,65 +303,82 @@ data Stated = Stated
   }
 
 ofRemoval, ofNarrowing ∷ Stated
-ofRemoval = Stated 568 680 568 192
-ofNarrowing = Stated 600 712 600 192
+ofRemoval = Stated 0 1 1 568 680 568 192
+ofNarrowing = Stated 0 1 1 600 712 600 192
 
 -- | A replacement's, of so many cells in so many regions.
 ofReplacement ∷ Int → Int → Stated
 ofReplacement cells regions = case (cells, regions) of
-  (1, 1) → Stated 520 640 584 192
-  (2, 1) → Stated 640 760 744 192
-  (2, 2) → Stated 760 880 864 240
-  (3, 1) → Stated 760 880 904 192
-  (3, 2) → Stated 880 1000 1024 240
-  (3, 3) → Stated 1000 1120 1144 288
+  (1, 1) → Stated 1 cells regions 520 640 584 192
+  (2, 1) → Stated 1 cells regions 640 760 744 192
+  (2, 2) → Stated 1 cells regions 760 880 864 240
+  (3, 1) → Stated 1 cells regions 760 880 904 192
+  (3, 2) → Stated 1 cells regions 880 1000 1024 240
+  (3, 3) → Stated 1 cells regions 1000 1120 1144 288
   _ → error "no figure is stated for this replacement"
 
 -- | The edits the accounting model holds, in the order they were admitted.
 waitingEdits ∷ Model → [RequestId]
 waitingEdits model = [requestId info | info ← modelRequests model, requestRemoval info]
 
--- | Both records of a staged edit, the nth of those waiting, are within what is stated. Read with the edit staged, never while it is
+-- | Both records of a staged edit are within what is stated. Read with the edit staged, never while it is
 -- prepared again.
-measureStaged ∷ Service → ArenaLease → String → Stated → Int → Request → IO ()
-measureStaged svc lease label stated nth request =
+measureStaged ∷ Service → ArenaLease → String → Stated → Request → IO ()
+measureStaged svc lease label stated request =
   waitFor ((stagedEditEffect svc request >>= check . isJust) >> recordsSTM svc lease request)
-    >>= holdBoth (label <> ", staged") (statedStaged stated) (statedNodes stated) nth
+    >>= holdBoth (label <> ", staged") stated statedStaged 0
 
 -- | One reading of what a request's records are measured from: the service's own entry of it, live or behind its preparation, the
 -- arena's receipt table, and the accounting model.
-recordsSTM ∷ Service → ArenaLease → Request → STM (Any, [Any], Any, Model)
+recordsSTM ∷ Service → ArenaLease → Request → STM (Any, [(RequestId, Any)], Any, Model)
 recordsSTM svc lease request = do
   entry ← inspectRequestEntrySTM svc request
   table ← inspectReceiptTableSTM svc lease >>= maybe (throwSTM (userError "no receipt table")) pure
   model ← inspectModelSTM svc
-  pure (unsafeCoerce entry, map unsafeCoerce (Map.elems entry), unsafeCoerce table, model)
+  pure (unsafeCoerce entry, map (fmap unsafeCoerce) (Map.toList entry), unsafeCoerce table, model)
 
--- | The two records of the nth waiting edit, walked in turn after one collection with every closure they share counted once, are
+-- | The two records of a waiting edit, walked in turn after one collection with every closure they share counted once, are
 -- within these figures, and nothing of them is unevaluated. Counted: the service's record; the model's request with its reservation
 -- and demand; the edit's interest in each region; and, as a figure of their own, the map nodes and keys that exist only for the edit.
 -- Not counted, since another charge pays for them: what the arena's receipt table still holds (the packed request and operation
 -- identity, while the edit has its slot), the regions' own records, jobs, and what the preparation decodes and builds. Nor are the
 -- constructors a whole program shares, small integers (a coverage's are at most 32) among them.
-holdBoth ∷ String → Int → Int → Int → (Any, [Any], Any, Model) → IO ()
-holdBoth label records nodes nth (entry, held, table, model) = do
-  length held `shouldBe` 1
-  rid ← case drop nth (waitingEdits model) of
-    found : _ → pure found
-    [] → fail "the model holds no such edit"
+--
+-- A bound alone would hold for a walk that missed a part, so each part is counted where it was walked: the service's record; the
+-- model's request and its reservation; a demand and an interest for each region; and the packed request with its identity only
+-- where the edit has given its slot back (@packed@).
+holdBoth ∷ String → Stated → (Stated → Int) → Int → (Any, [(RequestId, Any)], Any, Model) → IO ()
+holdBoth label stated figure packed (entry, held, table, model) = do
+  rid ← case held of
+    [(found, _)] → pure found
+    _ → fail ("the service holds " <> show (length held) <> " entries of the edit")
+  -- the model's record of this same request: one request, one interest in each of its regions, and a demand for all its cells
   let (requests, interests) = modelRequestRecord rid model
-  record ← mapM evaluate held
+  (length requests, map length interests) `shouldBe` (1, replicate (statedRegions stated) 1)
+  [(length (requestEditCells info), sum (map (coverageCells . snd) (requestEditCells info))) | info ← modelRequests model, requestId info == rid]
+    `shouldBe` [(statedRegions stated, fromIntegral (statedCells stated))]
+  record ← mapM (evaluate . snd) held
   request ← mapM evaluate (Map.elems requests)
   interest ← mapM evaluate (concatMap Map.elems interests)
   let own = record <> map root request <> map root interest
       entries = entry : root requests : map root interests
-  measured ← retainedInTurn (["Tip", "True", "I#"] <> shared) (table : own <> entries)
+  measured ← retainedInTurn (["Tip", "True", "I#"] <> shared) (map fst parts) (table : own <> entries)
   let (ofOwn, ofEntries) = splitAt (length own) (drop 1 measured)
       bytes = sum . map retBytes
   putStrLn ("      " <> label <> ": " <> show (bytes ofOwn) <> " bytes in both records, " <> show (bytes ofEntries) <> " of map nodes and keys")
+  Map.filter (/= 0) (Map.unionsWith (+) (map retConstructors ofOwn)) `shouldBe` Map.filter (/= 0) (Map.fromList parts)
   map retThunks measured `shouldBe` map (const 0) measured
-  bytes ofOwn `shouldSatisfy` (<= records)
-  bytes ofEntries `shouldSatisfy` (<= nodes)
+  bytes ofOwn `shouldSatisfy` (<= figure stated)
+  bytes ofEntries `shouldSatisfy` (<= statedNodes stated)
   where
+    parts =
+      [ ("Req", 1)
+      , ("Request", 1)
+      , ("EditReservation", 1)
+      , ("RegionDemand", statedRegions stated)
+      , ("RegionCoord", statedRegions stated)
+      , ("Interest", statedRegions stated)
+      , (case statedCells stated of 1 → "OneEntry"; 2 → "TwoEntries"; _ → "ThreeEntries", packed)
+      ]
     root ∷ a → Any
     root = unsafeCoerce

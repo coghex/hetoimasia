@@ -89,11 +89,11 @@ retainedEach roots = do
 
 -- | One sample of values that belong together: one major collection, then each is walked in turn as 'retainedData' walks it, past
 -- everything an earlier one reached. So a closure two of them share is counted once, with the first.
-retainedInTurn ∷ [String] → [Any] → IO [Retained]
-retainedInTurn skip values = do
+retainedInTurn ∷ [String] → [String] → [Any] → IO [Retained]
+retainedInTurn skip count values = do
   ready ← mapM evaluate values
   performMajorGC
-  let next (seen, claimed, done) value = (\(seen', claimed', r, _) → (seen', claimed', r : done)) <$> walkWith (seen, claimed) (Root skip [] True (asBox value))
+  let next (seen, claimed, done) value = (\(seen', claimed', r, _) → (seen', claimed', r : done)) <$> walkWith (seen, claimed) (Root skip count True (asBox value))
   (_, _, figures) ← foldM next (IntMap.empty, [], []) ready
   pure (reverse figures)
 
