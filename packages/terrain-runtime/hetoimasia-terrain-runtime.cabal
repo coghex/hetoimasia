@@ -198,8 +198,11 @@ test-suite terrain-runtime-tests
     main-is: Main.hs
     hs-source-dirs: test
     -- The allocation observations read the runtime's counters, which exist only
-    -- when the program is started with -T.
-    ghc-options: -threaded -rtsopts "-with-rtsopts=-T"
+    -- when the program is started with -T. The heap readings count a shared
+    -- closure once, and the parallel collector may copy one twice (it copies
+    -- constructors without a lock, whatever the capabilities in use), so this
+    -- suite collects with one thread (-qg).
+    ghc-options: -threaded -rtsopts "-with-rtsopts=-T -qg"
     other-modules:
         Test.TerrainRuntime.Backed.Discovery
         Test.TerrainRuntime.Backed.Creator
