@@ -408,7 +408,7 @@ What takes such a cell in an accepting arena, and what any other arena does with
 | A whole-cell removal | leaves air and names no cell | the same |
 
 A cell is held in its canonical form: four full corners of one material are that material's block, and a cell topped up to it keeps no detail.
-Lua scripts read, replace and narrow such cells too, in one or two cells of a replacement (see
+Lua scripts read, replace and narrow such cells too, in up to three cells of a replacement (see
 [exact corner contents](../lua-engine/README.md#exact-corner-contents) in the Lua contract).
 
 Each figure is reserved before its read is admitted or its job dispatched. Exact contents are held compactly, four shared names and one word of
