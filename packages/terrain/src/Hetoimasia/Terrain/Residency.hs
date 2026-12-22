@@ -305,6 +305,7 @@ module Hetoimasia.Terrain.Residency
   , modelViews
   , RequestInfo (..)
   , modelRequests
+  , modelRequestRecord
   , modelHolds
   , CameraCount (..)
   , modelCameraCount

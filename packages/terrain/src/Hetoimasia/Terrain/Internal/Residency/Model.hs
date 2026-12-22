@@ -54,6 +54,7 @@ module Hetoimasia.Terrain.Internal.Residency.Model
   , modelViews
   , RequestInfo (..)
   , modelRequests
+  , modelRequestRecord
   , modelHolds
   , CameraCount (..)
   , modelCameraCount
@@ -508,8 +509,6 @@ data EditReservation = EditReservation
     -- it asked for the chunk. The commit goes by this, not by the interests, which a failure may have dropped.
     erParts ∷ ![RegionDemand]
   , erRevision ∷ !Revision
-  , erRetained ∷ !Word64
-  , erStaging ∷ !Word64
   , -- | Whether a removal was submitted, rather than a replacement.
     erRemoval ∷ !Bool
   }
@@ -517,7 +516,8 @@ data EditReservation = EditReservation
 
 data Request = Request
   { rqArena ∷ !ArenaId
-  , rqRegions ∷ ![RegionCoord]
+  , -- | The regions a read demands. Empty for an edit, whose demand names them ('erParts'): 'demandedRegions' answers for both.
+    rqRegions ∷ ![RegionCoord]
   , rqBytes ∷ !Word64
   , rqEdit ∷ !(Maybe EditReservation)
   , -- | A removal's reserved resident growth, funded like a job's: the bytes
@@ -527,6 +527,22 @@ data Request = Request
   , rqAwaiting ∷ !(Map RegionKey Word64)
   }
   deriving stock (Eq, Show)
+
+-- | The regions a request demands, in the order it was submitted with.
+demandedRegions ∷ Request → [RegionCoord]
+demandedRegions q = maybe (rqRegions q) (map demandRegion . erParts) (rqEdit q)
+
+-- | The cells an edit writes: its demand covers those and no others, each once.
+editCells ∷ EditReservation → Word64
+editCells = sum . map (coverageCells . demandCoverage) . erParts
+
+-- | The retained bytes an edit reserves: the figure of each cell it writes.
+editRetained ∷ EditReservation → Word64
+editRetained e = editCells e * removalRetainedBytes
+
+-- | What each cell an edit writes reserves of staging, in an arena whose cells may hold exact corner contents or in an ordinary one.
+cellStaging ∷ Bool → Word64
+cellStaging exact = if exact then exactRemovalStagingBytes else removalStagingBytes
 
 data View = View
   { vwArena ∷ !ArenaId
@@ -608,7 +624,7 @@ bankLedger m bank = case bank of
     Ledger
       limit
       (sum [arRetained a | a ← Map.elems (mArenas m)])
-      (sum [erRetained e | Request {rqEdit = Just e} ← Map.elems (mRequests m)])
+      (sum [editRetained e | Request {rqEdit = Just e} ← Map.elems (mRequests m)])
   StagingBank →
     Ledger
       limit
@@ -618,7 +634,7 @@ bankLedger m bank = case bank of
           + sum [descriptionBytes (fromIntegral (length (vwDemand v))) | v ← Map.elems (mViews m)]
           + sum [d | (_, Residence {rsHandoff = Just (d, _)}) ← residentTargets m]
       )
-      (sum [jobStaging j | j ← Map.elems (mJobs m)] + sum [erStaging e | Request {rqEdit = Just e} ← Map.elems (mRequests m)])
+      (sum [jobStaging j | j ← Map.elems (mJobs m)] + sum [editCells e * cellStaging (arenaExact m (rqArena r)) | r@Request {rqEdit = Just e} ← Map.elems (mRequests m)])
   where
     limit = limitBytes (mLimits m) bank
 
@@ -778,6 +794,15 @@ modelViews m =
   , let pending = [demandRegion d | d ← vwDemand x, not (hasInterest m (vwArena x, demandRegion d) (OwnerView v))]
   ]
 
+-- | What the model holds for one request, for a suite to measure on the heap beside what the request is charged: its entry in the
+-- table of requests, and its interest's entry in each region it has one in. Each is the map's own key and value, in a map of that
+-- entry alone; both are empty when the model does not hold the request. Read-only, for verification, and opaque outside the package.
+modelRequestRecord ∷ RequestId → Model → (Map RequestId Request, [Map Owner Interest])
+modelRequestRecord rid m =
+  ( Map.filterWithKey (\r _ → r == rid) (mRequests m)
+  , [own | t ← Map.elems (mTargets m), let own = Map.filterWithKey (\o _ → o == OwnerRequest rid) (tgInterests t), not (Map.null own)]
+  )
+
 -- | An accepted, unsettled request.
 data RequestInfo = RequestInfo
   { requestId ∷ !RequestId
@@ -796,7 +821,7 @@ data RequestInfo = RequestInfo
   deriving stock (Eq, Show)
 
 modelRequests ∷ Model → [RequestInfo]
-modelRequests m = [RequestInfo r (rqArena x) (rqRegions x) (isJust (rqEdit x)) (rqActive x) (rqDeferred x) (removalCell x) (maybe [] (map (\d → (demandRegion d, demandCoverage d)) . erParts) (rqEdit x)) | (r, x) ← Map.toAscList (mRequests m)]
+modelRequests m = [RequestInfo r (rqArena x) (demandedRegions x) (isJust (rqEdit x)) (rqActive x) (rqDeferred x) (removalCell x) (maybe [] (map (\d → (demandRegion d, demandCoverage d)) . erParts) (rqEdit x)) | (r, x) ← Map.toAscList (mRequests m)]
   where
     removalCell x = case rqEdit x of
       Just EditReservation {erRemoval = True, erParts = [d]} → Just (demandCoverage d)
@@ -1466,17 +1491,17 @@ submit m rid a rev demands written removal = do
   let (m1, admission, funding) = applyPlan m a (OwnerRequest rid) plan
       reservation
         | written == 0 = Nothing
-        | otherwise = Just (EditReservation demands rev (cells * removalRetainedBytes) (cells * staging) removal)
+        | otherwise = Just (EditReservation demands rev removal)
       (active, deferred, awaiting) = fromMaybe (0, 0, Map.empty) funding
-      request = Request a (map demandRegion demands) recordBytes reservation active deferred awaiting
+      request = Request a (if written == 0 then map demandRegion demands else []) recordBytes reservation active deferred awaiting
   Right (m1 {mRequests = Map.insert rid request (mRequests m1)}, Accepted admission)
   where
     cells = fromIntegral written ∷ Word64
     -- what an edit's cells reserve of staging and the most it may write are its arena's own: an arena whose cells may hold exact
     -- corner contents reserves more for each, and the ordinary arenas beside it keep the ordinary figures
     (staging, most, mostAsking)
-      | arenaExact m a = (exactRemovalStagingBytes, limitExactEditCells (mLimits m), limitExactEditChunkCells (mLimits m))
-      | otherwise = (removalStagingBytes, limitEditCells (mLimits m), limitEditChunkCells (mLimits m))
+      | arenaExact m a = (cellStaging True, limitExactEditCells (mLimits m), limitExactEditChunkCells (mLimits m))
+      | otherwise = (cellStaging False, limitEditCells (mLimits m), limitEditChunkCells (mLimits m))
 
 -- | The request-only checks: a nonempty demand of distinct, supported regions
 -- within the cap for its kind (an explicit request has one; camera demand is best
@@ -1811,6 +1836,7 @@ commitEdit m rid newRev actual reported = do
   request ← maybe (Left (Stale (UnknownRequest rid))) Right (Map.lookup rid (mRequests m))
   reservation ← maybe (Left (ContractFailure (NotAnEdit rid))) Right (rqEdit request)
   let parts = erParts reservation
+      retained = editRetained reservation
       a = rqArena request
   growths ← case reported of
     RemovalGrowth growth
@@ -1823,7 +1849,7 @@ commitEdit m rid newRev actual reported = do
   arena ← liveArena m a
   if arRevision arena /= erRevision reservation then Left (Stale (RevisionMismatch (arRevision arena) (erRevision reservation))) else Right ()
   if newRev <= arRevision arena then Left (ContractFailure (RevisionNotAdvancing (arRevision arena) newRev)) else Right ()
-  if actual > erRetained reservation then Left (ContractFailure (CommitExceedsReservation (erRetained reservation) actual)) else Right ()
+  if actual > retained then Left (ContractFailure (CommitExceedsReservation retained actual)) else Right ()
   -- The rebuilt segments' growth must have been funded, not merely promised.
   if rqDeferred request > 0 then Left (ContractFailure (EditNotFunded rid)) else Right ()
   if growth > toInteger (rqActive request) then Left (ContractFailure (ResidentGrowthExceedsReservation (rqActive request) (fromInteger (min growth (toInteger (maxBound ∷ Word64)))))) else Right ()
@@ -1863,7 +1889,7 @@ commitEdit m rid newRev actual reported = do
       -- A view or a chain keeps work only through camera work: its interest there is dropped
       -- (a view's demand for the region is pending again). An explicit request's interest stays.
       m4 = foldl' (\mm (region, o) → if cameraOwner o then dropInterest (a, region) o mm else mm) m3 lostIn
-  guardCharge m4 (Committed newRev (erRetained reservation - actual) lost droppedJobs staleJobs)
+  guardCharge m4 (Committed newRev (retained - actual) lost droppedJobs staleJobs)
   where
     restamp a regions rev j
       | jbArena j /= a = Just j
