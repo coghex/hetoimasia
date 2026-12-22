@@ -15,7 +15,7 @@ import Data.Maybe (listToMaybe)
 import Data.Ord (comparing)
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (Cell (..), Column, CornerFill (..), mkColumn, mkCornerCell, mkMaterialId, mkZRange)
-import Hetoimasia.Terrain.Residency (Revision (..))
+import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Changes (CellReplacement (..), ChangeLimits (..), ChangeRun (..), Changes, ReplaceOutcome (..), changesFromRuns, emptyChanges, narrowedCell, replaceCells)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, tileCoord, translateTile)
 import Hetoimasia.Terrain.Discovery
@@ -543,6 +543,7 @@ functionSpec = describe "certified replacements through the page-resident store:
     progressed `shouldBe` True
     ended (runH found)
     contentSince was (hStore (runH found)) `shouldBe` ContentSame
+    contentSince was {authArena = ArenaId 99} (hStore (runH found)) `shouldBe` ContentChanged
     again ← reclaimed (runH found)
     (_, applied) ← stagedWork found {runH = again} entries
     built ← must (builtFor env again entries)
