@@ -89,7 +89,7 @@ arena's reservation and its first store and changes nothing else of an open.
 
   | Answer | The commit will |
   | --- | --- |
-  | `StagedAdvances` | advance the arena's revision by one: a removal of a cell, a narrowing that wins, a replacement that changes a cell, certified by the detour test or [sealing](#conditional-replacement) |
+  | `StagedAdvances` | advance the arena's revision by one: a removal of a cell, a narrowing that wins, a replacement that changes a cell (over a recipe, certified by the detour test or [sealing](#conditional-replacement); over a function, neither applies) |
   | `StagedUnchanged` | commit unchanged at the revision it finds: a removal of air, or a replacement asking for what its cells hold |
   | `StagedStale` | settle a failure that carries no revision: `stale_view` for a narrowing or replacement whose observed cells are not the cells now or an edit whose revision precondition the arena has moved past, or `IdentityConflict` for an operation identity held for another request |
   | `StagedReplay` | answer a receipted request by a retained receipt, advancing nothing |
@@ -201,7 +201,7 @@ or `ChunkRefused`, naming it. An answer whose content or knowledge revision has 
 analysis whose sky-level function throws settles the read `ChunkThrew` with that chunk, the text logged. An evaluation naming a chunk the demand does
 not ask for is a defect of the service: the read settles `HostFailure` and the defect is recorded.
 
-**The request in hand (D-23).** A knowledge read that asks for a chunk, an [edit](#edits-of-a-function-arena) that asked for its cells' chunks, and
+**The request in hand.** A knowledge read that asks for a chunk, an [edit](#edits-of-a-function-arena) that asked for its cells' chunks, and
 each part of a [regional copy](#a-copy-of-a-function-arena)'s knowledge that reads a chunk are evaluated over analysed chunks, and at most one request
 of the service holds any. A request that asks for no chunk takes no hand, and nothing that holds the slot waits for the hand.
 
@@ -256,16 +256,25 @@ always `RefusedAuthority`. A value already read is a snapshot and grants no auth
 pinned region's chunk may still be taken alone as a victim; the snapshot answers every cell it answered, and the chunk is generated again when a read
 or a load needs it.
 
-**The reveal chain.** Any load reveals ([world generation split](../../docs/designs/world_generation_split_design.md), D-13). The owner works each
-function arena's reveal chain, which owes three kinds of work, each read from the arena's own state:
+**The reveal chain.** Any load can reveal, a view's included, once its chunk is staged, by the kernel's rules for [processing a
+chunk](../terrain/README.md#processing-a-chunk): where a revealed pocket of covered air opens onto a chunk above or below that is not yet processed,
+the chain loads that chunk; sideways it joins only to chunks already recorded. For one edit history in which each edit's obligation drains before the
+next edit is staged, the same set of successfully staged chunks gives the same knowledge in any load order, once the chain has drained with room to
+work and the loads it needs have succeeded; until then answers can differ.
+
+The arena keeps no record of which load revealed a space, so `knowledgeAt` includes what a view revealed, and the engine cannot enforce the owner's
+rule for games: **game rules use only knowledge that simulation ticks produced; terrain loaded for the camera is for display only.** What the player
+sees as fog is a separate later design; camera discoveries never enter simulation rules.
+
+The owner works each function arena's reveal chain, which owes three kinds of work, each read from the arena's own state:
 
 * the staging of a held chunk not staged since it arrived (the store's `planChunk`);
 * the staging of a chunk the store records as wanted (`queryWanted`, read by a pinned query), from the held chunk if the arena holds it, whether or
   not it was staged before, and otherwise once the chain's ask has loaded it; owed until the store no longer records the want;
 * the batches of an obligation queued in the store (`planDiscovery`).
 
-A chunk that leaves memory before it was staged is owed nothing on that account; a want is the store's and stays owed. Staging a chunk the store
-records already changes nothing, so a chunk fetched again reveals nothing in it (D-14).
+A chunk that leaves memory before it was staged is owed nothing on that account, and counts only once a later arrival is staged; a want is the store's
+and stays owed. Staging a chunk the store records already changes nothing, so a chunk fetched again reveals nothing in it.
 
 The chain works one piece at a time, and each plan of it is one transaction of the session's slot, granted as discovery over a recipe is: internal
 work of its arena, with the same fairness after explicit work and the same credits. A plan starts with no ground. One that needs a chunk's ground it
@@ -274,7 +283,7 @@ plans again with it. A batch that names a third chunk is planned again as one st
 configured limit changes); one that needs a third chunk even so is a defect, reported. A staging whose chunk has left memory is dropped.
 
 **Analysed chunks.** A chunk's pockets are far larger than its packed bytes, so they are made on a generation worker for the piece of chain work in
-hand and held only by that piece's record (D-23): its end is their only release. The chains hold at most two, one being made counted; a piece names at
+hand and held only by that piece's record: its end is their only release. The chains hold at most two, one being made counted; a piece names at
 most two and waits in hand for a report while two are counted. An analysis a worker has claimed when its piece ends stays counted until the worker
 reports, and its result is dropped. One place removes an analysed chunk's record (`dropOrphanAnalyses`), and only one no worker has claimed and no
 plan in the slot still holds. Their memory, 8 MiB each (`analysedChunkBytes`: what the analysis of the chunk with the most pockets keeps alive beside
@@ -284,13 +293,13 @@ has the row "analysed chunks", and `inspectInvariants` holds the count to two. A
 run that has begun to write keeps no analysed ground. Ground is outside a transaction's memory, and no figure of the store changes for it.
 
 **Asks.** The chain asks for a chunk with the model's `AskChunk` and releases it with `ReleaseChunkAsk`. Only the piece in hand holds asks: from when
-a plan names a chunk, or it chooses a wanted chunk to stage, until the piece ends, at most three in the service (D-24), made one at a time, each once
-the chunk before it is held. By the model's rules (D-17) the ask is camera work, its victims are routed as a view's are, and one that does not fit is
+a plan names a chunk, or it chooses a wanted chunk to stage, until the piece ends, at most three in the service, made one at a time, each once
+the chunk before it is held. By the model's rules the ask is camera work, its victims are routed as a view's are, and one that does not fit is
 busy and changes nothing. An ask the model drops (`reportChainDropped`), or whose job fails with the chain among the failed owners, ends the piece;
 its work stays owed. `ReleaseChunkAsk` is on the service's one list of model events that may free room, so a view or request waiting for room is tried
 again after it.
 
-**Waiting and trying again (D-24).** At most one piece of chain work, the staging of one chunk or one batch, is in hand in the service. It takes its
+**Waiting and trying again.** At most one piece of chain work, the staging of one chunk or one batch, is in hand in the service. It takes its
 asks, then its analysed chunks, then the slot, and waits in hand only for what is in flight: a load, an analysis, the slot's grant, its plan's
 transaction. A plan the store asks to be made again, or that waits for maintenance, is planned again in hand. Anything else ends the piece in one
 step: its asks and analysed chunks are released, and its plan, if one runs, is cancelled at the owner's next step. Only its own publication completes
@@ -321,10 +330,14 @@ store's order, read sixteen at a time.
   is a check, not a try: it takes no slot, asks nothing and commits nothing, so against unchanged state the owner comes to rest with the work still
   owed. A chain keeps the arena's held chunks owed their staging and one page of wanted chunks; nothing per wanted chunk.
 
-A full edit file, a discovery limit and a paused arena stop its plans as they stop discovery over a recipe (D-19); nothing known is forgotten, reads,
+A full edit file, a discovery limit and a paused arena stop its plans as they stop discovery over a recipe; nothing known is forgotten, reads,
 views and loads go on, and the chain goes on when the condition ends. Closing or retiring the arena ends its chain and its piece in hand: its asks go
 with its other demand (`RetireArena`), its analysed chunks are released, its plan is cancelled at the owner's next step, and a claimed analysis ends
 as a claimed packing call does.
+
+A reveal larger than the memory budget has no rule of its own: the chain waits for room and eviction is the ordinary one. If a world needs one, the
+owner's direction is to drop first the chunks the chain itself loaded, those farthest from the surface under the camera before the others, and to keep
+what was revealed.
 
 **Status.** Over a function arena `statusDiscovery` is `DiscoveryIdle` exactly when the chain owes nothing: no obligation is queued, no chunk is
 recorded as wanted, and every held chunk is staged. With work owed it is `DiscoveryPaused` while the arena is paused and `DiscoveryPending` otherwise.
@@ -580,12 +593,32 @@ take, discard or cancellation:
   becomes at settlement. It keeps no demand: the regions it is charged for are counted from its command.
 * In a recipe arena a stale surface read is admitted again for the tile its answer found; in a [function arena](#function-arenas) the owner discards
   the narrowed demand, restores the original range and starts the walk again from the top.
-* **While an edit is staged**, the service's whole record of it (its request, its command and what was staged) is held to the sum of what the edit is
-  charged for its records, not to its retained charge alone: the retained record, the 128 + 32 × R of its command record and 64 × R of interests, R
-  being the regions it writes in. That is 384 bytes for a removal or a narrowing, and for a replacement 416 in one region, 512 in two and 608 in
-  three. A replacement's packed request and operation identity are its receipt slot's, which the table is charged for, and are not counted again.
-  **The sum does not show that every byte is charged once**: the command and interest charges are the accounting model's, for its own records of the
-  edit, which keep a copy of the demand and are not measured here.
+* **What an edit is charged for its records is a figure for admission**, fixed by its kind and its regions, not a reading of the heap. It is the
+  retained record of the table above, a command record of 128 + 32 × R and interests of 64 × R, R being the regions it writes in: 384 bytes for a
+  removal or a narrowing, and for a replacement 416 in one region, 512 in two and 608 in three. Under it a waiting edit is held twice: by the service
+  (its request, its command and what was staged) and by the accounting model (its request with the edit's demand, and its interest in each region).
+  **Together they keep more than the charge.** Measured, in bytes, with each cell of a replacement in a column of its own:
+
+  | Edit | Charged | Admitted | Staged | Cancelled, its preparation running | Map nodes and keys, on top |
+  | --- | --- | --- | --- | --- | --- |
+  | Removal | 384 | 568 | 680 | 568 | 192 |
+  | Narrowing | 384 | 600 | 712 | 600 | 192 |
+  | Replacement, 1 cell | 416 | 520 | 640 | 584 | 192 |
+  | 2 cells in 1 region | 416 | 640 | 760 | 744 | 192 |
+  | 2 cells in 2 regions | 512 | 760 | 880 | 864 | 240 |
+  | 3 cells in 1 region | 416 | 760 | 880 | 904 | 192 |
+  | 3 cells in 2 regions | 512 | 880 | 1,000 | 1,024 | 240 |
+  | 3 cells in 3 regions | 608 | 1,000 | 1,120 | 1,144 | 288 |
+
+  * The two records are 104 to 536 bytes over the charge. With 256 accepted commands, the default, each at the largest row and its map nodes and keys
+    counted, that is about 0.2 MiB, beside a staging bank of 128 MiB.
+  * An edit whose resident growth waits for evictions keeps 136 bytes more for each victim it awaits. No figure above counts them.
+  * A replacement's packed request and operation identity are its receipt slot's, which the table is charged for, and are not counted. One cancelled
+    while its preparation runs has given the slot back and keeps them until the owner's safe point: 64, 104 or 144 bytes for one, two or three cells,
+    counted in its column. Of three cells, its entries also stay charged 56 bytes until then, which the charged column leaves out. An edit cancelled
+    with no preparation running leaves nothing in either record.
+  * Not counted, because another charge pays for them: the regions' own records, load jobs, and what the preparation decodes and builds.
+  * These are readings of these cases, not a bound on others.
 * The registered clients are bounded too (`configMaxClients`, 256).
 
 **What each edit answers.** Removing air is a no-op: `changed = false` and the unchanged revision. A removal whose staged revision was superseded is
@@ -697,7 +730,7 @@ limit holds is `RefusedInvalid` (`EditTooLarge`) at admission, and one that chan
 | The request is well formed, for a free identity | `RefusedInvalid`, nothing retained |
 | A receipt slot is free | `RefusedBusy BusyReceipts`, nothing reserved |
 | The incarnation, the content revision and every observed cell | `StaleView`, nothing changed |
-| The [detour test](../terrain/README.md#replacing-cells), when a cell adds solid | Not a failure: a request it does not certify seals, below |
+| In a recipe arena only: the [detour test](../terrain/README.md#replacing-cells), when a cell adds solid | Not a failure: a request it does not certify seals, below |
 
 `StaleView` releases the reservation, so the identity is fresh again, and changes no cell, knowledge, revision or receipt. A request that only adds
 void always passes the detour test. The outcome is decided on the arena as at settlement: a replacement whose revision the arena has moved past gives
@@ -706,7 +739,7 @@ back its reservations and reads nothing more (a read in progress is cancelled, a
 again, and it commits once. A limits profile whose explicit reserve cannot hold two cells ([validated limits](../terrain/README.md#validated-limits))
 refuses a two-cell replacement.
 
-**Sealing.** A replacement the detour test does not certify, of one entry or two, commits once the store has [built its
+**Sealing** (a recipe arena only). A replacement the detour test does not certify, of one entry or two, commits once the store has [built its
 closure](#preparing-a-closure), which may take several transactions. A step of the build is private: no cell, revision, knowledge, receipt or
 settlement shows it, and the request stays reserved (a second submission is `RefusedBusy BusyReceipts`, an acknowledgment `NotSettled`). The switch is
 the commit, one decision like any other edit's: it installs the candidate, patches each changed cell, advances the content revision once (the
@@ -911,8 +944,10 @@ pinned version, the same two parts a region, the same borrow. What differs:
   and for its knowledge, in eight corner parts, those across the faces a part's cells can lie on. An ask ends with its part, or with the build. What
   it loads is explicit work, reveals as any load does, and may stay in memory afterwards, also after a copy that failed or was cancelled. An ask
   refused for room holds nothing and is made again when room is freed; a copy is never refused or failed for it.
-* **Knowledge** is one evaluation a tile over the part's analysed chunks, in [the hand](#function-arenas). Its plan is cell by cell, so the build
-  reads no column beside a region ahead of its evaluations.
+* **Knowledge** is one evaluation a tile over the part's analysed chunks, in [the hand](#function-arenas). It is planned by runs: each column is planned
+  once, in the first part that holds the chunks beside it, and its tile on the region's lowest or highest level is evaluated in the part that holds
+  the chunk below or above. The build reads the edits of the 64 columns beside the region first, after the region's own, as a recipe's does; a page
+  that fails there makes the region's knowledge unavailable, also where no evaluation would have read that page.
 * **The pin.** A build keeps its one pin while it waits for chunks, for the hand and for room, with the labels of the version it pinned. It takes the
   pin only where one pin of the arena is left that no such build holds. There is one exception to the held pin (`copyMove`): a build lets go exactly
   when its ask was refused for room, its own arena owes maintenance before any other work of the slot, and the store version it pinned is older than
@@ -937,7 +972,7 @@ pinned version, the same two parts a region, the same borrow. What differs:
 `editedIn svc lease regions` (`editedWith` on the settlement seam) asks, for each of at most `specHoldRegions` whole regions (16 × 16 × 32), whether
 an explicit edit has changed a cell of it since the arena opened, and answers an `EditedAnswer`: the arena incarnation, the content revision of the
 one committed version it was read from (`editedContent`) and one yes or no for each region named, in the order named (`editedRegions`,
-`regionEdited`).
+`regionEdited`). It does not decide support: whether ground stands, edited or not, is the game's rule.
 
 * **What yes means.** A region answers yes once a removal, a narrowing, a placement or a replacement has changed a cell of it, and stays yes for the
   arena's session, also after every changed cell is restored to its source cell. Discovery, joins and splits of runs, a closure's re-stored runs,
@@ -1060,7 +1095,7 @@ owner, and release the stores only after the borrowers finish.
 | A narrowing that is no narrowing: air, a corner solid of mask 0, a target that equals or adds a corner | `RefusedInvalid` before admission |
 | A narrowing or replacement whose observed cell is not the cell now, or whose precondition is stale | `StaleView` (settled), nothing changed |
 | A replacement that is no replacement: a corner solid of mask 0, or a cell of a material the source does not declare | `RefusedInvalid` before admission |
-| A replacement that adds solid where it could sever a way through | Not a failure: it [seals](#conditional-replacement) |
+| A replacement in a recipe arena that adds solid where it could sever a way through | Not a failure: it [seals](#conditional-replacement) |
 | A removal, narrowing or replacement whose published change would not fit what is left of a discovery limit (pending obligations, retained bytes) | `AtCapacity` (settled) naming the resource: nothing changed, its credits and receipt reservation released, no pause. The service never retries it; the caller may submit the edit again. It counts as an explicit grant of the writer. Internal work that does not fit stays pending until the committed version moves |
 | Column range over 8,192 levels (refused in constant time, before any region is enumerated), a name that is empty or over 256 characters, a borrow naming more regions than a hold may, coordinates outside the extent | `RefusedInvalid` before admission |
 | A regional snapshot or an edited-regions read naming no region, a region twice, a region of unsupported coordinates or more regions than a hold may | `RefusedInvalid` before admission |
@@ -1487,6 +1522,9 @@ the window is the exception: what is kept is how far it got, and it goes on from
 | `fetchNext after` | the record trees, which hold the record kinds in the order of their keys |
 | `fetchBound` | the order tree's count of the records that name each boundary, with the changes the pending tree holds |
 
+Only the frozen recipe's grid searches the boundary counts (a closure, and the boundary of a known component). The counts and their checks stay until
+the recipe's code is removed; whether they go is decided then.
+
 An edit changes the boundaries its records name. The changes are held in the pending tree, one leaf of at most 270 (`maxPendingEntries`), so an edit
 writes one page for them; the leaf is under the versioned root and a reader pins it with the rest, so every version answers exactly.
 
@@ -1865,16 +1903,18 @@ or I/O pause is not cleared by a larger allowance.
 
 ### Memory is measured, not reasoned
 
-Every constant that says how many bytes something retains is checked by the suite's `Memory` examples against the live heap, on the LARGEST valid
-instance of what it stands for: a row measures every variant of its type (each constructor; each optional field populated and not; each list at its
-cap; numbers near 2^62, so no small `Int` box is shared), asserts that every variant is within its accounted figure, and asserts that the variant it
-names as the largest is the largest measured. No field is an unbounded integer: every coordinate, level and counter is 64 bits and range-checked by
+Every constant that says how many bytes something retains is checked by the suite's `Memory` examples against what the LARGEST valid instance of
+what it stands for really retains: a row measures every variant of its type (each constructor; each optional field populated and not; each list at
+its cap; numbers near 2^62, so no small `Int` box is shared), asserts that every variant is within its accounted figure, and asserts that the variant
+it names as the largest is the largest measured. No field is an unbounded integer: every coordinate, level and counter is 64 bits and range-checked by
 the codec (`axisFromInteger`).
 
-The method: build the structure inside the measured step from plain numbers, force it all the way down, hold it, take two major collections and read
-`gcdetails_live_bytes` before and after, and divide. The inputs are kept alive to the end, so a buffer copied into the structure is counted and not
-netted out against its own dying input. A value whose retention a reading must attribute is measured by walking it exactly (every closure reachable
-from it, each once), not from the live heap. A margin is accounted over every maximum; the thin ones are named in the table.
+The method: force the inputs, build the structure from them, force it all the way down, and walk it after a major collection. The walk counts every
+closure reachable from the structure, each once; the same walk of the structure of no elements is subtracted, and the rest divided by the number of
+elements. An input the structure keeps, such as a page buffer, is counted whole, and nothing else in the process is counted. A structure that still
+holds an unevaluated closure is refused. The hot-node row alone leaves something out: the window's page buffers its nodes share, which `ramDecodedCopies`
+charges. Only the range read is judged by the live heap of the process, because it is sampled while it runs. A margin is accounted over every maximum;
+the thin ones are named in the table.
 
 | Constant | Largest valid instance | Measured B | Accounted B |
 | --- | --- | --- | --- |

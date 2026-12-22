@@ -28,12 +28,12 @@
 -- observed solid whose @corner_mask@ is not @1..15@, a narrowing's target mask outside @0..15@, equal to the observed corners
 -- or setting a corner they do not, a replacement whose operation identity is below @1@, whose
 -- incarnation or revision is negative or is missing without a pick or present with one, or whose entries are not one to three at
--- distinct cells, an acknowledged operation identity below @1@, a @corner_mask@ without a @material@, an air patch
--- value that carries a @material@ or @corner_mask@, an open's
+-- distinct cells, an acknowledged operation identity below @1@, an ordinary solid (one without @corners@) that
+-- has a @corner_mask@ and no @material@, an air patch value that carries a @material@ or @corner_mask@, an open's
 -- options that are not @nil@ or a record of at most @storage_bytes@, an allowance (@storage_bytes@, @grow_storage@'s @new_bytes@)
 -- below 64 MiB or not a whole number of MiB, exact corner contents (a @corners@ table in either cell of a replacement entry or in a narrowing's
--- observed solid) that are not exactly the raised corners of a @corner_mask@ of @1..15@, each a terrain material identifier and a fill of
--- @"full"@ or @1..15@, or that stand beside a @material@ or @air@, a compact text @decode_corners@ cannot read, and a copy over the bounds of 'argumentLimits'. What is left to the terrain validator, and is the expected @definition@ failure when it
+-- observed solid) that have no @corner_mask@ beside them, that are not exactly the raised corners of a @corner_mask@ of @1..15@, each a terrain material identifier and a fill of
+-- @"full"@ or @1..15@, or that stand beside a @material@ or @air@ (they take neither), a compact text @decode_corners@ cannot read, and a copy over the bounds of 'argumentLimits'. What is left to the terrain validator, and is the expected @definition@ failure when it
 -- refuses a definition that decoded completely: an empty or inverted interval, overlapping or unordered layers, overlapping
 -- patches, a material no layer declares (a zero corner mask's included: it is air only once its material, interval and overlaps have
 -- been checked), a duplicate material identifier, a material identifier with a control character, and a

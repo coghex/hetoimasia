@@ -40,7 +40,7 @@ import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Shape (Corner (..), CornerMask, ShapeKey, Side (..), allShapeKeys, mkCornerMask)
 import Test.Hspec hiding (after, before)
 import Test.Terrain.ConnectivityOracle (Cell3, Window (..))
-import Test.Terrain.DiscoveryHarness (FnScene (..), fnGroundScene)
+import Test.Terrain.DiscoveryHarness (FnScene (..), fnGroundScene, planByRuns)
 import Test.Terrain.Model (StatedGround (..), cellOf, mustTile, topEnd)
 import Test.Terrain.StatedSource (Region, packedOf, withStatedSource)
 
@@ -507,7 +507,7 @@ regionMismatches w ret region@(RegionCoord rx ry rz) = case assembled of
     env = worldEnv w
     provider = retainedProvider ret
     runs = Map.fromListWith (flip (<>)) [(col, [(lo, hi, run)]) | (KeyRun col lo, record) ← retainedRecords ret, Just (hi, run) ← [recordRun record]]
-    plan = planRegionKnowledgeOf env region runs
+    plan = planByRuns env region runs
     answers = [either (error . show) id (observedValue (queryCell env provider tile)) | tile ← planTiles plan]
     assembled = assembleRegionKnowledge plan answers
 
@@ -597,8 +597,9 @@ historySpecs ∷ Spec
 historySpecs = describe "a history of ordinary edits and replacements" $ do
   it "keeps the cells, the runs, the replay and the knowledge of a pile exchange across a region boundary" $ do
     let w = yard
-    st ← history w [Remove (13, 2, 3), Step 3, Narrow (14, 3, 3) 7, Place [((15, 2, 3), corner "stone" 7), ((16, 2, 4), stoneFull)], Step 2, Remove (17, 2, 3), Place [((15, 2, 3), corner "stone" 1)]]
-    -- the regions either side of the boundary answer as the point queries do, with replacements pending
+    st ← history w [Remove (13, 2, 3), Step 3, Narrow (14, 3, 3) 7, Place [((15, 2, 3), corner "stone" 7), ((16, 2, 4), stoneFull)], Step 2, Remove (17, 2, 3), Place [((15, 2, 3), corner "stone" 1)], Place [((12, 4, 3), bank FullCorner)]]
+    -- the regions either side of the boundary answer as the point queries do, with replacements pending; the narrowed cell (14, 3, 3)
+    -- and the exact one (12, 4, 3) are each the last level of their column's ground
     forM_ [RegionCoord 0 0 0, RegionCoord 1 0 0] $ \region → regionMismatches w (stateRetained st) region `shouldBe` []
   it "keeps a known void known and gains knowledge only when a known void widens" $ do
     let w = field

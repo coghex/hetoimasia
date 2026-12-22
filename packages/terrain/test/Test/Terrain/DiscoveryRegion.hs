@@ -1,5 +1,5 @@
 -- | The region-level knowledge query (#690) over function ground: a region's compressed knowledge, built
--- from a plan of the cells whose 'queryCell' answers it evaluates, equals 'queryCell' at every one of the
+-- from a plan by runs of the cells whose 'queryCell' answers it evaluates, equals 'queryCell' at every one of the
 -- region's 8,192 cells, on scenes whose knowledge the suite's independent oracle also checks; the
 -- assembly refuses answers and parts that do not fit the region; and a region outside the supported
 -- coordinates, which needs no ground to ask about, has no plan.
@@ -12,13 +12,12 @@ import qualified Data.Map.Strict as Map
 import Data.Maybe (isNothing)
 import qualified Data.Set as Set
 import Hetoimasia.Terrain.Cell (Column (..), zRangeHi, zRangeLo)
-import Hetoimasia.Terrain.Changes (Replacement)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..))
 import Hetoimasia.Terrain.Discovery
 import Test.Hspec
 import Test.Terrain.ConnectivityOracle (Cell3, Window (..))
 import Test.Terrain.DiscoveryHarness
-import Test.Terrain.Model (mustTile)
+import Test.Terrain.Model (StatedGround (..), mustTile)
 
 spec ∷ Spec
 spec = describe "Discovery regions" $ do
@@ -37,6 +36,17 @@ spec = describe "Discovery regions" $ do
   it "answers a covered stack of ramps, each level its own space, as queryCell does at every cell" $ do
     let rig = settle rampStack
     regionMismatches rig (RegionCoord 0 0 0) `shouldBe` []
+    -- the eight levels of the stack in its own column and in each of the four beside it
+    planPerLevelTiles (planOf rig (RegionCoord 0 0 0)) `shouldBe` 40
+
+  it "evaluates three cells a column of covered air far below any ground, and fewer than every cell where a cave was opened" $ do
+    let deep = RegionCoord 5 5 (-3)
+        rig = settleHolding [(5, 5, -3)] coveredAir
+        opened = settle cavity
+    regionMismatches rig deep `shouldBe` []
+    fmap regionKnowledgeUniform (regionOf rig deep) `shouldBe` Right (Just (CellKnowledge NoSolid VoidUnknown))
+    length (planTiles (planOf rig deep)) `shouldBe` 3 * 256
+    length (planTiles (planOf opened (RegionCoord 0 0 0))) `shouldSatisfy` (< 8192)
 
   it "refuses answers that do not match the plan's tiles" $ do
     let rig = settle cavity
@@ -75,6 +85,7 @@ fixtures =
   , ("a deep shaft across a region seam", settle shaft)
   , ("buried removals", settle buried)
   , ("a two-opening reveal", settle twoOpenings)
+  , ("two sealed rooms of one shape, one of them opened", settle twoRooms)
   ]
 
 -- | A scene and the cells it removes.
@@ -115,6 +126,17 @@ twoOpenings =
   Fixture
     (fnGroundScene "two openings" 8 (-3, 13) (-3, 6) 6 (fnCaveRow 0 5 2 8 <> [((5, y, 5), Nothing) | y ← [1 .. 3]]))
     ([(1, 0, z) | z ← [5 .. 7]] <> [(9, 0, z) | z ← [5 .. 7]])
+
+-- | Two sealed rooms of the same shape in one chunk, and two removals that open the first: columns of the same runs, one known and one
+-- not.
+twoRooms ∷ Fixture
+twoRooms = Fixture (fnGroundScene "two rooms" 8 (-3, 14) (-3, 4) 6 (fnCaveRow 0 5 2 4 <> fnCaveRow 0 5 8 10)) [(3, 0, 7), (3, 0, 6)]
+
+-- | Covered air from level -200 to -20 under stone: nothing opens it.
+coveredAir ∷ Fixture
+coveredAir = Fixture scene {fnSceneGround = StatedGround ["stone", "slab"] 8 [(-200, "stone", 15), (-20, "stone", 0), (8, "stone", 15)] []} []
+  where
+    scene = fnGroundScene "covered air" 8 (0, 3) (0, 3) 6 []
 
 -- | Apply a fixture's removals and drain its obligations; the driver fails on any violation (a removal
 -- whose outcome the stated ground does not lead to expect, a drain that does not end in the oracle's
@@ -157,11 +179,11 @@ regionsOf rig =
 
 -- | The removed runs a plan reads: those of the region's columns and of the columns beside it, over
 -- its read levels.
-runsFor ∷ FnRig → RegionCoord → Map.Map Column [(Int64, Int64, Replacement)]
+runsFor ∷ FnRig → RegionCoord → Map.Map Column [(Int64, Int64, RunValue)]
 runsFor rig region =
   Map.fromListWith
     (flip (<>))
-    [ (column, [(fromInteger (zRangeLo range), fromInteger (zRangeHi range), payload)])
+    [ (column, [(fromInteger (zRangeLo range), fromInteger (zRangeHi range), plainRun payload)])
     | (column, range, payload) ← retainedReplacements (fnRigRetained rig)
     , Set.member column wanted
     , zRangeHi range > toInteger lo
@@ -172,7 +194,7 @@ runsFor rig region =
     (lo, hi) = regionReadLevels region
 
 planOf ∷ FnRig → RegionCoord → KnowledgePlan
-planOf rig region = planRegionKnowledge (fnRigEnv rig) region (runsFor rig region)
+planOf rig region = planByRuns (fnRigEnv rig) region (runsFor rig region)
 
 -- | The region's compressed knowledge, evaluated through the plan.
 regionOf ∷ FnRig → RegionCoord → Either String RegionKnowledge

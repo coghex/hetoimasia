@@ -33,7 +33,7 @@ import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Shape (CornerMask, mkCornerMask)
 import Test.Hspec
 import Test.Terrain.ConnectivityOracle (Cell3, Window (..), inWindow, windowCells)
-import Test.Terrain.DiscoveryHarness (Delay (..), FnScene (..), delayedProvider, fnGroundScene, noDelay)
+import Test.Terrain.DiscoveryHarness (Delay (..), FnScene (..), delayedProvider, fnGroundScene, noDelay, planByRuns)
 import Test.Terrain.Model (StatedGround (..), mustTile, topEnd)
 import Test.Terrain.StatedSource (Region, packedOf, withStatedSource)
 
@@ -261,9 +261,9 @@ regionMismatches env ret region@(RegionCoord rx ry rz) = case assembled of
     ]
   where
     provider = retainedProvider ret
-    runs ∷ Map.Map Column [(Int64, Int64, Replacement)]
-    runs = Map.fromListWith (flip (<>)) [(column, [(fromInteger (zRangeLo range), fromInteger (zRangeHi range), p)]) | (column, range, p) ← retainedReplacements ret]
-    plan = planRegionKnowledge env region runs
+    runs ∷ Map.Map Column [(Int64, Int64, RunValue)]
+    runs = Map.fromListWith (flip (<>)) [(column, [(fromInteger (zRangeLo range), fromInteger (zRangeHi range), plainRun p)]) | (column, range, p) ← retainedReplacements ret]
+    plan = planByRuns env region runs
     answers = [either (error . show) id (observedValue (queryCell env provider tile)) | tile ← planTiles plan]
     assembled = assembleRegionKnowledge plan answers
 

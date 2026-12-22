@@ -1,4 +1,4 @@
--- | The request in hand (D-23 as amended): which knowledge read, edit or regional copy over a function arena holds analysed chunks,
+-- | The request in hand ("The request in hand" in the package README): which knowledge read, edit or regional copy over a function arena holds analysed chunks,
 -- and what it does next.
 --
 -- What is known of a cell of a function arena is one evaluation of the kernel's query over the analysed chunks its demand asks for,
