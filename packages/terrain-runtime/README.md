@@ -1391,7 +1391,7 @@ has its sign bit flipped) so that the byte order of a key is its logical order.
 | Offset | Bytes | Field |
 | --- | --- | --- |
 | 0 | 4 | magic `HTRP` |
-| 4 | 2 | format version (6; any other is refused: one version covers every tree and the retirement lists, and there is no reader of an older one and no migration) |
+| 4 | 2 | format version (7; any other is refused: one version covers every tree and the retirement lists, and there is no reader of an older one and no migration) |
 | 6 | 1 | kind: 1 leaf, 2 internal, 3 retirement list |
 | 7 | 1 | tree: 0 runs, 1 links, 2 todo, 3 free, 4 retire (a list page is tree 4), 5 order, 6 pending, 7 work |
 | 8 | 8 | arena incarnation |
@@ -1413,7 +1413,7 @@ names it, then a strictly increasing run of eight-byte page numbers (at most 505
 
 | Tree | Key | Value |
 | --- | --- | --- |
-| runs | column x(8) y(8), lower level(8): 24 | upper level(8), a tag naming what the run does to its levels, the tag's payload and, when the levels keep a void the key does not imply, that void's node key; at most 64 bytes. Tag `0` air (9 bytes), `1` and a mask(1), 1 to 15 (10), `2` and the palette's packed cell(3): one exact solid, `3` nothing, the run only names the void |
+| runs | column x(8) y(8), lower level(8): 24 | upper level(8), a tag naming what the run does to its levels, the tag's payload and, when the levels keep a void the key does not imply, that void's node key; at most 69 bytes. Tag `0` air (9 bytes), `1` and a mask(1), 1 to 15 (10), `2` and the palette's packed cell(3): one exact solid, `3` nothing, the run only names the void, `4` and four corner lanes(8): exact corner contents, below, in a store that takes them |
 | links | `0` tile(24) and three optional parameters `present(1) coord(8)` (52), `1` column(16) level(8) (25) for an air run's void, `2` column(16) level(8) (25) for a narrowed cell's void, `3` revision(8) tile(24) for a void born by a replacement, or `4` revision(8) tile(24) known(1) for a class a closure made, or `5` region(24) level(1) y(1) x(1) for a pocket of a function source's chunk, named by its region and its first cell; `6` region(24) for a chunk recorded as processed, `7` region(24) for a chunk wanted; every key padded with zeros to 52 | a node: `0` size(8) known(1), or `1` parent node key; over a function source, a root or child that names a next or carries an ask: `2` size(8) known(1) ask(1) next (11 to 44), or `3` parent ask(1) next (27 to 68); the names in these two forms are unpadded (25 bytes a run or cell node, 28 a pocket, 33 a born node), a next may be absent and an ask (1 up, 2 down) is carried only by a pocket; a link with no next and no ask is the plain `0` or `1` in today's bytes. A processed chunk: the faces its pockets open on(1), below 64; a wanted chunk: `0` |
 | todo | sequence(8) | tile(24) done(1), `done` at most 6; 0 is an obligation a closure finished (25 bytes). A function source's: `1` region(24) faces(1) left(1) at(2), a chunk obligation, faces never 0 (29); an obligation holding owed members, its first unpadded: `2` tile(24) done(1) first, an edit's (51 to 59), `3` and the chunk obligation's 28 bytes then first (54 to 62), or `4` first, finished (26 to 34) |
 | free | start page(8) | length(8), at least 1 |
@@ -1462,7 +1462,7 @@ it indexes** (a record tree's key decodes; a free extent's key is a page number;
 an entry's tag and version or a retired page's tag and number: a separator no decoder accepts would make a
 descent skip records that exist and answer that they are absent), and the structure of each leaf entry (a
 well-formed key and value of the tree's own category: coordinates in range,
-`lo < hi` inside the level limits (a link's run-node level too, in a key and in a parent value), a class size of at least 1, runs of one column disjoint and, when they touch, of different values, the cell they make and the void they name together (an air run, each mask and each exact cell are distinct; a zero, larger or unknown mask or tag, an exact cell that is not a canonical solid of a material the arena's palette assigns, and a node key that does not decode are malformed values, a run that names a node covers one level unless it is air, a run that only names a node names one, and touching runs of one value that name no void, or touching air runs that name one void, are uncoalesced and refused) and free
+`lo < hi` inside the level limits (a link's run-node level too, in a key and in a parent value), a class size of at least 1, runs of one column disjoint and, when they touch, of different values, the cell they make and the void they name together (an air run, each mask and each exact cell are distinct; a zero, larger or unknown mask or tag, an exact cell that is not a canonical solid of a material the arena's palette assigns, exact corner contents the store does not take or that break their rules below, and a node key that does not decode are malformed values, a run that names a node covers one level unless it is air, a run that only names a node names one, and touching runs of one value that name no void, or touching air runs that name one void, are uncoalesced and refused) and free
 extents already coalesced). A **valid checksum never rescues a malformed page**: the
 same structure checks refuse a re-sealed page. A refusal is an explicit
 `PageError`; it is never an empty index, absent history, air or the pristine source. A page is checked alone: the records a read returns are
@@ -1478,7 +1478,7 @@ schema, not `Show`/`Read`, never read by another run.
 ### The indexes
 
 The pages hold every record kind an edit or a closure stages: an air run (`RecRun`), a run limited to a corner mask (`RecMaskRun`) and any other run
-(`RecRunWith`: one exact solid cell, or only the void its levels keep, with the node of the void when the key does not imply it), and
+(`RecRunWith`: one exact solid cell, exact corner contents where the store takes them, or only the void its levels keep, with the node of the void when the key does not imply it), and
 the voids of air runs, of narrowed cells (`CellNode`), of source components and of voids born by a replacement (`BornNode`, named by the
 content revision of the edit that opened it and its cell). The arena's palette gives an exact cell its index: it is part of the store's
 identity, interned from the immutable source when the arena opens and never changed, so a decoder checks every index against it. A candidate
@@ -1492,7 +1492,26 @@ writes one. A mask is
 resolved against the source material of the level it is asked at, so a run of one mask can cover levels of different materials. Adjacent runs
 of different values are legal and a level can be a run of its own, so a column can hold one run for each level; touching runs with the
 same cell and the same void never exist, and a run may cross the boundaries of regions. A floor lookup answers the run with its value, and the read facts of a plan keep it (the run's lower end and
-its encoded value, at most 72 bytes).
+its encoded value, at most 77 bytes).
+
+**Exact corner contents (MAT-4).** A cell whose corners differ in material or fill, or are partial, is held as a run of tag `4`: after the
+upper end, one big-endian 64-bit word of four 16-bit lanes, north-west in the least significant, then north-east, south-east and
+south-west, then the void it names, if any. A lane is zero for a corner that is not raised; for a raised one its low 12 bits are the
+material's index (1 to 4,095) and its high 4 the fill (0 full, 1 to 15 partial). The widest is 69 bytes (8 + 1 + 8 + 52), so with its
+24-byte key and the two lengths 95, and 42 fit in a leaf. A fill with no index, an index the palette does not assign, a word that raises
+no corner and a cell of one material full at each corner it raises (which is tag `2`, so a cell has one form) are malformed. Runs that
+differ in one fill alone are different runs, and touching runs of equal contents that name no void are one run left unjoined. No history
+only a recipe has holds one (`recordAllowed`): not one with a closure, nor under a compiled component's or a closure's void.
+
+Whether a store takes them is its owner's to say, in the store's identity (`siExactCorners`: `AcceptExactCorners` or
+`RefuseExactCorners`), and nothing derives it: not the palette, not what a history lacks. The codec takes the cells it may read and write
+from that identity (`storeCells`), for a write, a page, a restored window, a checkpoint's packed answers and a pinned reader alike, so in
+a store that refuses them a write is refused as `UnsupportedRecordKind` and the same bytes are a malformed value. **It is for a function
+source's store only.** A build's private records, and what a closure publishes, go by the refusing form whatever the store takes
+(`ordinaryCells`): a control record or an output that holds such contents is refused as `UnsupportedRecordKind` before it is planned
+(`storableWork`), and its bytes are never read as a deletion. **No live arena takes them yet**: both identities the service makes refuse,
+and every read of the live side (a gather, a load, a query, a regional build) begins at `pinOrdinary`, which refuses a store that takes
+them (`ExactCornersUnread`), for those readers have no form for such a cell.
 
 **A function source's records** are held too: a chunk recorded as processed (`RecProcessed`, the faces its pockets open on), a
 chunk wanted (`RecWanted`), a processed chunk's obligation (`RecChunkTodo`), a link that names the next member of its class's ring
@@ -1883,19 +1902,19 @@ reading must attribute is measured by walking it exactly (every closure reachabl
 | --- | --- | --- | --- | --- | --- |
 | `windowPageBytes` | a 4,096-byte validated buffer whatever the page says | leaf and internal page of every tree | 4,265 | 4,288 | **23 B (thin)** |
 | `probeBytes` | the links tree's 52-byte first key (the longest a valid page holds); the bound a page could carry, 64, is measured too | keys of 8, 24, 25, 52, 64 bytes, a retirement list, nothing | 176 (168 at 52) | 256 | 80 B |
-| `recordFactBytes` | the link after a link, with the widest link: the question (54) and the answer (122, a function source's child that names a born parent and a born next); encoded, so the typed form's optional coordinates do not matter | 32 valid key and record pairings, a floor answer, an absent answer, the link after a link, the 64 + 72 bound; **each against its OWN charge** (its question's length, its answer's length and 128) | 296 | 304 | 8 B |
+| `recordFactBytes` | the link after a link, with the widest link: the question (54) and the answer (122, a function source's child that names a born parent and a born next); encoded, so the typed form's optional coordinates do not matter | every valid key and record pairing, a floor answer, the widest floor answer (four partial corners naming a pocket, 77 bytes, beside its record), an absent answer, the link after a link, the 64 + 72 bound; **each against its OWN charge** (its question's length, its answer's length and 128) | 296 | 304 | 8 B |
 | `factBytes` | the constructor with the most fields | every `Fact` constructor | 72 (`FactOutOf`) | 80 | 8 B |
 | `pageListCellBytes` | a cons cell and a boxed number | list of page numbers | 40 | 48 | 8 B |
 | `pageSetElemBytes` | a set node, the boxed number and the pointers | set of page numbers (the replaced pages of an edit) | 56 | 64 | 8 B |
 | `rootRecordBytes` | every root present, the header at its largest, every checksum, a live build with its request, the loose list at its cap of 1,024 distinct pages | with and without roots, with and without the loose list | 43,156 | 49,792 (512 + 128 + 1,024 cells) | 6,636 B |
 | `readerRecordBytes` | every record root pinned with its checksum, and the pinned version's header | with and without | 353 | 640 | 287 B |
-| `writeRetainedBytes` | a source-node key and a source-node child, each with ALL THREE optional coordinates populated, held three times at once (the candidate's list, the planner's map, its canonical list) | every one of the 32 pairings of a key kind and a record kind the planner accepts | 560 (272 with no optional coordinate) | 640 | 80 B |
+| `writeRetainedBytes` | a source-node key and a source-node child, each with ALL THREE optional coordinates populated, held three times at once (the candidate's list, the planner's map, its canonical list); in a store that takes exact corner contents, a run key and a run of four partial corners naming a pocket | every pairing of a key kind and a record kind the planner accepts | 576 (560 in a store that refuses them, 272 with no optional coordinate) | 640 | 64 B |
 | `hotNodeBytes` | the densest valid page of any tree: 270 changes of 9 + 4 bytes fill a leaf of the pending tree | the densest leaf and internal page of every tree and kind | 30,339 | 32,768 | 2,429 B |
 | `pageStateEntryBytes` | every state is nullary: one cost | the four states | 64 | 80 | 16 B |
 | `overlayNodeBytes` | a leaf packs to its page payload; an internal page packs each entry one byte larger (the tag of its reference), so the shortest separator (`minKeyBytes`, 8) gives the most entries: 4,232 bytes packed | leaf and internal page of the free, retirement and runs trees | 4,478 (for its own 4,552) | payload + 320; the worst 4,564 | **74 B (2%)** |
 | `writtenPageBytes` | a plan's page list holds a cons cell, a tuple, a page number and a pinned buffer around each 4,096 bytes | tree leaf, tree internal, retirement list at its cap | 4,245 | 4,288 | **43 B (thin)** |
 | a `Facts` value | N packed read facts at the largest kind, N proof facts of the largest constructor (a LIST there, not the window's set), the worst fingerprint | reads 296 B each (own charge 304, the link after a link with the widest link); proof facts 56 B each (80); one fingerprint of a live build with 16 readers, each on a version of its own, 8,533 B (`fingerprintBytes` 9,216) | a Facts of 3,449 reads and 1,088 proof facts: 1,081,800 | 1,144,752 (`factsRetainedBytes`) | 62,952 B |
-| `typedReadBytes` | a floor answer that found one level of an exact cell naming a source node, as #661's core holds a read: in the floor map and as its record, each in its ascending list, a cell of its own for every entry and the palette's material shared | the pairings of a key and a record and the floor queries | 672 | 704 | 32 B |
+| `typedReadBytes` | a floor answer that found one level of four partial corners naming a pocket, as #661's core holds a read: in the floor map and as its record, each in its ascending list, a cell of its own for every entry and the palette's material shared | the pairings of a key and a record and the floor queries | 745 (672 in a store that refuses exact corner contents, an exact cell naming a source node) | 768 | 23 B |
 | `headerBytes` | an authority and three counters, all at their largest | one | 113 | 128 | 15 B |
 
 The read facts at their ceiling (3,449, each the link after a link with the widest link, a function source's child) retain 1,021,480 of `maxReadFactBytes` (1,048,576). The terms of the charge
@@ -1921,11 +1940,11 @@ cross the API PACKED: a `Facts` holds the read facts in the form a window holds 
 (`factsOf`), so nothing typed leaves the planner; `factsRetainedBytes` counts what the caller keeps between a `Checkpoint` and
 `windowCheckpoint` (the fingerprint, the proof facts as a list, the packed reads) and the ceiling on the reads a plan carries is
 checked against those bytes. The type is the control: `Facts` has no typed field. (3) The read phase IN FLIGHT: #661 holds the typed
-read set while it reads (`typedReadBytes` 704, measured 672). It checks its read allowance only as it reads, so the allowance is
+read set while it reads (`typedReadBytes` 768, measured 745). It checks its read allowance only as it reads, so the allowance is
 what bounds that memory: `maxTypedReads` is derived to fill a plan's `txnRamLimit` exactly from its seven terms, the typed reads, a full
 window (1,638,400), the ownership probes (131,072), the packed facts at their ceiling (1,048,576), the proof facts a replayed read
 phase carries (110,640), the writes staging has accumulated (122,880: 192 at `writeRetainedBytes`) and the fixed records with the nodes
-a lookup holds parsed (641,280): **1,550 reads**. Both planners pass it as the read allowance (`bdMaxReads`), so a discovery batch that would read more ENDS EARLY as
+a lookup holds parsed (641,280): **1,420 reads** (1,550 before a run could hold exact corner contents). It is one cap for every store, whether it takes them or not. Both planners pass it as the read allowance (`bdMaxReads`), so a discovery batch that would read more ENDS EARLY as
 progress with the inspections it completed. It is never a refusal: the cap is above what an edit reads (`maxEditReads`, 199) and
 what one inspection reads (`worstEdgeReads`, 132), as a property of the suite. #661's own scratch figure (`worstEdgeScratch` and its
 kin) is an accounting limit of that package, a bound it checks its own work against, and not a structure counted here.
