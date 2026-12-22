@@ -973,6 +973,19 @@ spec = describe "Terrain replacement" $ do
           checkCases refusals printed
           observeCell rig (arenaName rig "modules-test" "main") (0, 0, 0) `shouldReturn` (0, Just "soil")
 
+  it "refuses a replacement of more changes than a request may have that did not come through the decoder, at the check and at the hand-off, without looking past the fourth, and keeps nothing" $
+    forM_ [\long services → services {tsReplaceCheck = \identity key → tsReplaceCheck services identity key . long}, \long services → services {tsReplaceStart = \identity key → tsReplaceStart services identity key . long}] $ \widened →
+      withRig $ \rig → do
+        let long replacement = replacement {trChanges = concat (replicate 4 (trChanges replacement)) <> error "a change past the fourth was looked at"}
+        (lease, injection) ← publish rig yardGround
+        withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource (hostScript [now "long" "pcall(api.terrain.replace, A, asking(1, 0, {entry(15, 0, SOIL, AIR)}))"]))]) $ \world _ runtime →
+          withFvm world runtime (published rig injection {injectTerrain = fmap (widened long) . injectTerrain injection} (presentationOver rig)) $ \fvm → do
+            _ ← spawn world fvm "modules-test" mainPath
+            printed ← finished world
+            printed `shouldSatisfy` any (\line → "long\tfalse\t" `Text.isPrefixOf` line && "RequestOversized" `Text.isInfixOf` line)
+            slots (rgService rig) lease `shouldReturn` Just (0, 0)
+            nativeCell (rgService rig) lease 15 0 `shouldReturn` "soil:15"
+
   it "refuses a pair with more shape changes than the discovery limits hold as an ordinary error naming EditTooLarge, and commits one that fits" $
     withRigConfig defaultConfig {configDiscovery = oneObligation} $ \rig → do
       let steps =

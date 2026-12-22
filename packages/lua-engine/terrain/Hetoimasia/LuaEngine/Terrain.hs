@@ -213,7 +213,7 @@ import Hetoimasia.Terrain.Runtime
   , releaseRegionBorrowSTM
   )
 import qualified Hetoimasia.Terrain.Runtime as Terrain
-import Hetoimasia.Terrain.Runtime.Receipt (Acknowledgment (..), OperationId, ReceiptEntry (..), ReceiptRequest, mkOperationId, mkReceiptRequest, operationIdValue)
+import Hetoimasia.Terrain.Runtime.Receipt (Acknowledgment (..), OperationId, ReceiptEntry (..), ReceiptRequest, maxReceiptEntries, mkOperationId, mkReceiptRequest, operationIdValue)
 import Hetoimasia.Terrain.Runtime.Settlement
   ( Endpoint (..)
   , PreparedSettlement (..)
@@ -1219,8 +1219,10 @@ cornersOf contents =
   | (corner, material, fill) ← contentsCorners contents
   ]
 
+-- | The native entries of a replacement, and of one with more changes than a request may have only as many as show it: the native
+-- constructor refuses those, and the rest, however many there are, are never looked at.
 entriesOf ∷ TerrainReplacement → Either Text [ReceiptEntry]
-entriesOf = traverse entry . trChanges
+entriesOf = traverse entry . take (maxReceiptEntries + 1) . trChanges
   where
     entry (TerrainChange cell observed final) = ReceiptEntry <$> tileOf cell <*> cellOfEdit observed <*> cellOfEdit final
 
