@@ -198,9 +198,13 @@ spec fixture = describe "the shared roots" $ do
     Just old ← pure (activeOf first)
     held ← atomically (useVulkanGeneration controller (viewGeneration old)) >>= either (fail . show) pure
     before ← destroyedSwapchains
-    commandWindow fixture "resizing the window" (setWindowSizeCommand window (Window.Extent 240 180))
-    resized ← readObservation fixture window
-    _ ← publishObservation fixture service window
+    let asked = Window.Extent 240 180
+    commandWindow fixture "resizing the window" (setWindowSizeCommand window asked)
+    -- The command's end is not the resize's: an X11 window manager applies it
+    -- later. The observation that shows it is both the one published to the
+    -- owner and the one the replacement is compared with.
+    resized ← awaitObservation fixture "the window's resize to 240x180" window ((== Observed asked) . observedLogicalExtent)
+    _ ← publishObserved fixture service resized
     Observed framebuffer ← pure (observedFramebufferExtent resized)
     second ← awaitGeneration vulkan service (\view → viewActive view /= Just (viewGeneration old))
     Just new ← pure (activeOf second)
