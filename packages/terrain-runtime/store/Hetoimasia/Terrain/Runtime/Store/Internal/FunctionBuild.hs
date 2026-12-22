@@ -47,13 +47,13 @@ import qualified Data.Set as Set
 import Hetoimasia.Terrain.Cell (Cell (..), Column (..))
 import Hetoimasia.Terrain.Changes (CellReplacement (..), maxReplacedCells)
 import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord (..), axisValue)
-import Hetoimasia.Terrain.Discovery (Authority (..), Env, Header (..), ReadSet, RecordKey (..), RunBody (..), RunValue (..), candidateNext, candidateWrites, entryBytes, placeWritesOf, recordRun)
+import Hetoimasia.Terrain.Discovery (Authority (..), Env, Header (..), ReadSet, RecordKey (..), RunBody (..), RunValue (..), candidateNext, candidateWrites, placeWritesOf, recordRun)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.FunctionWork
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model (BuildStep (..), Placed (..), Store, exhausting, holdingCells, pinnedRoots, prepare, settleReads, stagedOver, storeHeader, storeIdentity, storeRoots)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
 import Hetoimasia.Terrain.Runtime.Store.Internal.Ranges (le32)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Records (decodeValue, encodeKey, encodeValue, markKey, markValue, regionOfTile, treeOfKey)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Records (encodeKey, encodeValue, markKey, markValue, regionOfTile, treeOfKey)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
 
@@ -257,39 +257,39 @@ planFunctionStepWith bounds env s win = case rPrivate (storeRoots s) of
   Building {} → exhausting bounds s win (advancing (planFunctionSwitch bounds env s win) bounds s win)
   _ → BuildEnded
 
--- | Plan the switch to the candidate of a work that is complete, once the candidate is what the work says. The work has been read whole, so it is
--- the roots' request over the pinned base; here the pinned base is held against the committed header, every output against the record or the mark
--- the candidate has under its key, the change in retained bytes against the records of the candidate and of the base, and each of the
--- three cells, one left to the ground included, against the cell the candidate gives. The header is the one the outputs leave.
+-- | Plan the switch to the candidate of a work that is complete, once the work is all the request makes and the candidate is what the work says.
+--
+-- The work's own checks hold each thing it lists and cannot miss one it does not, so the request is staged again: the records it was staged over
+-- are the committed ones still, and staging gives the same outputs, change in retained bytes and change of knowledge, or the work is not the
+-- request's. Then every output is held against the record or the mark the candidate has under its key, and each of the three cells, one left to
+-- the ground included, against the cell the candidate gives. The header is the one the outputs leave. A window that fills hands on what staging
+-- read, as the beginning's does.
 planFunctionSwitch ∷ Bounds → Env → Store → Window → FunctionWork → Planned
 planFunctionSwitch bounds env s win work@(FunctionWork ident c outputs) = case rPrivate roots of
   Building _ next _
-    | sameBase (pinHeader next), Just hdr ← functionHeader (pinHeader next) work →
-        case planReading bounds ident roots (pinnedRoots s) win (traverse (taken next) outputs) of
-          Left planned → planned
-          Right changes'
-            | (sum <$> sequence changes') == Just (functionGrown c) →
-                holdingCells id bounds env s win next hdr (functionRequest c) (planSwitch bounds ident roots (pinnedRoots s) next (functionGrown c) hdr win)
-          _ → contradiction
+    | sameBase (pinHeader next), Just hdr ← functionHeader (pinHeader next) work → case functionWorkRead bounds env s win (functionRequest c) of
+        Right ((fp, view, rs), FunctionWork _ staged outputs')
+          | outputs' == outputs && staged {functionBase = functionBase c, functionStage = functionStage c} == c → settleReads bounds fp view rs (compared next hdr)
+        -- a page or a chunk staging waits for, facts it hands on, or its refusal; that the request changes nothing is no answer to a build
+        Left (PlacedBy planned) | planned /= NoWork → planned
+        _ → contradiction
   _ → contradiction
   where
     roots = storeRoots s
     cells = storeCells ident
     contradiction = Refused (Integrity (RecordsContradict TreeWork))
+    compared next hdr = case planReading bounds ident roots (pinnedRoots s) win (traverse (held next) outputs) of
+      Left planned → planned
+      Right each
+        | and each → holdingCells id bounds env s win next hdr (functionRequest c) (planSwitch bounds ident roots (pinnedRoots s) next (functionGrown c) hdr win)
+        | otherwise → contradiction
     -- steps and maintenance move the store revision alone
     sameBase pinned = pinned {hAuthority = (hAuthority pinned) {authStore = authStore (hAuthority now)}} == now
       where
         now = storeHeader s
-    -- the change an output makes in the retained bytes, if the candidate holds it
-    taken next = \case
-      OutputMark region → do
-        held ← lookupKey TreeLinks (Disk <$> pinRootOf TreeLinks next) (markKey region)
-        pure (0 <$ guard (held == Just markValue))
-      OutputRecord key record → do
+    -- whether the candidate holds an output
+    held next = \case
+      OutputMark region → (== Just markValue) <$> lookupKey TreeLinks (Disk <$> pinRootOf TreeLinks next) (markKey region)
+      OutputRecord key record →
         let tree = treeOfKey key
-        held ← lookupKey tree (Disk <$> pinRootOf tree next) (encodeKey key)
-        before ← lookupKey tree (Disk <$> rootOf roots tree) (encodeKey key)
-        pure $ do
-          guard (held == (encodeValue cells <$> record))
-          old ← maybe (Just 0) (fmap (entryBytes key) . decodeValue cells key) before
-          Just (maybe 0 (entryBytes key) record - old)
+         in (== (encodeValue cells <$> record)) <$> lookupKey tree (Disk <$> pinRootOf tree next) (encodeKey key)

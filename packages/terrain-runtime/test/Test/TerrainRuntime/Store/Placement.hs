@@ -14,10 +14,10 @@ import Data.List (isInfixOf, maximumBy, sortOn)
 import Data.Maybe (listToMaybe)
 import Data.Ord (comparing)
 import Data.Word (Word64)
-import Hetoimasia.Terrain.Cell (Cell (..), Column, CornerFill (..), mkColumn, mkCornerCell, mkMaterialId, mkZRange)
+import Hetoimasia.Terrain.Cell (Cell (..), Column (..), CornerFill (..), mkColumn, mkCornerCell, mkMaterialId, mkZRange)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Changes (CellReplacement (..), ChangeLimits (..), ChangeRun (..), Changes, ReplaceOutcome (..), changesFromRuns, emptyChanges, narrowedCell, replaceCells)
-import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, tileCoord, translateTile)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord (..), axisValue, tileCoord, translateTile)
 import Hetoimasia.Terrain.Discovery
 import Hetoimasia.Terrain.Runtime.Backed.Gather (startGather)
 import Hetoimasia.Terrain.Runtime.Backed.Query (startQuery)
@@ -36,6 +36,7 @@ import Hetoimasia.Terrain.Shape (Corner (..), CornerMask, mkCornerMask)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Delta (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records (decodeKey)
 import qualified Hetoimasia.Terrain.Runtime.Store.Internal.Plan as Plan
+import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Test.Hspec
 import Test.TerrainRuntime.Output (printLine)
@@ -710,6 +711,7 @@ functionSpec = describe "certified replacements through the page-resident store:
   it "refuses stored work that contradicts the roots, the base or itself, and waits for a page of it that is not there" $ do
     (run, entries) ← threeStacks
     (work, _) ← stagedWork run entries
+    heldBefore ← Map.fromList <$> must (storeRecords (runH run))
     h ← must (committing (runH run) (beginning standardBounds (runH run) work))
     root ← maybe (fail "no work tree") pure (rWork (storeRoots (hStore h)))
     let ident = hIdent h
@@ -762,10 +764,19 @@ functionSpec = describe "certified replacements through the page-resident store:
       moved ← must (forgePage at top (Page TreeWork 0 top (Leaf (stored w))))
       let itsOwn = n == length steps - 1 && functionStage (functionControl w) == FunctionComplete
       (n, functionStage (functionControl w), switchedOr (taking env standardBounds moved)) `shouldBe` (n, functionStage (functionControl w), if itsOwn then Nothing else Just (Right contradiction))
-    -- with every checksum in order, the roots' among them, the switch still compares: the outputs with the candidate, the bytes with the
-    -- records, the fills with the request, and a cell left to the ground with the ground
+    -- with every checksum in order, the roots' among them, the switch still compares: the work with what
+    -- the request makes, nothing left out of it, the outputs with the candidate, the fills with the request, and a cell left to the ground with the ground
     let complete = last steps
         finished = recontrolled (\x → x {functionStage = FunctionComplete})
+        -- the finished work without the last output of a kind, which the candidate holds: its counts, its bytes and its checksums are those
+        -- of the outputs that are left
+        without kind =
+          let outputs = functionTakes work
+              (at, gone) = maximumBy (\(i, _) (j, _) → compare i j) [(i, o) | (i, o) ← zip [0 ∷ Int ..] outputs, kind o]
+              bytes = \case
+                OutputRecord key record → maybe 0 (entryBytes key) record - maybe 0 (entryBytes key) (Map.lookup key heldBefore)
+                OutputMark _ → 0
+           in recontrolled (\x → x {functionGrown = functionGrown x - bytes gone}) (digested (finished (retaken (const [o | (i, o) ← zip [0 ..] outputs, i /= at]) work)))
         moving = retaken (map (\case OutputRecord k@(KeyTodo _) (Just (RecTodo (Todo at _))) → OutputRecord k (Just (RecTodo (Todo at 2))); o → o))
     dug ← foldM (\r t' → must (removeCell r t')) (openRun yardGround) [tile 15 15 3, tile 16 15 3]
     let filling = [entry yardGround (overlayOfRef (runRef dug)) t' stone | t' ← [tile 15 15 3, tile 16 15 3, tile 15 16 3]]
@@ -775,6 +786,10 @@ functionSpec = describe "certified replacements through the page-resident store:
     forM_
       [ ("as it is" ∷ String, complete, finished work, Nothing)
       , ("complete before an output is taken", h, finished work, Just (Right contradiction))
+      , ("an obligation left out", complete, without (\case OutputRecord (KeyTodo _) _ → True; _ → False), Just (Right contradiction))
+      , ("a run left out", complete, without (\case OutputRecord (KeyRun col lo) _ → all (\e → let TileCoord x y z = replaceTile e in (col, lo) /= (Column x y, axisValue z)) entries; _ → False), Just (Right contradiction))
+      , ("a region's mark left out", complete, without (\case OutputMark _ → True; _ → False), Just (Right contradiction))
+      , ("a change of knowledge the request does not make", complete, recontrolled (\x → x {functionKnown = not (functionKnown x)}) (finished work), Just (Right contradiction))
       , ("another obligation than the candidate's", complete, digested (moving (finished work)), Just (Right contradiction))
       , ("another change in retained bytes", complete, recontrolled (\x → x {functionGrown = functionGrown x + 1}) (finished work), Just (Right contradiction))
       , ("a fill the request does not ask for", complete, digested (refilled (finished work)), Just (Right contradiction))
@@ -885,7 +900,7 @@ boundsSpec = describe "the joint edit's bounds, counted from the one explicit-ed
         units =
           [ ("begin", unit bookkeepingReserve (functionFragments + outputs) reads')
           , ("take", unit (made + bookkeepingReserve) (2 + functionFragments + made + replaced) 1)
-          , ("switch", unit 0 0 0)
+          , ("switch", unit 0 0 reads')
           , ("abandon", unit 0 0 0)
           , ("reclaim", unit bookkeepingReserve 1 0)
           ]
@@ -896,14 +911,14 @@ boundsSpec = describe "the joint edit's bounds, counted from the one explicit-ed
     -- a step's boundaries of leaves: two for each of the work tree's and for the output's own key, and the allocator's
     let bound n = memoBaseBytes + memoListCellBytes + 2 * memoBoundBytes n
     (2 * leaves + 2) * bound 64 + 48 * bound 8 `shouldSatisfy` (<= maxMemoBytes)
-    -- what the switch holds at once, in one window that hands nothing on: the work; for each cell its run keys in the base and in the candidate,
-    -- which lie beside one another in a column, so the path to them and three leaves more, and the run after the cell's; for each cell its
-    -- obligation in the base and in the candidate, and the mark of its region, a path each below the root; and the leaf of held changes
+    -- what the switch holds at once: the read pages staging may leave in the window, past which it hands its facts on and is planned again; the
+    -- work; for each cell its run keys in the candidate, which lie beside one another in a column, so the path to them and three leaves more, and
+    -- the run after the cell's; for each cell its obligation and the mark of its region, a path each below the root; and the leaf of held changes
     let below = heightMost - 1
         beside = heightMost + 3 * below
-        switchPages = workPages + 3 * (2 * beside + below) + 3 * (1 + 3 * below) + 1
-    printLine ("THREE CELLS switch at the tallest: " <> show switchPages <> " pages, " <> show (switchPages * windowPageBytes) <> " of " <> show maxWindowBytes <> " B")
-    (switchPages, switchPages <= maxWindowPages, switchPages * windowPageBytes <= maxWindowBytes) `shouldBe` (277, True, True)
+        switchPages = Plan.bdReadResidue standardBounds + workPages + 3 * (beside + below) + 2 * (1 + 3 * below) + 1
+    printLine ("THREE CELLS switch at the tallest: " <> show switchPages <> " pages, " <> show (switchPages * windowPageBytes) <> " of " <> show maxWindowBytes <> " B, " <> show (Plan.bdReadResidue standardBounds) <> " of them staging's")
+    (switchPages <= maxWindowPages, switchPages * windowPageBytes <= maxWindowBytes) `shouldBe` (True, True)
     -- the changes of the boundaries the records of three cells make, beside the most held when the work begins
     functionHeldCap + 14 * records `shouldSatisfy` (<= maxPendingEntries)
     -- the smallest arena holds the work beside its reserve: every page made until the switch, the work tree and a step's own claim
@@ -964,6 +979,13 @@ boundsSpec = describe "the joint edit's bounds, counted from the one explicit-ed
     pBegin ← plannedOf "the beginning through the smallest window" begins
     printLine ("THREE CELLS begin window: least " <> show leastBegin <> " of " <> show (mWindowPages (plMeasure p0)) <> " pages, " <> show cpsBegin <> " checkpoints")
     (plNext pBegin == plNext p0, cpsBegin > 0) `shouldBe` (True, True)
+    -- the switch stages the request again, and hands on what it read the same way
+    let switchThrough n = (\(p', _, _, cps) → (p', cps)) <$> fillCounting complete (storeWindow (hStore complete)) (stepOf env (within n) complete)
+    (_, leastSwitch) ← narrowed switchThrough 0 (mWindowPages (plMeasure p1))
+    (switches, cpsSwitch) ← must (switchThrough leastSwitch)
+    pSwitch ← plannedOf "the switch through the smallest window" switches
+    printLine ("THREE CELLS switch window: least " <> show leastSwitch <> " of " <> show (mWindowPages (plMeasure p1)) <> " pages, " <> show cpsSwitch <> " checkpoints")
+    (plNext pSwitch == plNext p1, cpsSwitch > 0) `shouldBe` (True, True)
     (tooFew, least) ← narrowed through' 0 (mWindowPages widest)
     (smallest, cps) ← must (through' least)
     p' ← plannedOf "the smallest window" smallest
@@ -974,7 +996,6 @@ boundsSpec = describe "the joint edit's bounds, counted from the one explicit-ed
     let most f = maximum (map (f . snd) ms)
         ofSwitch = plMeasure p1
         chargeOf = mRam ofSwitch
-    mFactBytes ofSwitch `shouldBe` 0
     printLine ("THREE CELLS switch: window " <> show (mWindowPages ofSwitch) <> " pages, facts " <> show (mFactBytes ofSwitch) <> " B, by component " <> show [f chargeOf | f ← [Plan.ramIoBuffers, Plan.ramDecodedCopies, Plan.ramKeys, Plan.ramScratch, Plan.ramPagePins, Plan.ramRootControl, Plan.ramContinuation]])
     printLine ("THREE CELLS real: heights " <> show [heightOf h t | t ← [TreeRuns, TreeLinks, TreeTodo, TreeFree]] <> ", held " <> show (heldOf h) <> ", begin " <> show (mPagesWritten (plMeasure p0), ramTotal (mRam (plMeasure p0))) <> ", most of a take " <> show (most mPagesWritten, most (ramTotal . mRam), most mWindowPages) <> ", switch " <> show (mPagesWritten (plMeasure p1), ramTotal (mRam (plMeasure p1))))
     (mPagesWritten (plMeasure p0) <= bookkeepingReserve, most mPagesWritten <= 18 + bookkeepingReserve, mPagesWritten (plMeasure p1)) `shouldBe` (True, True, 0)
