@@ -81,6 +81,7 @@ library
         Hetoimasia.Terrain.Internal.Discovery.Work
         Hetoimasia.Terrain.Internal.Generated
         Hetoimasia.Terrain.Internal.Interval
+        Hetoimasia.Terrain.Internal.Lanes
         Hetoimasia.Terrain.Internal.Overlay
         Hetoimasia.Terrain.Internal.Packed
         Hetoimasia.Terrain.Internal.Pockets
@@ -89,6 +90,7 @@ library
         Hetoimasia.Terrain.Internal.Residency.Coverage
         Hetoimasia.Terrain.Internal.Residency.Limits
         Hetoimasia.Terrain.Internal.Residency.Model
+        Hetoimasia.Terrain.Internal.Segment
         Hetoimasia.Terrain.Internal.Shape
         Hetoimasia.Terrain.Internal.Source
     build-depends:

@@ -62,11 +62,14 @@ runJob ∷ Source → Changes → Palette → Resident → RegionCoord → Cover
 runJob source changes = runJobWith (\palette resident pieces → either (Left . show) Right (materializeColumns (fromInteger regionLevelsInteger) source changes palette resident pieces))
 
 -- | 'runJob' over a function source's held chunks: the pieces are made resident reading the source only for the levels no
--- segment holds, and the resident cells they touch are kept as they are ('materializeReusing'), so a load asks for no chunk its
+-- segment holds, and the resident cells they touch are kept as they are ('materializeReusingOrdinary'), so a load asks for no chunk its
 -- own cells do not need. A level whose chunk is not held refuses the load, naming it.
+--
+-- What a load reserves (68 payload bytes a segment, 4 bytes a decoded cell) covers ordinary cells only, so exact corner contents
+-- among the cells it reads or keeps refuse it whole, before any detail of them is built. There is nothing then to publish.
 runGeneratedJob ∷ HeldSource s → Changes → Palette → Resident → RegionCoord → Coverage → Either String (Palette, Resident, Cost)
 runGeneratedJob held changes = runJobWith $ \palette resident pieces →
-  case materializeReusing (fromInteger regionLevelsInteger) held changes palette resident pieces of
+  case materializeReusingOrdinary (fromInteger regionLevelsInteger) held changes palette resident pieces of
     Left failure → Left (show failure)
     Right (Left refusal) → Left (show refusal)
     Right (Right done) → Right done

@@ -27,6 +27,13 @@
 -- segment's whole interval (at most 32 values) from source plus changes and
 -- chooses the new encoding once; it never expands unknown depth to do so.
 --
+-- Over function ground ("Hetoimasia.Terrain.Generated") a level may hold exact corner contents
+-- ('Hetoimasia.Terrain.Cell.CornerExact'), over the source's air included. Its segment stores them whole, and every rebuild
+-- here, by materializing, patching or discarding beside it, carries them; they go when their level is replaced or discarded,
+-- and a segment with none left is an ordinary one. 'residentCell' answers any known level whole; 'residentPacked' says when a
+-- level needs that ('PackedNeedsDetail'). A recipe's materialization that meets them is refused whole
+-- ('Hetoimasia.Terrain.Palette.ExactCornersNotPacked').
+--
 -- == State, ownership and lifetime
 --
 -- A 'Resident' is an immutable value; the arena that keeps it owns it, and every
@@ -41,10 +48,12 @@ module Hetoimasia.Terrain.Resident
   , Materializing (..)
   , removeResidentCell
   , replaceResidentCell
+  , patchResidentCell
   , discardRange
   , discardRegion
   , discardColumn
   , materializeReusing
+  , materializeReusingOrdinary
 
     -- * Queries
   , residentPacked
@@ -71,6 +80,8 @@ import Hetoimasia.Terrain.Internal.Coordinate (AxisCoord (..))
 import Hetoimasia.Terrain.Palette
 import Hetoimasia.Terrain.Internal.Column (columnView, runsIn)
 import Hetoimasia.Terrain.Internal.Generated (GroundFailure, HeldSource, groundRuns, streamList)
+import Hetoimasia.Terrain.Internal.Lanes (internLanes, lanesBase)
+import Hetoimasia.Terrain.Internal.Segment (ExactLanes, baseCells, buildExact, exactLanes, trimSegment)
 import Hetoimasia.Terrain.Query (Answer, Ground (..))
 import Hetoimasia.Terrain.Segment
 import Hetoimasia.Terrain.Source (Source)
@@ -91,6 +102,8 @@ data ResidentError
     MaterializeTooLarge !Integer !Int
   | ResidentPalette !PaletteError
   | ResidentSegment !SegmentError
+  | -- | A materialization of ordinary cells only met a resident segment that holds exact corner contents.
+    ResidentHoldsExact
   deriving stock (Eq, Show)
 
 regionLevelsInt ∷ Int64
@@ -108,7 +121,8 @@ pieces a hi
 class Ground g ⇒ Materializing g where
   -- | Make the requested levels of a column known, from the source plus all
   -- retained removals. @maxLevels@ bounds the range. The palette grows by the
-  -- materials first met; on any refusal nothing is returned.
+  -- materials first met, at every raised corner; on any refusal nothing is returned. Over a recipe, exact corner contents in
+  -- the levels read are a refusal.
   materialize ∷ Int → g → Changes → Palette → Resident → Column → ZRange → Answer g (Either ResidentError (Palette, Resident))
 
   -- | 'materialize' of each column's range in turn, as a load does its region's: a piece is taken from the list only when
@@ -117,19 +131,23 @@ class Ground g ⇒ Materializing g where
 
 instance Materializing Source where
   materialize maxLevels source changes palette resident column range =
-    runIdentity (materializeIn (\lo hi → Identity (runsIn (columnView source changes column) lo hi)) maxLevels palette resident column range)
+    runIdentity (materializeIn RefuseExact (\lo hi → Identity (runsIn (columnView source changes column) lo hi)) maxLevels palette resident column range)
   materializeColumns maxLevels source changes palette resident requests =
-    runIdentity (materializeColumnsIn (\column lo hi → Identity (runsIn (columnView source changes column) lo hi)) maxLevels palette resident requests)
+    runIdentity (materializeColumnsIn RefuseExact (\column lo hi → Identity (runsIn (columnView source changes column) lo hi)) maxLevels palette resident requests)
 
 instance Materializing (HeldSource s) where
   materialize maxLevels held changes palette resident column range =
-    materializeIn (\lo hi → streamList (groundRuns held column changes lo hi)) maxLevels palette resident column range
+    materializeIn KeepExact (\lo hi → streamList (groundRuns held column changes lo hi)) maxLevels palette resident column range
   materializeColumns maxLevels held changes palette resident requests =
-    materializeColumnsIn (\column lo hi → streamList (groundRuns held column changes lo hi)) maxLevels palette resident requests
+    materializeColumnsIn KeepExact (\column lo hi → streamList (groundRuns held column changes lo hi)) maxLevels palette resident requests
+
+-- | What a materialization does with exact corner contents: a function source's are stored, and a recipe's, or a caller's that
+-- takes ordinary cells only, refused before their detail is built.
+data ExactRule = KeepExact | RefuseExact
 
 -- | 'materialize' over any way of reading the runs of a range, in the monad that read answers in.
-materializeIn ∷ Monad m ⇒ (Int64 → Int64 → m [(Int64, Int64, Cell)]) → Int → Palette → Resident → Column → ZRange → m (Either ResidentError (Palette, Resident))
-materializeIn cellsOf maxLevels palette0 (Resident columns) column range@(ZRange lo hi)
+materializeIn ∷ Monad m ⇒ ExactRule → (Int64 → Int64 → m [(Int64, Int64, Cell)]) → Int → Palette → Resident → Column → ZRange → m (Either ResidentError (Palette, Resident))
+materializeIn rule cellsOf maxLevels palette0 (Resident columns) column range@(ZRange lo hi)
   | zRangeLevels range > toInteger maxLevels = pure (Left (MaterializeTooLarge (zRangeLevels range) maxLevels))
   | otherwise = go (pieces lo hi) palette0 (Map.findWithDefault Map.empty column columns)
   where
@@ -140,21 +158,23 @@ materializeIn cellsOf maxLevels palette0 (Resident columns) column range@(ZRange
           touching = Map.filter (\s → toInteger a <= segmentEnd s && segStart s <= b) inRegion
           start = minimum (a : map segStart (Map.elems touching))
           end = maximum (b : map (fromInteger . segmentEnd) (Map.elems touching))
+          place built palette' = case built of
+            Left refusal → pure (Left (ResidentSegment refusal))
+            Right segment → go rest palette' (Map.insert start segment (Map.difference segments touching))
       runs ← cellsOf start end
-      case packRuns palette runs of
+      case packRuns rule palette runs of
         Left refusal → pure (Left refusal)
-        Right (cells, palette') → case buildSegment (AxisCoord start) cells of
-          Left refusal → pure (Left (ResidentSegment refusal))
-          Right built → go rest palette' (Map.insert start built (Map.difference segments touching))
+        Right (OrdinaryCells cells palette') → place (buildSegment (AxisCoord start) cells) palette'
+        Right (CellsWithExact cells exacts palette') → place (buildExact (AxisCoord start) cells exacts) palette'
     segStart = (\(AxisCoord z) → z) . segmentStart
 
 -- | 'materializeColumns' over any way of reading the runs of a column's range.
-materializeColumnsIn ∷ Monad m ⇒ (Column → Int64 → Int64 → m [(Int64, Int64, Cell)]) → Int → Palette → Resident → [(Column, ZRange)] → m (Either ResidentError (Palette, Resident))
-materializeColumnsIn cellsOf maxLevels = go
+materializeColumnsIn ∷ Monad m ⇒ ExactRule → (Column → Int64 → Int64 → m [(Int64, Int64, Cell)]) → Int → Palette → Resident → [(Column, ZRange)] → m (Either ResidentError (Palette, Resident))
+materializeColumnsIn rule cellsOf maxLevels = go
   where
     go palette resident [] = pure (Right (palette, resident))
     go palette resident ((column, range) : rest) = do
-      done ← materializeIn (cellsOf column) maxLevels palette resident column range
+      done ← materializeIn rule (cellsOf column) maxLevels palette resident column range
       case done of
         Left refusal → pure (Left refusal)
         Right (palette', resident') → go palette' resident' rest
@@ -166,17 +186,26 @@ materializeColumnsIn cellsOf maxLevels = go
 -- every kept cell is the one the source answers, and the result is 'materializeColumns''s. A level that needs a chunk the caller
 -- does not hold fails the whole call with that chunk named, and nothing is returned; so does any other refusal.
 materializeReusing ∷ Int → HeldSource s → Changes → Palette → Resident → [(Column, ZRange)] → Either GroundFailure (Either ResidentError (Palette, Resident))
-materializeReusing maxLevels held changes = go
+materializeReusing = reusingColumns KeepExact
+
+-- | 'materializeReusing' for a caller whose storage and scratch are reserved for ordinary cells only, as the service's loads are.
+-- Exact corner contents refuse the whole call, in a level read ('ExactCornersNotPacked') or in a segment that would be kept and
+-- merged ('ResidentHoldsExact'), and are found before any of their detail is decoded or built.
+materializeReusingOrdinary ∷ Int → HeldSource s → Changes → Palette → Resident → [(Column, ZRange)] → Either GroundFailure (Either ResidentError (Palette, Resident))
+materializeReusingOrdinary = reusingColumns RefuseExact
+
+reusingColumns ∷ ExactRule → Int → HeldSource s → Changes → Palette → Resident → [(Column, ZRange)] → Either GroundFailure (Either ResidentError (Palette, Resident))
+reusingColumns rule maxLevels held changes = go
   where
     go palette resident [] = Right (Right (palette, resident))
     go palette resident ((column, range) : rest) =
-      reusingIn (\lo hi → streamList (groundRuns held column changes lo hi)) maxLevels palette resident column range >>= \case
+      reusingIn rule (\lo hi → streamList (groundRuns held column changes lo hi)) maxLevels palette resident column range >>= \case
         Left refusal → Right (Left refusal)
         Right (palette', resident') → go palette' resident' rest
 
 -- | 'materializeIn' that keeps the cells of the segments a piece meets or touches, reading only the levels between them.
-reusingIn ∷ Monad m ⇒ (Int64 → Int64 → m [(Int64, Int64, Cell)]) → Int → Palette → Resident → Column → ZRange → m (Either ResidentError (Palette, Resident))
-reusingIn cellsOf maxLevels palette0 (Resident columns) column range@(ZRange lo hi)
+reusingIn ∷ Monad m ⇒ ExactRule → (Int64 → Int64 → m [(Int64, Int64, Cell)]) → Int → Palette → Resident → Column → ZRange → m (Either ResidentError (Palette, Resident))
+reusingIn rule cellsOf maxLevels palette0 (Resident columns) column range@(ZRange lo hi)
   | zRangeLevels range > toInteger maxLevels = pure (Left (MaterializeTooLarge (zRangeLevels range) maxLevels))
   | otherwise = go (pieces lo hi) palette0 (Map.findWithDefault Map.empty column columns)
   where
@@ -187,24 +216,28 @@ reusingIn cellsOf maxLevels palette0 (Resident columns) column range@(ZRange lo 
           touching = Map.filter (\s → toInteger a <= segmentEnd s && segStart s <= b) inRegion
           start = minimum (a : map segStart (Map.elems touching))
           end = maximum (b : map (fromInteger . segmentEnd) (Map.elems touching))
+          place built palette' = case built of
+            Left refusal → pure (Left (ResidentSegment refusal))
+            Right segment → go rest palette' (Map.insert start segment (Map.difference segments touching))
       merged ← cellsFrom palette start end (Map.elems touching)
       case merged of
         Left refusal → pure (Left refusal)
-        Right (cells, palette') → case buildSegment (AxisCoord start) cells of
-          Left refusal → pure (Left (ResidentSegment refusal))
-          Right built → go rest palette' (Map.insert start built (Map.difference segments touching))
+        Right (OrdinaryCells cells palette') → place (buildSegment (AxisCoord start) cells) palette'
+        Right (CellsWithExact cells exacts palette') → place (buildExact (AxisCoord start) cells exacts) palette'
     -- the cells of @[cursor, end)@: a segment's own cells where one starts, the source's between segments
     cellsFrom palette cursor end segments
-      | cursor >= end = pure (Right ([], palette))
-      | s : more ← segments, segStart s <= cursor = fmap (\(cells, p) → (segmentCells s <> cells, p)) <$> cellsFrom palette (fromInteger (segmentEnd s)) end more
+      | cursor >= end = pure (Right (OrdinaryCells [] palette))
+      | s : _ ← segments, segStart s <= cursor, RefuseExact ← rule, segmentExactLevels s > 0 = pure (Left ResidentHoldsExact)
+      | s : more ← segments, segStart s <= cursor = fmap (before (baseCells s) (exactLanes s)) <$> cellsFrom palette (fromInteger (segmentEnd s)) end more
       | otherwise = do
           let stop = case segments of
                 s : _ → min end (segStart s)
                 [] → end
           runs ← cellsOf cursor stop
-          case packRuns palette runs of
+          case packRuns rule palette runs of
             Left refusal → pure (Left refusal)
-            Right (cells, palette') → fmap (\(more, p) → (cells <> more, p)) <$> cellsFrom palette' stop end segments
+            Right (OrdinaryCells cells palette') → fmap (before cells []) <$> cellsFrom palette' stop end segments
+            Right (CellsWithExact cells exacts palette') → fmap (before cells exacts) <$> cellsFrom palette' stop end segments
     segStart = (\(AxisCoord z) → z) . segmentStart
 
 -- | One cell of a column made air in the detail that is resident, as a removal of a whole cell makes
@@ -214,29 +247,66 @@ removeResidentCell resident column level = replaceResidentCell resident column l
 
 -- | One cell of a column set to a packed value in the detail that is resident, as a removal or a
 -- narrowing of a whole cell makes it: the segment holding the level is rebuilt from ITS OWN cells with
--- that one cell replaced, every other cell as it was (the source and the changes are not read, so
--- nothing outside the cell is re-derived). A level no segment holds changes nothing: a later
+-- that one cell replaced, every other cell as it was, exact corner contents included (the source and the changes are not
+-- read, so nothing outside the cell is re-derived). A level no segment holds changes nothing: a later
 -- 'materialize' makes it known from the source and the complete changes. The value must be packed
 -- against the palette the resident detail was built with. Bounded by one segment; on a refusal
 -- nothing is returned.
 replaceResidentCell ∷ Resident → Column → Int64 → PackedCell → Either ResidentError Resident
-replaceResidentCell (Resident columns) column level value = case Map.lookup column columns of
-  Nothing → Right (Resident columns)
+replaceResidentCell resident column level value = rewriteLevel resident column level value []
+
+-- | 'replaceResidentCell' with a whole cell, exact corner contents included: each raised corner's material is interned, and the
+-- palette is returned with the detail. A level no segment holds changes neither. For the detail of function ground, the only
+-- ground whose changes hold exact contents; the service patches with packed values alone.
+patchResidentCell ∷ Palette → Resident → Column → Int64 → Cell → Either ResidentError (Palette, Resident)
+patchResidentCell palette resident column level cell = case residentSegmentAt resident column level of
+  Nothing → Right (palette, resident)
+  Just _ → case cell of
+    CornerExact contents → do
+      (lanes, palette') ← either (Left . ResidentPalette) Right (internLanes contents palette)
+      (,) palette' <$> rewriteLevel resident column level (lanesBase lanes) [(level, lanes)]
+    _ → do
+      (packed, palette') ← either (Left . ResidentPalette) Right (internCell cell palette)
+      (,) palette' <$> rewriteLevel resident column level packed []
+
+-- | The segment holding a level rebuilt with the level's value, and its exact corner contents if it has them.
+rewriteLevel ∷ Resident → Column → Int64 → PackedCell → ExactLanes → Either ResidentError Resident
+rewriteLevel resident@(Resident columns) column level value exact = case Map.lookup column columns of
+  Nothing → Right resident
   Just segments → case Map.lookupLE level segments of
     Just (start, segment)
       | toInteger level < segmentEnd segment → do
-          let cells = [if start + offset == level then value else cell | (offset, cell) ← zip [0 ..] (segmentCells segment)]
-          built ← either (Left . ResidentSegment) Right (buildSegment (AxisCoord start) cells)
+          let cells = [if start + offset == level then value else cell | (offset, cell) ← zip [0 ..] (baseCells segment)]
+              (below, from) = span ((< level) . fst) (exactLanes segment)
+          built ← either (Left . ResidentSegment) Right (buildExact (AxisCoord start) cells (below <> exact <> dropWhile ((== level) . fst) from))
           Right (Resident (Map.insert column (Map.insert start built segments) columns))
-    _ → Right (Resident columns)
+    _ → Right resident
 
-packRuns ∷ Palette → [(Int64, Int64, Cell)] → Either ResidentError ([PackedCell], Palette)
-packRuns palette0 = go palette0 []
+-- | The packed values of consecutive levels and the palette they are packed with. With exact corner contents among them, also
+-- those levels' lanes, their shape values standing among the values.
+data PackedLevels
+  = OrdinaryCells [PackedCell] Palette
+  | CellsWithExact [PackedCell] ExactLanes Palette
+
+-- | The values and lanes of the levels just below others.
+before ∷ [PackedCell] → ExactLanes → PackedLevels → PackedLevels
+before cells exacts = \case
+  OrdinaryCells more palette | null exacts → OrdinaryCells (cells <> more) palette
+  OrdinaryCells more palette → CellsWithExact (cells <> more) exacts palette
+  CellsWithExact more above palette → CellsWithExact (cells <> more) (exacts <> above) palette
+
+packRuns ∷ ExactRule → Palette → [(Int64, Int64, Cell)] → Either ResidentError PackedLevels
+packRuns rule palette0 = go palette0 [] []
   where
-    go palette acc [] = Right (concat (reverse acc), palette)
-    go palette acc ((a, b, cell) : rest) = do
-      (packed, palette') ← either (Left . ResidentPalette) Right (internCell cell palette)
-      go palette' (replicate (fromIntegral (b - a)) packed : acc) rest
+    go palette acc [] [] = Right (OrdinaryCells (concat (reverse acc)) palette)
+    go palette acc exacts [] = Right (CellsWithExact (concat (reverse acc)) (concat (reverse exacts)) palette)
+    go palette acc exacts ((a, b, cell) : rest) = case (rule, cell) of
+      (KeepExact, CornerExact contents) → do
+        (lanes, palette') ← either (Left . ResidentPalette) Right (internLanes contents palette)
+        go palette' (replicate (fromIntegral (b - a)) (lanesBase lanes) : acc) ([(z, lanes) | z ← [a .. b - 1]] : exacts) rest
+      _ → do
+        (packed, palette') ← either (Left . ResidentPalette) Right (internCell cell palette)
+        go palette' (replicate (fromIntegral (b - a)) packed : acc) exacts rest
 
 -- | Forget the resident detail in @[lo, hi)@ of a column, trimming a segment
 -- that straddles an end. Changes are untouched.
@@ -254,8 +324,7 @@ discardRange column (ZRange lo hi) (Resident columns) = case Map.lookup column c
     remnant segment =
       [ built
       | (a, b) ← [(minBound, lo), (hi, maxBound)]
-      , Just (first, cells) ← [segmentSlice segment a b]
-      , Right built ← [buildSegment first cells]
+      , Just built ← [trimSegment segment a b]
       ]
 
 -- | Forget every segment of one column.
@@ -273,19 +342,19 @@ discardRegion (RegionCoord rx ry rz) resident@(Resident columns) =
   where
     inRegion (Column (AxisCoord x) (AxisCoord y)) = x `div` 16 == rx && y `div` 16 == ry
 
--- | The packed value at a tile, or 'Nothing' if the level is unmaterialized.
-residentPacked ∷ Resident → TileCoord → Maybe PackedCell
-residentPacked (Resident columns) (TileCoord x y z) = do
-  segments ← Map.lookup (Column x y) columns
-  (_, segment) ← Map.lookupLE (axisValue z) segments
-  segmentLookup segment z
+-- | The packed value at a tile: 'PackedAbsent' if the level is unmaterialized, and 'PackedNeedsDetail' if it holds exact
+-- corner contents, which 'residentCell' answers.
+residentPacked ∷ Resident → TileCoord → PackedRead
+residentPacked (Resident columns) (TileCoord x y z) = case Map.lookup (Column x y) columns >>= Map.lookupLE (axisValue z) of
+  Just (_, segment) → segmentLookup segment z
+  Nothing → PackedAbsent
 
--- | The decoded cell at a tile, or 'Nothing' if the level is unmaterialized. An
--- unmaterialized level is never reported as air.
+-- | The whole decoded cell at a tile, or 'Nothing' if the level is unmaterialized. An
+-- unmaterialized level is never reported as air. The palette is the one the detail was built with, or a later one of its line.
 residentCell ∷ Palette → Resident → TileCoord → Either PaletteError (Maybe Cell)
-residentCell palette resident tile = case residentPacked resident tile of
+residentCell palette (Resident columns) (TileCoord x y z) = case Map.lookup (Column x y) columns >>= Map.lookupLE (axisValue z) of
+  Just (_, segment) → segmentCell palette segment z
   Nothing → Right Nothing
-  Just packed → Just <$> unpackCell palette packed
 
 -- | A column's known segments in ascending level order.
 residentSegments ∷ Resident → Column → [Segment]
@@ -316,7 +385,7 @@ data ResidentStats = ResidentStats
 columnIndexBytes ∷ Int
 columnIndexBytes = 48
 
--- | Totals over every segment. Payload bytes are the encoded values alone;
+-- | Totals over every segment. Payload bytes are the encoded values alone, exact corner contents included;
 -- metadata bytes are the segments' metadata plus the column index entries.
 residentStats ∷ Resident → ResidentStats
 residentStats (Resident columns) =

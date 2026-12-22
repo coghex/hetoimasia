@@ -57,7 +57,8 @@
 -- the read asks for given that level, and 'withSkyLevel' reads a held source with the level supplied, never calling the sky-level
 -- function; 'chunkGround' reads every column from its held chunk and the stated levels alone, with no sky level of the caller's.
 -- 'materializeReusing' materializes over such a source and keeps the detail already resident as it is, reading the
--- source only for the levels no segment holds, so a load needs no chunk its own levels do not. 'dropChunk' stops holding one
+-- source only for the levels no segment holds, so a load needs no chunk its own levels do not; 'materializeReusingOrdinary' is
+-- the same for a service whose reservations cover ordinary cells only, and refuses exact corner contents. 'dropChunk' stops holding one
 -- chunk. None of them changes an answer the reads above give.
 --
 -- == Ground held outside the source's continuation
@@ -119,12 +120,13 @@ module Hetoimasia.Terrain.Generated
   , withSkyLevel
   , chunkGround
   , materializeReusing
+  , materializeReusingOrdinary
   ) where
 
 import Hetoimasia.Terrain.Cell (MaterialId)
 import Hetoimasia.Terrain.Coordinate (RegionCoord)
 import Hetoimasia.Terrain.Internal.Generated
-import Hetoimasia.Terrain.Resident (materializeReusing)
+import Hetoimasia.Terrain.Resident (materializeReusing, materializeReusingOrdinary)
 
 -- | The declared materials: every value of the caller's type, in the type's order, as the identifiers its mapping gives.
 generatedMaterials ∷ GeneratedSource s → [MaterialId]

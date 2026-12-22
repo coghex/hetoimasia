@@ -14,14 +14,14 @@ import Data.Int (Int64)
 import Data.List (sort)
 import qualified Data.Map.Strict as Map
 import GHC.Conc (getAllocationCounter)
-import Hetoimasia.Terrain.Cell (Cell (..), Column, MaterialId, cellOccupant, mkColumn, mkMaterialId, mkZRange, zRangeHi, zRangeLo)
+import Hetoimasia.Terrain.Cell (Cell (..), Column, CornerContents, CornerFill (..), MaterialId, cellOccupant, mkColumn, mkCornerCell, mkMaterialId, mkZRange, zRangeHi, zRangeLo)
 import Hetoimasia.Terrain.Changes
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, axisValue, composeTile, mkLocalCoord, tileCoord)
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Generated (GeneratedSource, GeneratorSpec (..), GroundFailure, HeldGround, heldGround, holding, noChunks, withGenerated)
-import Hetoimasia.Terrain.Palette (Palette, emptyPalette, internMaterial)
+import Hetoimasia.Terrain.Palette (Palette, PaletteError (ExactCornersNotPacked), emptyPalette, internMaterial)
 import qualified Hetoimasia.Terrain.Query as Q
-import Hetoimasia.Terrain.Resident (emptyResident, materializeReusing, residentSegments)
+import Hetoimasia.Terrain.Resident (ResidentError (ResidentHoldsExact, ResidentPalette), emptyResident, materializeReusing, residentSegments)
 import Hetoimasia.Terrain.Segment (segmentEnd, segmentStart)
 import Hetoimasia.Terrain.Runtime
   ( Answer (..)
@@ -45,7 +45,7 @@ import Hetoimasia.Terrain.Runtime.Backed.Txn (Io (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (WorkClass (..))
 import Hetoimasia.Terrain.Runtime.Store.Admission (readerPinnedCacheBytes)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (StoreIdentity (..))
-import Hetoimasia.Terrain.Shape (CornerMask, mkCornerMask)
+import Hetoimasia.Terrain.Shape (Corner (..), CornerMask, mkCornerMask)
 import Test.Hspec
 import Test.TerrainRuntime.ExactRegional (commitRecords)
 import qualified Test.TerrainRuntime.Fixtures as F
@@ -58,6 +58,12 @@ import qualified Test.TerrainRuntime.Store.Scenes as Scenes
 
 material ∷ MaterialId
 material = either (error . show) id (mkMaterialId "stone")
+
+-- | The contents of a cell that must be exact.
+contentsOf ∷ Cell → CornerContents
+contentsOf = \case
+  CornerExact contents → contents
+  other → error ("not exact contents: " <> show other)
 
 palette ∷ Palette
 palette = either (error . show) snd (internMaterial material emptyPalette)
@@ -323,6 +329,19 @@ spec = describe "what a reader's overlay holds" $ do
         (_, payload', _) = columnsSegmentStats resident1 touched
     -- the segments are what the region gained over all its columns, two, not the three its gaining columns gained
     overStone (\source → runGeneratedJob (holding source noChunks) changes palette0 resident0 region cover) `shouldBe` Right (palette1, resident1, Cost 3 2 (payload' - payload))
+    -- exact corner contents, which the detail itself could hold, refuse the whole load before any detail of them is built, with
+    -- nothing of the columns before them: at every level of a segment, or in a resident segment a piece joins. A load that
+    -- does not reach them is as it was
+    let contents = either (error . show) id (mkCornerCell [(NorthWest, material, PartialCorner 3)])
+        ordinaryRuns = [(column x 0, z, masked z) | x ← [0, 1], z ← [1, 2, 7]]
+        load over from kept asked = overStone (\source → runGeneratedJob (holding source noChunks) over from kept region asked)
+        whole = box 0 2 4 `coverageUnion` box 2 0 32
+    filled ← packed (ordinaryRuns <> [(column 2 0, z, Exact contents) | z ← [0 .. 31]])
+    either Left (const (Right ())) (load filled palette0 resident0 whole) `shouldBe` Left (show (ResidentPalette (ExactCornersNotPacked (contentsOf contents))))
+    (palette2, resident2) ← overGround (overStone (\source → materializeReusing 32 (holding source noChunks) filled palette0 resident0 [(column 2 0, levels 4 5)])) >>= either (fail . show) pure
+    plain ← packed ordinaryRuns
+    either Left (const (Right ())) (load plain palette2 resident2 whole) `shouldBe` Left (show ResidentHoldsExact)
+    load filled palette0 resident0 (box 0 2 4) `shouldSatisfy` either (const False) (const True)
 
   it "refuses for a load the coverages whose pieces cannot be made, as making them all refuses" $ do
     let cover = either (error . show) id (coverageBox 0 2 0 2 0 1)
