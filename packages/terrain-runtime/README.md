@@ -2523,23 +2523,32 @@ therefore rebuilt so that it does not depend on that cause (round 10, `Memory.hs
   maximum, each series its median of batches, and the floor is the larger of the two. A contaminated batch is absorbed by the median.
   The LARGEST single difference of any pair is printed beside the floor, so a runner's behaviour is visible (the old floor was that
   number).
-* **Every asserted row has a signal of at least `neededSignal`** (printed as `memory signal | row | instances | signal | needed |
+* **Every standalone row has a signal of at least `neededSignal`** (printed as `memory signal | row | instances | signal | needed |
   floor`): the larger of 50 times the floor and 40,000 bytes (one stack chunk, the step a sample may take). One definition, used by
-  `checkSignal` and by the standalone rows, which raise their instances until it is reached. The settled floor is small (16 bytes
+  `checkSignal` and by `sound`, which raises a standalone row's instances until it is reached. The settled floor is small (16 bytes
   where readings agree) and the 50-times rule alone would ask for 800 bytes while samples may step by 32,768 and agree within 40,000:
   a row whose signal is below what its samples may disagree by has not measured its figure. Four standalone rows raised their
   instances for this (a retained Opened 200 to 588, GrowthPrepared 200 to 500, Released or GrowthNoChange 200 to 3,312, the probe's
   log entry 200 to 1,662); the other 22 already had a signal of at least 46,432. A signal below it fails (a control on values:
   30,000 at a floor of 16).
+* **A row read in the service has no needed signal, and a lower bound of its own.** It holds a fixed number of instances, so it cannot raise
+  its signal, and a high floor would fail it whatever the service retains (issue 932: 24 write reports, always about 385,970 bytes, failed at
+  every floor above about 7,720). What fails it when it measured nothing or too little: for the finished write reports, 15 percent of
+  the standalone model, both ways; for the held transfer buffer and the finished 256-page result, half of the page bytes an instance holds
+  (`holdsItsPages`: 524,288 of 1,048,576, printed as `memory pages | row | measured | at least`); for the retention rows,
+  `smallestCopiedByteString`. **The measured floor still decides how far the samples of every measured row may disagree** (a quarter of the
+  signal, and the signal is taken as at least 50 times the floor).
 * **How a standalone row is built** (unchanged since round 5): a structure built **standalone, N at a time**, with N raised until the total added
-  reaches the needed signal (up to 60,000), or a structure that is already large (a transfer buffer, 1 MB; a result, 1.1 MB). The standalone rows
+  reaches the needed signal (up to 60,000). The standalone rows
   rebuild what the service holds per element with the constructors the service uses: the job table node, the queue element and the
   admission's own entry for the grant (a job); the backing map's node, the volume ledger's node and the grant's entry (an entry,
   a closing record, **a reporting record**); the list cell and the grant (a kept failure). The built value is held live across
   the second reading through a cell (an evaluated thunk drops what it was built from: a closure over a structure measured
   zero, and the rule caught it).
 * **No row passes vacuously**: a measured value of zero or below fails (`max 0` and the least-of-N are gone), and a signal below
-  `neededSignal` fails; both are shown on values (`rulesSpec`).
+  `neededSignal` fails a standalone row; both are shown on values (`rulesSpec`). A row read in the service fails at its own lower bound
+  (above), which a measurement of zero is under. The majority rule is shown on values at a fixed floor (`quietFloor`, 16), so what those examples
+  say does not depend on the floor the process measured.
 * **The retention rows** (a directory, a filesystem name, the names of a configuration: views of 2 MiB buffers copied, K held at once)
   are bounded by the service's own limits and have a signal BELOW `neededSignal` (about 21,700, 3,400, 8,700 and 11,400 bytes at K = 24, 8, 24
   and 24, against 40,000). Their power is not their signal but the control: with the copy undone the service retains megabytes a job,
@@ -2554,10 +2563,11 @@ therefore rebuilt so that it does not depend on that cause (round 10, `Memory.hs
   control asserts that a valid reading taken while it is held DOES contain it, so it cannot pass without the transient in a reading).
   The transient is built at run time: a first form built it from a constant that GHC floated into a live constant, which the 200
   repeats caught at repeat 1.
-* **The service itself is held against the model** where its own bounds give the signal: K = 24 finished, **untaken** write
+* **The service itself is held against the model** for one structure: K = 24 finished, **untaken** write
   reports held at once, produced by real jobs, the test's own pages and the harness's log of native calls dropped before the
   second reading; asserted at most the charge and within 15 percent of the standalone row for the same structure, for the
-  all-written and the first-page-failed variants. A service-level reading that cannot reach the signal (eight queued records,
+  all-written and the first-page-failed variants. The 15 percent holds both ways: the lower side is the row's guard against having measured
+  nothing, and the row is not held against `neededSignal`. A service-level reading with no lower bound of its own (eight queued records,
   one backing, a running write) is **printed as an observation and never asserted**.
 
 The 200 repeats of the Memory group at `ef998aa3`, one process on each host: 200 of 200 passed on macOS and 200 of 200 in the
@@ -3519,8 +3529,9 @@ run anywhere else. The storage examples hold the class of defect, not the instan
   bounds (each limit accepted, each refusal typed, an infinite list refused).
 * **The retention rows** (`Memory`, `spec4`): a directory, a filesystem name and a configuration's names that are 4-to-48-byte views
   of fresh 2 MiB buffers cost the copy and not the buffer, K at once, finished-untaken and queued.
-* **The memory rows** (`Memory`): the floor (settled readings, a median of batches), then every retained structure at its largest measured standalone or amplified
-  with a signal of at least `neededSignal` (50 times the floor and one stack chunk), every row's value established by a majority of its samples, no vacuous pass, the finished write reports held untaken against the model, run 200 times
+* **The memory rows** (`Memory`): the floor (settled readings, a median of batches), then every retained structure at its largest: measured standalone,
+  amplified to a signal of at least `neededSignal` (the larger of 50 times the floor and one stack chunk), or in the service, against a lower bound of its own (15 percent
+  of the model for the finished write reports, half of the page bytes for the transfer buffer and the finished result), every row's value established by a majority of its samples, no vacuous pass, the finished write reports held untaken against the model, run 200 times
   in one process on both hosts (the table and the method under Scheduling and accounting).
 * **A reporting record is charged** (`Lifecycle`): the control account narrowed to three backing records, the log "Backing
   closed" held, repeated open, take and close until a typed `BusyNow (AccountPressure _)`, then released: the records end and the
