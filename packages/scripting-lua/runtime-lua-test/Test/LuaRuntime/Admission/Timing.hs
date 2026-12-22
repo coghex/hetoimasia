@@ -138,9 +138,12 @@ spec = describe "timing" $ do
         answerExpected fixture 0 "not_found" >>= (`shouldBe` ReplyHeld)
         acommand fixture owner "i" "cancel" "a"
         awaitNote fixture "cmd cancel a cancelled"
-        -- Cancelled, not failed: the held failure never became a settlement, so it latched nothing.
-        grantOne control owner
-        grantOne control owner
+        awaitScheduledAccounting control owner >>= (`shouldBe` AccountingComplete)
+        -- Cancelled, not failed: the held failure never became a settlement, so it latched nothing. The owner's
+        -- watch on the position is still set, and serving it finds neither a request nor an event due: a
+        -- transaction that read the service before is still valid after.
+        readingAcross (fmap rdCancelledBeforeTick <$> requestDiagnostics (scheduledEndpoint owner)) (grantOne control owner >> grantOne control owner)
+          >>= (`shouldBe` (Just 1, 1))
         acommand fixture owner "i" "take" "a"
         awaitNote fixture "cmd take a {status=cancelled}"
         d ← diagnostics owner
