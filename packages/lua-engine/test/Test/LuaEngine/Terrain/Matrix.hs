@@ -241,6 +241,31 @@ permanentUnderPressure calls =
         ]
     }
 
+-- | A call the service serves, made with the request bank (of one) full and then, once the read that filled it was taken, at every update
+-- until it is accepted: the place of a read taken before the owner's boundary has reaped its work comes back at the next one.
+servedUnderPressure ∷ Text → Script
+servedUnderPressure call =
+  script
+    { scPrelude = terrainPrelude <> ["local function ask(f, ...) local r, e = f(...) return r == nil and e.code or 'accepted' end"]
+    , scInit = ["self.s = 0", "self.q = api.terrain.attach('main')"]
+    , scUpdate =
+        [ "if self.s == 0 then"
+        , "  local t = settle(api, self.q)"
+        , "  if t then"
+        , "    self.a = t.value"
+        , "    self.r = api.terrain.cell(self.a, {x = 1, y = 0, z = 0})"
+        , "    local A = self.a"
+        , "    print('full', ask(" <> call <> "))"
+        , "    self.s = 1"
+        , "  end"
+        , "elseif self.s == 1 then"
+        , "  if settle(api, self.r) then self.s = 2 end"
+        , "end"
+        , "local A = self.a"
+        , "if self.s == 2 and ask(" <> call <> ") == 'accepted' then print('done') self.s = 3 end"
+        ]
+    }
+
 -- | The attached instance (a request bank of one) attaches, reads a cell (the owner is held where the read has captured its answer),
 -- takes whatever the read settles as once the arena has been closed under it, and asks again until a place is free.
 closedAttached ∷ Script
@@ -614,13 +639,13 @@ spec = describe "Terrain matrices" $ do
           call = "api.terrain.column, A, {x = 0, y = 0, z_min = 0, z_max = 2}"
       withRigProbe (accepting defaultConfigForRaces) probe $ \rig → do
         _ ← if exact then openAccepting rig (arenaName rig "modules-test" "main") yardGround else openHost rig "main" yardGround
-        withWorld (counts [(CopiedValueDepth, depth), (SceneDepth, 4), (RequestsPerInstance, 1), (RequestsPerVm, 1)]) (Layout [("lua/main.lua", scriptSource (permanentUnderPressure [call]))]) $ \world _ runtime →
+        withWorld (counts [(CopiedValueDepth, depth), (SceneDepth, 4), (RequestsPerInstance, 1), (RequestsPerVm, 1)]) (Layout [("lua/main.lua", scriptSource (if carried then servedUnderPressure call else permanentUnderPressure [call]))]) $ \world _ runtime →
           withFvm world runtime (presentationOver rig) $ \fvm → do
             spawned ← spawn world fvm "modules-test" mainPath
             untilPrintedBy world spawned "done"
             printed ← outLines world
             if carried
-              then printed `shouldContain` ["column full\treturned\tbusy", "column free\treturned\taccepted"]
+              then printed `shouldContain` ["full\tbusy"]
               else do
                 printed `shouldContain` ["column full\trefused\ttrue", "column free\trefused\ttrue"]
                 -- only the one read the example itself made reached the owner
