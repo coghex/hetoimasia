@@ -2017,7 +2017,10 @@ contents instead: an interval that adds `n` cells 100 + 16 of metadata, 4 of map
 8`n` (`exactReserveCost`), a column never more than it can hold in all
 (`exactColumnStoredBytes`, 1,024 over 32 levels, within the ordinary 1,120), and a load
 4 bytes more for each decoded cell and 80 for each of the 32 levels being rebuilt
-(`exactScratchBytes`). The model opens one only under limits that `fundExactCorners` made:
+(`exactScratchBytes`), and an edit 3,412 of staging a cell where an ordinary one reserves
+576 (`exactRemovalStagingBytes`): the segment it rebuilds may hold them whatever it writes.
+How many cells an edit may write is reckoned for each kind of arena apart
+(`limitEditCells`, `limitExactEditCells`). The model opens one only under limits that `fundExactCorners` made:
 the same limits, what they set aside worked out again from the larger of the ordinary and
 the exact region, job and scratch, or refused by the bank that cannot hold it. An ordinary
 arena is reserved the same under either.
