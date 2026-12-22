@@ -2295,9 +2295,11 @@ testFailedStep disposition = do
 -- | The independent safe evidence that revives a withdrawn progress path: one
 -- certified fact, published from a thread that is not the owner, once the step
 -- that failed has been taken and withdrawn.
--- | The step that fails has been taken, so its path has been withdrawn.
+-- | Every step scripted to fail has been taken, whatever its message, so
+-- evidence published now is folded after the failure withdrew the path. Evidence
+-- folded before it revives nothing, and the drain would wait for more for ever.
 afterFailedStep ∷ Owner → STM ()
-afterFailedStep owner = readTVar (ownerPlan owner) >>= \plan → check (FailWith "disposal" `notElem` plan)
+afterFailedStep owner = readTVar (ownerPlan owner) >>= \plan → check (null [() | FailWith _ ← plan])
 
 disposalEvidence ∷ AttachmentEvidence Evidence → Bool
 disposalEvidence evidence = case evidenceFirstFailure evidence of
