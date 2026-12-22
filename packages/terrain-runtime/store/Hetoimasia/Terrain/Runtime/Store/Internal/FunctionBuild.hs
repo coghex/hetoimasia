@@ -21,12 +21,13 @@ import Control.Monad (guard)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.ByteString.Short (ShortByteString, fromShort, toShort)
+import Data.Int (Int64)
 import Data.List (sortOn)
 import qualified Data.Set as Set
 import Hetoimasia.Terrain.Cell (Cell (..), Column (..), cellShapeKey)
 import Hetoimasia.Terrain.Changes (CellReplacement (..), maxReplacedCells)
 import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord (..), axisValue)
-import Hetoimasia.Terrain.Discovery (Authority (..), Header (..), Record (..), RecordKey (..), RunBody (..), RunValue (..), Todo (..), placeWritesOf, recordRun)
+import Hetoimasia.Terrain.Discovery (Authority (..), Header (..), Node (..), Record (..), RecordKey (..), RunBody (..), RunValue (..), Todo (..), entryBytes, maxRecordBytes, placeWritesOf, recordRun, touchingRunsJoin)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.FunctionWork
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
@@ -46,7 +47,8 @@ data FunctionWork = FunctionWork
 -- not of three different tiles or changes none, a cell the palette does not assign, or records and a header the request does not agree with.
 functionWork ∷ StoreIdentity → Header → Header → [CellReplacement] → [(RecordKey, Maybe Record)] → Maybe FunctionWork
 functionWork ident base next asked writes = do
-  guard (null (drop maxReplacedCells asked))
+  -- counted before they are walked
+  guard (null (drop maxReplacedCells asked) && null (drop (placeWritesOf maxReplacedCells) writes))
   let entries = sortOn replaceTile asked
       outputs = sortOn functionOutputKey (map (uncurry OutputRecord) writes <> map OutputMark (Set.toAscList (regionsOf entries)))
   request ← packFunctionRequest (siPalette ident) entries
@@ -61,12 +63,16 @@ functionWork ident base next asked writes = do
 functionHeader ∷ Header → FunctionWork → Maybe Header
 functionHeader base (FunctionWork c outputs) = do
   authority ← nextAuthority (hAuthority base) True (functionKnown c)
-  Just base {hAuthority = authority, hTail = hTail base + fromIntegral (length [() | OutputRecord (KeyTodo _) _ ← outputs]), hBytes = hBytes base + functionGrown c, hReplaced = True}
+  let obligations = fromIntegral (length [() | OutputRecord (KeyTodo _) _ ← outputs])
+      bytes = toInteger (hBytes base) + toInteger (functionGrown c)
+  -- as staging refuses them: a sequence past the last, and here a count of bytes no records have
+  guard (hTail base <= maxBound - obligations && bytes >= 0 && bytes <= toInteger (maxBound ∷ Int))
+  Just base {hAuthority = authority, hTail = hTail base + obligations, hBytes = fromInteger bytes, hReplaced = True}
 
--- | Whether every part agrees with the others: the request with the copy the roots keep, byte for byte; the base with the pinned header; the
--- outputs with their count and checksum, with the order of their keys, each given once, with the history they make, and with the request, whose every changed cell has its region's mark, an
--- obligation when its shape changes, and in the runs written over it the cell it asks for. What a run leaves to the ground (the source's own cell,
--- or a corner mask of it) is compared where the candidate's cells are read, before a switch.
+-- | Whether every part agrees with the others, and is what staging answers for the request: the request with the copy the roots keep, byte for
+-- byte; the base with the pinned header; the outputs with their count and checksum, with the order of their keys, each given once, with the history
+-- they make, and with the cells that change, by the rules staging writes by ("Hetoimasia.Terrain.Discovery"). What only the base's own records say
+-- is not here: a run left out beside a changed cell, and the cell a run leaves to the ground.
 agrees ∷ StoreIdentity → Header → ShortByteString → FunctionWork → Bool
 agrees ident base request (FunctionWork c outputs) =
   siExactCorners ident == AcceptExactCorners
@@ -77,25 +83,55 @@ agrees ident base request (FunctionWork c outputs) =
     -- the tree holds them sorted and each key once, so any others would be read back as other outputs
     && and (zipWith (<) keys (drop 1 keys))
     && (functionDigest <$> traverse (encodeFunctionOutput (storeCells ident)) outputs) == Just (functionChecksum c)
-    && maybe False (\next → and [recordAllowed next key record | OutputRecord key (Just record) ← outputs]) (functionHeader base (FunctionWork c outputs))
+    && maybe False (\next → and [recordAllowed next key record | OutputRecord key (Just record) ← outputs] && runsAgree next changed runs) (functionHeader base (FunctionWork c outputs))
+    -- a replacement writes runs and obligations and no other record: over function ground it joins no void and asks for no chunk
+    && and [case key of KeyRun _ _ → True; KeyTodo _ → True; _ → False | OutputRecord key _ ← outputs]
+    -- what the steps and the marks of the work are counted from: a record of one kind is not room for another
+    && length runs + length changed <= placeWritesOf (length changed)
     && Set.fromList [region | OutputMark region ← outputs] == regionsOf (functionRequest c)
     && [(key, record) | OutputRecord key@(KeyTodo _) record ← outputs] == zip (map KeyTodo [hTail base ..]) [Just (RecTodo (Todo (replaceTile e) 1)) | e ← changed, cellShapeKey (replaceObserved e) /= cellShapeKey (replaceFinal e)]
-    && and [any ((== col) . columnOf . replaceTile) changed | OutputRecord (KeyRun col _) _ ← outputs]
-    && and [holds (rvBody run) (replaceFinal e) | OutputRecord (KeyRun col lo) (Just record) ← outputs, Just (hi, run) ← [recordRun record], e ← changed, columnOf (replaceTile e) == col, let z = levelOf (replaceTile e), lo <= z, z < hi]
+    -- each run output takes the place of one run at most, and an obligation of none
+    && functionGrown c <= written
+    && functionGrown c >= written - length runs * maxRecordBytes
     && case functionStage c of
-      ClearingRun n → n < length (runsOf outputs)
+      ClearingRun n → n < length runs
       _ → True
   where
     changed = changedIn (functionRequest c)
     keys = map functionOutputKey outputs
-    columnOf (TileCoord x y _) = Column x y
-    levelOf (TileCoord _ _ z) = axisValue z
+    runs = [(col, lo, record) | OutputRecord (KeyRun col lo) record ← outputs]
+    written = sum [entryBytes key record | OutputRecord key (Just record) ← outputs]
+
+-- | Whether run outputs, in key order, are ones staging writes for cells that change. In a cell's column it moves the run that reaches the cell from
+-- below, the one that begins at it and the one that begins just above it, and it leaves runs that neither overlap nor say the same where they touch.
+runsAgree ∷ Header → [CellReplacement] → [(Column, Int64, Maybe Record)] → Bool
+runsAgree next changed runs = all beside runs && all given changed && and (zipWith apart written (drop 1 written)) && and [bornAt col lo node | (col, lo, _, run) ← written, Just node ← [rvOrigin run]]
+  where
+    written = [(col, lo, hi, run) | (col, lo, Just record) ← runs, Just (hi, run) ← [recordRun record]]
+    levels col = [axisValue z | e ← changed, let TileCoord x y z = replaceTile e, Column x y == col]
+    beside (col, lo, record) = case recordRun =<< record of
+      Just (hi, _) → any (\z → lo <= z + 1 && hi >= z) (levels col)
+      Nothing → any (\z → lo == z || lo == z + 1) (levels col)
+    -- the run over a changed cell gives it the cell asked for. One that is left to the ground is not of exact corner contents, and the run that was
+    -- there is gone from it
+    given e =
+      let TileCoord x y z' = replaceTile e
+          z = axisValue z'
+          here = [run | (col, lo, hi, run) ← written, col == Column x y, lo <= z, z < hi]
+       in case here of
+            [] → holds BodySource (replaceFinal e) && or [col == Column x y && lo <= z | (col, lo, _) ← runs]
+            _ → all (\run → holds (rvBody run) (replaceFinal e)) here
     holds body final = case body of
       BodyAir → final == Air
       BodyExact cell → cell == final
       -- no ground has exact corner contents of its own
       BodyMask mask → case final of CornerSolid _ mask' → mask == mask'; _ → False
       BodySource → case final of CornerExact _ → False; _ → True
+    apart (c1, lo1, hi1, r1) (c2, lo2, _, r2) = c1 /= c2 || hi1 < lo2 || (hi1 == lo2 && not (touchingRunsJoin True c1 lo1 r1 lo2 r2))
+    -- a void this change opens is named by the cell it opens in
+    bornAt (Column x y) lo = \case
+      BornNode revision at | revision == authContent (hAuthority next) → at `elem` map replaceTile changed && (let TileCoord x' y' z = at in x' == x && y' == y && axisValue z == lo)
+      _ → True
 
 changedIn ∷ [CellReplacement] → [CellReplacement]
 changedIn = filter (\e → replaceObserved e /= replaceFinal e)
@@ -109,9 +145,13 @@ runsOf outputs = [key | OutputRecord key@(KeyRun _ _) _ ← outputs]
 firstStage ∷ [FunctionOutput] → FunctionStage
 firstStage outputs = if null (runsOf outputs) then WritingOutput 0 else ClearingRun 0
 
--- | Every entry of a work, or 'Nothing' when one has no form that reads back.
+-- | Every entry of a work, or 'Nothing' when one has no form that reads back, or there are more than any work has.
 workEntries ∷ StoreIdentity → FunctionWork → Maybe [(ByteString, ByteString)]
-workEntries ident (FunctionWork c outputs) = (<>) <$> encodeFunctionControl (siPalette ident) c <*> traverse (encodeFunctionOutput (storeCells ident)) outputs
+workEntries ident (FunctionWork c outputs) = guard (null (drop mostOutputs outputs)) *> ((<>) <$> encodeFunctionControl (siPalette ident) c <*> traverse (encodeFunctionOutput (storeCells ident)) outputs)
+
+-- | The outputs of the widest work: its records, and the mark of each cell's region.
+mostOutputs ∷ Int
+mostOutputs = placeWritesOf maxReplacedCells + maxReplacedCells
 
 -- | The live build's work, read whole and held against the request the roots keep and the header the build is pinned to, or the plan that asks
 -- for a page of it or refuses it.
@@ -119,7 +159,7 @@ readFunctionWork ∷ Bounds → StoreIdentity → Roots → [Pins] → ShortByte
 readFunctionWork bounds ident roots pins request base win = planReading bounds ident roots pins win stored >>= maybe contradiction Right . whole
   where
     contradiction = Left (Refused (Integrity (RecordsContradict TreeWork)))
-    stored = (,) <$> entriesFrom functionWorkFrom (Just functionOutputsFrom) functionFragments <*> entriesFrom functionOutputsFrom Nothing (placeWritesOf maxReplacedCells + maxReplacedCells)
+    stored = (,) <$> entriesFrom functionWorkFrom (Just functionOutputsFrom) functionFragments <*> entriesFrom functionOutputsFrom Nothing mostOutputs
     -- one past the most there are, so that more than those is seen
     entriesFrom from to most = reverse <$> foldKeys TreeWork (Disk <$> rWork roots) False from to (most + 1) (\es k v → Right ((k, v) : es)) []
     whole (fragments, entries) = do

@@ -8,7 +8,8 @@
 module Test.TerrainRuntime.Store.Placement (spec) where
 
 import Control.Monad (foldM, forM_)
-import Data.List (isInfixOf, maximumBy)
+import Data.ByteString (ByteString)
+import Data.List (isInfixOf, maximumBy, sortOn)
 import Data.Ord (comparing)
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (Cell (..), Column, CornerFill (..), mkColumn, mkCornerCell, mkMaterialId, mkZRange)
@@ -328,6 +329,16 @@ stepsOf h work = taking standardBounds h work >>= \case
   NoWork → Right [h]
   planned → committing h (Right planned) >>= \h' → (h :) <$> stepsOf h' work
 
+-- | A work with other outputs, its count and checksum made theirs.
+checksummed ∷ StoreIdentity → FunctionWork → [FunctionOutput] → FunctionWork
+checksummed ident work outputs = work {functionTakes = outputs, functionControl = (functionControl work) {functionOutputs = length outputs, functionChecksum = digest}}
+  where
+    digest = functionDigest (maybe [] id (traverse (encodeFunctionOutput (storeCells ident)) outputs))
+
+-- | The entries of a work as the format writes them, whether or not its parts agree.
+entriesOfWork ∷ StoreIdentity → FunctionWork → [(ByteString, ByteString)]
+entriesOfWork ident work = maybe (error "no form") id ((<>) <$> encodeFunctionControl (siPalette ident) (functionControl work) <*> traverse (encodeFunctionOutput (storeCells ident)) (functionTakes work))
+
 functionSpec ∷ Spec
 functionSpec = describe "certified replacements through the page-resident store: the private work of three cells over function ground, which nothing plans yet" $ do
   let liveOf h = case rPrivate (storeRoots (hStore h)) of Building {} → True; _ → False
@@ -393,18 +404,24 @@ functionSpec = describe "certified replacements through the page-resident store:
         swapped = \case a : b : rest → b : a : rest; short → short
         repeated = \case a : _ : rest → a : a : rest; short → short
         -- outputs changed, with the checksum of what they are and the count they have
-        retaken f =
-          let outputs = f (functionTakes work)
-              digest = functionDigest (maybe [] id (traverse (encodeFunctionOutput (storeCells ident)) outputs))
-           in work {functionTakes = outputs, functionControl = (functionControl work) {functionOutputs = length outputs, functionChecksum = digest}}
+        retaken f = checksummed ident work (f (functionTakes work))
     made ident entries writes `shouldBe` Just work
     [ what
       | (what, w) ←
           [ ("one fill apart" ∷ String, made ident oneFill writes)
           , ("two cells", made ident (take 2 entries) writes)
           , ("a request without end", made ident (cycle entries) writes)
+          , ("records without end", made ident entries (cycle writes))
           , ("one cell twice", made ident (take 2 entries <> take 1 entries) writes)
           , ("one run twice, in place of another", made ident entries (repeated writes))
+          , ("a cell's own run left out", made ident entries [w | w@(k, _) ← writes, k /= KeyRun (either (error . show) id (mkColumn 15 15)) 5])
+          , ("a run far from every cell that changes", made ident entries [if k == KeyRun (either (error . show) id (mkColumn 15 15)) 4 then (KeyRun (either (error . show) id (mkColumn 15 15)) 40, Nothing) else w | w@(k, _) ← writes])
+          , ("two runs that overlap", made ident entries [(k, case r of Just (RecRunWith 5 v) → Just (RecRunWith 6 v); _ → r) | (k, r) ← writes])
+          , ("two runs that touch and say the same", made ident entries [(k, case r of Just (RecRunWith 6 v) | rvBody v /= BodySource → Just (RecRunWith 6 (RunValue (BodyExact slab) Nothing)); _ → r) | (k, r) ← writes])
+          , ("a void of this change named in another cell", made ident entries [(k, case r of Just (RecRunWith hi v@RunValue {rvOrigin = Just (BornNode at _)}) → Just (RecRunWith hi v {rvOrigin = Just (BornNode at (tile 15 15 4))}); _ → r) | (k, r) ← writes])
+          , ("a link, which no replacement writes", made ident entries [case k of KeyRun _ 6 → (KeyLink (BornNode (Revision 1) (tile 15 15 4)), Just (RecRoot (Root 1 True))); _ → w | w@(k, _) ← writes])
+          , ("more bytes than its records have", functionWork ident base next {hBytes = hBytes next + 100000} entries writes)
+          , ("fewer than they could leave", functionWork ident base {hBytes = 100000} next {hBytes = 1} entries writes)
           , ("an obligation short", made ident entries [w | w@(k, _) ← writes, k /= KeyTodo (hTail base)])
           , ("a store that takes no exact corner contents", made ident {siExactCorners = RefuseExactCorners} entries writes)
           , ("another header", functionWork ident base next {hTail = hTail next + 1} entries writes)
@@ -422,6 +439,79 @@ functionSpec = describe "certified replacements through the page-resident store:
     retaken id `shouldBe` work
     begin (retaken swapped) `shouldBe` Right (Refused (Invalid Plan.UnsupportedRecordKind))
     begin (retaken repeated) `shouldBe` Right (Refused (Invalid Plan.UnsupportedRecordKind))
+    begin work {functionTakes = cycle (functionTakes work)} `shouldBe` Right (Refused (Invalid Plan.UnsupportedRecordKind))
+  it "makes work of every kind of answer staging gives, and carries each to the reference's records" $ do
+    let over = foldM (\r (t, final) → placed r [entry yardGround (overlayOfRef (runRef r)) t final]) (openRun yardGround)
+    (stacks, _) ← threeStacks
+    flat ← over []
+    -- a stack with a gap in it, and a hole in the ground below another column
+    gapped ← over [(tile 15 15 4, slab), (tile 15 15 5, slab), (tile 15 15 7, slab), (tile 3 3 3, Air), (tile 3 3 2, Air)]
+    (known, _) ← must (drain gapped)
+    forM_
+      [ ("a whole stack gone", stacks, [(tile 15 15 4, Air), (tile 15 15 5, Air), (tile 15 15 6, Air)])
+      , ("three in a column, one as it was", stacks, [(tile 15 15 4, stone), (tile 15 15 5, slab), (tile 15 15 6, mixedCorners 3)])
+      , ("a run made longer, one cut below and one above", stacks, [(tile 15 15 7, slab), (tile 16 15 4, Air), (tile 15 16 6, stoneCorner 7)])
+      , ("a shaft in the ground", flat, [(tile 3 3 1, Air), (tile 3 3 2, Air), (tile 3 3 3, Air)])
+      , ("the ground's own cells shaped", flat, [(tile 3 3 3, stoneCorner 7), (tile 4 3 3, mixedCorners 5), (tile 3 3 4, slab)])
+      , ("apart in one column", flat, [(tile 3 3 0, Air), (tile 3 3 3, Air), (tile 3 3 9, slab)])
+      , ("a gap filled and a hole given back to the ground", gapped, [(tile 15 15 6, slab), (tile 3 3 2, stone), (tile 3 3 3, stone)])
+      , ("the same where the voids are known", known, [(tile 15 15 6, slab), (tile 3 3 2, stone), (tile 3 3 3, stone)])
+      , ("a known void cut and widened", known, [(tile 3 3 2, mixedCorners 2), (tile 3 3 1, Air), (tile 4 3 3, Air)])
+      ]
+      $ \(what, run, asked) → do
+        let changes = overlayOfRef (runRef run)
+            entries = [entry yardGround changes t final | (t, final) ← asked]
+        printLine ("THREE CELLS answer: " <> what)
+        (work, applied) ← stagedWork run entries
+        -- the header of the run's own store, whose maintenance advances its revision past the reference's
+        let here = work {functionControl = (functionControl work) {functionBase = hAuthority (storeHeader (hStore (runH run)))}}
+        begun ← must (committing (runH run) (beginning standardBounds (runH run) here))
+        complete ← last <$> must (stepsOf begun here)
+        switched ← must (committing complete (switching standardBounds complete here))
+        must (compareRecords (retainedRecords applied) switched)
+  it "holds the runs and the records of a work to what the cells it changes can write, where it is made, where it begins and where it is read" $ do
+    (run, entries) ← threeStacks
+    -- one cell changes its material and not its shape: three runs, no obligation and one mark, with room in the format for eleven outputs more
+    let one = [if replaceFinal e == mixedCorners 3 then e {replaceFinal = stone} else e {replaceFinal = replaceObserved e} | e ← entries]
+        h = runH run
+        ident = hIdent h
+        base = retainedHeader (runRef run)
+    (work, _) ← stagedWork run one
+    let writes = [(k, r) | OutputRecord k r ← functionTakes work]
+        next = maybe (error "no header") id (functionHeader base work)
+        col = either (error . show) id (mkColumn 15 15)
+        more n = [(KeyRun col (100 + i), Nothing) | i ← [0 .. n - 1]]
+        widened n = checksummed ident work (sortOn functionOutputKey (functionTakes work <> map (uncurry OutputRecord) (more n)))
+    (length writes, length [() | (KeyRun _ _, _) ← writes]) `shouldBe` (3, 3)
+    functionWork ident base next one writes `shouldBe` Just work
+    begun ← must (committing h (beginning standardBounds h work))
+    root ← maybe (fail "no work tree") pure (rWork (storeRoots (hStore begun)))
+    forM_ [1, 9, 11] $ \n → do
+      (n, functionWork ident base next one (writes <> more n)) `shouldBe` (n, Nothing)
+      (n, beginning standardBounds h (widened n)) `shouldBe` (n, Right (Refused (Invalid Plan.UnsupportedRecordKind)))
+      forged ← must (forgePage begun root (Page TreeWork 0 root (Leaf (entriesOfWork ident (widened n)))))
+      (n, taking standardBounds forged work) `shouldBe` (n, Right contradiction)
+  it "gives the last obligation sequence there is and none past it, where the work is made, where it begins and where it is read" $ do
+    (run, entries) ← threeStacks
+    (work, _) ← stagedWork run entries
+    let base = retainedHeader (runRef run)
+        h = runH run
+        ident = hIdent h
+        next = maybe (error "no header") id (functionHeader base work)
+        -- the same work over a history that has given all sequences but so many
+        left n hdr = hdr {hTail = maxBound - n}
+        rekeyed n = checksummed ident work [case o of OutputRecord (KeyTodo s) r → OutputRecord (KeyTodo (maxBound - n + (s - hTail base))) r; _ → o | o ← functionTakes work]
+        madeWith n = functionWork ident (left n base) next {hTail = maxBound - n + 3} entries [(k, r) | OutputRecord k r ← functionTakes (rekeyed n)]
+        over n = h {hStore = modifyRoots (\r → r {rHeader = left n (rHeader r)}) (hStore h)}
+    madeWith 3 `shouldBe` Just (rekeyed 3)
+    madeWith 2 `shouldBe` Nothing
+    beginning standardBounds (over 2) (rekeyed 2) `shouldBe` Right (Refused (Invalid Plan.UnsupportedRecordKind))
+    begun ← must (committing (over 3) (beginning standardBounds (over 3) (rekeyed 3)))
+    taking standardBounds begun work `shouldSatisfy` (\case Right (Planned _) → True; _ → False)
+    root ← maybe (fail "no work tree") pure (rWork (storeRoots (hStore begun)))
+    forged ← must (forgePage begun root (Page TreeWork 0 root (Leaf (entriesOfWork ident (rekeyed 2)))))
+    let pinned = forged {hStore = modifyRoots (\r → case rPrivate r of Building asked p t → r {rPrivate = Building asked p {pinHeader = left 2 (pinHeader p)} t}; _ → r) (hStore forged)}
+    taking standardBounds pinned work `shouldBe` Right contradiction
   it "begins only over the version it was made over, with no other build and no more boundary changes held than leave the candidate its room" $ do
     (run, entries) ← threeStacks
     (work, _) ← stagedWork run entries
@@ -445,10 +535,9 @@ functionSpec = describe "certified replacements through the page-resident store:
     root ← maybe (fail "no work tree") pure (rWork (storeRoots (hStore h)))
     let c = functionControl work
         ident = hIdent h
-        cells = storeCells ident
-        stored w = maybe (error "no form") id ((<>) <$> encodeFunctionControl (siPalette ident) (functionControl w) <*> traverse (encodeFunctionOutput cells) (functionTakes w))
+        stored = entriesOfWork ident
         forged es = must (forgePage h root (Page TreeWork 0 root (Leaf es)))
-        digested w = w {functionControl = (functionControl w) {functionChecksum = functionDigest (maybe [] id (traverse (encodeFunctionOutput cells) (functionTakes w)))}}
+        digested w = checksummed ident w (functionTakes w)
         oneFill body = if body == BodyExact (mixedCorners 3) then BodyExact (mixedCorners 4) else body
         refilled w = w {functionTakes = [case o of OutputRecord k (Just (RecRunWith hi v)) → OutputRecord k (Just (RecRunWith hi v {rvBody = oneFill (rvBody v)})); _ → o | o ← functionTakes w]}
         asking w = w {functionControl = (functionControl w) {functionRequest = [if replaceFinal e == mixedCorners 3 then e {replaceFinal = mixedCorners 4} else e | e ← functionRequest (functionControl w)]}}

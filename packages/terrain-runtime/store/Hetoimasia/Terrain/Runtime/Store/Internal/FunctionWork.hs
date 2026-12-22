@@ -54,7 +54,7 @@ import Data.Word (Word32, Word64)
 import Hetoimasia.Terrain.Cell (Cell)
 import Hetoimasia.Terrain.Changes (CellReplacement (..), maxReplacedCells)
 import Hetoimasia.Terrain.Coordinate (RegionCoord)
-import Hetoimasia.Terrain.Discovery (Authority, Record, RecordKey (..))
+import Hetoimasia.Terrain.Discovery (Authority, Link (..), Node, Record (..), RecordKey (..), Ring (..), RunValue (..))
 import Hetoimasia.Terrain.Palette (Palette)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Crc32c (crc32c)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
@@ -163,6 +163,7 @@ functionControlKeys = [BS.cons 11 (be64 (fromIntegral i)) | i ← [0 .. function
 -- | The entries of a control record. 'Nothing' for one whose bytes would not read back as it.
 encodeFunctionControl ∷ Palette → FunctionControl → Maybe [(ByteString, ByteString)]
 encodeFunctionControl palette c = do
+  guard (null (drop maxReplacedCells (functionRequest c)))
   let bytes = put (control palette) c
       padded = bytes <> BS.replicate (functionFragments * progressChunkBytes - BS.length bytes) 0
   read' ← decodeFunctionControl palette padded
@@ -192,8 +193,8 @@ functionWorkFrom, functionOutputsFrom ∷ ByteString
 functionWorkFrom = BS.singleton 11
 functionOutputsFrom = BS.singleton 12
 
--- | The entry of an output. 'Nothing' for one whose bytes would not read back as it: a record of a history only a recipe has, or a cell the
--- palette does not assign.
+-- | The entry of an output. 'Nothing' for one whose bytes would not read back as it: a record of a history only a recipe has, by its key or by a
+-- void it names, or a cell the palette does not assign.
 encodeFunctionOutput ∷ RunCells → FunctionOutput → Maybe (ByteString, ByteString)
 encodeFunctionOutput cells output = do
   let key = functionOutputKey output
@@ -220,12 +221,30 @@ decodeFunctionOutput cells k v = do
         else do
           (written, value) ← tag v
           guard (written == 1)
-          OutputRecord key . Just <$> decodeValue cells key value
+          record ← decodeValue cells key value
+          guard (all functionName (namesOf record))
+          Just (OutputRecord key (Just record))
   where
     nameable = \case
       KeyLink node → functionName node
       KeyArea _ → False
       _ → True
+
+-- | The voids a record names beside its key's.
+namesOf ∷ Record → [Node]
+namesOf = \case
+  RecRunWith _ run → maybe [] pure (rvOrigin run)
+  RecChild parent → [parent]
+  RecLink link ring → [parent | LinkChild parent ← [link]] <> maybe [] pure (ringNext ring)
+  RecOwed _ first → [first]
+  RecArea _ node → [node]
+  RecRun _ → []
+  RecMaskRun _ _ → []
+  RecRoot _ → []
+  RecTodo _ → []
+  RecChunkTodo _ → []
+  RecProcessed _ → []
+  RecWanted → []
 
 -- | The tree an output's key is of, and the key there.
 outputKeyOf ∷ ByteString → Maybe (TreeId, ByteString)

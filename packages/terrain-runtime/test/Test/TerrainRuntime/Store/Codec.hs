@@ -846,9 +846,12 @@ spec = describe "the private page codec against independent bytes" $ do
             , (under 0 (encodeKey key), BS.append runBytes (BS.singleton 0))
             , (under 0 (encodeKey key), BS.cons 1 (setBytes 9 (BS.pack [0x10, 0]) runBytes)) -- a fill with no material
             , (under 0 (encodeKey key), BS.singleton 0)
+            -- a value that names a recipe's void under a key that does not: a run's origin and a component's parent
+            , (under 0 (encodeKey key), BS.cons 1 (encodeValue cells (RecRunWith 6 (RunValue (BodyExact widest) (Just srcNodeWith)))))
+            , (under 1 (encodeKey (KeyLink born)), BS.cons 1 (encodeValue cells (RecChild srcNodeWith)))
             ]
       [(k, v) | (k, v) ← bad, decodeFunctionOutput cells k v /= Nothing] `shouldBe` []
-      map (encodeFunctionOutput cells) [OutputRecord area Nothing, OutputRecord (KeyLink srcNodeWith) Nothing, OutputRecord key (Just (RecRun 5))] `shouldBe` replicate 3 Nothing
+      map (encodeFunctionOutput cells) [OutputRecord area Nothing, OutputRecord (KeyLink srcNodeWith) Nothing, OutputRecord key (Just (RecRun 5)), OutputRecord key (Just (RecRunWith 6 (RunValue (BodyExact widest) (Just srcNodeWith)))), OutputRecord (KeyLink born) (Just (RecChild srcNodeWith))] `shouldBe` replicate 5 Nothing
     it "is read from a page of a store that takes exact corner contents alone: in any other its keys and entries are malformed" $ do
       let entry' output = maybe (error "no entry") id (encodeFunctionOutput cells output)
           es = maybe (error "no control record") id (encodeFunctionControl palette control) <> [entry' (OutputRecord (runKey 3 (-4) 5) Nothing), entry' (OutputMark region)]
