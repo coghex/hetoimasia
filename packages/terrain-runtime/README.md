@@ -1763,8 +1763,10 @@ nothing folds.
 
 * the stored work is the roots' request and the last step's control record (below), and is complete;
 * the header the candidate is pinned to is the committed one but for the store revision, which steps and maintenance move;
+* the work is all the request makes and no more. The request is staged again over the committed records, which are still the ones it was staged
+  over, and has to give the same outputs, the same change in retained bytes and the same change of knowledge. The work's own checks
+  hold what it lists; only this finds a run, an obligation or a mark left out of it with its counts and checksums in order;
 * every output is in the candidate byte for byte: a record, the absence of one it removes, a region's mark;
-* the outputs' retained bytes less those of the base's records under the same keys are the change the control record states;
 * each of the three cells, read from the candidate, is the cell the request asks for. A cell the request leaves to the ground is compared with the ground;
 * the header is the one the outputs leave over the pinned base, and counts the obligations and bytes the candidate holds.
 
@@ -1844,7 +1846,7 @@ One pair is the caller's to keep: the environment is the one of the store's sour
 | --- | --- | --- | --- |
 | begin | the control record's 3 values and all 15 outputs (one leaf of 4,052 bytes: 2,115 at the widest); the facts of 297 reads | 68 | 3,294,672 |
 | take one output | the output (17 pages) and the held boundary changes (1); the control record; a mark for each of the 18 pages made and the 16 replaced | 86 | 3,377,464 |
-| compare and switch | nothing is written: the root's request, the control record, the outputs and the three cells of the candidate are read | 0 | 2,590,928 |
+| compare and switch | nothing is written: the root's request, the control record, the outputs and the three cells of the candidate are read; the request is staged again, so the facts of 297 reads | 0 | 2,681,216 |
 | abandon | nothing is written | 0 | 2,590,928 |
 | reclaim | one page given back, with its mark | 68 | 3,193,504 |
 
@@ -1861,9 +1863,9 @@ Each component of a charge has its own cap (`chargeFor`), and each unit is under
 | scratch | 617,344 | 617,344 | 617,344 | 617,344 | 617,344 | 617,344 |
 | page pins | 8,192 | 8,192 | 8,192 | 8,192 | 8,192 | 8,192 |
 | root and control | 70,944 | 70,944 | 70,944 | 70,944 | 70,944 | 70,944 |
-| continuation | 104,624 | 14,640 | 14,336 | 14,336 | 14,336 | 1,062,912 |
+| continuation | 104,624 | 14,640 | 104,624 | 14,336 | 14,336 | 1,062,912 |
 
-Scratch, pins and root are counted at their caps for every unit. A beginning's continuation holds the facts of 297 reads, where an edit's ceiling is
+Scratch, pins and root are counted at their caps for every unit. A beginning's continuation and a switch's hold the facts of 297 reads, where an edit's ceiling is
 199; a take's keys are its 39 writes. `the joint edit's bounds` recomputes this table and prints it.
 
 * **Steps.** At most 24: the 9 run outputs' keys are cleared first and the 15 outputs are written after, so the pages between two steps
@@ -1876,10 +1878,10 @@ Scratch, pins and root are counted at their caps for every unit. A beginning's c
 * **Memos.** A step's are at most 2 for each of those leaves, 2 for the output's own key and the allocator's 48: 28 x 360 + 2 x 360 + 48 x 248 =
   22,704 of `maxMemoBytes`, 23,600.
 * **Window.** A take holds at most 99 pages of 382: 16 replaced, 15 of the work tree, 24 of the allocator, and the landings of one read and one proof (22 each).
-* **The comparison** is made in one window and hands nothing on: no fact, no memo. It holds at most 277 pages of 382, 1,187,776 of 1,638,400 bytes: 15 of
-  the work tree; for each cell 29 on the paths to its run keys in the base, 29 in the candidate, and 7 to the run after them; for each cell a
-  path to its obligation in the base, one in the candidate and one to its region's mark, 22 for the three below and with the root; and the leaf of held changes.
-* **A beginning** whose window fills while it stages hands on the records it read (`Checkpoint`) and plans the same work.
+* **The comparison** holds at most 169 pages of 382, 724,672 of 1,638,400 bytes: 1 that staging may leave (`readResiduePages`); 15 of the work tree; for each
+  cell 29 on the paths to its run keys in the candidate and 7 to the run after them; for each cell a path to its obligation and
+  one to its region's mark, 22 for the three with the root; and the leaf of held changes.
+* **A beginning, or a switch,** whose window fills while it stages hands on the records it read (`Checkpoint`) and plans the same.
 * **Boundary changes** are not outputs. They are derived from an output and the record it replaces when it is taken, and held in the
   candidate's leaf in the same transaction. Twelve record writes change at most 168 of the 270 the leaf holds, so the work begins only over 102
   held or fewer (`functionHeldCap`), and no step folds.
