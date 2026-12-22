@@ -86,6 +86,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , generatedColumnAnswer
   , skyLevelOf
   , demandsOf
+  , awaitedDemand
   , functionArena
   , noteJobSkies
   , callJobs
@@ -863,12 +864,25 @@ editChunksOf ∷ St → Req → [RegionCoord]
 editChunksOf st req = case reqArena req >>= \aid → Map.lookup aid (stateArenas st) of
   Just arena → Set.toAscList (Set.fromList [fst (decomposeTile tile) | tile ← editTiles (reqCmd req), editAsksChunk arena tile])
   Nothing → []
-  where
-    editTiles = \case
-      CRemove tile _ → [tile]
-      CNarrow tile _ _ _ → [tile]
-      CReplace request → packedTiles request
-      _ → []
+
+-- | The cells a pending edit writes, from its command: one for a removal or a narrowing, one to three for a replacement. None for any
+-- other command, a settled or overtaken edit's included.
+editTiles ∷ Cmd → [TileCoord]
+editTiles = \case
+  CRemove tile _ → [tile]
+  CNarrow tile _ _ _ → [tile]
+  CReplace request → packedTiles request
+  _ → []
+
+-- | THE DEMAND A REQUEST THAT WAITS TO BE PREPARED WAITS FOR: of an edit, whose record keeps none ('reqDemand'), the one its command puts
+-- on its arena's ground ('demandsOf'), which is the one the model was given; of any other request, the one its record keeps. Nothing
+-- where an edit's cannot be made (its arena is gone): that is no demand met, never an empty one.
+awaitedDemand ∷ St → Req → Maybe [RegionDemand]
+awaitedDemand st req
+  | null (editTiles (reqCmd req)) = Just (reqDemand req)
+  | otherwise = do
+      arena ← reqArena req >>= \aid → Map.lookup aid (stateArenas st)
+      either (const Nothing) Just (demandsOf (arenaGround arena) (reqCmd req))
 
 -- | Whether a command is a replacement of three cells.
 threeCells ∷ Cmd → Bool
@@ -1625,12 +1639,13 @@ readRegions = \case
   CGeneratedKnowledge _ _ n → Just n
   _ → Nothing
 
--- | How many regions a request demands of the model: those of its demand, or, of a read whose answer is staged or settled, the
--- count its command gives ('readRegions'), since it keeps no demand.
+-- | How many regions a request demands of the model: those of its demand, or, of a request that keeps none, the count its command
+-- gives: of a pending edit the regions of the cells it writes ('editTiles'), of a read whose answer is staged or settled 'readRegions'.
 demandedRegions ∷ Req → Int
 demandedRegions req = case reqCmd req of
   CSettledRead n → n
   cmd | isJust (stagedReadOf (reqPhase req)), Just n ← readRegions cmd → n
+  cmd | tiles@(_ : _) ← editTiles cmd → Set.size (Set.fromList (map (fst . decomposeTile) tiles))
   _ → Set.size (Set.fromList (map R.demandRegion (reqDemand req)))
 
 -- | Whether a command can only ever leave the content as it is: a replacement whose final cells are all the observed ones.
@@ -1884,7 +1899,7 @@ decide editStep svc st rid = \case
                       Full → pure full
                       _ →
                         let asks = replacementAsks arena (packedTiles request)
-                         in admitEdit lease (Just (replacePrecondition request)) (CReplace request) (cellDemands asks) (\here revision → R.SubmitReplacement rid here revision asks)
+                         in admitEdit lease (Just (replacePrecondition request)) (CReplace request) (\here revision → R.SubmitReplacement rid here revision asks)
                 _ → pure invalid
   -- A NARROWING is refused before admission when the pair is no narrowing (air, a corner solid of
   -- mask 0, a target that equals or adds to the observed corners): no request, credit or reservation. A well-formed pair is
@@ -1968,9 +1983,9 @@ decide editStep svc st rid = \case
     -- where the cell lies between the stated levels ('editAsksChunk'); the model refuses an ask its limits cannot hold as invalid.
     editCommand lease tile precondition cmd =
       let asks = either (const False) (\(_, _, _, arena) → editAsksChunk arena tile) (liveArena lease)
-       in admitEdit lease precondition cmd [editDemand asks tile] (\aid revision → R.SubmitRemoval rid aid revision tile asks)
-    -- every edit's admission: its demand and the model event that reserves it
-    admitEdit lease precondition cmd demands event = case liveArena lease of
+       in admitEdit lease precondition cmd (\aid revision → R.SubmitRemoval rid aid revision tile asks)
+    -- every edit's admission: the model event that names its demand and reserves it. Its record keeps no demand ('reqDemand')
+    admitEdit lease precondition cmd event = case liveArena lease of
       Left short → pure (Left short)
       Right (lid, ls, aid, arena)
         | stale aid arena precondition → pure (Left (ShortFailed StaleView))
@@ -1982,7 +1997,7 @@ decide editStep svc st rid = \case
         | otherwise →
             editStep (event aid (arenaRevision arena)) <&> \case
               Left refusal → Left (busyWhy refusal)
-              Right _ → Right (Insertion cmd (Just lid) (leaseClient ls) (Just aid) True demands Nothing)
+              Right _ → Right (Insertion cmd (Just lid) (leaseClient ls) (Just aid) True [] Nothing)
       where
         record = recordBytesOf (configQueryLimits config) cmd
         extension = case cmd of
@@ -2275,7 +2290,7 @@ preparationWorkOf exact rid req = case reqCmd req of
     (growth, staging) = case exact of
       RefuseExactCorners → (fromIntegral maxSegmentPayloadBytes - 2, R.removalStagingBytes)
       AcceptExactCorners → (R.exactEditResidentGrowthBytes, R.exactRemovalStagingBytes)
-    recordBytes = R.commandRecordBytes (fromIntegral (Set.size (Set.fromList (map R.demandRegion (reqDemand req)))))
+    recordBytes = R.commandRecordBytes (fromIntegral (demandedRegions req))
 
 -- | Keep the record of accepted load jobs in step with the jobs the model holds, in the
 -- transaction of every model event: a job the model has admitted is recorded with the
@@ -3120,6 +3135,8 @@ readmitSTM svc rid = do
                   CSurface column
                     | not (null (reqDemand req)) → reqDemand req
                     | Just level ← stagedSurfaceLevel (reqPhase req) → either (const demands) id (demandAtLevel column level)
+                  -- an edit's record keeps none: its event names it, and what waits for it makes it again ('awaitedDemand')
+                  _ | isEdit req → []
                   _ → demands
                 event = case reqCmd req of
                   CRemove tile _ → R.SubmitRemoval rid aid (arenaRevision arena) tile (editAsksChunk arena tile)

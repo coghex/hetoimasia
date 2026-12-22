@@ -1186,7 +1186,8 @@ data Req = Req
   , reqPhase ∷ !ReqPhase
   , -- | Whether the accounting model holds this request's record and credits.
     reqModel ∷ !Bool
-  , -- | What was demanded of the model, to detect a demand a newer revision changed.
+  , -- | What was demanded of the model, to detect a demand a newer revision changed. An edit's record keeps none in any state: what
+    -- needs it makes it from the command ('Hetoimasia.Terrain.Runtime.Internal.Core.awaitedDemand').
     reqDemand ∷ ![RegionDemand]
   , -- | The operation this request reserved a receipt slot for, if it carries one. Only the identity: the exact request is held
     -- in the arena's slot, and nothing of it stays reachable from a request that outlives its slot.
