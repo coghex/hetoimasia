@@ -1403,7 +1403,8 @@ naming it: nothing is planned, and the store and the window are unchanged. This 
 suspended lookup becomes a result, for every plan. Planned again with the chunk supplied, the plan gives what it
 gives from the start. The protocol driver stops with it (`Stuck (ChunkUnsupplied region)`), since the chunk is not
 the driver's to supply: the slot's transaction ends a reveal chain's plan with `NeedsChunk region`, and the chain
-plans again with the chunk (requirement 4 of #905); for a planner that reads a recipe's arena it is a defect. The queries (`queryChunk`, `queryWanted`, `queryCell`, ...) read the records through the window's
+plans again with the chunk (requirement 4 of #905). The build of [three cells of function ground](#three-cells-the-chunks-it-needs) is the
+second caller that may end with it. For any other planner it is a defect. The queries (`queryChunk`, `queryWanted`, `queryCell`, ...) read the records through the window's
 provider: exact lookup and next-after-key answer as the model does, across the boundaries between kinds.
 
 **The loose list has a caller rule too.** A page a plan replaces in the allocator or retirement trees returns to the
@@ -1727,8 +1728,87 @@ the work tree, which every proof that a page is free consults.
 
 ### Private work for three cells of function ground
 
-The format and the bounds of a three-cell replacement over function ground (`FunctionWork`, `FunctionBuild`). **Nothing plans one yet:** every
-planner, receipt and request path still takes two cells at most.
+The planner, the format and the bounds of a three-cell replacement over function ground (`FunctionBuild`, `FunctionWork`). **It is internal:** no
+request reaches it. Every public planner, receipt and request path still takes two cells at most, and MAT-10 is what will admit three.
+
+#### Three cells: planning a build
+
+| Planner (`FunctionBuild`, `Model`) | Driver (`Internal.Protocol`) | What it plans |
+| --- | --- | --- |
+| `planFunction` | `functionPlanner` | the beginning: the request is staged over the committed records, and one that changes a cell begins a build |
+| `planFunctionStep` | `functionBuildPlanner` | the next output, or, once all are taken, the comparison and the switch |
+| `planFunctionRoom` | `functionRoomPlanner` | the maintenance a waiting request needs, down to 102 held boundary changes (`functionHeldCap`) |
+| `planAbandon`, `planMaintenance` | `abandonPlanner`, `maintenancePlanner` | a closure's: the end without the candidate, and the pages given back |
+
+The states are a [closure's](#preparing-a-closure) (`rPrivate`), with its exclusions: one build at a time, of either kind. The caller keeps nothing between
+steps. The next is planned from the committed roots and the work they reach, so a build whose caller was dropped goes on from its last committed step.
+
+`planFunction` answers in this order, and an answer above hides every one below it:
+
+1. a window of another store or version, or past its bounds: its refusal;
+2. a request of another number of cells than three: `PlacedInvalid`;
+3. a store that does not take exact corner contents: `UnsupportedRecordKind`;
+4. what staging answers: `PlacedInvalid` for any other malformed request, `PlacedStale`, `NoWork` for a request that changes nothing, a page (`Pending`), a chunk (`ChunkNeeded`), or its refusal;
+5. `BuildActive` while a build is live;
+6. `MaintenanceDue` while an ended build's pages wait, or more than 102 boundary changes are held.
+
+So an invalid, stale or unchanged request has its own answer whatever build there is, and only one that needs a build waits for one.
+
+**Room to begin.** Other maintenance leaves up to 130 held changes, which an edit may add to and this work may not. Whoever holds a waiting request plans
+`planFunctionRoom` until `functionReady`, and begins next, before any other edit. Each of its folds lowers what is held. A fold the retirement
+backlog has no room for reclaims first, and answers `BlockedByReader` when a reader holds the oldest entry, as maintenance does. While a build is live
+nothing folds.
+
+**The comparison before the switch.** The candidate becomes the committed version only if all of these hold, and anything else is `RecordsContradict`:
+
+* the stored work is the roots' request and the last step's control record (below), and is complete;
+* the header the candidate is pinned to is the committed one but for the store revision, which steps and maintenance move;
+* every output is in the candidate byte for byte: a record, the absence of one it removes, a region's mark;
+* the outputs' retained bytes less those of the base's records under the same keys are the change the control record states;
+* each of the three cells, read from the candidate, is the cell the request asks for. A cell the request leaves to the ground is compared with the ground;
+* the header is the one the outputs leave over the pinned base, and counts the obligations and bytes the candidate holds.
+
+The switch publishes the record roots, the marks and the header in one transaction. The content revision advances once, and the knowledge revision only if
+staging said so.
+
+#### Three cells: the chunks it needs
+
+Staging and the comparison read the ground of the request's own three tiles and no other. The steps between read none. **One planning call needs at most
+three chunks**, one for the region of each tile. A call names one it lacks at a time (`ChunkNeeded region`; the driver stops with `ChunkUnsupplied`), plans
+nothing, and leaves the last committed step as it is.
+
+* **All together.** The caller keeps the regions named so far and gives the next call the chunks of all of them, in a fresh driver. A caller that
+  gave only the last one named could be asked for two in turn for ever. MAT-10 funds three.
+* **Borrowed for one call.** No plan, root or stored work keeps a chunk or anything read from one, so every step can be given them afresh and a caller may
+  let them go between steps. The live hold, its charge and its release are the service's, and MAT-10 writes them: a chunk is held, and charged,
+  until the planning call it was given to has returned an evaluated plan, and is released then, also when the build ends any other way.
+* A missing chunk is never a missing page (`Pending`), and never air.
+
+#### Three cells: how a build ends
+
+| End | The caller sees | Readers see | Pages given back by maintenance |
+| --- | --- | --- | --- |
+| switched | the plan of a step that changes terrain | the new version; an older pin its own | the base's pages the candidate replaced, once no pin reaches them |
+| unchanged, invalid or stale when asked | `NoWork`, `PlacedInvalid`, `PlacedStale`; nothing begun | no change | none |
+| overtaken by an edit | `BuildEnded`, and `ContentChanged` | the edit | the candidate's alone |
+| overtaken by discovery | `BuildEnded`, and `ContentSame` | the discovery batch | the candidate's alone |
+| a step's write failed, or the step was cancelled | the transaction's abort, after every write has drained | no change | none: the step's claims are released, and the build is at its last step |
+| given up | `planAbandon`'s plan | no change | the candidate's alone |
+| no room in the backing | `BuildExhausted`, with the plan that ends the build and writes no page | no change | the candidate's alone |
+
+Another build begins after maintenance has given the pages back (`NoBuild`). An arena that closes takes its whole store with it, a build's pages too.
+
+**Overtaken: was the content changed?** `BuildEnded` alone does not say. `contentSince authority store` does: given the authority the beginning published
+(`effAuthority`), it answers `ContentSame` when no cell has changed since, so that the same request may be begun again over the newer records and
+keeps what discovery added, or `ContentChanged` when an edit was committed, *whichever cells it changed*. The store compares the three cells and not
+the content revision, as it does for a pair, so a request begun again after `ContentChanged` whose own cells stand would be taken. To refuse it is its
+caller's duty, as the service already does for a pair.
+
+**`BuildExhausted` is a final answer to its request.** The caller does not begin the request again by itself: a full arena would begin and discard for ever.
+A step that is refused for another limit than room (`Capacity`) has changed nothing, and its caller ends the build with `planAbandon`. A step that would leave
+too few versions to end a build and clean up after it is refused (`RevisionArithmetic`), and the end itself is not.
+
+#### Three cells: the stored work
 
 **Format.** The work is in the work tree, under keys no closure's record has. Integers are big-endian, a coordinate with its sign bit flipped.
 
@@ -1764,7 +1844,7 @@ One pair is the caller's to keep: the environment is the one of the store's sour
 | --- | --- | --- | --- |
 | begin | the control record's 3 values and all 15 outputs (one leaf of 4,052 bytes: 2,115 at the widest); the facts of 297 reads | 68 | 3,294,672 |
 | take one output | the output (17 pages) and the held boundary changes (1); the control record; a mark for each of the 18 pages made and the 16 replaced | 86 | 3,377,464 |
-| compare and switch | nothing is written: the root's request, the control record, the outputs and the three cells of the candidate are read | 0 | 2,609,168 |
+| compare and switch | nothing is written: the root's request, the control record, the outputs and the three cells of the candidate are read | 0 | 2,590,928 |
 | abandon | nothing is written | 0 | 2,590,928 |
 | reclaim | one page given back, with its mark | 68 | 3,193,504 |
 
@@ -1781,7 +1861,7 @@ Each component of a charge has its own cap (`chargeFor`), and each unit is under
 | scratch | 617,344 | 617,344 | 617,344 | 617,344 | 617,344 | 617,344 |
 | page pins | 8,192 | 8,192 | 8,192 | 8,192 | 8,192 | 8,192 |
 | root and control | 70,944 | 70,944 | 70,944 | 70,944 | 70,944 | 70,944 |
-| continuation | 104,624 | 14,640 | 32,576 | 14,336 | 14,336 | 1,062,912 |
+| continuation | 104,624 | 14,640 | 14,336 | 14,336 | 14,336 | 1,062,912 |
 
 Scratch, pins and root are counted at their caps for every unit. A beginning's continuation holds the facts of 297 reads, where an edit's ceiling is
 199; a take's keys are its 39 writes. `the joint edit's bounds` recomputes this table and prints it.
@@ -1796,11 +1876,13 @@ Scratch, pins and root are counted at their caps for every unit. A beginning's c
 * **Memos.** A step's are at most 2 for each of those leaves, 2 for the output's own key and the allocator's 48: 28 x 360 + 2 x 360 + 48 x 248 =
   22,704 of `maxMemoBytes`, 23,600.
 * **Window.** A take holds at most 99 pages of 382: 16 replaced, 15 of the work tree, 24 of the allocator, and the landings of one read and one proof (22 each).
+* **The comparison** is made in one window and hands nothing on: no fact, no memo. It holds at most 277 pages of 382, 1,187,776 of 1,638,400 bytes: 15 of
+  the work tree; for each cell 29 on the paths to its run keys in the base, 29 in the candidate, and 7 to the run after them; for each cell a
+  path to its obligation in the base, one in the candidate and one to its region's mark, 22 for the three below and with the root; and the leaf of held changes.
+* **A beginning** whose window fills while it stages hands on the records it read (`Checkpoint`) and plans the same work.
 * **Boundary changes** are not outputs. They are derived from an output and the record it replaces when it is taken, and held in the
   candidate's leaf in the same transaction. Twelve record writes change at most 168 of the 270 the leaf holds, so the work begins only over 102
   held or fewer (`functionHeldCap`), and no step folds.
-* **Required of whoever activates this.** Maintenance folds only above 130 held changes. For a waiting request of three cells it has to fold to 102,
-  or the request waits (`MaintenanceDue`) for changes nothing folds. The final comparison before a switch is theirs too.
 * **The root's copy of the request**, with the checksum of the work, retains 160 bytes (125 packed). It is charged to every plan: `requestBytes` rises from 128 to 160, and the
   minimum edit needs 4,782,304 bytes, 1,824 below the limit.
 * **The edit bank.** The root record is part of one worst transaction's control, which the control account holds once for the whole bank and not for
@@ -1811,8 +1893,7 @@ step's claim, 86: 533. The base's pages it replaces, at most 384, are the store'
 gives them back one by one from their marks, once no reader is at a version that reaches them. They never enter the retirement tree or its backlog. The smallest arena
 (64 MiB) has 16,128 pages after its default overhead, and the 2,048 of the protected reserve leave 14,080 for ordinary work. An overhead stated larger may leave as few
 as 325. A work begins only when 324 pages are free beside the reserve, as an edit does, and each step claims what it writes. A step the free pages cannot hold is the
-typed `DiskFull` and changes nothing; the work goes on when pages are free, or `planAbandon` ends it, which writes no page. What gives pages back
-may use the reserve.
+typed `DiskFull` and ends the build (`BuildExhausted`), with a plan that writes no page. What gives pages back may use the reserve.
 
 ### Page states, ownership and accounting
 
