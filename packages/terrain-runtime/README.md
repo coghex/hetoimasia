@@ -130,7 +130,8 @@ TRA-5 (#641) at the manager's authorization under the owner's 2026-11-09 decisio
 ## Function arenas
 
 `openGeneratedArena` (with `openGeneratedArenaOptions`, and `openGeneratedArenaWith` and `openGeneratedArenaWithOptions` in the
-settlement seam) opens a named arena over a `GeneratorSpec m` of
+settlement seam; `openGeneratedArenaCorners` and `openGeneratedArenaWithCorners` also say whether its edits may name
+[exact corner contents](#exact-corner-contents-in-a-function-arena)) opens a named arena over a `GeneratorSpec m` of
 [the kernel's function source](../terrain/README.md#function-source), with everything `openArena` has: admission, the name, the caps,
 the allowance, the store's file and every refusal. It checks, in order, the first failure deciding:
 
@@ -370,16 +371,44 @@ A cell can hold a material and a fill of its own at each corner (`CornerExact`, 
 [exact corner contents](../terrain/README.md#exact-corner-contents)). Every native read of a function arena whose store takes them carries
 such a cell whole: `cellAt`, `columnAt`, `surfaceAt`, `snapshotCell`, `regionTerrain`, `regionChanges` and `regionCell`. None answers one of
 its materials in its place, runs join only where the whole cells are equal, and a cell whose material or fill alone changed moves no opening
-and nothing that is known. **No client can open such an arena yet**, and no public request can name such a cell: the setting below is internal
-to the service's port, and only this package's suite sets it.
+and nothing that is known.
 
-Two things are kept apart:
+Two things are kept apart, and an arena takes such cells only with both:
 
-* **The permission is the arena's**, its store's identity (`siExactCorners`), fixed when the arena is opened. A recipe's arena never has it.
-* **The funding is the service's** (`exactFunded`), fixed and checked when the service is built, and permits nothing by itself. An ordinary
+* **The permission is the arena's**, its store's identity (`siExactCorners`), given by the open alone: `openGeneratedArenaCorners` for a
+  direct caller and `openGeneratedArenaWithCorners` for a host take `AcceptExactCorners` or `RefuseExactCorners` beside the
+  `OpenOptions`. Every other open refuses, and no open of a recipe can ask. It holds for the arena's incarnation and every lease on it;
+  `exactCornersSTM svc lease` answers it for any live lease, with no request and no reservation.
+* **The funding is the service's** (`configFundExactCorners`, off by default), fixed and checked when the service is built, and permits nothing by itself. An ordinary
   arena of a funded service is charged as in any other, and may ask for and edit as much. What the service sets aside for explicit requests is
   larger, so the room its arenas share for views and holds is smaller. An open that asks for the permission where nothing is funded is
   refused whole, `RefusedInvalid`, and holds nothing.
+
+A working configuration is the default one, funded, which admits a pair of such cells in two regions with both their chunks:
+
+```haskell
+withTerrainService defaultConfig {configFundExactCorners = True} ports $ \svc → do
+  Right client ← registerClient svc
+  Right opened ← openGeneratedArenaCorners svc client "main" generator AcceptExactCorners defaultOpenOptions
+  Right lease  ← await svc opened
+```
+
+It costs every arena of the service 9,079,296 bytes of the default staging bank, set aside for explicit requests instead of shared by
+views and holds: fewer camera loads at once.
+
+What takes such a cell in an accepting arena, and what any other arena does with it:
+
+| | Accepting arena | Any other |
+| --- | --- | --- |
+| An observed or final cell of a replacement | taken; a material the generator does not declare, at any corner, is `RefusedInvalid` | `RefusedInvalid`, before any reservation |
+| The same under an identity already held | compared whole, every material and fill; one the arena cannot hold is a different request | a different request: `IdentityConflict` |
+| `replacementRefusalSTM` | what admission answers | what admission answers |
+| The observed cell of a narrowing | taken; the corners the target keeps keep their materials and fills | `RefusedInvalid`, before any reservation |
+| The same, naming a material the generator does not declare | admitted, and settles `StaleView`: no cell of the arena is that one | `RefusedInvalid` |
+| A whole-cell removal | leaves air and names no cell | the same |
+
+A cell is held in its canonical form: four full corners of one material are that material's block, and a cell topped up to it keeps no detail.
+Lua refuses such cells still: it has no form for them.
 
 Each figure is reserved before its read is admitted or its job dispatched. Exact contents are held compactly, four shared names and one word of
 fills, so a cell takes 48 bytes where an ordinary solid takes 24. At the default limits:
@@ -397,6 +426,7 @@ fills, so a cell takes 48 bytes where an ordinary solid takes 24. At the default
 | A load's new interval of `n` cells, column entry apart | 100 | 120 + 8`n`, a column 1,024 at the most |
 | The scratch of a load that decodes `c` cells | the kernel's | 4`c` + 2,560 more |
 | The staging of an edit, for each cell | 576 | 3,412: the segment it rebuilds may hold 32 levels of them |
+| The resident growth of an edit, for each cell | 66 | 94: the lanes of its cell, a map and the metadata its segment may not have had |
 | Staging set aside for explicit requests | 66,826,296 | 75,905,592 |
 | The least the staging bank may be | 67,086,480 | 76,201,104 |
 | A copied region, its chunk apart | 66,832 | 107,792 |
@@ -407,16 +437,15 @@ A service is refused when it is built, and starts nothing, if its limits cannot 
 `limitReturnedRuns` does not fit the reader's credit at 120 bytes a run, and the model's `BankBelowMinimum` where a bank cannot hold what is set
 aside. A region of an extent 1, 2, 3, 4, 5 or 7 levels high can hold more with exact corner contents than its ordinary worst, so a funded service
 sets aside the larger of the two for it; no extent is refused for that. How many cells one edit may write is worked out for each kind of arena
-apart (`limitEditCells`, `limitExactEditCells`): under small limits an arena that may hold exact corner contents may be held to one.
+apart (`limitEditCells`, `limitExactEditCells`, and with their chunks `limitEditChunkCells`, `limitExactEditChunkCells`): under small limits an
+arena that may hold exact corner contents may be held to one, and a pair is then `RefusedInvalid` (`EditTooLarge`) whole. With queries of one
+region and regions of the full extent, the last chunk figure that admits its pair is 122,084 bytes.
 
 A region is charged the most its detail has held. A load that joins segments may shrink them; in such an arena what it gives back is credited to
 the region, as an edit's is, and later growth spends the credit first (`chargeEdit`), so the charge never passes the region's maximum.
 
 A column read is answered from its packed runs, folded over the ground the arena holds, in every function arena as over a recipe: it builds no
 overlay. A page, a run or a copied part that is malformed is a defect or an unavailable part, never an ordinary cell, air or the source's.
-
-Refused still, whatever the arena's permission: a recipe, a narrowing whose observed cell holds exact corner contents, and Lua, which
-has no form for them.
 
 ### Edits of a function arena
 
@@ -477,7 +506,7 @@ values.
 | The line of reads (`stateReadLine`: the place of each pinned read found unable to start, and the next place) | The owner thread, by the transactions that decide (`nextWork` writes it with the work it chooses, and alone only before it waits; a start or the dispatch that finds a read waiting gives it its place); a read's start or a dispatch gives up its place; and the port and closing transactions that end an arena's chain or start a pass afresh (`leaveLine`: a lease's release, a client's end, the service's close, a worker's guard) drop a chain's read | Inspection | Owner | One number for each waiting read: bounded by the requests, loads and arenas the service already limits; nothing reserved or charged for it | A place goes when its read starts or is no longer wanted |
 | Compile account | The owner | Inspection | The owner | Every other arena's per-arena bound plus one compilation's peak | An open's peak is charged before its first quantum; an arena keeps its share until its retirement completes |
 | Accounting model (`Model`) | Port transactions (admission, cancel, release, close, holds, views) and the owner (job events, victims, commit) | The owner and inspection | Any, one transaction at a time | The three banks and three slots of #639 | Every credit is derived from the model's records, so none is freed twice |
-| Receipt table (`arenaReceipts`): eight slots, each an operation identity, its exact request and, once settled, its receipt | The port reserves a slot in the transaction that admits a fresh identity, releases it in the transaction that ends the request without a commit, and frees it at an acknowledgment; the committing transaction (the publication decision, or the arbitration of an unchanged success) settles it | Admission (replay, conflict), acknowledgment, inspection | Any | Eight slots of 256 accounted bytes (the heap words of a slot's map node, key, slot, request and two entries, in fixed layout; the suite measures a full table against it), 2,048 bytes per arena, charged in the retained bank when the arena's open is admitted | A reserved slot ends with its request; a settled one stays through the request's retirement, later edits and eviction until acknowledged or the arena closes, which empties the table (a retiring arena keeps none of it) and returns its charge; the exact request lives only in the slot, its cells held by the arena's stable palette index and never by the material's name |
+| Receipt table (`arenaReceipts`): eight slots, each an operation identity, its exact request and, once settled, its receipt | The port reserves a slot in the transaction that admits a fresh identity, releases it in the transaction that ends the request without a commit, and frees it at an acknowledgment; the committing transaction (the publication decision, or the arbitration of an unchanged success) settles it | Admission (replay, conflict), acknowledgment, inspection | Any | Eight slots of 256 accounted bytes: 208 a slot's fixed layout takes (its map node, key, slot and request, the two entries within the request's one closure) and 48 it does not use. The suite measures a full table of the largest requests against it: 1,696 bytes settled and 1,552 reserved, of 2,048, 2,048 bytes per arena, charged in the retained bank when the arena's open is admitted | A reserved slot ends with its request; a settled one stays through the request's retirement, later edits and eviction until acknowledged or the arena closes, which empties the table (a retiring arena keeps none of it) and returns its charge; the exact request lives only in the slot, its cells held by the arena's stable palette index and never by the material's name |
 | Request table (`Req`) | The port inserts; whoever finds a request in the table removes and settles it | The owner, the port | Any | 256 accepted commands (model) | Removed in the transaction that settles it; a settled read stays until its result is taken |
 | Staged work (answer, prepared edit or a replacement's verdict), tagged with incarnation and revision | The owner | The commit transaction | The owner | One per request | Published only if the arena still has the tagged revision; otherwise recomputed, never relabeled |
 | Leases, clients, names | The port | The port, the owner | Any | 64 leases, four arenas | Released by `releaseLease`, `endClient`, arena closure or service closure; names freed at arena closure or when a pending open ends |
@@ -567,10 +596,10 @@ air, with nothing changed.
 A narrowing (`narrowAt`, `narrowWith`) is staged, decided and answered as a removal is, with a removal's
 authority (any live lease of the arena, creator or attached), pressure, lifecycle and storage outcomes. It names the
 tile, the cell the caller observed (a corner solid of a nonzero mask) and the corners to keep, a
-strict subset of the observed ones; the result keeps the observed material and is air for no corner. A pair that is no
-narrowing (air, a corner solid of mask 0, a target that equals or adds a corner) is
+strict subset of the observed ones; the result keeps the observed material, or, of [exact corner contents](#exact-corner-contents-in-a-function-arena), each kept corner's own material and fill, and is air for no corner. A pair that is no
+narrowing (air, a corner solid of mask 0, a target that equals or adds a corner), or that observes exact corner contents in an arena not opened to accept them, is
 `RefusedInvalid` before anything is admitted. A cell that is not the observed one when the narrowing's turn comes (a
-repeated request, a changed or removed cell, another material or mask), after every earlier edit of the arena has committed,
+repeated request, a changed or removed cell, another material, mask or fill, a material the arena does not hold), after every earlier edit of the arena has committed,
 and a precondition that does not hold settle `stale_view` with nothing changed; a narrowing whose precondition the arena has moved
 past settles before anything of it is read, planned or written. An unrelated edit that overtakes the staging makes the owner compute the narrowing
 again against the current contents: without a revision precondition it still succeeds if the observed cell is there. A
@@ -623,7 +652,7 @@ commit against the names that have settled, so a pending open is invisible to it
 
 A committed operation's receipt outlives the request that produced it, so a reply that is lost stays recoverable until the caller acknowledges the operation. Each arena owns one table of `receiptSlots` (8) slots; a slot holds an operation identity, the exact request and the receipt (incarnation, committed content revision, changed flag). The vocabulary is `Hetoimasia.Terrain.Runtime.Receipt`; the table is private.
 
-An `OperationId` is an integer from 1 to 9,223,372,036,854,775,807, so it round-trips through a Lua integer; zero, a negative integer and larger values cannot be built. A `ReceiptRequest` is the incarnation and content revision observed and one or two entries at distinct positions, each with its observed and final cell. Entry order is ignored. For a free identity, a corner solid of mask 0, or a cell of a material the source does not declare, observed or final, is `RefusedInvalid`. For a held identity the identity is checked first, on the request as given, and such a request is a different one, an `IdentityConflict`. The lease and the host endpoint are no part of it.
+An `OperationId` is an integer from 1 to 9,223,372,036,854,775,807, so it round-trips through a Lua integer; zero, a negative integer and larger values cannot be built. A `ReceiptRequest` is the incarnation and content revision observed and one or two entries at distinct positions, each with its observed and final cell. Entry order is ignored. For a free identity, a corner solid of mask 0, a cell of a material the source does not declare at any corner, or [exact corner contents](#exact-corner-contents-in-a-function-arena) in an arena not opened to accept them, observed or final, is `RefusedInvalid`. A slot keeps each cell, ordinary or not, as one word of the arena's palette indices and fills, so two requests that differ in one corner's fill differ. For a held identity the identity is checked first, on the request as given, and such a request is a different one, an `IdentityConflict`. The lease and the host endpoint are no part of it.
 
 | Condition | Outcome |
 | --- | --- |
@@ -1228,7 +1257,7 @@ transaction of the model event it mirrors, and no production decision reads it:
   region's 32 levels, 32 runs of 24 and a column entry of 48 for one cell: 82 and 1,200) together with the load-job slot (1 from its
   dispatch, 0 while it waits: a waiting job holds only a promise, so it contributes no expectation). The
   owner marks a job it runs and ends it with its report, so a model that forgets a running job is seen;
-* the **preparation** the owner is running (for each cell an edit writes, its resident growth, 66 bytes, staging, 576, and
+* the **preparation** the owner is running (for each cell an edit writes, its resident growth, 66 bytes, staging, 576 (94 and 3,412 in an arena that accepts exact corner contents), and
   edit record, 72; and the command record it reads under), from its start to the owner's safe point;
 * each outstanding **borrow**, the regions the snapshot handed out covers and the **accounted bytes it backs**
   (its payload, segment metadata and column index entries, measured on the snapshot value at hand-out, never
@@ -1566,7 +1595,7 @@ a store that refuses them a write is refused as `UnsupportedRecordKind` and the 
 source's store only.** A build's private records, and what a closure publishes, go by the refusing form whatever the store takes
 (`ordinaryCells`): a control record or an output that holds such contents is refused as `UnsupportedRecordKind` before it is planned
 (`storableWork`), and its bytes are never read as a deletion. Every read of the live side (a gather, a load, a query, a regional build)
-[carries them](#exact-corner-contents-in-a-function-arena); no client can open an arena whose store takes them yet.
+[carries them](#exact-corner-contents-in-a-function-arena), and its edits write them where the arena was opened to accept them.
 
 **A function source's records** are held too: a chunk recorded as processed (`RecProcessed`, the faces its pockets open on), a
 chunk wanted (`RecWanted`), a processed chunk's obligation (`RecChunkTodo`), a link that names the next member of its class's ring
