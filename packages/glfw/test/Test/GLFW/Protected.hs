@@ -270,8 +270,8 @@ spec = before_ clearRegistered $ describe "GLFW protected host" $ do
       (boundedExample testPublicationCloses)
     it "withdraws an interrupted step rather than running it again, and reports the stall"
       (boundedExample testInterruptedStepWithdrawn)
-    it "revives a withdrawn path for new evidence only, never for a duplicate or a refused notice"
-      (boundedExample testOnlyNewEvidenceRevives)
+    it "finishes a withdrawn path on new evidence, published after a duplicate and a refused notice"
+      (boundedExample testNewEvidenceFinishesWithdrawn)
     it "defers a cancellation queued as the last fact is certified until the window is destroyed"
       (boundedExample testCancelledIntoDisposal)
     it "refuses a command or a demand admitted after its exit has closed the host"
@@ -1307,7 +1307,7 @@ protectedSetupScenario k scope atParked = do
         (\_ _ → pure ())
 
 -- | The fixture of the main-thread runners that publish their handles after attaching (#593, 'testRepeatedCancellation',
--- 'testInterruptedStepWithdrawn', 'testOnlyNewEvidenceRevives'), ended while the runner is parked between its first attachment and
+-- 'testInterruptedStepWithdrawn', 'testNewEvidenceFinishesWithdrawn'), ended while the runner is parked between its first attachment and
 -- the publication of its handles. The owner still has its scripted 'Await' steps to take and nothing left to publish for it, so
 -- the runner's drain would wait for ever: the scope's opening must release what the registered owner owes without the handles.
 runnerPartialScenario ∷ Scope → IO () → IO ()
@@ -2109,10 +2109,12 @@ testInterruptedStepWithdrawn = do
     stallReports entries `shouldReturn` 1
     readTVarIO journal `shouldReturn` (retiring "alpha" <> [WindowGone 1, SessionEnded])
 
--- | A refused notice and a duplicate fact establish nothing, so neither may
--- revive a withdrawn path and make a failed disposal run again.
-testOnlyNewEvidenceRevives ∷ Expectation
-testOnlyNewEvidenceRevives = do
+-- | New evidence revives a withdrawn path and the run finishes, with one stall
+-- report, though a duplicate and a refused notice came first. That those two
+-- revive nothing by themselves is checked over completed turns in
+-- "Test.GLFW.Attachments".
+testNewEvidenceFinishesWithdrawn ∷ Expectation
+testNewEvidenceFinishesWithdrawn = do
   journal ← newTVarIO []
   entries ← newTVarIO []
   seam ← journallingSeam journal
@@ -2140,7 +2142,7 @@ testOnlyNewEvidenceRevives = do
         (\host _ → pure host)
         (\_ _ → pure ())
     )
-    $ \runner finished → do
+    $ \_ finished → do
     owner ← awaitHeld owned
     host ← awaitHeld hostHeld
     publisher ← maybe (unexpected "the host publishes no completions") pure (hostCompletionPublisher host)
@@ -2148,18 +2150,13 @@ testOnlyNewEvidenceRevives = do
     -- The first fact was certified and the second step failed, so nothing has a
     -- path left and the stall is owed.
     atomically (afterStallReported entries)
-    awaitBlockedOn BlockedOnSTM runner
-    stepsBefore ← readTVarIO (ownerSteps owner)
     -- A duplicate of the fact already recorded, and a notice for another host's
     -- attachment entirely. Both are folded and both establish nothing.
     (stray, strayAcknowledgement) ← strayAttachment
     let target = acknowledgedAttachment acknowledgement
     void (publishCompletion publisher (completionNotice target acknowledgement CpuUseRetired))
     void (publishCompletion publisher (completionNotice stray strayAcknowledgement CpuUseRetired))
-    -- The round that folded them has finished and parked again.
-    awaitBlockedOn BlockedOnSTM runner
-    readTVarIO (ownerSteps owner) `shouldReturn` stepsBefore
-    -- Real evidence does revive it, and the run then finishes.
+    -- Real evidence revives it, and the run then finishes.
     publishFacts journal host owner (filter (/= CpuUseRetired) allRetirementFacts)
     takeMVar finished >>= \case
       Right () → unexpected "the required step's failure did not fail the run"

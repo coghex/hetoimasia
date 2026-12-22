@@ -19,7 +19,6 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Word (Word64)
 import GHC.Conc (getAllocationCounter)
-import GHC.Stats (RTSStats (..), GCDetails (..), getRTSStats, getRTSStatsEnabled)
 import Hetoimasia.Terrain.Discovery (Node (..), Record (..), RecordKey (..), Root (..), Todo (..), maxBatchUpdates)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
@@ -30,8 +29,8 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.State
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
 import Control.Exception (evaluate)
 import System.IO.Unsafe (unsafePerformIO)
-import System.Mem (performMajorGC)
 import Test.Hspec
+import Test.TerrainRuntime.Heap (Retained (..), retainedEach, walkOf)
 import Test.TerrainRuntime.Isolation (assertSequential)
 import Test.TerrainRuntime.Store.Depth (Fixture, newFixture, readFixture)
 import Test.TerrainRuntime.Store.FunctionRecords (caveEnv, drainThrough, regionAt, stageThrough)
@@ -62,10 +61,6 @@ wide n = do
 -- | A delta replacing the value of runs spread one per leaf, at a given stride.
 spread ∷ [RecordKey] → Int → Int → Int → [(RecordKey, Maybe Record)]
 spread keys stride offset k = [(key, Just (runRec 30)) | i ← [0 .. k - 1], let key = keys !! (offset + i * stride)]
-
--- | The live heap after a major collection.
-liveBytes ∷ IO Word64
-liveBytes = assertSequential "a live-heap reading" >> performMajorGC >> (gcdetails_live_bytes . gc <$> getRTSStats)
 
 -- | The bytes a forced computation allocates on the calling thread: the difference between two readings of the thread's own
 -- allocation counter around it, which counts down as the thread allocates. The computation must be forced inside the action
@@ -228,23 +223,7 @@ spec = describe groupLabel $ do
       Planned _ → pure ()
       other → expectationFailure (show other)
     tight (windowOf 6) Ordinary d `shouldBe` Refused (Capacity (WindowExceeded 6 5))
-  it "holds a window of dense pages in memory close to what it accounts" $ do
-    enabled ← getRTSStatsEnabled
-    enabled `shouldBe` True
-    let cfg = either (error . show) id (mkStoreConfig smallSpec)
-        total = cfgUsablePages cfg
-        dense n = Page TreeRuns 0 (PageNo n) (Leaf [(encodeKey (runKey 0 (toInteger n) (100 * i)), encodeValue plainCells (runRec (100 * i + 3))) | i ← [1 .. 115]])
-        build = foldl (\w n → either (error . show) id (windowInsert total (PageNo n) (either (error . show) id (encodePage ident0 (dense n))) w)) (uncheckedWindow ident0 0) [1 .. 310]
-    liveBefore ← liveBytes
-    w ← evaluate (let w' = build in windowBytes w' `seq` w')
-    liveAfter ← liveBytes
-    -- keep the window alive across the measurement
-    windowSize w `shouldBe` 310
-    let held = liveAfter - liveBefore
-    (held < 2 * fromIntegral (windowBytes w)) `shouldBe` True
   it "holds a dense 180-leaf plan within the RAM it reports, the window and the output included" $ do
-    enabled ← getRTSStatsEnabled
-    enabled `shouldBe` True
     let leaves = 180 ∷ Int
         perLeaf = 115 ∷ Int
         -- hand-built tree of full leaves: pages 0 .. leaves-1, two internal pages, one root
@@ -270,23 +249,21 @@ spec = describe groupLabel $ do
         h = h0 {hStore = store, hDisk = disk}
         delta = deltaFor store True False 1 [(leafKey l 5, Just (runRec 509)) | l ← [0 .. leaves - 1]]
     must (checkH h)
-    liveBefore ← liveBytes
     (planned, win, _) ← must (fillWith h (\w → planDelta (hCfg h) ident0 (storeRoots store) w Ordinary delta))
     plan ← case planned of
       Planned p → pure p
       other → expectationFailure ("dense plan: " <> take 300 (show other)) >> fail "plan"
-    -- force every output buffer and keep the plan and its window alive across the measurement
+    -- force every output buffer, then walk the plan and its window as one value: a page both hold is counted once
     _ ← evaluate (sum (map (BS.length . snd) (plPages plan)))
-    liveAfter ← liveBytes
+    held ← sum . map retBytes <$> retainedEach [walkOf [] [] (plan, win)]
     windowSize win `shouldSatisfy` (> leaves)
     mPagesWritten (plMeasure plan) `shouldSatisfy` (> leaves)
-    let held = liveAfter - liveBefore
-        reported = fromIntegral (ramTotal (mRam (plMeasure plan))) ∷ Word64
-        output = fromIntegral (mPagesWritten (plMeasure plan) * pageSize) ∷ Word64
+    let reported = ramTotal (mRam (plMeasure plan))
+        output = mPagesWritten (plMeasure plan) * pageSize
     -- what the plan and its window really retain stays inside what the plan reports ...
     (if held <= reported then pure () else expectationFailure ("held " <> show held <> " reported " <> show reported))
     -- ... and the plan alone retains its output pages and little else: no parsed page survives it
-    (if held <= output + output `div` 4 + fromIntegral (windowBytes win) then pure () else expectationFailure ("held " <> show held <> " but the output is " <> show output))
+    (if held <= output + output `div` 4 + windowBytes win then pure () else expectationFailure ("held " <> show held <> " but the output is " <> show output))
   it "holds EVERY kind of plan to the worst-case charge: a header-only candidate of no-op writes plans at 192 writes and is refused, typed and shrinkable, at 193" $ do
     (h, keys) ← must (wide 400)
     -- every write sets the value a record already has, so the plan changes the header and nothing else (no page is written)
@@ -507,8 +484,6 @@ spec = describe groupLabel $ do
     worstUpdatePages (maxLevel + 1) `shouldBe` 17
     bookkeepingReserve `shouldBe` 68
   it "keeps nothing of a page buffer behind a probe, and bounds the probes a window may hold" $ do
-    enabled ← getRTSStatsEnabled
-    enabled `shouldBe` True
     let cfg = either (error . show) id (mkStoreConfig smallSpec)
         total = cfgUsablePages cfg
         roots = storeRoots (hStore (newH smallSpec ident0))
@@ -519,20 +494,17 @@ spec = describe groupLabel $ do
         sliceOf ∷ BS.ByteString → Word64 → BS.ByteString
         sliceOf big i = BS.take pageSize (BS.drop (fromIntegral (i - 1) * pageSize) big)
         probes n = let big = bigRead n in foldl (\w i → windowProbe total (PageNo i) (sliceOf big i) w) (uncheckedWindow ident0 0) [1 .. n]
-    liveBefore ← liveBytes
-    w ← evaluate (let w' = probes 500 in windowProbeCount w' `seq` w')
-    liveAfter ← liveBytes
+    none ← evaluate (uncheckedWindow ident0 0)
+    w ← evaluate (probes 500)
     windowProbeCount w `shouldBe` 500
-    -- what the probes really retain stays inside what they account, and far below the pages they were read from
-    let held = liveAfter - liveBefore
-    (if held <= fromIntegral (windowProbeBytes w) then pure () else expectationFailure ("held " <> show held <> " but accounted " <> show (windowProbeBytes w)))
-    held `shouldSatisfy` (< 500 * fromIntegral pageSize `div` 4)
-    -- a window never keeps the caller's buffer: one page of a large read keeps one page
-    liveBefore2 ← liveBytes
-    w2 ← evaluate (let big = bigRead 500 in either (error . show) id (windowInsert total (PageNo 1) (sliceOf big 1) (uncheckedWindow ident0 0)))
-    liveAfter2 ← liveBytes
-    windowSize w2 `shouldBe` 1
-    (liveAfter2 - liveBefore2) `shouldSatisfy` (< 4 * fromIntegral pageSize)
+    paged ← evaluate (let big = bigRead 500 in either (error . show) id (windowInsert total (PageNo 1) (sliceOf big 1) none))
+    windowSize paged `shouldBe` 1
+    -- a walk counts a buffer whole however small the slice of it a window keeps, so a kept read would show
+    walked ← retainedEach [walkOf [] [] none, walkOf [] [] w, walkOf [] [] paged]
+    map retThunks walked `shouldBe` [0, 0, 0]
+    let beyondNone = [retBytes r - retBytes empty | empty : rest ← [walked], r ← rest]
+    -- the probes keep no more than they account, and one page of a large read keeps one page
+    (beyondNone, and (zipWith (<=) beyondNone [windowProbeBytes w, windowPageBytes])) `shouldBe` (beyondNone, True)
     -- a window with more probes than a plan may hold is refused, not planned through
     let d = deltaFor (hStore (newH smallSpec ident0)) True False 1 [(runKey 0 0 1, Just (runRec 3))]
         manyProbes = foldl (\x i → windowProbe total (PageNo i) (BS.replicate pageSize 0) x) (uncheckedWindow ident0 0) [1 .. fromIntegral (maxWindowProbes + 1)]

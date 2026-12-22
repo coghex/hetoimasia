@@ -11,7 +11,7 @@ module Test.TerrainRuntime.Storage.Lifetime (spec) where
 import Control.Concurrent.MVar
 import Control.Concurrent.STM
 import Control.Exception (ErrorCall (..), ExceptionWithContext (..), SomeException, throwIO, tryWithContext)
-import Control.Monad (forM, forM_)
+import Control.Monad (forM, forM_, void)
 import qualified Data.ByteString.Char8 as BC
 import System.IO.Temp (withSystemTempDirectory)
 import Data.Maybe (isJust, isNothing)
@@ -252,7 +252,7 @@ spec = describe "Storage backend: queue, workers and lifetime" $ do
       -- a borrower (a reader pin) holds the backing; the close waits for it
       withOwnedThread (() <$ withUse (envSvc env) b (putMVar entered () >> readMVar release)) $ \_ waitBorrow → do
         readMVar entered
-        withOwnedThread (closeBacking (envSvc env) b >>= putMVar closed) $ \_ waitClose → do
+        withOwnedThreadOpening (void (tryPutMVar release ())) (closeBacking (envSvc env) b >>= putMVar closed) $ \_ waitClose → do
           bounded (atomically (backingView (envSvc env) b >>= \v → check (maybe False bvClosing v)))
           evs ← events (envProbe env)
           length [() | OpCloseFile ← evs] `shouldBe` 0
