@@ -11,7 +11,6 @@ module Hetoimasia.Terrain.Runtime.Backed.LoadJob
   , regionLevelsInteger
   ) where
 
-import Control.Monad (when)
 import Data.Foldable (traverse_)
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell
@@ -20,7 +19,7 @@ import Hetoimasia.Terrain.Coordinate
 import Hetoimasia.Terrain.Palette (Palette)
 import Hetoimasia.Terrain.Residency
 import Hetoimasia.Terrain.Resident
-import Hetoimasia.Terrain.Segment (segmentExactLevels, segmentMetadataBytes, segmentPayloadBytes)
+import Hetoimasia.Terrain.Segment (segmentMetadataBytes, segmentPayloadBytes)
 import Hetoimasia.Terrain.Generated (HeldSource)
 import Hetoimasia.Terrain.Source (Source)
 
@@ -45,17 +44,13 @@ columnPieces (RegionCoord rx ry rz) ((lx, ly), intervals) = do
 
 -- | Segment count and payload bytes of the given columns.
 columnsSegmentStats ∷ Resident → [Column] → (Word64, Word64, Word64)
-columnsSegmentStats resident columns = (segments, payload, metadata)
+columnsSegmentStats resident = totals . foldl' column (Totals 0 0 0)
   where
-    Totals segments payload metadata _ = segmentTotals resident columns
-
--- | One pass of each column's segments, all its regions', so that no list of them is held.
-segmentTotals ∷ Resident → [Column] → Totals
-segmentTotals resident = foldl' column (Totals 0 0 0 0)
-  where
+    -- one pass of each column's segments, all its regions', so that no list of them is held
     column before c = foldl' segment before (residentSegments resident c)
-    segment (Totals segments payload metadata exact) s =
-      Totals (segments + 1) (payload + fromIntegral (segmentPayloadBytes s)) (metadata + fromIntegral (segmentMetadataBytes s)) (exact + fromIntegral (segmentExactLevels s))
+    segment (Totals segments payload metadata) s =
+      Totals (segments + 1) (payload + fromIntegral (segmentPayloadBytes s)) (metadata + fromIntegral (segmentMetadataBytes s))
+    totals (Totals segments payload metadata) = (segments, payload, metadata)
 
 -- | Do a load job's work on real resident detail and measure what it stored.
 -- The cost attributes columns to the region (its own columns), never the shared
@@ -67,15 +62,14 @@ runJob ∷ Source → Changes → Palette → Resident → RegionCoord → Cover
 runJob source changes = runJobWith (\palette resident pieces → either (Left . show) Right (materializeColumns (fromInteger regionLevelsInteger) source changes palette resident pieces))
 
 -- | 'runJob' over a function source's held chunks: the pieces are made resident reading the source only for the levels no
--- segment holds, and the resident cells they touch are kept as they are ('materializeReusing'), so a load asks for no chunk its
+-- segment holds, and the resident cells they touch are kept as they are ('materializeReusingOrdinary'), so a load asks for no chunk its
 -- own cells do not need. A level whose chunk is not held refuses the load, naming it.
 --
--- A load whose columns would hold exact corner contents is refused whole and gives nothing to publish: what a load reserves
--- (a 68-byte payload for a segment, 4 bytes for a decoded cell) covers ordinary cells only. The levels holding them are counted
--- in the pass over the column's segments that measures its cost, which decodes no cell.
+-- What a load reserves (68 payload bytes a segment, 4 bytes a decoded cell) covers ordinary cells only, so exact corner contents
+-- among the cells it reads or keeps refuse it whole, before any detail of them is built. There is nothing then to publish.
 runGeneratedJob ∷ HeldSource s → Changes → Palette → Resident → RegionCoord → Coverage → Either String (Palette, Resident, Cost)
 runGeneratedJob held changes = runJobWith $ \palette resident pieces →
-  case materializeReusing (fromInteger regionLevelsInteger) held changes palette resident pieces of
+  case materializeReusingOrdinary (fromInteger regionLevelsInteger) held changes palette resident pieces of
     Left failure → Left (show failure)
     Right (Left refusal) → Left (show refusal)
     Right (Right done) → Right done
@@ -89,15 +83,14 @@ runJobWith materializeOf palette0 resident0 region cover = go (Stored 0 0) (Stor
       next : rest → do
         pieces ← columnPieces region next
         let columns = take 1 (map fst pieces)
-            Totals segments payload _ _ = segmentTotals resident columns
+            (segments, payload, _) = columnsSegmentStats resident columns
         (palette', resident') ← materializeOf palette resident pieces
-        let Totals segments' payload' _ exact = segmentTotals resident' columns
-        when (exact > 0) (Left "a live load makes no exact corner contents resident: its reservation covers ordinary cells only")
+        let (segments', payload', _) = columnsSegmentStats resident' columns
         go (Stored (segmentsBefore + segments) (payloadBefore + payload)) (Stored (segmentsAfter + segments') (payloadAfter + payload')) palette' resident' rest
     grew a b = if a > b then a - b else 0
 
 -- | Segments and payload bytes, summed over a job's columns.
 data Stored = Stored !Word64 !Word64
 
--- | Segments, payload bytes, metadata bytes and levels with exact corner contents, summed as segments are read.
-data Totals = Totals !Word64 !Word64 !Word64 !Word64
+-- | Segments, payload bytes and metadata bytes, summed as segments are read.
+data Totals = Totals !Word64 !Word64 !Word64

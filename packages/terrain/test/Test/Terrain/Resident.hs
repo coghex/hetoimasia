@@ -22,7 +22,7 @@ import Hetoimasia.Terrain.Changes
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord (..), axisValue)
 import Hetoimasia.Terrain.Generated (GroundFailure, HeldSource, materializeReusing)
 import Hetoimasia.Terrain.Palette
-import Hetoimasia.Terrain.Resident hiding (materializeReusing)
+import Hetoimasia.Terrain.Resident hiding (materializeReusing, materializeReusingOrdinary)
 import Hetoimasia.Terrain.Segment
 import Hetoimasia.Terrain.Shape (Corner (..), allCorners)
 import Hetoimasia.Terrain.Source (SourceSpec (..), defaultSourceLimits, mkSource)

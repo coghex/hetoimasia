@@ -53,6 +53,7 @@ module Hetoimasia.Terrain.Resident
   , discardRegion
   , discardColumn
   , materializeReusing
+  , materializeReusingOrdinary
 
     -- * Queries
   , residentPacked
@@ -101,6 +102,8 @@ data ResidentError
     MaterializeTooLarge !Integer !Int
   | ResidentPalette !PaletteError
   | ResidentSegment !SegmentError
+  | -- | A materialization of ordinary cells only met a resident segment that holds exact corner contents.
+    ResidentHoldsExact
   deriving stock (Eq, Show)
 
 regionLevelsInt ∷ Int64
@@ -138,7 +141,8 @@ instance Materializing (HeldSource s) where
   materializeColumns maxLevels held changes palette resident requests =
     materializeColumnsIn KeepExact (\column lo hi → streamList (groundRuns held column changes lo hi)) maxLevels palette resident requests
 
--- | What a materialization does with exact corner contents: a function source's are stored, a recipe's refused.
+-- | What a materialization does with exact corner contents: a function source's are stored, and a recipe's, or a caller's that
+-- takes ordinary cells only, refused before their detail is built.
 data ExactRule = KeepExact | RefuseExact
 
 -- | 'materialize' over any way of reading the runs of a range, in the monad that read answers in.
@@ -182,17 +186,26 @@ materializeColumnsIn rule cellsOf maxLevels = go
 -- every kept cell is the one the source answers, and the result is 'materializeColumns''s. A level that needs a chunk the caller
 -- does not hold fails the whole call with that chunk named, and nothing is returned; so does any other refusal.
 materializeReusing ∷ Int → HeldSource s → Changes → Palette → Resident → [(Column, ZRange)] → Either GroundFailure (Either ResidentError (Palette, Resident))
-materializeReusing maxLevels held changes = go
+materializeReusing = reusingColumns KeepExact
+
+-- | 'materializeReusing' for a caller whose storage and scratch are reserved for ordinary cells only, as the service's loads are.
+-- Exact corner contents refuse the whole call, in a level read ('ExactCornersNotPacked') or in a segment that would be kept and
+-- merged ('ResidentHoldsExact'), and are found before any of their detail is decoded or built.
+materializeReusingOrdinary ∷ Int → HeldSource s → Changes → Palette → Resident → [(Column, ZRange)] → Either GroundFailure (Either ResidentError (Palette, Resident))
+materializeReusingOrdinary = reusingColumns RefuseExact
+
+reusingColumns ∷ ExactRule → Int → HeldSource s → Changes → Palette → Resident → [(Column, ZRange)] → Either GroundFailure (Either ResidentError (Palette, Resident))
+reusingColumns rule maxLevels held changes = go
   where
     go palette resident [] = Right (Right (palette, resident))
     go palette resident ((column, range) : rest) =
-      reusingIn (\lo hi → streamList (groundRuns held column changes lo hi)) maxLevels palette resident column range >>= \case
+      reusingIn rule (\lo hi → streamList (groundRuns held column changes lo hi)) maxLevels palette resident column range >>= \case
         Left refusal → Right (Left refusal)
         Right (palette', resident') → go palette' resident' rest
 
 -- | 'materializeIn' that keeps the cells of the segments a piece meets or touches, reading only the levels between them.
-reusingIn ∷ Monad m ⇒ (Int64 → Int64 → m [(Int64, Int64, Cell)]) → Int → Palette → Resident → Column → ZRange → m (Either ResidentError (Palette, Resident))
-reusingIn cellsOf maxLevels palette0 (Resident columns) column range@(ZRange lo hi)
+reusingIn ∷ Monad m ⇒ ExactRule → (Int64 → Int64 → m [(Int64, Int64, Cell)]) → Int → Palette → Resident → Column → ZRange → m (Either ResidentError (Palette, Resident))
+reusingIn rule cellsOf maxLevels palette0 (Resident columns) column range@(ZRange lo hi)
   | zRangeLevels range > toInteger maxLevels = pure (Left (MaterializeTooLarge (zRangeLevels range) maxLevels))
   | otherwise = go (pieces lo hi) palette0 (Map.findWithDefault Map.empty column columns)
   where
@@ -214,13 +227,14 @@ reusingIn cellsOf maxLevels palette0 (Resident columns) column range@(ZRange lo 
     -- the cells of @[cursor, end)@: a segment's own cells where one starts, the source's between segments
     cellsFrom palette cursor end segments
       | cursor >= end = pure (Right (OrdinaryCells [] palette))
+      | s : _ ← segments, segStart s <= cursor, RefuseExact ← rule, segmentExactLevels s > 0 = pure (Left ResidentHoldsExact)
       | s : more ← segments, segStart s <= cursor = fmap (before (baseCells s) (exactLanes s)) <$> cellsFrom palette (fromInteger (segmentEnd s)) end more
       | otherwise = do
           let stop = case segments of
                 s : _ → min end (segStart s)
                 [] → end
           runs ← cellsOf cursor stop
-          case packRuns KeepExact palette runs of
+          case packRuns rule palette runs of
             Left refusal → pure (Left refusal)
             Right (OrdinaryCells cells palette') → fmap (before cells []) <$> cellsFrom palette' stop end segments
             Right (CellsWithExact cells exacts palette') → fmap (before cells exacts) <$> cellsFrom palette' stop end segments
