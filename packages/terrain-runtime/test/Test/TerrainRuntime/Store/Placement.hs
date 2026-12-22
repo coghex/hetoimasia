@@ -390,6 +390,13 @@ functionSpec = describe "certified replacements through the page-resident store:
         writes = [(k, r) | OutputRecord k r ← functionTakes work]
         oneFill = [if replaceFinal e == mixedCorners 3 then e {replaceFinal = mixedCorners 4} else e | e ← entries]
         made i asked ws = functionWork i base next asked ws
+        swapped = \case a : b : rest → b : a : rest; short → short
+        repeated = \case a : _ : rest → a : a : rest; short → short
+        -- outputs changed, with the checksum of what they are and the count they have
+        retaken f =
+          let outputs = f (functionTakes work)
+              digest = functionDigest (maybe [] id (traverse (encodeFunctionOutput (storeCells ident)) outputs))
+           in work {functionTakes = outputs, functionControl = (functionControl work) {functionOutputs = length outputs, functionChecksum = digest}}
     made ident entries writes `shouldBe` Just work
     [ what
       | (what, w) ←
@@ -397,6 +404,7 @@ functionSpec = describe "certified replacements through the page-resident store:
           , ("two cells", made ident (take 2 entries) writes)
           , ("a request without end", made ident (cycle entries) writes)
           , ("one cell twice", made ident (take 2 entries <> take 1 entries) writes)
+          , ("one run twice, in place of another", made ident entries (repeated writes))
           , ("an obligation short", made ident entries [w | w@(k, _) ← writes, k /= KeyTodo (hTail base)])
           , ("a store that takes no exact corner contents", made ident {siExactCorners = RefuseExactCorners} entries writes)
           , ("another header", functionWork ident base next {hTail = hTail next + 1} entries writes)
@@ -410,6 +418,10 @@ functionSpec = describe "certified replacements through the page-resident store:
     begin work {functionControl = c {functionRequest = [if replaceFinal e == mixedCorners 3 then e {replaceFinal = mixedCorners 4} else e | e ← functionRequest c]}} `shouldBe` Right (Refused (Invalid Plan.UnsupportedRecordKind))
     begin work {functionControl = c {functionStage = WritingOutput 0}} `shouldBe` Right (Refused (Invalid Plan.UnsupportedRecordKind))
     begin work {functionTakes = drop 1 (functionTakes work)} `shouldBe` Right (Refused (Invalid Plan.UnsupportedRecordKind))
+    -- outputs the tree would hold in another order, or once for twice: it would begin what no step can read
+    retaken id `shouldBe` work
+    begin (retaken swapped) `shouldBe` Right (Refused (Invalid Plan.UnsupportedRecordKind))
+    begin (retaken repeated) `shouldBe` Right (Refused (Invalid Plan.UnsupportedRecordKind))
   it "begins only over the version it was made over, with no other build and no more boundary changes held than leave the candidate its room" $ do
     (run, entries) ← threeStacks
     (work, _) ← stagedWork run entries

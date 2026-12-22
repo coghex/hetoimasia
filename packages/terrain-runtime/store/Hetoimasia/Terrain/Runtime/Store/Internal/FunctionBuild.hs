@@ -64,7 +64,7 @@ functionHeader base (FunctionWork c outputs) = do
   Just base {hAuthority = authority, hTail = hTail base + fromIntegral (length [() | OutputRecord (KeyTodo _) _ ← outputs]), hBytes = hBytes base + functionGrown c, hReplaced = True}
 
 -- | Whether every part agrees with the others: the request with the copy the roots keep, byte for byte; the base with the pinned header; the
--- outputs with their count and checksum, with the history they make, and with the request, whose every changed cell has its region's mark, an
+-- outputs with their count and checksum, with the order of their keys, each given once, with the history they make, and with the request, whose every changed cell has its region's mark, an
 -- obligation when its shape changes, and in the runs written over it the cell it asks for. What a run leaves to the ground (the source's own cell,
 -- or a corner mask of it) is compared where the candidate's cells are read, before a switch.
 agrees ∷ StoreIdentity → Header → ShortByteString → FunctionWork → Bool
@@ -74,6 +74,8 @@ agrees ident base request (FunctionWork c outputs) =
     && (packFunctionRequest (siPalette ident) (functionRequest c) == Just (fromShort request))
     && functionBase c == hAuthority base
     && length outputs == functionOutputs c
+    -- the tree holds them sorted and each key once, so any others would be read back as other outputs
+    && and (zipWith (<) keys (drop 1 keys))
     && (functionDigest <$> traverse (encodeFunctionOutput (storeCells ident)) outputs) == Just (functionChecksum c)
     && maybe False (\next → and [recordAllowed next key record | OutputRecord key (Just record) ← outputs]) (functionHeader base (FunctionWork c outputs))
     && Set.fromList [region | OutputMark region ← outputs] == regionsOf (functionRequest c)
@@ -85,6 +87,7 @@ agrees ident base request (FunctionWork c outputs) =
       _ → True
   where
     changed = changedIn (functionRequest c)
+    keys = map functionOutputKey outputs
     columnOf (TileCoord x y _) = Column x y
     levelOf (TileCoord _ _ z) = axisValue z
     holds body final = case body of
