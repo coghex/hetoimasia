@@ -159,8 +159,8 @@ data RegionCopy = RegionCopy
 
 -- | The structural work one region's build did: the columns and removed runs it read (its own and
 -- the 64 beside it), the column classes and pieces of its knowledge plan, the 'D.queryCell'
--- evaluations it ran, and how many of those were per level (boxes whose components keep the level).
--- Plain counts, for verification.
+-- evaluations it ran, and how many of those were in pieces evaluated at every level. A build that ended before the plan
+-- of the whole region was made counts none of the last four. Plain counts, for verification.
 data RegionWork = RegionWork !Int !Int !Int !Int !Int !Int
   deriving stock (Eq, Show)
 

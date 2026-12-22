@@ -83,20 +83,25 @@ settledCopies = do
       (_, lease) ← openGenerated svc rig "main"
       void (removeCell' svc lease (tile 0 0 35))
       replaced svc lease 1 (asking 1 [((1, 0, 50), Air, block "rock")]) `shouldReturn` Right (answer 1 2 True)
+      -- a dig of two cells in a column just beside the second region: it bares the side of (15, 6, 34), and no column of the copy holds it
+      mapM_ (void . removeCell' svc lease) [tile 16 6 35, tile 16 6 34]
       let regions = [region 0 0 0, region 0 0 1]
           edited at = case at of
             (0, 0, 35) → Nothing
             (1, 0, 50) → Just "rock"
             _ → untouched at
       snapshot ← regionBorrowSnapshot <$> warmCopy taken lease regions
-      regionSnapshotContentRevision snapshot `shouldBe` Revision 2
+      regionSnapshotContentRevision snapshot `shouldBe` Revision 4
       forM_ regions $ \r → wrong snapshot r edited `shouldBe` []
       forM_ regions $ \r → do
         let chosen = filter sampled (cellsOf r)
         answers ← answersOf svc [cellAt svc lease (tile x y z) | (x, y, z) ← chosen]
         Set.toList (Set.fromList (map cellRevision answers)) `shouldBe` [regionSnapshotContentRevision snapshot]
         take 5 [(at, cellValue a) | (at@(x, y, z), a) ← zip chosen answers, regionCell snapshot (tile x y z) /= PartReady (cellValue a)] `shouldBe` []
-      knownAsKernel rig [[CellReplacement (tile 0 0 35) (block "dirt") Air], [CellReplacement (tile 1 0 50) Air (block "rock")]] snapshot
+      knownAsKernel rig ([CellReplacement (tile 0 0 35) (block "dirt") Air] : [CellReplacement (tile 1 0 50) Air (block "rock")] : [[CellReplacement (tile 16 6 z) (block "dirt") Air] | z ← [35, 34]]) snapshot
+      -- the build reads the 64 columns beside a region too, the dig there among them, and evaluates fewer than all its cells. The dig is two
+      -- runs: once an arena has had a cell placed, touching air is one run only where it names one void
+      [(workColumnsRead w, workRunsRead w, workEvaluations w < 8192) | Just w ← map (regionSnapshotWork snapshot) regions] `shouldBe` [(320, 0, True), (320, 4, True)]
       knownAsService svc lease snapshot
       let known = map (\(x, y, z) → regionCellKnowledge snapshot (tile x y z)) (concatMap cellsOf regions)
       before ← evaluate (length (show known)) >> pure known

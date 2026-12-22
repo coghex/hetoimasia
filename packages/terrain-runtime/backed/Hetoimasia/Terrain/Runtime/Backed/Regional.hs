@@ -21,14 +21,18 @@
 --
 -- == Over a function's ground
 --
--- 'startGeneratedBuild' builds a copy of an arena whose ground is a function. Its knowledge is planned cell by cell, each tile one
--- 'D.queryCell' over analysed chunks, so it reads a region's own columns and none beside it, and it needs two things of its
--- owner, for one PART of a region's work at a time ('groundParts'):
+-- 'startGeneratedBuild' builds a copy of an arena whose ground is a function. It reads the same runs, the 64 columns beside a region
+-- after its own. Its knowledge is planned by runs, every column on its own ('D.planRegionColumns'), and both the plan and each
+-- 'D.queryCell' read analysed chunks, so it needs two things of its owner, for one PART of a region's work at a time ('groundParts'):
 --
 -- * the part's chunks in memory ('buildAsk', at most four: the region's own and those across its faces that the part's tiles
 --   read). The region's own packed chunk is taken into the copy at the region's start, the arena's value shared;
--- * and, for the part's evaluations, those chunks analysed ('buildInHand'), given to each quantum ('stepBuildWith') and never kept:
+-- * and, for the part's plan and evaluations, those chunks analysed ('buildInHand'), given to each quantum ('stepBuildWith') and never kept:
 --   the state between two quanta holds an environment with no chunk, and an answer is evaluated before it is kept.
+--
+-- A part begins by planning its columns ('Planning'): each column of the region is planned once, in the first part that holds the chunks
+-- beside it, and its pieces are kept, never the ground. Its tiles are evaluated in that part, but for one on the region's lowest or
+-- highest level where the chunk below or above is another part's: that part, of the same corner, evaluates it.
 --
 -- Where a step comes to a part whose needs are not met it stops ('BWaits'), and the owner steps the build again when they are. What a
 -- region's tiles are grouped by is the corner of the region they lie towards: one part for each of its eight corners, in an order
@@ -90,15 +94,15 @@ import Control.Concurrent.STM (STM, atomically)
 import Control.Exception (evaluate)
 import Data.Int (Int64)
 import qualified Data.IntMap.Strict as IntMap
-import Data.List (findIndex, sort)
+import Data.List (findIndex, partition, sort, sortOn)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, isNothing, maybeToList)
 import qualified Data.Text as Text
 import Data.Word (Word64)
-import Hetoimasia.Terrain.Cell (Column)
+import Hetoimasia.Terrain.Cell (Column (..))
 import Hetoimasia.Terrain.Changes (replacementRunsMeetingLevels)
-import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord (..), axisValue, composeTile, decomposeTile, localX, localY, localZ, mkLocalCoord, translateTile)
+import Hetoimasia.Terrain.Coordinate (LocalCoord, RegionCoord, TileCoord (..), axisValue, composeTile, decomposeTile, localX, localY, localZ, mkLocalCoord, translateTile)
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Generated (Chunks, GeneratedSource, PackedChunk, holdChunk, noChunks, readsSky)
 import Hetoimasia.Terrain.Runtime.Backed.Backend (Closing, Handling (..))
@@ -147,8 +151,8 @@ data GroundCopy = ∀ s. GroundCopy !D.Env !(GeneratedSource s) !(RegionCoord �
 -- | The packed chunks a build copied, with their source.
 data CopiedChunks = ∀ s. CopiedChunks !(GeneratedSource s) !(Chunks s)
 
--- | A part of one region's work over a function's ground: the chunks its tiles read, at most four, ascending. Empty for tiles that
--- read none.
+-- | A part of one region's work over a function's ground: the chunks its columns' plans and its tiles read, at most four, ascending.
+-- Empty for those that read none.
 type Part = [RegionCoord]
 
 -- | The read a build is in. The window the build reads through is held in exactly one place: the read in
@@ -163,20 +167,37 @@ data Unit
     OwnRuns !D.Env !RegionCoord !Gather
   | -- | The columns beside a region, with its own columns' runs.
     HaloRuns !D.Env !RegionCoord !PackedRuns !Gather
-  | -- | A region's knowledge: its packed terrain, its plan, how its tiles are grouped, the tiles still to evaluate (of the group
-    -- being evaluated), their answers so far (newest first) and the evaluation in progress or the window the next one starts from.
-    Evaluate !D.Env !RegionCoord !PackedTerrain !Int !Int !D.KnowledgePlan !Grouping ![TileCoord] ![D.CellKnowledge] !Step
+  | -- | A region's knowledge: its packed terrain, the columns and runs read for it, how it is planned and its tiles grouped, the tiles
+    -- still to evaluate (of the group being evaluated), their answers so far (newest first) and the evaluation in progress or the
+    -- window the next one starts from.
+    Evaluate !D.Env !RegionCoord !PackedTerrain !Int !Int !Grouping ![TileCoord] ![D.CellKnowledge] !Step
 
--- | How a region's tiles are evaluated: all together, in the plan's order; or, over a function's ground, a part at a time.
+-- | How a region's tiles are planned and evaluated: all together, in the plan's order; or, over a function's ground, a part at a time.
 data Grouping
-  = Whole
-  | -- | The answers of the parts finished, the latest first and each in its tiles' order; the part being evaluated; and those to come.
-    InParts ![[D.CellKnowledge]] !Part ![Part]
+  = Whole !D.KnowledgePlan
+  | InParts !Parts
 
--- | Where a region's evaluation is: between two evaluations (holding the window the next starts from), or
--- in one (whose query owns the window).
+-- | Where the work of a region over a function's ground is.
+data Parts = Parts
+  { psEdits ∷ !(Map Column [(Int64, Int64, D.RunValue)])
+  -- ^ The runs of edits of the region's columns and of the columns beside it.
+  , psPlanned ∷ ![D.ColumnPieces]
+  -- ^ The columns planned so far.
+  , psLater ∷ ![(Int, TileCoord)]
+  -- ^ The planned tiles that a later part evaluates, each with that part's index.
+  , psAnswered ∷ ![[D.CellKnowledge]]
+  -- ^ The answers of the parts finished, the latest first and each in its tiles' order.
+  , psPart ∷ !Part
+  -- ^ The part in hand.
+  , psRest ∷ ![Part]
+  -- ^ Those to come.
+  }
+
+-- | Where a region's evaluation is: at a part whose columns are to be planned or between two evaluations (holding the window the
+-- next starts from), or in one (whose query owns the window).
 data Step
-  = Idle !Window
+  = Planning !Window
+  | Idle !Window
   | Running !(Query D.CellKnowledge)
 
 -- | Where a step left the build.
@@ -260,16 +281,17 @@ buildAsk ∷ Build → [RegionCoord]
 buildAsk b = case (bMode b, bUnit b) of
   (Generating (GroundCopy _ source _ _), Asking _ region) → firstPart source region
   (Generating (GroundCopy _ source _ _), OwnRuns _ region _) → firstPart source region
-  (_, Evaluate _ _ _ _ _ _ (InParts _ part _) _ _ _) → part
+  (Generating (GroundCopy _ source _ _), HaloRuns _ region _ _) → firstPart source region
+  (_, Evaluate _ _ _ _ _ (InParts parts) _ _ _) → psPart parts
   _ → []
   where
     firstPart ∷ GeneratedSource s → RegionCoord → Part
     firstPart source = concat . take 1 . groundParts source
 
--- | The chunks the build needs analysed to go on: those of the part it evaluates. None in any other step.
+-- | The chunks the build needs analysed to go on: those of the part it plans and evaluates. None in any other step.
 buildInHand ∷ Build → [RegionCoord]
 buildInHand b = case bUnit b of
-  Evaluate _ _ _ _ _ _ (InParts _ part _) _ _ _ → part
+  Evaluate _ _ _ _ _ (InParts parts) _ _ _ → psPart parts
   _ → []
 
 -- | The packed chunks copied so far, with their source; 'Nothing' for a build that is not over a function's ground.
@@ -319,26 +341,60 @@ statedLevel source (TileCoord _ _ z) = readsSky source (toInteger (axisValue z))
 rightly ∷ Either e a → Maybe a
 rightly = either (const Nothing) Just
 
--- | Which of a region's parts a tile of it is evaluated in: the first whose chunks are all it reads.
-partOfTile ∷ GeneratedSource s → [Part] → TileCoord → Maybe Int
-partOfTile source parts tile = findIndex (\part → all (`elem` part) asks) parts
-  where
-    (region, local) = decomposeTile tile
-    (x, y, z) = (localX local, localY local, localZ local)
-    asks =
-      [region | statedLevel source tile]
-        <> [ fst (decomposeTile beside)
-           | (crosses, dx, dy, dz) ← [(x == 0, -1, 0, 0), (x == 15, 1, 0, 0), (y == 0, 0, -1, 0), (y == 15, 0, 1, 0), (z == 0, 0, 0, -1), (z == 31, 0, 0, 1)]
-           , crosses
-           , Right beside ← [translateTile dx dy dz tile]
-           , statedLevel source beside
-           ]
+-- | The first of a region's parts that holds all these chunks.
+partHolding ∷ [Part] → [RegionCoord] → Maybe Int
+partHolding parts chunks = findIndex (\part → all (`elem` part) chunks) parts
 
--- | The tiles of a region's plan that are evaluated in a part, in the plan's order.
-tilesOfPart ∷ GeneratedSource s → RegionCoord → D.KnowledgePlan → Int → [TileCoord]
-tilesOfPart source region plan index = filter ((== Just index) . partOfTile source parts) (D.planTiles plan)
+-- | The chunks on the region's own level that a tile's column reads: its own and those of the columns beside it. None in a region
+-- without a chunk.
+sideChunks ∷ GeneratedSource s → RegionCoord → LocalCoord → TileCoord → [RegionCoord]
+sideChunks source region local tile
+  | statedRegion source region = region : map (fst . decomposeTile) (tilesAcross (sideFaces local) tile)
+  | otherwise = []
+
+-- | The four side faces, each with whether a tile at this place in its region lies on it, and the step across it.
+sideFaces ∷ LocalCoord → [(Bool, Int64, Int64, Int64)]
+sideFaces local = [(localX local == 0, -1, 0, 0), (localX local == 15, 1, 0, 0), (localY local == 0, 0, -1, 0), (localY local == 15, 0, 1, 0)]
+
+-- | The tiles across the faces a tile lies on, in the supported coordinates.
+tilesAcross ∷ [(Bool, Int64, Int64, Int64)] → TileCoord → [TileCoord]
+tilesAcross faces tile = [beside | (crosses, dx, dy, dz) ← faces, crosses, Right beside ← [translateTile dx dy dz tile]]
+
+-- | The columns of a region that are planned in a part, in the region's order: those the part is the first to hold the chunks for.
+columnsOfPart ∷ GeneratedSource s → RegionCoord → Int → [Column]
+columnsOfPart source region index =
+  [ column
+  | column@(Column x y) ← D.regionColumns region
+  , Just (TileCoord _ _ level) ← [lowestCorner]
+  , let tile = TileCoord x y level
+  , partHolding parts (sideChunks source region (snd (decomposeTile tile)) tile) == Just index
+  ]
   where
     parts = groundParts source region
+    lowestCorner = rightly (mkLocalCoord 0 0 0) >>= rightly . composeTile region
+
+-- | Which of a region's parts a tile of it is evaluated in: the first whose chunks are all it reads.
+partOfTile ∷ GeneratedSource s → [Part] → TileCoord → Maybe Int
+partOfTile source parts tile = partHolding parts asks
+  where
+    local = snd (decomposeTile tile)
+    faces = sideFaces local <> [(localZ local == 0, 0, 0, -1), (localZ local == 31, 0, 0, 1)]
+    asks = [fst (decomposeTile read') | read' ← tile : tilesAcross faces tile, statedLevel source read']
+
+-- | Plan a part's columns over an environment that supplies the part's chunks: the state with them planned, and the tiles the part
+-- evaluates, in the plan's order; or the chunk the plan lacks. Which part a tile belongs to is decided here, once for each planned
+-- tile, and everything is evaluated before it is kept, so the state keeps nothing of the chunks.
+planPart ∷ GeneratedSource s → D.Env → RegionCoord → Parts → Either RegionCoord (Parts, [TileCoord])
+planPart source ground region parts = do
+  planned ← D.planRegionColumns ground region (psEdits parts) (columnsOfPart source region index)
+  let decided = psLater parts <> [(fromMaybe index (partOfTile source (groundParts source region) tile), tile) | tile ← concatMap D.columnTiles planned]
+      (later, now) = partition ((> index) . fst) decided
+      -- the plan's order: the region's columns row by row, each ascending
+      tiles = sortOn (\(TileCoord x y z) → (y, x, z)) (map snd now)
+  settled later `seq` settled tiles `seq` Right (parts {psPlanned = planned <> psPlanned parts, psLater = later}, tiles)
+  where
+    index = length (psAnswered parts)
+    settled = foldr seq ()
 
 -- | The answers of every part, each in its tiles' order, as the answers of the plan's tiles in the plan's. 'Nothing' when they are not
 -- the plan's in number.
@@ -427,20 +483,7 @@ stepOnce grounded io closing store b = case bUnit b of
       GMore → pure (b {bUnit = OwnRuns env region g'}, BMore)
       GBlocked wait → pure (b {bUnit = OwnRuns env region g'}, BBlocked wait)
       -- the gather's window passes to the next read; the gather is dropped with its runs
-      GDone own → case bMode b of
-        -- over a function's ground the plan is cell by cell whatever the columns beside the region hold: they are read by the
-        -- evaluations alone
-        Generating (GroundCopy _ source _ _) →
-          let plan = D.planRegionKnowledgeOf env region Map.empty
-              terrain = packedTerrain palette region (packedRunList own)
-           in terrain `seq` case groundParts source region of
-                part : rest →
-                  pure
-                    ( b {bUnit = Evaluate env region terrain 256 (packedRunCount own) plan (InParts [] part rest) (tilesOfPart source region plan 0) [] (Idle (gatherWindow g'))}
-                    , if null part then BMore else BWaits
-                    )
-                [] → pure (b, BFailed (HandleDefect "a region over a function's ground has no part"))
-        _ → pure (b {bUnit = HaloRuns env region own (haloGather (gatherWindow g') region)}, BMore)
+      GDone own → pure (b {bUnit = HaloRuns env region own (haloGather (gatherWindow g') region)}, BMore)
       GFailed handling → failed handling (gatherFetching g) (gatherWindow g') (RegionCopy Nothing Nothing (RegionWork 256 0 0 0 0 0)) region (\w → OwnRuns env region (ownGatherOf b w region))
       GChanges {} → pure (b, BFailed (HandleDefect "a region's own read built an overlay"))
       GDrained → pure (b {bUnit = Between}, BDrained)
@@ -450,59 +493,70 @@ stepOnce grounded io closing store b = case bUnit b of
       GMore → pure (b {bUnit = HaloRuns env region own g'}, BMore)
       GBlocked wait → pure (b {bUnit = HaloRuns env region own g'}, BBlocked wait)
       GDone halo →
-        let byRuns = D.planRegionKnowledgeOf env region (runsByColumn (packedRunList own <> packedRunList halo))
-            -- a history that holds a closure is planned cell by cell: its classes are not the lattice's
-            rebuilt = either (const False) D.providerRebuilt (readerProviderFor store (bToken b) (gatherWindow g'))
-            plan = if rebuilt then fromMaybe byRuns (D.planRegionKnowledgeCells region) else byRuns
+        let edits = runsByColumn (packedRunList own <> packedRunList halo)
+            window = gatherWindow g'
             columns = 256 + length (D.regionHaloColumns region)
             terrain = packedTerrain palette region (packedRunList own)
+            evaluating grouping tiles step = b {bUnit = Evaluate env region terrain columns (packedRunCount own + packedRunCount halo) grouping tiles [] step}
          -- the terrain is strict by type ('PackedTerrain'): the state that waits on the knowledge reads keeps the bytes and nothing behind them
-         in terrain `seq`
-              pure
-                ( b {bUnit = Evaluate env region terrain columns (packedRunCount own + packedRunCount halo) plan Whole (D.planTiles plan) [] (Idle (gatherWindow g'))}
-                , BMore
-                )
+         in terrain `seq` case bMode b of
+              -- over a function's ground each part plans its own columns, once its chunks are analysed
+              Generating (GroundCopy _ source _ _) → case groundParts source region of
+                part : rest → pure (evaluating (InParts (Parts edits [] [] [] part rest)) [] (Planning window), if null part then BMore else BWaits)
+                [] → pure (b, BFailed (HandleDefect "a region over a function's ground has no part"))
+              _ →
+                let byRuns = D.planRegionKnowledgeOf env region edits
+                    -- a history that holds a closure is planned cell by cell: its classes are not the lattice's
+                    rebuilt = either (const False) D.providerRebuilt (readerProviderFor store (bToken b) window)
+                    plan = if rebuilt then fromMaybe byRuns (D.planRegionKnowledgeCells region) else byRuns
+                 in pure (evaluating (Whole plan) (D.planTiles plan) (Idle window), BMore)
       GFailed handling → failed handling (gatherFetching g) (gatherWindow g') (RegionCopy (terrainBytes (packedTerrain palette region (packedRunList own))) Nothing (RegionWork (256 + length (D.regionHaloColumns region)) (packedRunCount own) 0 0 0 0)) region (\w → HaloRuns env region own (haloGather w region))
       GChanges {} → pure (b, BFailed (HandleDefect "a region's halo read built an overlay"))
       GDrained → pure (b {bUnit = Between}, BDrained)
   -- a part over a function's ground goes on only with its chunks analysed
-  Evaluate _ _ _ _ _ _ (InParts _ (_ : _) _) _ _ _ | isNothing grounded → pure (b, BWaits)
-  Evaluate env region terrain columns runs plan grouping tiles answers step → case step of
+  Evaluate _ _ _ _ _ (InParts Parts {psPart = _ : _}) _ _ _ | isNothing grounded → pure (b, BWaits)
+  Evaluate env region terrain columns runs grouping tiles answers step → case step of
+    -- A PART'S BEGINNING: its columns are planned from its chunks, or from none where it reads none
+    Planning window → case (grouping, bMode b) of
+      (InParts parts, Generating (GroundCopy _ source _ _)) → case planPart source (fromMaybe env grounded) region parts of
+        Right (parts', mine) → pure (b {bUnit = Evaluate env region terrain columns runs (InParts parts') mine [] (Idle window)}, BMore)
+        Left missing → pure (b, BNeedsChunk missing)
+      _ → pure (b, BFailed (HandleDefect "a build over a recipe came to a part"))
     -- THE END OF A PART that is not the region's last: the next one's chunks are another set
     Idle window
       | [] ← tiles
-      , InParts done _ (next : rest) ← grouping
-      , Generating (GroundCopy _ source _ _) ← bMode b →
+      , InParts parts@Parts {psRest = next : rest} ← grouping →
           pure
-            ( b {bUnit = Evaluate env region terrain columns runs plan (InParts (reverse answers : done) next rest) (tilesOfPart source region plan (length done + 1)) [] (Idle window)}
+            ( b {bUnit = Evaluate env region terrain columns runs (InParts parts {psAnswered = reverse answers : psAnswered parts, psPart = next, psRest = rest}) [] [] (Planning window)}
             , if null next then BMore else BWaits
             )
     Idle window → case tiles of
-      [] → case assembled region plan grouping answers of
+      [] → case assembled region grouping answers of
         Nothing → pure (b, BFailed (HandleDefect "a region's answers did not match its plan"))
         -- THE REGION'S END: its copy is evaluated in full before it is kept, and the window, the plan and
         -- the answers are dropped with the unit
-        Just rk → do
+        Just (plan, rk) → do
           copy ← evaluate (settledCopy (RegionCopy (terrainBytes terrain) (Just (packKnowledge rk)) (workOf columns runs plan)))
           pure (b {bUnit = Between, bDone = (region, copy) : bDone b, bFinished = bFinished b + 1}, BMore)
-      tile : _ → pure (b {bUnit = Evaluate env region terrain columns runs plan grouping tiles answers (Running (evaluation env window tile))}, BMore)
+      tile : _ → pure (b {bUnit = Evaluate env region terrain columns runs grouping tiles answers (Running (evaluation env window tile))}, BMore)
     Running q → do
       (q', p) ← case (grouping, grounded, tiles) of
-        (InParts _ (_ : _) _, Just ground, tile : _) → stepQueryWith io closing store (\provider → D.queryCell ground provider tile) q
+        (InParts Parts {psPart = _ : _}, Just ground, tile : _) → stepQueryWith io closing store (\provider → D.queryCell ground provider tile) q
         _ → stepQuery io closing store q
-      let continue = Evaluate env region terrain columns runs plan grouping tiles answers
+      let continue = Evaluate env region terrain columns runs grouping tiles answers
       case p of
         QMore → pure (b {bUnit = continue (Running q')}, BMore)
         QBlocked wait → pure (b {bUnit = continue (Running q')}, BBlocked wait)
         -- the answer is evaluated before it is kept, so it keeps nothing of the chunks it was read from
-        QDone known → known `seq` pure (b {bUnit = Evaluate env region terrain columns runs plan grouping (drop 1 tiles) (known : answers) (Idle (queryWindow q'))}, BMore)
+        QDone known → known `seq` pure (b {bUnit = Evaluate env region terrain columns runs grouping (drop 1 tiles) (known : answers) (Idle (queryWindow q'))}, BMore)
         -- a recipe's arena asks for no chunk, and a part names every chunk its tiles read
         QNeedsChunk missing → case grouping of
-          Whole → pure (b, BFailed (HandleDefect (Text.pack ("a regional build's query named a chunk: " <> show missing))))
-          InParts {} → pure (b, BNeedsChunk missing)
+          Whole _ → pure (b, BFailed (HandleDefect (Text.pack ("a regional build's query named a chunk: " <> show missing))))
+          InParts _ → pure (b, BNeedsChunk missing)
         QFailed handling →
           let restart w = continue (maybe (Idle w) (Running . evaluation env w) (take1 tiles))
-           in failed handling (queryFetching q) (queryWindow q') (RegionCopy (terrainBytes terrain) Nothing (workOf columns runs plan)) region restart
+              work = maybe (RegionWork columns runs 0 0 0 0) (workOf columns runs) (wholePlan region grouping)
+           in failed handling (queryFetching q) (queryWindow q') (RegionCopy (terrainBytes terrain) Nothing work) region restart
         QDrained → pure (b {bUnit = Between}, BDrained)
   where
     palette = siPalette (storeIdentity store)
@@ -511,9 +565,16 @@ stepOnce grounded io closing store b = case bUnit b of
     haloGather window region = let cols = ranged region (D.regionHaloColumns region) in gatherOnPin (bPin b) (bToken b) (bVersion b) window (bRefused b) (keep (length cols)) cols
     ranged region columns = let (lo, hi) = D.regionReadLevels region in [(c, lo, hi) | c ← columns]
     evaluation env window tile = queryOnPin (bPin b) (bToken b) (bVersion b) window (bRefused b) (\provider → D.queryCell env provider tile)
-    assembled region plan grouping answers = case (grouping, bMode b) of
-      (InParts done _ _, Generating (GroundCopy _ source _ _)) → answersOfParts source region plan (reverse (reverse answers : done)) >>= D.assembleRegionKnowledge plan
-      _ → D.assembleRegionKnowledge plan (reverse answers)
+    -- the plan of the whole region: over a function's ground, once every part has planned its columns
+    wholePlan region = \case
+      Whole plan → Just plan
+      InParts parts → D.planOfColumns region (psPlanned parts)
+    assembled region grouping answers = do
+      plan ← wholePlan region grouping
+      ordered ← case (grouping, bMode b) of
+        (InParts parts, Generating (GroundCopy _ source _ _)) → answersOfParts source region plan (reverse (reverse answers : psAnswered parts))
+        _ → Just (reverse answers)
+      (,) plan <$> D.assembleRegionKnowledge plan ordered
     take1 = \case
       t : _ → Just t
       [] → Nothing
@@ -551,9 +612,9 @@ cancelBuild io b = case bUnit b of
     _ → pure (b {bDraining = True, bUnit = Between}, BDrained)
   OwnRuns env region g → onGather (OwnRuns env region) =<< cancelGather io g
   HaloRuns env region own g → onGather (HaloRuns env region own) =<< cancelGather io g
-  Evaluate env region terrain columns runs plan grouping tiles answers (Running q) → cancelQuery io q >>= \(q', p) → case p of
+  Evaluate env region terrain columns runs grouping tiles answers (Running q) → cancelQuery io q >>= \(q', p) → case p of
     QDrained → pure (b {bDraining = True, bUnit = Between}, BDrained)
-    QBlocked wait → pure (b {bDraining = True, bUnit = Evaluate env region terrain columns runs plan grouping tiles answers (Running q')}, BBlocked wait)
+    QBlocked wait → pure (b {bDraining = True, bUnit = Evaluate env region terrain columns runs grouping tiles answers (Running q')}, BBlocked wait)
     QFailed handling → pure (b {bDraining = True, bUnit = Between}, BFailed handling)
     _ → pure (b {bDraining = True, bUnit = Between}, BDrained)
   _ → pure (b {bDraining = True, bUnit = Between}, BDrained)
