@@ -65,7 +65,8 @@
 -- and a void it leaves in the sky stays open sky: a run that names no node at an untouched open-sky
 -- position reads as open sky, so the void is known at once and nothing records the sky. Such a void
 -- stays open sky, and known, even once placed solid boxes it in. There is no compiled component: the
--- whole-component readers answer 'UnknownComponent', and a region is planned cell by cell.
+-- whole-component readers answer 'UnknownComponent'. A region is planned cell by cell with no chunk ('planRegionKnowledgeOf'), or by
+-- runs, every column on its own, from the chunks supplied ('planRegionColumns').
 -- A record may name a pocket; replay checks the name's shape ('pocketNameValid').
 --
 -- = Processing a chunk
@@ -510,6 +511,10 @@ module Hetoimasia.Terrain.Discovery
   , planRegionKnowledge
   , planRegionKnowledgeOf
   , planRegionKnowledgeCells
+  , ColumnPieces
+  , planRegionColumns
+  , columnTiles
+  , planOfColumns
   , planRegion
   , planTiles
   , planClasses
