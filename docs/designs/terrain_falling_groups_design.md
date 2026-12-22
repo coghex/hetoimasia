@@ -51,6 +51,7 @@ Owner direction relayed by the hetoimasia manager; none of it is reopened here.
 
 Verified at `9f95c298`. `T` is `packages/terrain/src/Hetoimasia/Terrain`, `R` is
 `packages/terrain-runtime/src/Hetoimasia/Terrain/Runtime`.
+README line numbers below are also read at `9f95c298`; the READMEs have been rewritten since.
 
 - **A cell is one material and one solid on its base.** `Air`, `Solid material
   side` or `CornerSolid material mask` (`T/Internal/Cell.hs:119`). Every catalog
