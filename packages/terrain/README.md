@@ -214,6 +214,9 @@ ground and keeps them whole.
   as it clears any other. Discovery refuses a supplied record holding them as
   malformed, read by key, in order (`MalformedRecord`) or as a floor (`BadFloor`),
   and refuses a preparation's private records holding them.
+- *Resident detail* follows its ground: a function source's materialization stores
+  them whole and a recipe's is refused whole (see
+  [Exact contents in a segment](#exact-contents-in-a-segment)).
 - *Storage*: `changesFromRuns`, `addChangeRuns`, `packChanges` and a
   `ChangesBuilder` keep them exactly, whatever ground will read them.
   `retainedFromRecords` does too, unless the history is one only a recipe has (it
@@ -224,9 +227,10 @@ ground and keeps them whole.
 A source and a generator state one material and a mask, so they cannot express
 exact contents. **Live paths stay closed.** The 17-bit packed cell holds one
 material, so `packCell` and `internCell` refuse them (`ExactCornersNotPacked`), and
-so do resident detail and every store that packs a cell. The live service admits no
+so does every store that packs a cell. The live service admits no
 edit naming them: a replacement is refused where it is packed, a narrowing by a guard
-of its own, though `narrowedCell` takes them. Its column and surface answers hold only
+of its own, though `narrowedCell` takes them. A load that would make them resident is
+refused whole and publishes nothing, and the patch of an edited cell takes a packed value only. Its column and surface answers hold only
 ordinary cells, and its charges cover no other. The Lua provider refuses a reply that would hold them
 rather than name one material, and the 2D terrain plan refuses a level that
 holds them (`CellExactContents` in `hetoimasia-terrain-render-2d`). Air,
@@ -1917,7 +1921,7 @@ bit (`NonCanonicalAir`), a bit above the tag (`UnknownTagBits`) and a corner val
 of zero (`PackedCornerZero`). `mkPackedCell` checks a 16-bit word and
 `mkPackedBits` a 17-bit value; `packKey`, `internKey`, `packCorner`,
 `internCorner` and `packIndexed` build a solid cell, and `unpackKey` decodes one
-to its material and `ShapeKey`. `unpackCell` (and `residentCell`) decodes a value
+to its material and `ShapeKey`. `unpackCell` decodes a value
 to `CornerSolid`, and `packCell` refuses a `CornerSolid` of mask zero, which is
 air, with `PackedCornerZero`. A value holds one material, so `packCell` and
 `internCell` refuse `CornerExact` contents with `ExactCornersNotPacked` and leave
@@ -1938,7 +1942,7 @@ adjacent values the encoding is chosen once, by:
 | otherwise `4R < D` | Runs: one 32-bit word per run, the exclusive end offset from bit 17 up and the 17-bit value, tag included, below it, ascending and coalesced | `4R` |
 | otherwise | Dense: the `N` 16-bit words and one tag bit per cell (a tie goes to direct indexing) | `D = 2N + ceil(N / 8)` |
 
-The tag is part of the value. A segment stores exactly the bytes it charges: a uniform value or a dense payload is a byte array of that length (16-bit words little-endian, then the tag bits), not a wider field. The most any segment holds is `maxSegmentPayloadBytes`, 68: a dense
+The tag is part of the value. A segment stores exactly the bytes it charges: a uniform value or a dense payload is a byte array of that length (16-bit words little-endian, then the tag bits), not a wider field. The most an ordinary segment holds is `maxSegmentPayloadBytes`, 68: a dense
 32-cell segment. Uniform and dense lookups index directly; runs use
 binary search, with at most 16 runs in a nonuniform 32-cell segment. The suite pins
 a uniform air segment at 2 bytes and a uniform solid one at 3, two runs at 8, three
@@ -1950,6 +1954,64 @@ into scratch, applies the changes and builds a fresh segment, choosing the new
 encoding once; it never expands unknown depth, and the previous segment is
 unchanged.
 
+### Exact contents in a segment
+
+A level that holds `CornerExact` contents has no packed value. A segment with
+`k >= 1` such levels stores one of the encodings above, a 32-bit map of those
+levels, and eight bytes for each: four 16-bit lanes in mask-bit order, zero for an
+unraised corner and otherwise the material's palette index, `1..4095`, under its
+fill (0 full, `1..15` partial). Every raised corner's material is interned and
+checked, and new assignments are returned with the resident detail.
+
+| | Ordinary segment | With `k` exact levels |
+| --- | --- | --- |
+| Payload (`segmentPayloadBytes`) | 2, 3, `4R` or `D`; at most 68 | that of its ordinary encoding and `4 + 8k` (`exactDetailBytes`); at most 328 (`maxExactSegmentPayloadBytes`) |
+| Metadata (`segmentMetadataBytes`) | 32 | 48 |
+| Retained heap of a dense 32-level segment, headers included | 208 | 304 for one level, 568 for 32 |
+
+An ordinary segment has no field, byte or lookup for any of this.
+
+**Reads.** The encoding beside the detail holds only an exact level's shape, under
+one of its materials, and no read answers with it.
+
+| Read | Ordinary level | Exact level | Not known here |
+| --- | --- | --- | --- |
+| `residentPacked`, `segmentLookup` | `PackedValue`, air included, whatever is beside it | `PackedNeedsDetail` | `PackedAbsent` |
+| `segmentCells`, `segmentRunWords` | `Right` | `Left DetailNeeded` for the whole segment | |
+| `segmentSlice` | `Right (Just ..)` | `Left DetailNeeded` if one is in the interval | `Right Nothing` |
+| `residentCell`, `segmentCell` | the whole cell | the whole cell | `Right Nothing` |
+| `segmentWholeCells`, `segmentWholeSlice` | whole cells | whole cells | `Right Nothing` (slice) |
+
+The whole reads take the palette the detail was built with, or a later one grown
+from it, and refuse an index it has not assigned at any corner (`UnassignedIndex`).
+`segmentEncoding` and `segmentRunCount` describe the ordinary encoding, and
+`segmentExactLevels` counts the exact levels.
+
+**Ownership.** The detail belongs to its segment and goes with it: there is no
+shared table, reserved index or lifetime of its own. A rebuild makes new arrays and
+keeps nothing of the lists, chunks or segments it read, and a held old version still
+answers with its palette. A segment whose last exact level is replaced or discarded
+is the ordinary segment, in form, bytes and retained heap.
+
+**Rebuilding.** `patchResidentCell` sets one known level to a whole cell, rebuilding
+its segment alone; `replaceResidentCell` and `updateSegment` set packed values. Each
+keeps every other level, as reuse, joining and trimming do. A patch at a level no
+segment holds changes neither the detail nor the palette. A palette that fills at a
+later corner, like every other refusal, returns nothing.
+
+**Scratch.** A rebuild decodes at most 32 levels: 4 bytes each, and for an exact one
+its level and lanes, 16 more, 640 bytes in all. Old and new storage are held together
+meanwhile. Patching a full exceptional segment holds 376 (328 and 48) twice, so 1,392
+accounted bytes with the scratch. A piece that joins a region's segments holds more: at
+most 16 separated segments of 17 levels, 1,018 bytes, so 2,034 with the new segment and
+the scratch. The runs read for a gap are the source read's own. These are accounted
+values; as lists the scratch takes 40 bytes a level and 80 more an exact one, 3,840 in
+all.
+
+**Live charges.** Every reservation of [the residency model](#residency-and-admission)
+(68 payload bytes and 32 metadata a segment, `decodedCellBytes`, 4, a decoded cell)
+covers ordinary cells only. No live path admits exact contents against them.
+
 ### Sparse resident detail
 
 `Resident` maps a column to its known segments. Coverage is explicit: a level
@@ -1960,7 +2022,8 @@ makes exactly the requested levels known: a top-only request creates one
 one-cell segment, widely separated requests leave their gap unmaterialized, and
 nothing fills buried source cells. Values come from the same immutable source
 plus all retained removals, so a cell removed while it was not resident is
-absent when materialized later, and `discardRange`, `discardRegion` and
+absent when materialized later (over a function source an exact run gives its cell,
+in the source's air too), and `discardRange`, `discardRegion` and
 `discardColumn` drop resident detail only and never touch changes.
 Re-materializing over known levels recomputes the merged interval (at most 32
 values) from the authority, so a stale value cannot survive. A request is
