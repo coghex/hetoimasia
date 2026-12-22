@@ -153,6 +153,34 @@ Logging, CPU resource ownership, messaging, runtime initialization/lifecycle,
 worker supervision and GLFW now have dedicated contracts and implementations.
 The [backend contract](gpu_backend.md) owns GPU completion and qualification.
 
+### D-9. Make terrain from a game's function and stored edits
+
+Accepted by the owner. Every reader sees the ground a game's pure function
+gives with the stored edits applied on top, through one source interface. A
+hand-made or test arena is a simple function plus ordinary edits. The
+[terrain](../packages/terrain/README.md#function-source) and
+[terrain-runtime](../packages/terrain-runtime/README.md#function-arenas)
+READMEs are the contracts.
+
+- The game owns its generator, seed and content. Only its Haskell code
+  supplies one; Lua reads and edits an arena its host opened. The engine
+  ships no generation helpers until a second consumer wants them.
+- The layered recipe and `api.terrain.open` are frozen and unsupported. They
+  stay so that existing playtests run, and gain no feature.
+- Terrain tests lean towards deletion. Keep an example only if it guards
+  behaviour over function ground that nothing else covers, with expected
+  outcomes the test states itself, never a recipe's answers. Delete the rest
+  and give the reason in the pull request.
+- A dropped chunk is generated again. Add a disk cache only if a measurement
+  of a real generator shows that this is too slow.
+- Any new or raised stated terrain figure (bank, cap, bound, reservation or
+  format bound) goes to the owner with a measurement. Work that does not fit
+  the present figures stops there.
+- Saves across runs are a separate design. A save will hold the edits and a
+  tag naming the generator, never untouched ground. A changed generator takes
+  a new tag, and an old save opens only with its old generator, which the game
+  keeps. No arena carries a tag today.
+
 ## Verification boundaries
 
 Compile components against declared dependencies and keep CPU consumers

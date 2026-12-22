@@ -425,6 +425,10 @@ is the region: 16 × 16 columns and 32 levels. The query limits are those of a r
 | `genSkyLevel` | For a column, the level at and above which that column is air. |
 | `genChunk` | For a chunk and one of its columns (local x and y), the column's stretches. Packing applies it to the region once and the 256 columns share the function that gives, so what they have in common can be built at that application. |
 
+**The caller promises that both functions finish and always give the same answer for the same arguments**: a dropped chunk is made again by calling
+them, and nothing checks the promise. What they keep in memory is the caller's, outside every budget here, and the caller bounds it. Only the engine
+is held to calling the chunk function in one place; the caller's own code may call it anywhere.
+
 Making a source calls neither function. The continuation receives the source under a type parameter `s` it cannot name, which `withGenerated` makes
 fresh for each source: the source, the chunks it packs, the chunks held and the held source all carry it, so **a chunk packed by one source does not
 type-check against another's reads**. A source lives as long as something holds it; a value kept past the continuation hides the parameter, as [held
@@ -809,8 +813,9 @@ and parameters, lets a decoded record name its component). **Nothing here is a t
   `retainedReplacements` reads every retained tagged run, air or mask, in the tagged form of `Changes`; `retainedExactRuns` reads the exact ones;
   `retainedRemovals` returns the air runs alone for the consumers that read every interval as air. **A `Changes` built through `removeCell`,
   `narrowCell` or `changesFromIntervals` is not this model's authority.**
-* **Residency** is which detail is materialized. Loading, eviction, camera motion and cutaway changes grant no knowledge, and knowledge never pins
-  detail. Generic fog is presentation only: it never changes occupancy, a logical query or connectivity.
+* **Residency** is which detail is materialized. Materializing or evicting it, camera motion and cutaway changes grant no knowledge, and knowledge
+  never pins detail. Over a function source [processing a chunk](#processing-a-chunk) can, which a service does for a loaded chunk it still holds when
+  its turn comes. Generic fog is presentation only: it never changes occupancy, a logical query or connectivity.
 * **Knowledge** belongs to a connected class of empty space and is retained by compressed identity. Known **solid** and known **void** are separate
   facts: the solid face of a ramp is known when it is exposed to known empty space, the empty space above the ramp only when its own class is known.
   `queryCell` returns the two facts and `presentation` maps them to ordinary, fully unknown and known-solid/unknown-void.
@@ -868,7 +873,9 @@ The void of an untouched cell is open sky (`SkyNode`) or its chunk's pocket (`Po
   the void is known at once, with no knowledge advance and no record, and two such voids are one space. **The cost: it stays open sky, and known, even
   once placed solid boxes it in.**
 * There is no compiled component: `queryComponentKnown`, `queryComponentParts` and `queryKnownBoundary` answer `UnknownComponent`, and
-  `planRegionKnowledgeOf` plans cell by cell (`planRegionKnowledgeCells`; a region outside the supported coordinates has no tile).
+  `planRegionKnowledgeOf` plans cell by cell (`planRegionKnowledgeCells`; a region outside the supported coordinates has no tile). A plan by
+  runs, in the kernel alone, is deferred until a measured regional copy shows that this is too slow. It must then evaluate fewer cells, answer every
+  cell as `queryCell` does and report its evaluations.
 * A record may name a pocket, never open sky. Replay checks a pocket's name by its shape alone (`pocketNameValid`: a supported region, a first cell
   inside the chunk).
 
