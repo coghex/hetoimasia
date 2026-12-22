@@ -373,11 +373,13 @@ threeSettled = do
             waiting ← okOf (replaceWith svc (hostEndpoint svc Nothing host) lease (op 1) (asking 0 [((0, 0, 60), Air, Air)]))
             query ← atomically (replacementRefusalSTM svc lease (op 2) (asking 0 three))
             query `shouldSatisfy` expected
-            asked ← replaceAt svc lease (op 2) (asking 0 three)
+            -- its host withheld too, so that its slot is still reserved where the table is read
+            own ← newHost False
+            asked ← replaceWith svc (hostEndpoint svc Nothing own) lease (op 2) (asking 0 three)
             refusedWith asked `shouldBe` query
             slotsOf svc lease `shouldReturn` Just (case query of Nothing → (2, 2); Just _ → (1, 1))
             cancel svc waiting `shouldReturn` CancelWon
-            either (const (pure ())) (\taken → await svc taken >>= (`shouldBe` Right (answer 2 1 True))) asked
+            forM_ asked $ \_ → grant own >> settlesAs own [Succeeded (AReplaced (answer 2 1 True))]
             settleChecks svc
         recordRefused = \case Just (RefusedBusy (BusyModel (BankFull StagingBank _ _ _))) → True; _ → False
     boundary 191 recordRefused
