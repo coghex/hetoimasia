@@ -1741,21 +1741,20 @@ The request is a count, 3, and for each tile in tile order its coordinates(24), 
 an index into the arena's palette and the fill less one, all zeros for air. The stage is `0`, clearing runs, `1`, writing outputs, or `2`, complete.
 The outputs are the records staging answered, at most 12, and the mark of each region a cell changes in, at most 3.
 
-**What is checked.** A page checks each record on its own: ranges, padding, palette, a key with its value and its tree, and no recipe's void named in a
-key or a value. Making a work, beginning it and reading it before every step share one check of the whole:
+**What is checked.** Work is what staging answered, and the rules staging writes by are not checked a second time:
 
-* the request is the copy the roots keep, byte for byte, and the base is the header the build is pinned to;
-* the outputs have their count and checksum, their keys ascend and each is given once, and there are at most three runs and four records for each
-  cell that changes;
-* they are only what a replacement writes over function ground: runs, the obligation of each cell whose shape changes, in order from the
-  header's next sequence, and the mark of each region a cell changes in. It joins no void and asks for no chunk, so a link or a chunk's record is refused;
-* each run output is one that a changed cell of its column moves; the runs neither overlap nor say the same where they touch; the run over a changed cell
-  gives the cell asked for; and a void opened by this change is named by the cell it opens in;
-* the header after it is in range: revisions, the obligation sequence, the retained bytes, whose change is between what its records can add and take away.
+* it is made from staging's own candidate (`functionWork`) and by nothing else: the constructor is not exported. The candidate has to be of this header
+  and of the tiles the request changes, and to give each cell asked for;
+* the roots keep the request, byte for byte, and after it the checksum of the control record as it was begun. That record holds the outputs' checksum, the
+  change in retained bytes and whether knowledge changes, so stored work that is not what was begun, but for how far it has come, is refused
+  whatever is wrong with it, with every checksum of its own in order;
+* each page checks its records alone: ranges, padding, palette, a key with its value and its tree, and no recipe's void named in a key or a value;
+* where it is made, begun and read before every step: at most three runs and four records for each cell that changes, which the steps are counted from;
+  the count and checksum of the outputs; records the history can hold; and the exact cells against the request.
 
-Any that disagree are `RecordsContradict` where the work is read, and `UnsupportedRecordKind` where it would begin; a page that is not held is asked for.
-What only the base's own records can say is not checked: the rest of a run that is cut, left out beside a changed cell; the cell a run leaves to the
-ground; the exact change in retained bytes; and whether knowledge changes.
+Stored work that disagrees is `RecordsContradict`; work that no store of this kind holds is `UnsupportedRecordKind` where it would begin; a page that is not held
+is asked for. A window of another store or version, or past its bounds, is refused before any of it is read, whatever the build has come to.
+A cell that staging left to the ground is not compared with the request here, since only the ground says what it is.
 
 **Units.** The work is prepared privately in steps, as a closure's is. These parts cannot be split, at trees of eight levels with sixteen readers:
 
@@ -1799,10 +1798,8 @@ Scratch, pins and root are counted at their caps for every unit. A beginning's c
   candidate's leaf in the same transaction. Twelve record writes change at most 168 of the 270 the leaf holds, so the work begins only over 102
   held or fewer (`functionHeldCap`), and no step folds.
 * **Required of whoever activates this.** Maintenance folds only above 130 held changes. For a waiting request of three cells it has to fold to 102,
-  or the request waits (`MaintenanceDue`) for changes nothing folds. The work has to be made from staging's own records alone, never accepted
-  finished from a caller: a piece of a cut run left out of one would not show in the three cells. Before a switch the candidate's three cells are compared
-  with the request, and the change in retained bytes is recounted.
-* **The root's copy of the request** retains 160 bytes (121 packed). It is charged to every plan: `requestBytes` rises from 128 to 160, and the
+  or the request waits (`MaintenanceDue`) for changes nothing folds. Before a switch the candidate's three cells are compared with the request.
+* **The root's copy of the request**, with the checksum of the work, retains 160 bytes (125 packed). It is charged to every plan: `requestBytes` rises from 128 to 160, and the
   minimum edit needs 4,782,304 bytes, 1,824 below the limit.
 * **The edit bank.** The root record is part of one worst transaction's control, which the control account holds once for the whole bank and not for
   each arena. Its need rises by 32 bytes of 8 MiB, the default of four arenas stands, and a store's `controlBytes` rises by the same 32.
