@@ -305,7 +305,7 @@ pageSetElemBytes = 64
 rootRecordBytes ∷ Int
 rootRecordBytes = 512 + requestBytes + looseCap * pageListCellBytes
 
--- | What the packed request of a build retains, with the string and array headers: 160 for the 121 bytes of three cells over function ground
+-- | What the packed request of a build retains, with the string and array headers: 160 for the 125 bytes of three cells over function ground
 -- (measured), 96 for a closure's 61. Every plan is charged the larger, whichever the arena can hold.
 requestBytes ∷ Int
 requestBytes = 160
@@ -801,7 +801,8 @@ data Private
     NoBuild
   | -- | A closure is prepared: the header it is pinned to with the candidate's record roots, and, once its records are complete, what
     -- the candidate has taken of them. Only the committed roots are read; a publication that changes a record tree ends the build.
-    -- The request is the one the build began with: the build's own records cannot change it.
+    -- The request is the one the build began with, and for work over function ground the checksum of the work follows it: the build's own records
+    -- cannot change either.
     Building !ShortByteString !Pins !(Maybe Taking)
   | -- | The build ended without a switch. Maintenance frees the pages it made and deletes its records.
     Discarded

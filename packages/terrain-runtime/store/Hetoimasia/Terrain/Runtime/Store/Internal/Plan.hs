@@ -500,9 +500,10 @@ phase e m = case runMKeep m e of
   (Left (Contradiction t), _) → Left (OutRefuse (Integrity (RecordsContradict t)))
   (Right r, e') → Right (r, e')
 
--- | What a read of the committed roots gives, or the plan that asks for the page it stops at, or that refuses it.
+-- | What a read of the committed roots gives, or the plan that asks for the page it stops at, or that refuses it. The window is checked
+-- first, as every plan checks its own: one of another store or version, or past its bounds, is refused before a page of it is looked for.
 planReading ∷ Bounds → StoreIdentity → Roots → [Pins] → Window → M a → Either Planned a
-planReading bounds ident roots pins win m = case phase (planEdit bounds overlayBudgetRecord view) m of
+planReading bounds ident roots pins win m = case checkWindow bounds ident roots view >> phase (planEdit bounds overlayBudgetRecord view) m of
   Left out → Left (settleAt bounds (fingerprintOf ident roots pins) view (Left out))
   Right (a, _) → Right a
   where
