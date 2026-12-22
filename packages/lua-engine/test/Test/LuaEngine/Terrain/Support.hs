@@ -78,7 +78,7 @@ module Test.LuaEngine.Terrain.Support
   , disarmGate
   ) where
 
-import Control.Concurrent (yield)
+import Control.Concurrent (ThreadId, myThreadId, yield)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, takeMVar, tryPutMVar)
 import qualified Data.ByteString.Char8 as BC
 import Data.ByteString (ByteString)
@@ -86,7 +86,7 @@ import Hetoimasia.Foundation.Worker (WorkerGroup)
 import Hetoimasia.Terrain.Runtime.Storage (StorageConfig, filesystemOf, minHeadroomBytes, mkStorageConfig)
 import Hetoimasia.Terrain.Runtime.Store (StoreSpec (..), defaultStoreSpec, minAllowanceBytes)
 import System.IO.Temp (withSystemTempDirectory)
-import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
+import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Control.DeepSeq (NFData)
 import Control.Concurrent.STM (STM, TVar, atomically, modifyTVar', newTVarIO, readTVar, readTVarIO, retry, writeTVar)
 import Control.Exception (onException)
@@ -99,7 +99,7 @@ import qualified Data.Text.Encoding as Text (encodeUtf8)
 import Data.Unique (Unique, hashUnique, newUnique)
 import GHC.Generics (Generic)
 import Hetoimasia.Content.Identity (rootKey)
-import Hetoimasia.Foundation.Log (Logger, callbackSink, defaultLogFilter, mkLogger)
+import Hetoimasia.Foundation.Log (LogEntry (entryMessage), Logger, callbackSink, defaultLogFilter, mkLogger)
 import Hetoimasia.Foundation.Worker (withWorkerGroup)
 import Hetoimasia.LuaEngine.Facade (TerrainInjection, terrainPickType)
 import Hetoimasia.LuaEngine.Profile (fixedM1Profile)
@@ -132,10 +132,16 @@ data Rig = Rig
   -- ^ The commands an example has queued for a scripted instance, by the instance's label: @TEST_CMD(label)@ answers the next, or @none@.
   , rgSignals ∷ !(TVar (Set.Set Text))
   -- ^ The names an example has signalled: @TEST_WAIT(name)@ returns once its name is among them.
+  , rgOwnerThread ∷ !(IORef (Maybe ThreadId))
+  -- ^ The terrain owner's thread, noted as it starts ('notingOwner'), for the report of a wait that expired.
   }
 
-quiet ∷ Logger
-quiet = mkLogger defaultLogFilter (callbackSink (\_ → pure ()))
+-- | A logger that keeps nothing, but notes the terrain owner's thread: a sink runs on the thread that logs, and the first thing
+-- the owner does, before it looks for work, is to log that it started.
+notingOwner ∷ IORef (Maybe ThreadId) → Logger
+notingOwner thread =
+  mkLogger defaultLogFilter . callbackSink $ \entry →
+    when (entryMessage entry == "terrain owner started") (myThreadId >>= writeIORef thread . Just)
 
 -- | The smallest allowance an arena may have (64 MiB), unless the configuration names its own: routine
 -- suites never reserve the 1 GiB default.
@@ -176,8 +182,9 @@ withRigPort config probe terrainHooks port body =
     let directory = BC.pack dir
     name ← filesystemOf directory >>= either (\f → fail ("cannot name the test filesystem: " <> show f)) pure
     storage ← either (\e → fail (show e)) pure (mkStorageConfig [name] minHeadroomBytes)
+    ownerThread ← newIORef Nothing
     withWorkerGroup $ \group →
-     withTerrainService (smallestAllowance config) (Ports alwaysAdmitting (standaloneSupervisor group) quiet probe (port group storage directory)) $ \service → do
+     withTerrainService (smallestAllowance config) (Ports alwaysAdmitting (standaloneSupervisor group) (notingOwner ownerThread) probe (port group storage directory)) $ \service → do
       facade ← newTerrainFacade fixedM1Profile service
       session ← newUnique
       signals ← newTVarIO Set.empty
@@ -192,11 +199,20 @@ withRigPort config probe terrainHooks port body =
           , rgSignals = signals
           , rgTrace = trace
           , rgCommands = commands
+          , rgOwnerThread = ownerThread
           }
 
 presentationOver, gameplayOver ∷ Rig → VmShape
-presentationOver rig = presentationShape {shTerrain = Just (terrainInjection (rgFacade rig), rgSession rig), shInitialChunks = pickChunk}
-gameplayOver rig = gameplayShape {shTerrain = Just (terrainInjection (rgFacade rig), rgSession rig), shInitialChunks = pickChunk}
+presentationOver = shapeOver presentationShape
+gameplayOver = shapeOver gameplayShape
+
+shapeOver ∷ VmShape → Rig → VmShape
+shapeOver shape rig =
+  shape
+    { shTerrain = Just (terrainInjection (rgFacade rig), rgSession rig)
+    , shInitialChunks = pickChunk
+    , shBeside = [("the terrain owner", rgOwnerThread rig)]
+    }
 
 -- | The same VM of another session over the same service: its names are its own.
 presentationOverSession ∷ Rig → Unique → VmShape
