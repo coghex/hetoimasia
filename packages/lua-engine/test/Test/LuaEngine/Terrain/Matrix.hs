@@ -6,7 +6,7 @@
 module Test.LuaEngine.Terrain.Matrix (spec) where
 
 import Control.Exception (finally)
-import Control.Concurrent.STM (readTVar)
+import Control.Concurrent.STM (atomically, readTVar)
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import qualified Data.Set as Set
 import Control.Monad (forM_, replicateM_, void, when)
@@ -26,7 +26,7 @@ import Hetoimasia.Terrain.Discovery (Capacity (CapacityObligations))
 import Hetoimasia.Terrain.Generated (ChunkFailure (SkyOutsideLevels), GeneratedShape (FullBlock), GeneratorSpec, maxPackedChunkBytes)
 import Hetoimasia.Terrain.Query (QueryError (TooManyRuns), QueryLimits (..), defaultQueryLimits)
 import Hetoimasia.Terrain.Residency (ArenaId (..), LimitsSpec (..), RequestId, Revision (..), mkLimits)
-import Hetoimasia.Terrain.Runtime (Config (..), Failure (..), FullWhy (..), GeneratorFailure (..), StorageFault (..), Point (PointCaptured), Precondition (..), Probe (..), await, censusRequests, closeService, defaultConfig, inspectCensusSTM, replaceAt, replacedChanged)
+import Hetoimasia.Terrain.Runtime (Config (..), Failure (..), FullWhy (..), GeneratorFailure (..), StorageFault (..), Point (PointCaptured), Precondition (..), Probe (..), await, censusRequests, closeService, defaultConfig, inspectCensusSTM, inspectReceiptsSTM, replaceAt, replacedChanged)
 import Hetoimasia.Terrain.Runtime.Receipt (ReceiptEntry (..), mkOperationId, mkReceiptRequest)
 import Hetoimasia.Terrain.Shape (Corner (..), mkCornerMask)
 import Hetoimasia.Terrain.Source (SourceError (TooManyMaterials))
@@ -59,7 +59,8 @@ failures =
     , Step "alive" "return api.terrain.attach('still')" "return 'ok'"
     ]
 
--- | An instance with a request bank of two: an arena, two reads left untaken, and then each call asked while the bank is full.
+-- | An instance with a request bank of two: an arena, a read and a replacement of three cells left untaken, and then each call asked while
+-- the bank is full.
 fullBank ∷ Script
 fullBank =
   script
@@ -69,6 +70,11 @@ fullBank =
              , "  local res = table.pack(...)"
              , "  print(label, res.n, res[1] == nil, res[2] and res[2].code)"
              , "end"
+             , "local function three(operation)"
+             , "  local soil, air, cells = {material = 'soil', corner_mask = 15}, {air = true}, {}"
+             , "  for i = 1, 3 do cells[i] = {x = 16 * i, y = 0, z = 0, observed = soil, final = air} end"
+             , "  return {operation = operation, incarnation = 0, revision = 0, cells = cells}"
+             , "end"
              ]
     , scInit = ["self.s = 0", "self.q = api.terrain.attach('main')"]
     , scUpdate =
@@ -77,7 +83,9 @@ fullBank =
         , "  if t then"
         , "    local A = t.value"
         , "    self.a = api.terrain.cell(A, {x = 0, y = 0, z = 0})"
-        , "    self.b = api.terrain.cell(A, {x = 1, y = 0, z = 0})"
+        , "    self.b = api.terrain.replace(A, three(1))"
+        , "    print('three cells', self.b ~= nil)"
+        , "    busy('replace', api.terrain.replace(A, three(2)))"
         , "    busy('cell', api.terrain.cell(A, {x = 2, y = 0, z = 0}))"
         , "    busy('column', api.terrain.column(A, {x = 0, y = 0, z_min = 0, z_max = 3}))"
         , "    busy('surface', api.terrain.surface(A, {x = 0, y = 0}))"
@@ -547,16 +555,20 @@ spec = describe "Terrain matrices" $ do
         ProviderFailure _ → pure ()
         other → expectationFailure (show failure <> " must be a defect, found " <> take 80 (show other))
 
-  it "reaches each request bank of a smaller validated profile with exactly two values, and no call that was refused busy reached the service" $
-    withRig $ \rig → do
-      _ ← openHost rig "main" yardGround
+  it "reaches each request bank of a smaller validated profile with exactly two values, one of them for three cells as for a read, and no call that was refused busy reached the service" $
+    withRigConfig (accepting defaultConfigForRaces) $ \rig → do
+      host ← openAccepting rig (arenaName rig "modules-test" "main") yardGround
       withWorld (counts [(RequestsPerInstance, 2), (RequestsPerVm, 2)]) (Layout [("lua/main.lua", scriptSource fullBank)]) $ \world _ runtime →
         withFvm world runtime (presentationOver rig) $ \fvm → do
           spawned ← spawn world fvm "modules-test" mainPath
           untilPrintedBy world spawned "done"
           printed ← outLines world
-          forM_ ["cell", "column", "surface", "remove", "attach"] $ \label →
+          printed `shouldContain` ["three cells\ttrue"]
+          forM_ ["replace", "cell", "column", "surface", "remove", "attach"] $ \label →
             printed `shouldContain` [label <> "\t2\ttrue\tbusy"]
+          -- the replacement that had a place keeps its receipt, and the refused one nothing
+          quiescent (rgService rig)
+          atomically (inspectReceiptsSTM (rgService rig) (hostLease host)) `shouldReturn` Just (1, 0)
           -- the refused attach made no lease and no client: the host's client and lease, the instance's two clients and its one lease
           limitHeld (rgService rig) "leases" `shouldReturn` 2
           limitHeld (rgService rig) "clients" `shouldReturn` 3

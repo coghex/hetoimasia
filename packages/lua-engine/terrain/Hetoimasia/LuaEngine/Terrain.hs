@@ -1224,7 +1224,8 @@ entriesOf = traverse entry . trChanges
   where
     entry (TerrainChange cell observed final) = ReceiptEntry <$> tileOf cell <*> cellOfEdit observed <*> cellOfEdit final
 
--- | The operation and the exact request of a replacement: its observation is the record's or the pick's, never both.
+-- | The operation and the exact request of a replacement: its observation is the record's or the pick's, never both. However the
+-- replacement was built, the native constructor bounds its cells: one to three, at distinct positions.
 replacementOf ∷ Maybe Precondition → TerrainReplacement → Either Text (OperationId, ReceiptRequest)
 replacementOf picked replacement = do
   operation ← maybe (Left "the operation identity must be at least 1") Right (mkOperationId (toInteger (trOperation replacement)))
@@ -1232,8 +1233,6 @@ replacementOf picked replacement = do
     (Just (Precondition incarnation revision), Nothing) → Right (incarnation, revision)
     (Nothing, Just (incarnation, revision)) → Right (ArenaId (fromIntegral incarnation), Revision (fromIntegral revision))
     _ → Left "a replacement takes its observation from the record or from the pick"
-  -- the engine takes three cells of some arenas; a script's replacement, however it was built, has two at most
-  if null (drop 2 (trChanges replacement)) then Right () else Left "a replacement has one or two cells"
   entries ← entriesOf replacement
   request ← either (\why → Left (Text.pack (show why))) Right (mkReceiptRequest incarnation revision entries)
   Right (operation, request)
