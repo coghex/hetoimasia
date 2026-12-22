@@ -23,6 +23,8 @@ module Test.TerrainRuntime.FunctionEdits
   , runsOf
   , block
   , knownTile
+  , leaveMemory
+  , solid
   , analysed
   ) where
 

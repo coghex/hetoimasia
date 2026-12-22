@@ -832,6 +832,8 @@ data Service = Service
     serviceCompileBank ∷ !Word64
   , -- | The port's test refusal of a build step ('Hetoimasia.Terrain.Runtime.Backed.Port.spBuildRefusal').
     serviceBuildRefusal ∷ !(STM (Maybe CapacityWhy))
+  , -- | The port's test answer that an edit is planned without its ground ('Hetoimasia.Terrain.Runtime.Backed.Port.spGroundWithheld').
+    serviceGroundWithheld ∷ !(STM Bool)
   }
 
 -- ---------------------------------------------------------------------------

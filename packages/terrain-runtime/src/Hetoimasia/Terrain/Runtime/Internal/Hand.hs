@@ -221,9 +221,10 @@ copyStandingOf st rid =
 -- | THE ENVIRONMENT AN EDIT'S PLAN RUNS OVER: a recipe arena's own; over a function arena the one that calls no function of the game
 -- ('D.mkFunctionEnvWithSkies'), with no level named, and the edit's analysed chunks supplied, every one it asked for, read from its
 -- hand in the transaction that grants the slot. One that needs no ground for this transaction ('editGroundOf') is given none. 'Nothing' for
--- an edit that needs its chunks and has not every one analysed in hand.
-editEnv ∷ St → RequestId → Arena → STM (Maybe D.Env)
-editEnv st rid arena = case (arenaGenerator arena, Map.lookup rid (stateRequests st)) of
+-- an edit that needs its chunks and has not every one analysed in hand. @withheld@ is a test's answer that supplies none all the same
+-- ('serviceGroundWithheld').
+editEnv ∷ Bool → St → RequestId → Arena → STM (Maybe D.Env)
+editEnv withheld st rid arena = case (arenaGenerator arena, Map.lookup rid (stateRequests st)) of
   (Nothing, _) → pure (Just (arenaEnv arena))
   (Just (GenSource source _ _), Just _)
     | null ground → pure (Just (D.mkFunctionEnvWithSkies limits source [] D.noGround))
@@ -233,7 +234,7 @@ editEnv st rid arena = case (arenaGenerator arena, Map.lookup rid (stateRequests
     , PieceGround source _ analysedVar ← handGround hand → do
         analysed ← readTVar analysedVar
         pure $ case traverse (`Map.lookup` analysed) ground of
-          Just chunks → Just (D.mkFunctionEnvWithSkies limits source [] (foldr D.withChunk D.noGround chunks))
+          Just chunks → Just (D.mkFunctionEnvWithSkies limits source [] (foldr D.withChunk D.noGround (if withheld then [] else chunks)))
           Nothing → Nothing
   _ → pure Nothing
   where

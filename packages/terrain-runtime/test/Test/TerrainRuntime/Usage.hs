@@ -65,6 +65,7 @@ import Hetoimasia.Terrain.Runtime
   , RecordKind (..)
   , censusRequests
   , censusRetainedBytes
+  , censusWideReceipts
   , censusRetiring
   , censusRunning
   , censusSettled
@@ -154,6 +155,8 @@ data HeldArena = HeldArena
   , haRetiring ∷ Bool
   , haRegionBytes ∷ Map RegionCoord Word64
   , haRetained ∷ Word64
+  , -- | The requests of three entries its receipt table holds.
+    haWide ∷ Int
   }
 
 data HeldRequest = HeldRequest
@@ -212,7 +215,7 @@ data Held = Held
 heldOf ∷ Census → Held
 heldOf census =
   Held
-    { heldArenas = [HeldArena (censusArena a) (censusRetiring a) (censusRegionBytes a) (censusRetainedBytes a) | a ← censusArenas census]
+    { heldArenas = [HeldArena (censusArena a) (censusRetiring a) (censusRegionBytes a) (censusRetainedBytes a) (censusWideReceipts a) | a ← censusArenas census]
     , heldRequests = [HeldRequest (censusRegions r) (censusRemoval r) (censusCells r) (censusModelRecord r) (censusSettled r) (censusKind r) | r ← censusRequests census]
     , heldBorrows = censusBorrows census
     , heldJobs = [HeldJob (jobWorkJob j) (jobWorkArena j) (jobWorkRegion j) (jobWorkGrantedResident j) (jobWorkGrantedScratch j) (jobWorkResident j) (jobWorkScratch j) (jobWorkSlots j) | j ← runningJobs running]
@@ -407,6 +410,8 @@ disagreements h c =
         + sumW (heldRegional h)
         + sumW [recordPrice (hrSettled r) (hrRecord r) | r ← heldRequests h, not (hrSettled r && hrModelRecord r)]
         + receiptTableBytes * (len [() | a ← heldArenas h, not (haRetiring a)] + fromIntegral (heldOpenings h))
+        -- 56 for the third entry of each request of three a table holds
+        + 56 * sumW [fromIntegral (haWide a) | a ← heldArenas h]
     -- ===== END EXPECTED SIDE =====
     modelGrowth = sumW [g | (_, _, g) ← cRequests c]
     modelRegionBytes = Map.fromList [((crArena r, crRegion r), (crBytes r, crEvicting r)) | r ← cRegions c]

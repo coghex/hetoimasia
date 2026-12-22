@@ -1425,7 +1425,8 @@ grantSlot svc host st adm contender = if not (hostOpen host) then pure False els
           ungrounded = case target of
             TargetFunctionBuild | null (maybe [] (editGroundOf st rid) request) → maybe [] (editChunksOf st) request
             _ → []
-      editEnv st rid arena >>= \case
+      withheld ← serviceGroundWithheld svc
+      editEnv withheld st rid arena >>= \case
         Nothing → pure False
         Just env → txnAs False ungrounded aid arena (SlotRemoval rid) $ case target of
           TargetRemove tile → removalPlanner env (arenaStore arena) tile

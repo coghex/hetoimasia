@@ -41,23 +41,29 @@ spec = describe "An arena's full receipt table, measured" $ do
       fromIntegral (retBytes measured) `shouldSatisfy` (<= receiptTableBytes)
       settleChecks svc
 
-  it "keeps no more on the heap than the table is charged with the largest requests in every slot, reserved or settled: two entries, four partial corners in every cell, of a palette of 4,095 materials" $
+  forM_ [("two entries", const 2), ("three entries", const 3), ("two entries or three", \n → if odd n then 3 else 2)] $ \(label, width ∷ Integer → Int) →
+   it ("keeps no more on the heap than the table and its requests' extensions are charged with the largest requests in every slot, reserved or settled: " <> label <> ", four partial corners in every cell, of a palette of 4,095 materials") $
     withService (accepting defaultConfig) $ \svc → do
       (_, lease) ← openAccepting svc "main" manyMaterials
       let rows = [0 .. fromIntegral receiptSlots - 1] ∷ [Integer]
-          tiles n = [tile n 0 5, tile n 0 50]
+          tiles n = take (width n) [tile n 0 5, tile n 0 50, tile n 0 51]
+          numbers n = [3 * n ..]
+          -- 56 bytes for each request of three beside the table, and no more
+          charged = receiptTableBytes + 56 * fromIntegral (length [n | n ← rows, width n == 3])
+          retained = fst <$> atomically (inspectRetainedChargesSTM svc)
           identity n = fromMaybe (error "identity") (mkOperationId (n + 1))
-          asked revision n was now = either (error . show) id (mkReceiptRequest (ArenaId 0) (Revision revision) [ReceiptEntry at (was i) (now i) | (at, i) ← zip (tiles n) [2 * n, 2 * n + 1]])
+          asked revision n was now = either (error . show) id (mkReceiptRequest (ArenaId 0) (Revision revision) [ReceiptEntry at (was i) (now i) | (at, i) ← zip (tiles n) (numbers n)])
           measure = do
             table ← atomically (inspectReceiptTableSTM svc lease) >>= maybe (fail "no table") evaluate
             measured ← retainedBy [] [] table
             retThunks measured `shouldBe` 0
-            fromIntegral (retBytes measured) `shouldSatisfy` (<= receiptTableBytes)
+            fromIntegral (retBytes measured) `shouldSatisfy` (<= charged)
+            atomically (usageSTM svc) >>= (`shouldBe` [])
             pure (retBytes measured)
       -- the cells the measured requests observe, their receipts given up
       forM_ rows $ \n → do
         was ← mapM (fmap cellValue . readCell svc lease) (tiles n)
-        void (okOf (replaceAt svc lease (identity n) (asked (fromInteger n) n (\i → was !! fromInteger (i - 2 * n)) (largest 1))) >>= await svc >>= expectSuccess)
+        void (okOf (replaceAt svc lease (identity n) (asked (fromInteger n) n (\i → was !! fromInteger (i - 3 * n)) (largest 1))) >>= await svc >>= expectSuccess)
         acknowledgeReceipt svc lease (identity n) >>= (`shouldBe` Right Acknowledged)
       -- every slot reserved: no host takes its outcome yet
       let revision = fromIntegral receiptSlots
@@ -66,13 +72,30 @@ spec = describe "An arena's full receipt table, measured" $ do
         okOf (replaceWith svc (hostEndpoint svc Nothing host) lease (identity n) (asked revision n (largest 1) (largest 2)))
       atomically (inspectReceiptsSTM svc lease) >>= (`shouldBe` Just (receiptSlots, receiptSlots))
       reserved ← measure
+      -- their records beside it: 192 each, whatever their entries
+      retained >>= (`shouldBe` charged + 192 * fromIntegral receiptSlots)
+      forM_ waiting $ \request → do
+        (command, _) ← atomically (inspectRequestSTM svc request) >>= maybe (fail "no request") pure
+        kept ← evaluate command >>= retainedBy [] []
+        (retThunks kept, retBytes kept <= 192) `shouldBe` (0, True)
       forM_ waiting $ \request → cancel svc request >>= (`shouldBe` CancelWon)
       atomically (inspectReceiptsSTM svc lease) >>= (`shouldBe` Just (0, 0))
       -- and every slot settled
       forM_ rows $ \n → void (okOf (replaceAt svc lease (identity n) (asked (revision + fromInteger n) n (largest 1) (largest 2))) >>= await svc >>= expectSuccess)
       atomically (inspectReceiptsSTM svc lease) >>= (`shouldBe` Just (receiptSlots, 0))
       settled ← measure
-      putStrLn ("      receipt table: " <> show reserved <> " bytes reserved, " <> show settled <> " settled, of " <> show receiptTableBytes <> " charged")
+      retained >>= (`shouldBe` charged)
+      -- one more settled and untaken with its receipt given up: its record is all that is left of it, and its extension is returned once
+      acknowledgeReceipt svc lease (identity 0) >>= (`shouldBe` Right Acknowledged)
+      host ← newHost True
+      untaken ← okOf (replaceWith svc (hostEndpoint svc Nothing host) lease (identity 0) (asked (revision + fromIntegral receiptSlots) 0 (largest 2) (largest 1)))
+      waitFor (readTVar (hostSettled host) >>= check . not . null)
+      retained >>= (`shouldBe` charged + 192)
+      acknowledgeReceipt svc lease (identity 0) >>= (`shouldBe` Right Acknowledged)
+      measureWhole svc untaken 192
+      retained >>= (`shouldBe` charged + 192 - (if width 0 == 3 then 56 else 0))
+      retire svc untaken
+      putStrLn ("      receipt table: " <> show reserved <> " bytes reserved, " <> show settled <> " settled, of " <> show charged <> " charged")
       settleChecks svc
 
   it "keeps no more on the heap than its record is charged for the command of a narrowing of exact corner contents waiting for its host, and for its whole record untaken, of a cell the arena holds or cannot hold" $
