@@ -54,6 +54,9 @@ module Test.Terrain.DiscoveryHarness
   , modelKnowledge
   , modelKnowledgeWith
 
+    -- * A region's plan
+  , planByRuns
+
     -- * Scenes over a function
   , Region
   , FnScene (..)
@@ -102,14 +105,15 @@ module Test.Terrain.DiscoveryHarness
 import qualified Data.Map.Lazy as Lazy
 import qualified Data.Map.Strict as Map
 import Data.IORef (IORef, modifyIORef')
+import Data.Int (Int64)
 import Data.List (nub)
-import Data.Maybe (isJust)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Word (Word64)
 import System.IO.Unsafe (unsafePerformIO)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Hetoimasia.Terrain.Cell (Column (..), mkColumn, zRangeHi, zRangeLo)
-import Hetoimasia.Terrain.Coordinate (axisValue)
+import Hetoimasia.Terrain.Coordinate (RegionCoord, axisValue)
 import Hetoimasia.Terrain.Discovery
 import Hetoimasia.Terrain.Generated (HeldSource)
 import Hetoimasia.Terrain.Geometry (FaceKind (..))
@@ -296,6 +300,16 @@ data Batch
   | BatchStalled Lookup
   | BatchRefused Refusal
   deriving stock (Eq, Show)
+
+-- ---------------------------------------------------------------------------
+-- A region's plan
+
+-- | The plan by runs of a whole region, from the runs of edits of its columns and of the columns beside it. The environment holds the
+-- region's chunk and those across its four sides, or the example fails naming the one it lacks.
+planByRuns ∷ Env → RegionCoord → Map.Map Column [(Int64, Int64, RunValue)] → KnowledgePlan
+planByRuns env region runs = case planRegionColumns env region runs (regionColumns region) of
+  Left lacking → error ("the plan of " <> show region <> " lacks the chunk " <> show lacking)
+  Right planned → fromMaybe (error ("the columns of " <> show region <> " make no plan")) (planOfColumns region planned)
 
 -- ---------------------------------------------------------------------------
 -- Scenes over a function

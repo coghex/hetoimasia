@@ -105,6 +105,7 @@ module Hetoimasia.Terrain.Runtime
   , Cmd
   , Req
   , inspectRequestSTM
+  , inspectRequestEntrySTM
   , knowledgeAt
   , KnowledgeAnswer (..)
   , editedIn
@@ -675,6 +676,14 @@ inspectRequestSTM ∷ Service → Request → STM (Maybe (Cmd, Req))
 inspectRequestSTM svc (Request tag rid)
   | tag /= serviceTag svc = pure Nothing
   | otherwise = fmap (\req → (reqCmd req, req)) . Map.lookup rid . stateRequests <$> readSt svc
+
+-- | What the service holds for a request, waiting or withdrawn behind its running preparation (a ghost, until the owner's safe point):
+-- its table's own key and record, in a map of that entry alone, empty when the service holds none. For a suite to measure on the heap.
+-- Read-only, for verification, and opaque outside the package.
+inspectRequestEntrySTM ∷ Service → Request → STM (Map.Map R.RequestId Req)
+inspectRequestEntrySTM svc (Request tag rid)
+  | tag /= serviceTag svc = pure Map.empty
+  | otherwise = (\st → Map.filterWithKey (\r _ → r == rid) (Map.union (stateRequests st) (stateGhosts st))) <$> readSt svc
 
 -- | The receipt slots the arenas that have closed but still retire hold: none, since a table ends with its arena's closure. Read-only,
 -- for verification.

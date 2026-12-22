@@ -51,7 +51,7 @@ import Control.Exception
   , uninterruptibleMask_
   )
 import Data.Unique (newUnique)
-import Control.Monad (forM, forM_, unless, void, when)
+import Control.Monad (forM, forM_, replicateM_, unless, void, when)
 import Data.IORef (IORef, atomicModifyIORef', atomicWriteIORef, newIORef, readIORef, writeIORef)
 import System.IO.Unsafe (unsafePerformIO)
 import GHC.Conc (BlockReason (BlockedOnMVar, BlockedOnException, BlockedOnSTM), ThreadStatus (..), threadStatus)
@@ -724,13 +724,14 @@ pollingSeam ∷ TVar [Flag] → IO Seam
 pollingSeam = journallingSeamWaiting False
 
 journallingSeamWaiting ∷ Bool → TVar [Flag] → IO Seam
-journallingSeamWaiting blocking = journallingSeamPosting blocking (\_ → pure ())
+journallingSeamWaiting blocking = journallingSeamPosting blocking (pure ()) (\_ → pure ())
 
--- | 'journallingSeamWaiting' whose empty-event post runs an extra scripted step
--- before it is counted, for an example that needs the post itself to report a
--- platform failure.
-journallingSeamPosting ∷ Bool → (Reporter → IO ()) → TVar [Flag] → IO Seam
-journallingSeamPosting blocking posting journal = do
+-- | 'journallingSeamWaiting' with an extra scripted step as each finite wait
+-- begins, for an example that needs to see the owner reach it, and one before
+-- each empty-event post is counted, for an example that needs the post itself to
+-- report a platform failure.
+journallingSeamPosting ∷ Bool → IO () → (Reporter → IO ()) → TVar [Flag] → IO Seam
+journallingSeamPosting blocking waiting posting journal = do
   posts ← newTVarIO (0 ∷ Int)
   held ← newIORef Nothing
   seam ←
@@ -740,7 +741,8 @@ journallingSeamPosting blocking posting journal = do
             destroyed ← readIORef held >>= maybe (pure 0) (fmap latestDestroyed . seamCalls)
             atomically (note journal (WindowGone destroyed))
         , scriptTerminate = \_ → atomically (note journal SessionEnded)
-        , scriptWaitEvents = \_ _ →
+        , scriptWaitEvents = \_ _ → do
+            waiting
             when blocking $
               atomically (readTVar posts >>= \pending → if pending <= 0 then retry else writeTVar posts (pending - 1))
         , scriptPostEmptyEvent = \reporter → posting reporter >> atomically (modifyTVar' posts (+ 1))
@@ -2115,7 +2117,8 @@ testOnlyNewEvidenceRevives ∷ Expectation
 testOnlyNewEvidenceRevives = do
   journal ← newTVarIO []
   entries ← newTVarIO []
-  seam ← journallingSeam journal
+  waits ← newTVarIO (0 ∷ Int)
+  seam ← journallingSeamPosting True (atomically (modifyTVar' waits (+ 1))) (\_ → pure ()) journal
   owned ← newTVarIO Nothing
   hostHeld ← newTVarIO Nothing
   let logger = recordingLogger entries
@@ -2140,7 +2143,7 @@ testOnlyNewEvidenceRevives = do
         (\host _ → pure host)
         (\_ _ → pure ())
     )
-    $ \runner finished → do
+    $ \_ finished → do
     owner ← awaitHeld owned
     host ← awaitHeld hostHeld
     publisher ← maybe (unexpected "the host publishes no completions") pure (hostCompletionPublisher host)
@@ -2148,17 +2151,23 @@ testOnlyNewEvidenceRevives = do
     -- The first fact was certified and the second step failed, so nothing has a
     -- path left and the stall is owed.
     atomically (afterStallReported entries)
-    awaitBlockedOn BlockedOnSTM runner
-    stepsBefore ← readTVarIO (ownerSteps owner)
     -- A duplicate of the fact already recorded, and a notice for another host's
     -- attachment entirely. Both are folded and both establish nothing.
     (stray, strayAcknowledgement) ← strayAttachment
     let target = acknowledgedAttachment acknowledgement
-    void (publishCompletion publisher (completionNotice target acknowledgement CpuUseRetired))
+        duplicate = void (publishCompletion publisher (completionNotice target acknowledgement CpuUseRetired))
+    duplicate
     void (publishCompletion publisher (completionNotice stray strayAcknowledgement CpuUseRetired))
-    -- The round that folded them has finished and parked again.
-    awaitBlockedOn BlockedOnSTM runner
-    readTVarIO (ownerSteps owner) `shouldReturn` stepsBefore
+    -- A round reads its notices, offers its steps and then waits. The first wait
+    -- to begin from here may belong to a round that had already read its notices;
+    -- the second belongs to a round that began after both were published. Another
+    -- duplicate each time ends the wait before.
+    replicateM_ 2 $ do
+      begun ← readTVarIO waits
+      duplicate
+      atomically (readTVar waits >>= check . (> begun))
+    -- The certified step and the failed one, and neither offered again.
+    readTVarIO (ownerSteps owner) `shouldReturn` 2
     -- Real evidence does revive it, and the run then finishes.
     publishFacts journal host owner (filter (/= CpuUseRetired) allRetirementFacts)
     takeMVar finished >>= \case
@@ -2893,7 +2902,7 @@ testProtectedWakeWarningFailsBesideAPrimary = do
 -- nothing to be woken for.
 wakeFailingSeam ∷ TVar [Flag] → IO Seam
 wakeFailingSeam =
-  journallingSeamPosting False (\reporter → reportError reporter 0x00010008 "scripted wake failure")
+  journallingSeamPosting False (pure ()) (\reporter → reportError reporter 0x00010008 "scripted wake failure")
 
 -- | Admit one command, whose wake fails and degrades the session's wake path.
 -- Nothing executes it: the exit's quiescence settles it as unexecuted.

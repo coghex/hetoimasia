@@ -89,7 +89,7 @@ arena's reservation and its first store and changes nothing else of an open.
 
   | Answer | The commit will |
   | --- | --- |
-  | `StagedAdvances` | advance the arena's revision by one: a removal of a cell, a narrowing that wins, a replacement that changes a cell, certified by the detour test or [sealing](#conditional-replacement) |
+  | `StagedAdvances` | advance the arena's revision by one: a removal of a cell, a narrowing that wins, a replacement that changes a cell (over a recipe, certified by the detour test or [sealing](#conditional-replacement); over a function, neither applies) |
   | `StagedUnchanged` | commit unchanged at the revision it finds: a removal of air, or a replacement asking for what its cells hold |
   | `StagedStale` | settle a failure that carries no revision: `stale_view` for a narrowing or replacement whose observed cells are not the cells now or an edit whose revision precondition the arena has moved past, or `IdentityConflict` for an operation identity held for another request |
   | `StagedReplay` | answer a receipted request by a retained receipt, advancing nothing |
@@ -730,7 +730,7 @@ limit holds is `RefusedInvalid` (`EditTooLarge`) at admission, and one that chan
 | The request is well formed, for a free identity | `RefusedInvalid`, nothing retained |
 | A receipt slot is free | `RefusedBusy BusyReceipts`, nothing reserved |
 | The incarnation, the content revision and every observed cell | `StaleView`, nothing changed |
-| The [detour test](../terrain/README.md#replacing-cells), when a cell adds solid | Not a failure: a request it does not certify seals, below |
+| In a recipe arena only: the [detour test](../terrain/README.md#replacing-cells), when a cell adds solid | Not a failure: a request it does not certify seals, below |
 
 `StaleView` releases the reservation, so the identity is fresh again, and changes no cell, knowledge, revision or receipt. A request that only adds
 void always passes the detour test. The outcome is decided on the arena as at settlement: a replacement whose revision the arena has moved past gives
@@ -739,7 +739,7 @@ back its reservations and reads nothing more (a read in progress is cancelled, a
 again, and it commits once. A limits profile whose explicit reserve cannot hold two cells ([validated limits](../terrain/README.md#validated-limits))
 refuses a two-cell replacement.
 
-**Sealing.** A replacement the detour test does not certify, of one entry or two, commits once the store has [built its
+**Sealing** (a recipe arena only). A replacement the detour test does not certify, of one entry or two, commits once the store has [built its
 closure](#preparing-a-closure), which may take several transactions. A step of the build is private: no cell, revision, knowledge, receipt or
 settlement shows it, and the request stays reserved (a second submission is `RefusedBusy BusyReceipts`, an acknowledgment `NotSettled`). The switch is
 the commit, one decision like any other edit's: it installs the candidate, patches each changed cell, advances the content revision once (the
@@ -944,8 +944,10 @@ pinned version, the same two parts a region, the same borrow. What differs:
   and for its knowledge, in eight corner parts, those across the faces a part's cells can lie on. An ask ends with its part, or with the build. What
   it loads is explicit work, reveals as any load does, and may stay in memory afterwards, also after a copy that failed or was cancelled. An ask
   refused for room holds nothing and is made again when room is freed; a copy is never refused or failed for it.
-* **Knowledge** is one evaluation a tile over the part's analysed chunks, in [the hand](#function-arenas). Its plan is cell by cell, so the build
-  reads no column beside a region ahead of its evaluations.
+* **Knowledge** is one evaluation a tile over the part's analysed chunks, in [the hand](#function-arenas). It is planned by runs: each column is planned
+  once, in the first part that holds the chunks beside it, and its tile on the region's lowest or highest level is evaluated in the part that holds
+  the chunk below or above. The build reads the edits of the 64 columns beside the region first, after the region's own, as a recipe's does; a page
+  that fails there makes the region's knowledge unavailable, also where no evaluation would have read that page.
 * **The pin.** A build keeps its one pin while it waits for chunks, for the hand and for room, with the labels of the version it pinned. It takes the
   pin only where one pin of the arena is left that no such build holds. There is one exception to the held pin (`copyMove`): a build lets go exactly
   when its ask was refused for room, its own arena owes maintenance before any other work of the slot, and the store version it pinned is older than
@@ -1093,7 +1095,7 @@ owner, and release the stores only after the borrowers finish.
 | A narrowing that is no narrowing: air, a corner solid of mask 0, a target that equals or adds a corner | `RefusedInvalid` before admission |
 | A narrowing or replacement whose observed cell is not the cell now, or whose precondition is stale | `StaleView` (settled), nothing changed |
 | A replacement that is no replacement: a corner solid of mask 0, or a cell of a material the source does not declare | `RefusedInvalid` before admission |
-| A replacement that adds solid where it could sever a way through | Not a failure: it [seals](#conditional-replacement) |
+| A replacement in a recipe arena that adds solid where it could sever a way through | Not a failure: it [seals](#conditional-replacement) |
 | A removal, narrowing or replacement whose published change would not fit what is left of a discovery limit (pending obligations, retained bytes) | `AtCapacity` (settled) naming the resource: nothing changed, its credits and receipt reservation released, no pause. The service never retries it; the caller may submit the edit again. It counts as an explicit grant of the writer. Internal work that does not fit stays pending until the committed version moves |
 | Column range over 8,192 levels (refused in constant time, before any region is enumerated), a name that is empty or over 256 characters, a borrow naming more regions than a hold may, coordinates outside the extent | `RefusedInvalid` before admission |
 | A regional snapshot or an edited-regions read naming no region, a region twice, a region of unsupported coordinates or more regions than a hold may | `RefusedInvalid` before admission |
@@ -1901,16 +1903,18 @@ or I/O pause is not cleared by a larger allowance.
 
 ### Memory is measured, not reasoned
 
-Every constant that says how many bytes something retains is checked by the suite's `Memory` examples against the live heap, on the LARGEST valid
-instance of what it stands for: a row measures every variant of its type (each constructor; each optional field populated and not; each list at its
-cap; numbers near 2^62, so no small `Int` box is shared), asserts that every variant is within its accounted figure, and asserts that the variant it
-names as the largest is the largest measured. No field is an unbounded integer: every coordinate, level and counter is 64 bits and range-checked by
+Every constant that says how many bytes something retains is checked by the suite's `Memory` examples against what the LARGEST valid instance of
+what it stands for really retains: a row measures every variant of its type (each constructor; each optional field populated and not; each list at
+its cap; numbers near 2^62, so no small `Int` box is shared), asserts that every variant is within its accounted figure, and asserts that the variant
+it names as the largest is the largest measured. No field is an unbounded integer: every coordinate, level and counter is 64 bits and range-checked by
 the codec (`axisFromInteger`).
 
-The method: build the structure inside the measured step from plain numbers, force it all the way down, hold it, take two major collections and read
-`gcdetails_live_bytes` before and after, and divide. The inputs are kept alive to the end, so a buffer copied into the structure is counted and not
-netted out against its own dying input. A value whose retention a reading must attribute is measured by walking it exactly (every closure reachable
-from it, each once), not from the live heap. A margin is accounted over every maximum; the thin ones are named in the table.
+The method: force the inputs, build the structure from them, force it all the way down, and walk it after a major collection. The walk counts every
+closure reachable from the structure, each once; the same walk of the structure of no elements is subtracted, and the rest divided by the number of
+elements. An input the structure keeps, such as a page buffer, is counted whole, and nothing else in the process is counted. A structure that still
+holds an unevaluated closure is refused. The hot-node row alone leaves something out: the window's page buffers its nodes share, which `ramDecodedCopies`
+charges. Only the range read is judged by the live heap of the process, because it is sampled while it runs. A margin is accounted over every maximum;
+the thin ones are named in the table.
 
 | Constant | Largest valid instance | Measured B | Accounted B |
 | --- | --- | --- | --- |

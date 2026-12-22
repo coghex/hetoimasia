@@ -562,7 +562,7 @@ spec = describe "The backed terrain service" $ do
       settleChecks svc
 
   it "lets a cancellation win while the writes are held, keeps the old root, and retires the claims only after the write returns" $
-    withProbedService defaultConfig $ \probe svc → do
+    withProbedService defaultConfig $ \probe svc → flip finally (H.openAllGates probe) $ do
       (_, lease) ← openGround svc "main"
       gate ← H.addGate probe isWrite
       host ← newHost True

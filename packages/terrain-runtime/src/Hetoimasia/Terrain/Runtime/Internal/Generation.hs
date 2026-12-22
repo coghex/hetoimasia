@@ -1,5 +1,6 @@
 -- | The generation workers: the only threads that call a function arena's chunk function, and the only threads that work out a
--- held chunk's pockets, for its arena's reveal chain or for the knowledge read in hand, which calls the sky-level function (D-10, D-23).
+-- held chunk's pockets, for its arena's reveal chain or for the knowledge read in hand, which calls the sky-level function.
+-- Nothing of the game runs on the owner or inside a transaction ("Where the game runs" in the package README).
 --
 -- A worker packs one chunk or analyses one at a time. It claims the oldest call the owner's dispatch created ('stateCalls') or
 -- analysis a chain ('stateAnalyses') or the knowledge read in hand ('stateReadAnalyses') asked for, in creation order. A call it packs with 'packChunk', evaluates the whole result,

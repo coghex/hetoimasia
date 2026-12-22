@@ -1,4 +1,4 @@
--- | The reveal chains of the function arenas (D-13, D-15, D-23, D-24, WGS-13): the owner's work that stages the chunks an arena
+-- | The reveal chains of the function arenas ("The reveal chain" in the package README): the owner's work that stages the chunks an arena
 -- holds and works the obligations their staging queues, so covered air becomes known when touching air connects it to known air.
 --
 -- == What a chain owes
@@ -9,7 +9,7 @@
 -- owed until the store no longer records the want; and the batches of an obligation queued in the store ('planDiscovery'). A
 -- chunk that leaves memory before it was staged is owed nothing on that account; a want is the store's and stays owed.
 --
--- == One piece in hand (D-24)
+-- == One piece in hand
 --
 -- A piece of chain work is the staging of one chunk or one batch. At most one is in hand in the service ('Piece'), whatever the
 -- number of arenas. It takes what it needs in one order: its asks, one at a time and each once the chunk before it is held; each
@@ -502,7 +502,7 @@ newAttempt svc = do
   pure (stateNextCall st)
 
 -- | THE PIECE IN HAND ASKS FOR A CHUNK. While another piece is the head of the line, an ask that would have to load a chunk is not
--- made: the piece is held back. An ask that does not fit is busy and changes nothing (D-17): the piece ends, refused for room.
+-- made: the piece is held back. An ask that does not fit is busy and changes nothing: the piece ends, refused for room.
 askFor ∷ Service → RegionCoord → STM ()
 askFor svc region = do
   st ← readSt svc
@@ -613,7 +613,7 @@ chainSlotOver svc aid (_, pin) recordCause done = do
       Aborted HandleSerialize → pure (Left "the slot's transaction was refused for another transaction")
       Aborted (HandleDefect why) → pure (Left why)
       -- a limit of the arena's store (a discovery limit, a full edit file) or any other refusal stops the chain's plans as it
-      -- stops discovery (D-19): tried again in the next pass
+      -- stops discovery: nothing known is forgotten, and it is tried again in the next pass
       Aborted _ → Right () <$ endPiece svc EndRefused
       NeedsChunk region
         | region `elem` pieceNamed p → pure (Left ("a chain's plan named a chunk it was given: " <> Text.pack (show region)))

@@ -620,7 +620,7 @@ withEnvIn dir opts body = do
 -- | Open every gate of the probe, so a worker held by a failed example can finish and the service can
 -- drain: a failing example is reported as a failure, never as a hang.
 openAllGates ∷ Probe → IO ()
-openAllGates p = readTVarIO (pGates p) >>= mapM_ (\(_, g, _) → openGate g)
+openAllGates p = forM_ [pGates p, pAfterGates p] $ \gates → readTVarIO gates >>= mapM_ (\(_, g, _) → openGate g)
 
 -- | Every account returned to zero.
 ledgerZero ∷ A.Ledger → Bool

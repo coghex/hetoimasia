@@ -40,6 +40,7 @@ module Hetoimasia.Terrain.Internal.Discovery.Core
   , GroundChunk
   , groundChunk
   , groundChunkPockets
+  , regionGround
   , Ground
   , noGround
   , withChunk
@@ -184,7 +185,7 @@ import qualified Data.Set as Set
 import Data.List (nub)
 import qualified Data.Map.Strict as Map
 import Data.Map.Strict (Map)
-import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe, maybeToList)
 import Data.Int (Int8)
 import Data.Word (Word64, Word8)
 import Control.Monad (forM, forM_, join, unless, when)
@@ -221,7 +222,7 @@ import Hetoimasia.Terrain.Internal.Discovery.Limits
 import Hetoimasia.Terrain.Internal.Discovery.Records
 import Hetoimasia.Terrain.Internal.Discovery.Volume (solidAdded, voidAdded, voidsOverlap)
 import Hetoimasia.Terrain.Internal.Discovery.Work (ClosureProgress (..), Open (..), Phase (..), Piece (..), WorkFetch (..), WorkKey (..), WorkLookup (..), WorkProvider (..), WorkRecord (..), backingProvider, emptyBacking, workBytes, workKeyBytes)
-import Hetoimasia.Terrain.Internal.Generated (Chunks, GeneratedSource, HeldSource (..), PackedChunk, chunkRegion, generatedHighest, generatedLowest, generatedMaterialList, generatedSky, groundCellAt, heldRegions, holdChunk, noChunks, regionSupported, withColumnSkies)
+import Hetoimasia.Terrain.Internal.Generated (Chunks, GeneratedSource, HeldSource (..), PackedChunk, chunkRegion, generatedHighest, generatedLowest, generatedMaterialList, generatedSky, groundCellAt, heldRegions, holdChunk, noChunks, packedRuns, readsSky, regionSupported, withColumnSkies)
 import Hetoimasia.Terrain.Internal.Pockets (CellClass (..), ChunkPockets, PocketId (..), Pocket (..), cellClass, chunkPocketsOver, pocketList)
 import Hetoimasia.Terrain.Internal.Source (Source, sourceMaterialList)
 import Hetoimasia.Terrain.Geometry (FaceKind (..))
@@ -440,6 +441,37 @@ withChunk gc (Ground chunks held) = Ground (holdChunk (gcChunk gc) chunks) (Map.
 -- | The regions supplied, ascending.
 groundRegions ∷ Ground s → [RegionCoord]
 groundRegions (Ground chunks _) = heldRegions chunks
+
+-- | What a column's untouched ground is made of over the 32 levels of a region of a function source, for a plan by runs: the levels
+-- strictly inside the region where it may change, in no order, and the runs of levels, @[lo, hi)@, that hold a slope. It changes at
+-- the ends of its chunk's runs, at the column's sky level and at the lowest and the highest stated level, each where it is inside
+-- the region. 'Left' is the column's chunk on the region's level, not supplied; a region with no level between the stated ones
+-- needs none. It reads the supplied chunks and the sky levels they keep and calls neither of the source's functions. 'Nothing' over
+-- a recipe. The region is one inside the supported coordinates.
+regionGround ∷ Env → RegionCoord → Maybe (Column → Either RegionCoord ([Int64], [(Int64, Int64)]))
+regionGround env (RegionCoord _ _ rz) = case envGround env of
+  RecipeGround _ → Nothing
+  FunctionGround source _ (Ground _ held) → Just (groundOf source held)
+  where
+    base = rz * 32
+    groundOf ∷ GeneratedSource s → Map RegionCoord (GroundChunk s) → Column → Either RegionCoord ([Int64], [(Int64, Int64)])
+    groundOf source held column@(Column (AxisCoord x) (AxisCoord y))
+      | not (readsSky source (toInteger base) (toInteger base + 32)) = Right (inside stated, [])
+      | otherwise = case Map.lookup region held of
+          Nothing → Left region
+          Just gc →
+            let runs = packedRuns source (gcChunk gc) (fromIntegral (x `mod` 16) * 16 + fromIntegral (y `mod` 16))
+                ends = [base + fromIntegral end | (end, _) ← runs]
+                sky = maybeToList (keptLevel source region (gcLevels gc) column)
+             in Right (inside (sky <> stated) <> filter (< base + 32) ends, [(lo, hi) | (lo, hi, (_, cell)) ← zip3 (base : ends) ends runs, slope cell])
+      where
+        region = RegionCoord (x `div` 16) (y `div` 16) rz
+        stated = [generatedLowest source, generatedHighest source]
+        inside levels = [fromInteger level | level ← levels, level > toInteger base, level < toInteger base + 32]
+    slope = \case
+      Air → False
+      CornerSolid _ mask → cornerMaskValue mask /= 15
+      CornerExact {} → True
 
 -- | The materials the environment's source declares.
 declaredMaterials ∷ Env → [MaterialId]
