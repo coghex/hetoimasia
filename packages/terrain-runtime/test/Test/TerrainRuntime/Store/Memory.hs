@@ -754,6 +754,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
       _ → 0
     memoOf len i =
       FactEdge TreeRuns (even i) (PageNo (fromInteger (big i))) (fromIntegral i) (Just (toShort (BS.pack [fromIntegral (i + j) | j ← [1 .. len]]))) (Just (toShort (BS.pack [fromIntegral (i + j + 7) | j ← [1 .. len]]))) (i `mod` 8)
+    -- the build asks for three cells of function ground, the widest request there is
     rootsOf full loose i =
       let pg k = if full then Just (PageNo (fromInteger (big (i + k)))) else Nothing
        in Roots
@@ -768,7 +769,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
             , rHeld = fromInteger (big i)
             , rFinished = fromInteger (big (i + 6))
             , rWork = pg 17
-            , rPrivate = if full then Building (SBS.pack [fromIntegral (i + k) | k ← [1 .. 61]]) (pinRecord True i) (Just (Writing i (takenOne i))) else NoBuild
+            , rPrivate = if full then Building (SBS.pack [fromIntegral (i + k) | k ← [1 .. 125]]) (pinRecord True i) (Just (Writing i (takenOne i))) else NoBuild
             , rHeader = headerOf i
             , rHw = fromInteger (big (i + 6))
             , rFreePages = fromInteger (big (i + 7))

@@ -125,6 +125,10 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Plan
   , rangeFold
   , recordAllowed
   , refusalToPlan
+
+    -- * For the plans of work over function ground ("Hetoimasia.Terrain.Runtime.Store.Internal.FunctionBuild")
+  , planReading
+  , nextAuthority
   ) where
 
 import Data.ByteString (ByteString)
@@ -189,7 +193,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Ranges (Encoding (..), Field (.
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records
 import Hetoimasia.Terrain.Runtime.Store.Internal.State
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
-import Hetoimasia.Terrain.Runtime.Store.Internal.WorkRecords
+import Hetoimasia.Terrain.Runtime.Store.Internal.WorkRecords (PrivatePage (..), decodeWork, decodeWorkKey, encodeWorkKey, privatePageKey, privatePageMark, privatePageOf, progressKeys)
 
 -- ---------------------------------------------------------------------------
 -- Results
@@ -495,6 +499,15 @@ phase e m = case runMKeep m e of
   (Left (Invariant t), _) → Left (OutRefuse (Integrity (BrokenInvariant t)))
   (Left (Contradiction t), _) → Left (OutRefuse (Integrity (RecordsContradict t)))
   (Right r, e') → Right (r, e')
+
+-- | What a read of the committed roots gives, or the plan that asks for the page it stops at, or that refuses it. The window is checked
+-- first, as every plan checks its own: one of another store or version, or past its bounds, is refused before a page of it is looked for.
+planReading ∷ Bounds → StoreIdentity → Roots → [Pins] → Window → M a → Either Planned a
+planReading bounds ident roots pins win m = case checkWindow bounds ident roots view >> phase (planEdit bounds overlayBudgetRecord view) m of
+  Left out → Left (settleAt bounds (fingerprintOf ident roots pins) view (Left out))
+  Right (a, _) → Right a
+  where
+    view = stateView ident roots pins win
 
 refuse ∷ PlanRefusal → P a
 refuse = Left . OutRefuse
@@ -859,7 +872,9 @@ data Preparation = Preparation
 
 -- | What a step does to the candidate. The first begins it for a request, and writes into the candidate the marks of the regions the
 -- request changes a cell of, so that the switch publishes them with its cells and writes no page.
-data CandidateStep = CandidateBegins ShortByteString ![RegionCoord] | CandidateKept | CandidateTakes [(RecordKey, Maybe Record)] | CandidateFolds !Int
+-- What a closure over a recipe makes has 'ordinaryCells', whatever the store takes; work over function ground has the store's, and takes the
+-- marks of its regions as it takes its records, and what the roots then keep of the work in place of what they kept ('Building').
+data CandidateStep = CandidateBegins ShortByteString ![RegionCoord] | CandidateKept | CandidateTakes RunCells [(RecordKey, Maybe Record)] ![RegionCoord] !(Maybe ShortByteString) | CandidateFolds !Int
 
 -- | The roots a build adds to those a page must not be reachable from.
 privatePins ∷ Roots → [Pins]
@@ -914,8 +929,7 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
     Prepare p → case prepCandidate p of
       CandidateBegins _ _ → Right (roots0, edit0, (0, 0))
       CandidateKept → Right (roots0, edit0, (0, 0))
-      -- what a closure made, over a recipe: exact corner contents have no place in it, whatever the store takes
-      CandidateTakes ws → let made = ordinaryCells (siPalette ident) in canonicalWrites made ws >>= applyWrites made True edit0 roots0
+      CandidateTakes made ws _ _ → canonicalWrites made ws >>= applyWrites made True edit0 roots0
       CandidateFolds n → unfinished <$> foldPending n edit0 roots0
   -- the marks of the regions an explicit edit changes a cell of, in the transaction that changes it: the edit's own, or a sealing
   -- replacement's, written into its candidate when the build begins
@@ -1047,7 +1061,7 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
                 steps = editSteps edit1 + editSteps releasedEdit
                 -- what a build's step stages beside a delta's writes: the outputs its candidate takes
                 taken = case prepCandidate <$> preparation of
-                  Just (CandidateTakes ws) → length ws
+                  Just (CandidateTakes _ ws _ _) → length ws
                   _ → 0
             ram ← chargeFor bounds windowN (windowBytes win + windowProbesBytes win + editHeldFactBytes releasedEdit) (editFreshBytes edit1 + editFreshBytes releasedEdit) written (length writes + taken + markWrites + length entries) (length replacedAll + length replBk) m (windowReadFactBytes win)
             let measure =
@@ -1090,6 +1104,7 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
     marking = case staging of
       ApplyWrites marks → marks
       Prepare Preparation {prepCandidate = CandidateBegins _ marks} → marks
+      Prepare Preparation {prepCandidate = CandidateTakes _ _ marks _} → marks
       _ → []
     changesOrder = case staging of FoldPending _ → True; _ → False
     candidate = case (preparation, rPrivate roots) of
@@ -1114,7 +1129,7 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
           (Nothing, _) → NoBuild
           -- a build begins pinned to the committed roots, with the marks its first step wrote into the candidate
           (_, NoBuild) → Building (case prepCandidate p of CandidateBegins request _ → request; _ → mempty) (pinsWith (refOf encoded) recRoots (pinsFrom roots)) Nothing
-          (_, Building request next taken) → Building request (pinsWith (refOf encoded) recRoots next) {pinFinished = finished'} (maybe taken (Just . counting) (prepTaken p))
+          (_, Building request next taken) → Building (case prepCandidate p of CandidateTakes _ _ _ (Just kept) → kept; _ → request) (pinsWith (refOf encoded) recRoots next) {pinFinished = finished'} (maybe taken (Just . counting) (prepTaken p))
           (_, ended) → ended
       }
       where

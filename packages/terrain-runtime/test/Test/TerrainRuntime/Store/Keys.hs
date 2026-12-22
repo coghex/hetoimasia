@@ -17,10 +17,12 @@ import Hetoimasia.Terrain.Coordinate (RegionCoord (..))
 import Hetoimasia.Terrain.Discovery (Node (..), Record, RecordKey)
 import Hetoimasia.Terrain.Pockets (PocketId (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
+import Hetoimasia.Terrain.Runtime.Store.Internal.FunctionWork (FunctionOutput (..), functionControlKeys, functionOutputKey)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records
 import Hetoimasia.Terrain.Runtime.Store.Internal.State
+import Hetoimasia.Terrain.Runtime.Store.Internal.WorkRecords (PrivatePage (..), decodeWorkKey, privatePageKey, privatePageOf)
 import Test.Hspec
 import Test.TerrainRuntime.Store.Harness
 
@@ -57,9 +59,12 @@ spec = describe "the keys of every tree: kinds, lengths, namespaces, and the who
           , ("links", "region mark", [markKey (RegionCoord x y z) | x ← [0, -1, 7], y ← [0, 3], z ← [0, -2]])
           , ("todo", "sequence", [encodeKey (todoKey n) | n ← edges])
           , ("free", "extent", [fst (encodeFree s 1) | s ← edges])
+          , ("function work", "control fragment", functionControlKeys)
+          , ("function work", "output", [functionOutputKey o | o ← [OutputRecord (runKey 0 0 0) Nothing, OutputRecord (linkKey (RunNode (columnAt 0 0) 0)) Nothing, OutputMark (RegionCoord 0 0 0), OutputRecord (todoKey 0) Nothing]])
           , ("retire", "entry (version)", [versionKey v | v ← edges])
           , ("retire", "retired page", [retiredKey (PageNo p) | p ← edges])
           ]
+        kinds' = [kind | kind@("function work", _, _) ← kinds]
         table = [(t, k, nub (map BS.length ks), nub (map (BS.take 1) ks)) | (t, k, ks) ← kinds]
     printLine ("KEYS table (tree, kind, lengths, first bytes): " <> show table)
     -- one key length per tree (a link key of every kind is the source node's 52 bytes)
@@ -72,6 +77,10 @@ spec = describe "the keys of every tree: kinds, lengths, namespaces, and the who
     maximum (map snd firsts) `shouldBe` BS.singleton 0xFF
     length [() | (k, b) ← firsts, k /= "region mark", b == BS.singleton 0xFF] `shouldBe` 0
     lengthsOf "retire" `shouldBe` [retireKeyBytes]
+    -- a build's pages are marked apart from what it is over, and work over function ground is after both and apart from a closure's records
+    [b | ("function work", _, _, bs) ← table, b ← bs] `shouldBe` [BS.singleton 11, BS.singleton 12]
+    maximum [BS.take 1 (privatePageKey k (PageNo maxBound)) | k ← [PageMade, PageReplaced]] `shouldBe` BS.singleton 10
+    [k | (_, _, ks) ← kinds', k ← ks, decodeWorkKey k /= Nothing || privatePageOf maxBound k /= Nothing] `shouldBe` []
   it "the kinds of the retirement tree are disjoint and each is ordered by its number, over the full range of its field" $ do
     let versions = sort edges
         pages = sort edges
