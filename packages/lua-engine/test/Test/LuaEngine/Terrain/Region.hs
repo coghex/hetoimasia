@@ -638,25 +638,31 @@ limitsSpec = do
         native `shouldSatisfy` Text.isInfixOf ("T 8192[8192x" <> Text.replicate 64 "m" <> ":c15]")
   it "admits the worst region of an arena that accepts exact contents at exactly the bytes its reply takes, 268 of compact text in every cell beside ready knowledge, carries and decodes that reply, and refuses it one byte below, where an ordinary arena's is still served" $
     withRigConfig (accepting defaultConfig) $ \rig → do
-      _ ← openAccepting rig (arenaName rig "modules-test" "exact") yardGround
+      _ ← openAccepting rig (arenaName rig "modules-test" "exact") (widestGround 1)
       _ ← openHost rig "main" yardGround
       let steps more =
             stepsScript
               (attachNamed "main")
               exactPrelude
               ( [ Step "exact" "return api.terrain.attach('exact')" "return 'ok'"
-                , Step "worst" "print('worst', pcall(api.terrain.region, V['exact'], {x = 0, y = 0, z = 0})) return nil" "return ''"
                 , Step "ordinary" "return api.terrain.region(A, {x = 0, y = 0, z = 0})" "return v.terrain.state"
                 ]
                   <> more
               )
+          -- the service's own reply, taken at the limit: the region with one cell of the greatest contents, which the script wrote
+          settled =
+            [ Step "inc" "return api.terrain.incarnation(V['exact'])" "return ''"
+            , Step "written" "local function full(n) return {material = string.rep('m', 63) .. n, fill = 'full'} end return api.terrain.replace(V['exact'], {operation = 1, incarnation = V.inc.incarnation, revision = 0, cells = {{x = 3, y = 0, z = 0, observed = {material = string.rep('m', 63) .. '0', corner_mask = 15}, final = {corner_mask = 15, corners = {nw = full('0'), ne = full('1'), se = full('2'), sw = full('3')}}}}})" "return tostring(v.changed)"
+            , Step "worst" "return api.terrain.region(V['exact'], {x = 0, y = 0, z = 0})" "local n, found = 0, nil for i, c in ipairs(v.terrain.cells) do local said = exact(c) if said then n = n + 1 found = i .. ' ' .. said end end return v.content_revision .. ' ' .. #v.terrain.cells .. ' ' .. #v.knowledge.cells .. ' ' .. n .. ' ' .. tostring(found)"
+            ]
+          refused = Step "worst" "print('worst', pcall(api.terrain.region, V['exact'], {x = 0, y = 0, z = 0})) return nil" "return ''"
           reply = Step "reply" "local v, first, n = TEST_WIDEST().value, nil, 0 for _, c in ipairs(v.terrain.cells) do first = first or exact(c) if #c.corner_data == 268 and exact(c) == first then n = n + 1 end end print('reply', n, #v.knowledge.cells, first) return nil" "return ''"
           widestOver over = (presentationOver over {rgFacade = (rgFacade over) {tfExtraBindings = widestFixture : tfExtraBindings (rgFacade over)}}) {shInitialChunks = shInitialChunks (presentationOver over) <> ["TEST_WIDEST = hetoimasia_engine.terrain_test_widest"]}
           run bytes more = withScript rig (bytesOf [(CopiedValueBytes, fromIntegral bytes), (DataBytes, 65536), (SceneInputBytes, 65536)]) widestOver (steps more) (\world _ → finished world)
-      atBound ← run widestRegionBytes [reply]
-      atBound `shouldSatisfy` any ("worst\ttrue" `Text.isPrefixOf`)
+      atBound ← run widestRegionBytes (settled <> [reply])
+      atBound `shouldContain` ["written\tsuccess\ttrue", "worst\tsuccess\t1 8192 8192 1 4 " <> cellKey (widestCell FullCorner)]
       atBound `shouldContain` ["reply\t8192\t8192\t" <> cellKey (widestCell FullCorner)]
-      below ← run (widestRegionBytes - 1) []
+      below ← run (widestRegionBytes - 1) [refused]
       below `shouldSatisfy` any (\line → "worst\tfalse" `Text.isPrefixOf` line && "copied-value limits cannot carry" `Text.isInfixOf` line)
       forM_ [atBound, below] (`shouldContain` ["ordinary\tsuccess\tready"])
       nothingHeld (rgService rig)

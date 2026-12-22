@@ -9,7 +9,7 @@ import Control.Exception (finally)
 import Control.Concurrent.STM (readTVar)
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import qualified Data.Set as Set
-import Control.Monad (forM_, replicateM_, void)
+import Control.Monad (forM_, replicateM_, void, when)
 import Data.Maybe (isJust)
 import qualified Hetoimasia.Scripting.Lua.Instance as Instance
 import Hetoimasia.Scripting.Lua.Provider (advanceRequestEpoch)
@@ -20,13 +20,15 @@ import Hetoimasia.LuaEngine.Profile (CountLimit (CopiedValueDepth, RequestsPerIn
 import Hetoimasia.LuaEngine.Terrain (issuePick, terrainCodes, terrainCodesFor, terrainFailureReply)
 import Hetoimasia.Scripting.Lua.Admission (ExpectedFailure (..))
 import Hetoimasia.Scripting.Lua.Provider (ProviderReply (..))
-import Hetoimasia.Terrain.Cell (mkColumn)
-import Hetoimasia.Terrain.Coordinate (RegionCoord (..))
+import Hetoimasia.Terrain.Cell (Cell (CornerExact, CornerSolid), CornerFill (..), mkColumn, mkMaterialId)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..), tileCoord)
 import Hetoimasia.Terrain.Discovery (Capacity (CapacityObligations))
 import Hetoimasia.Terrain.Generated (ChunkFailure (SkyOutsideLevels), GeneratedShape (FullBlock), GeneratorSpec, maxPackedChunkBytes)
 import Hetoimasia.Terrain.Query (QueryError (TooManyRuns), QueryLimits (..), defaultQueryLimits)
 import Hetoimasia.Terrain.Residency (ArenaId (..), LimitsSpec (..), RequestId, Revision (..), mkLimits)
-import Hetoimasia.Terrain.Runtime (Config (..), Failure (..), FullWhy (..), GeneratorFailure (..), StorageFault (..), Point (PointCaptured), Precondition (..), Probe (..), censusRequests, closeService, defaultConfig, inspectCensusSTM)
+import Hetoimasia.Terrain.Runtime (Config (..), Failure (..), FullWhy (..), GeneratorFailure (..), StorageFault (..), Point (PointCaptured), Precondition (..), Probe (..), await, censusRequests, closeService, defaultConfig, inspectCensusSTM, replaceAt, replacedChanged)
+import Hetoimasia.Terrain.Runtime.Receipt (ReceiptEntry (..), mkOperationId, mkReceiptRequest)
+import Hetoimasia.Terrain.Shape (Corner (..), mkCornerMask)
 import Hetoimasia.Terrain.Source (SourceError (TooManyMaterials))
 import Test.Hspec
 import Test.LuaEngine.Facade.Support
@@ -242,11 +244,17 @@ permanentUnderPressure calls =
     }
 
 -- | A call the service serves, made with the request bank (of one) full and then, once the read that filled it was taken, at every update
--- until it is accepted: the place of a read taken before the owner's boundary has reaped its work comes back at the next one.
+-- until it is accepted: the place of a read taken before the owner's boundary has reaped its work comes back at the next one. The column it
+-- answers is taken, and its runs are printed.
 servedUnderPressure ∷ Text → Script
 servedUnderPressure call =
   script
-    { scPrelude = terrainPrelude <> ["local function ask(f, ...) local r, e = f(...) return r == nil and e.code or 'accepted' end"]
+    { scPrelude =
+        terrainPrelude
+          <> exactPrelude
+          <> [ "local function ask(f, ...) return f(...) end"
+             , "local function runs(v) local o = {} for i, r in ipairs(v.runs) do o[i] = r.z_min .. '-' .. r.z_max .. '|' .. (r.air and 'air' or exact(r) or r.material .. ':' .. r.corner_mask) end return table.concat(o, ' ') end"
+             ]
     , scInit = ["self.s = 0", "self.q = api.terrain.attach('main')"]
     , scUpdate =
         [ "if self.s == 0 then"
@@ -255,14 +263,21 @@ servedUnderPressure call =
         , "    self.a = t.value"
         , "    self.r = api.terrain.cell(self.a, {x = 1, y = 0, z = 0})"
         , "    local A = self.a"
-        , "    print('full', ask(" <> call <> "))"
+        , "    local r, e = ask(" <> call <> ")"
+        , "    print('full', r == nil and e.code or 'accepted')"
         , "    self.s = 1"
         , "  end"
         , "elseif self.s == 1 then"
         , "  if settle(api, self.r) then self.s = 2 end"
         , "end"
         , "local A = self.a"
-        , "if self.s == 2 and ask(" <> call <> ") == 'accepted' then print('done') self.s = 3 end"
+        , "if self.s == 2 then"
+        , "  self.r = ask(" <> call <> ")"
+        , "  if self.r then self.s = 3 end"
+        , "elseif self.s == 3 then"
+        , "  local t = settle(api, self.r)"
+        , "  if t then print('served', t.status, t.value and runs(t.value)) print('done') self.s = 4 end"
+        , "end"
         ]
     }
 
@@ -637,15 +652,24 @@ spec = describe "Terrain matrices" $ do
             PointCaptured rid _ _ → modifyIORef' captured (Set.insert rid)
             _ → pure ()
           call = "api.terrain.column, A, {x = 0, y = 0, z_min = 0, z_max = 2}"
+          contents = exactCell [(NorthWest, "soil", FullCorner), (SouthEast, "stone", PartialCorner 5)]
       withRigProbe (accepting defaultConfigForRaces) probe $ \rig → do
-        _ ← if exact then openAccepting rig (arenaName rig "modules-test" "main") yardGround else openHost rig "main" yardGround
+        host ← if exact then openAccepting rig (arenaName rig "modules-test" "main") yardGround else openHost rig "main" yardGround
+        -- the column that is served from the arena that accepts them holds exact contents, so its reply is as deep as the limit
+        when (exact && carried) $ do
+          let entry = ReceiptEntry (either (error . show) id (tileCoord 0 0 0)) (CornerSolid (either (error . show) id (mkMaterialId "soil")) (either (error . show) id (mkCornerMask 15))) contents
+              asked = either (error . show) id (mkReceiptRequest (ArenaId 0) (Revision 0) [entry])
+          edit ← replaceAt (rgService rig) (hostLease host) (maybe (error "not an operation identity") id (mkOperationId 1)) asked >>= either (fail . show) pure
+          await (rgService rig) edit >>= either (fail . show) ((`shouldBe` True) . replacedChanged)
         withWorld (counts [(CopiedValueDepth, depth), (SceneDepth, 4), (RequestsPerInstance, 1), (RequestsPerVm, 1)]) (Layout [("lua/main.lua", scriptSource (if carried then servedUnderPressure call else permanentUnderPressure [call]))]) $ \world _ runtime →
           withFvm world runtime (presentationOver rig) $ \fvm → do
             spawned ← spawn world fvm "modules-test" mainPath
             untilPrintedBy world spawned "done"
             printed ← outLines world
             if carried
-              then printed `shouldContain` ["full\tbusy"]
+              then do
+                printed `shouldContain` ["full\tbusy"]
+                printed `shouldContain` ["served\tsuccess\t0-1|" <> (case contents of CornerExact held | exact → exactText held; _ → "soil:15") <> " 1-2|air"]
               else do
                 printed `shouldContain` ["column full\trefused\ttrue", "column free\trefused\ttrue"]
                 -- only the one read the example itself made reached the owner
