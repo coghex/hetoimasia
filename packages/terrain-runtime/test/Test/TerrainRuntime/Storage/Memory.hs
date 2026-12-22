@@ -188,6 +188,10 @@ theFloor = (\(f, _, _) → f) theMeasurement
 quietFloor ∷ Double
 quietFloor = 16
 
+-- | A floor as high as a CI runner has measured (#932), for the one control that shows the tolerance following the floor it is given.
+noisyFloor ∷ Double
+noisyFloor = 12368
+
 -- | Forces the measurement before the first example of a describe runs: the first describe of the Memory group to run pays for the measurement.
 settleFloor ∷ SpecWith a → SpecWith a
 settleFloor = beforeAll_ (void (evaluate theMeasurement))
@@ -240,7 +244,7 @@ rulesSpec = describe "Storage backend: a memory row cannot pass without measurin
     -- a reading that had taken the transient in would be at least `spike` above the base
     (fromIntegral r - fromIntegral base ∷ Double) `shouldSatisfy` (< 50000)
   -- THE CONTROLS OF THE MAJORITY RULE, on values (n = 24 instances; a spike is the runner's 497,536 bytes in total) and at a fixed floor
-  -- ('quietFloor'): the verdict is the rule's, never the process's
+  -- ('quietFloor', and 'noisyFloor' where the tolerance is shown to follow the floor): the verdict is the rule's, never the process's
   it "establishes a row's value by a majority of its samples: one bad sample never fails or moves it, a retention in every sample is not hidden, and a persistent disagreement is UNSTABLE" $ do
     let n = 24 ∷ Int
         calm = 400 ∷ Double
@@ -282,6 +286,12 @@ rulesSpec = describe "Storage backend: a memory row cannot pass without measurin
           c ← atomicModifyIORef' cyc (\x → (x + 1, x))
           pure (cycle [calm, calm + 100000 / fromIntegral n, calm + 300000 / fromIntegral n] !! c)
     (try (medianOf quietFloor "control: persistent disagreement" n cycling) ∷ IO (Either SomeException Double)) >>= \r → either (const (pure ())) (const (expectationFailure "a persistent three-way disagreement was established")) r
+    -- the tolerance is taken from the floor GIVEN: at 'noisyFloor' samples may differ by 154,600 bytes in total, so the three clusters that are
+    -- UNSTABLE at 'quietFloor' (above) have a majority 100,000 apart, and their median is the value
+    fst <$> establish noisyFloor n cycle3 `shouldBe` Just (calm + 100000 / fromIntegral n)
+    writeIORef cyc 0
+    noisy ← medianOf noisyFloor "control: the same disagreement at a high floor" n cycling
+    noisy `shouldBe` calm + 100000 / fromIntegral n
   it "fails a row whose signal is below the floor times the multiple, and passes one above it" $ do
     fails (checkSignal "signal too small" 10 1)
     -- the signal a row needs is never less than a stack chunk, whatever the floor: 30,000 bytes at a floor of 16 FAIL
