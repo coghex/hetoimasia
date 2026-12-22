@@ -759,7 +759,7 @@ planBuildStepThrough throughWork throughRecords bounds env s win0 = case rPrivat
         short acc at = \case
           ClosureUnsupplied _ | not (null acc), windowFull bounds win → taking acc at
           why → unfinished why
-        taking acc t = smaller (prepare bounds s win (Preparation (CandidateTakes (reverse acc)) [] (Just t) []))
+        taking acc t = smaller (prepare bounds s win (Preparation (CandidateTakes (ordinaryCells (siPalette (sIdent s))) (reverse acc) []) [] (Just t) []))
     unfinished = \case
       ClosureUnsupplied key → waiting bounds fp win noReads (missingWork (below s win) roots key)
       _ → contradiction

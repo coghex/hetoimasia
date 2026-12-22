@@ -88,6 +88,8 @@ library store
         Hetoimasia.Terrain.Runtime.Store.Internal.Admission
         Hetoimasia.Terrain.Runtime.Store.Internal.Crc32c
         Hetoimasia.Terrain.Runtime.Store.Internal.Format
+        Hetoimasia.Terrain.Runtime.Store.Internal.FunctionBuild
+        Hetoimasia.Terrain.Runtime.Store.Internal.FunctionWork
         Hetoimasia.Terrain.Runtime.Store.Internal.Model
         Hetoimasia.Terrain.Runtime.Store.Internal.Page
         Hetoimasia.Terrain.Runtime.Store.Internal.Plan

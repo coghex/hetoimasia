@@ -39,6 +39,7 @@ import Hetoimasia.Terrain.Changes (CellReplacement (..))
 import qualified Hetoimasia.Terrain.Discovery as D
 import qualified Hetoimasia.Terrain.Discovery.Stored as Stored
 import Hetoimasia.Terrain.Runtime.Store.Internal.Ranges (Field (..), fieldRange)
+import Hetoimasia.Terrain.Runtime.Store.Internal.FunctionWork
 import Hetoimasia.Terrain.Runtime.Store.Internal.WorkRecords (decodeWork, encodeWork, storableWork)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records (decodeKey, decodeMarkKey, decodeMarkValue, decodeValue, encodeBound, encodeKey, encodeValue, levelMaxExclusive, markKey, markValue, levelMin, retiredKey, storableRecord, treeOfKey, versionKey)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
@@ -69,7 +70,7 @@ buildPage arena source no kind tree level count payload =
       header =
         BS.concat
           [ BC.pack "HTRP"
-          , le16' 7
+          , le16' 8
           , BS.pack [kind, tree]
           , le64' arena
           , le64' source
@@ -194,9 +195,18 @@ holding palette field = case field of
   ChangedCells → [\n → control id (\p → p {Stored.progressChanged = fromInteger n})]
   GainedClasses → [\n → control id (\p → p {Stored.progressGained = fromInteger n})]
   FinishedObligations → [\n → control id (\p → p {Stored.progressConsumed = fromInteger n})]
+  -- the numbers of three-cell work, in a store that takes it
+  FunctionFragment → [\n → open' (BS.cons 11 (be64' (fromInteger n))) (BS.replicate 64 0)]
+  FunctionCells → [\n → threeCells (setBytes 32 (byte n))]
+  FunctionChanged → [\n → decodeFunctionControl palette (threeWith (fromInteger n) (byte n <> BS.singleton 1) (BS.pack [2, 0])) /= Nothing]
+  FunctionOutputs → [\n → threeCells (setBytes 154 (byte n))]
+  FunctionPlace → [\n → decodeFunctionControl palette (threeWith 3 (BS.pack [3, 15]) (BS.cons 1 (byte n))) /= Nothing]
   AnyNumber → [\n → leaf 2 (be64' (fromInteger n)) (BS.concat [bias 0, bias 0, bias 0, BS.singleton 0]), \n → control id (\p → p {Stored.progressDigest = fromInteger n}), at . Stored.Todos . fromInteger]
   Expected → [\n → either (const False) (const True) (decodePage ident0 {siSource = fromInteger n} total (PageNo 0) (buildPage 1 (fromInteger n) 0 1 0 0 1 (leafPayload [(run, airV 9)])))]
   where
+    byte n = BS.singleton (fromInteger n)
+    open' k v = either (const False) (const True) (decodePage ident0 {siPalette = palette, siExactCorners = AcceptExactCorners} (2 ^ (51 ∷ Int)) (PageNo 5) (buildPage 1 7 5 1 work 0 1 (leafPayload [(k, v)])))
+    threeCells change = decodeFunctionControl palette (change (threeWith 3 (BS.pack [3, 1]) (BS.pack [2, 0]))) /= Nothing
     top = 2 ^ (62 ∷ Int)
     run = BS.concat [bias 0, bias 0, bias 5]
     -- an area of one tile at a level: its group, block and class of cells, the cell within the block, and its lower end
@@ -229,6 +239,14 @@ controlReads palette bytes fields = decodeWork palette D.WorkProgress (bytes wri
     record = fields (Stored.ClosureProgress (Authority (ArenaId 1) (Revision 1) (Revision 0) (Revision 1)) [asked] Stored.Complete 480 0 0 0 0 0 0 0 0)
     written = BS.concat [v | (_, Just v) ← encodeWork palette D.WorkProgress (Just (Stored.WorkState record))]
 
+-- | A control record of three-cell work from the documented layout: a request of three tiles, so many of whose cells change from air to the full
+-- solid of the first material, the counts of changed cells and of outputs, and where the work is.
+threeWith ∷ Int → ByteString → ByteString → ByteString
+threeWith changed counts place = BS.take 192 (BS.concat [authority, BS.singleton 3, BS.concat [cellAt i | i ← [0, 1, 2]], counts, BS.replicate 4 0, bias 0, BS.singleton 0, place, BS.replicate 22 0])
+  where
+    authority = BS.concat [be64' 1, be64' 1, be64' 0, be64' 1]
+    cellAt i = BS.concat [bias (toInteger i), bias 0, bias 0, be64' 0, if i < changed then BS.pack [0, 1, 0, 1, 0, 1, 0, 1] else be64' 0]
+
 asked ∷ CellReplacement
 asked = CellReplacement (TileCoord zero zero zero) Air Air
   where
@@ -258,7 +276,7 @@ spec = describe "the private page codec against independent bytes" $ do
       BS.length runPage `shouldBe` 4096
       -- header fields at their documented offsets
       BS.take 4 runPage `shouldBe` BC.pack "HTRP"
-      getLe16' runPage 4 `shouldBe` 7
+      getLe16' runPage 4 `shouldBe` 8
       (BS.index runPage 6, BS.index runPage 7, BS.index runPage 32) `shouldBe` (1, 0, 0)
       (getLe64' runPage 8, getLe64' runPage 16, getLe64' runPage 24) `shouldBe` (1, 7, 0)
       (getLe16' runPage 34, getLe16' runPage 36) `shouldBe` (1, 40 + 2 + 24 + 9)
@@ -368,11 +386,11 @@ spec = describe "the private page codec against independent bytes" $ do
       let check ∷ String → ByteString → PageError → Expectation
           check name bs e = (name, decode (reseal bs)) `shouldBe` (name, Left e)
       check "magic" (mutate 0 (+ 1) runPage) BadMagic
-      -- version 7 replaces version 6 for every page: the old version and an unknown one are refused, with no reader of either
-      forM_ [0, 1, 2, 3, 4, 5, 6, 8, 65535] $ \v → check ("version " <> show v) (setBytes 4 (le16' v) runPage) (UnsupportedVersion v)
-      -- the suite's own parser reads the documented layout the same way: version 7, and the old version 6 refused
+      -- version 8 replaces version 7 for every page: the old version and an unknown one are refused, with no reader of either
+      forM_ [0, 1, 2, 3, 4, 5, 6, 7, 9, 65535] $ \v → check ("version " <> show v) (setBytes 4 (le16' v) runPage) (UnsupportedVersion v)
+      -- the suite's own parser reads the documented layout the same way: version 8, and the old version 7 refused
       either Left (const (Right ())) (parsePage 1 7 runPage) `shouldBe` Right ()
-      either Left (const (Right ())) (parsePage 1 7 (reseal (setBytes 4 (le16' 6) runPage))) `shouldBe` Left "version"
+      either Left (const (Right ())) (parsePage 1 7 (reseal (setBytes 4 (le16' 7) runPage))) `shouldBe` Left "version"
       check "kind" (mutate 6 (const 9) runPage) (UnsupportedKind 9)
       check "kind zero" (mutate 6 (const 0) runPage) (UnsupportedKind 0)
       check "tree" (mutate 7 (const 9) runPage) (UnsupportedTree 9)
@@ -741,6 +759,111 @@ spec = describe "the private page codec against independent bytes" $ do
     [reads' 0 run (airV 6), reads' 0 run (airV 5)] `shouldBe` [True, False]
     [retires 1 2 1, retires 1 2 2] `shouldBe` [True, False]
     [area 1, area 0] `shouldBe` [True, False]
+  describe "the private work of three cells over function ground" $ do
+    let name i = "m" <> show (i ∷ Int)
+        material i = either (error . show) id (mkMaterialId (name i))
+        palette = either (error . show) id (foldM (\p i → snd <$> internMaterial (material i) p) emptyPalette [1 .. 4095])
+        identOpen = ident0 {siPalette = palette, siExactCorners = AcceptExactCorners}
+        cells = storeCells identOpen
+        corners cs = either (error . show) id (mkCornerCell cs)
+        full i = corners [(c, material i, FullCorner) | c ← [NorthWest, NorthEast, SouthEast, SouthWest]]
+        -- the last material a palette holds at the fullest partial fill in every corner, and one full corner beside a partial one
+        widest = corners [(c, material 4095, PartialCorner 15) | c ← [NorthWest, NorthEast, SouthEast, SouthWest]]
+        mixed = corners [(NorthWest, material 1, FullCorner), (NorthEast, material 4095, PartialCorner 15), (SouthWest, material 2, PartialCorner 1)]
+        far = 2 ^ (62 ∷ Int) - 1
+        tiles = [tileAt (-(2 ^ (62 ∷ Int))) far (-5), tileAt 0 0 0, tileAt 0 0 1]
+        request = [CellReplacement t observed final | (t, (observed, final)) ← zip tiles [(Air, widest), (mixed, Air), (full 2, mixed)]]
+        lanes = [BS.replicate 8 0, BS.concat (replicate 4 (BS.pack [0xFF, 0xFF])), BS.pack [0x10, 0x02, 0, 0, 0xFF, 0xFF, 0, 1], BS.replicate 8 0, BS.concat (replicate 4 (BS.pack [0, 2])), BS.pack [0x10, 0x02, 0, 0, 0xFF, 0xFF, 0, 1]]
+        requestBytes' = BS.concat ([BS.singleton 3] <> concat [[bias x, bias y, bias z, BS.concat (take 2 (drop (2 * i) lanes))] | (i, (x, y, z)) ← zip [0 ..] [(-(2 ^ (62 ∷ Int)), far, -5), (0, 0, 0), (0, 0, 1)]])
+        base = Authority (ArenaId 1) (Revision 9) (Revision 4) (Revision maxBound)
+        control = FunctionControl base request 15 0xA1B2C3D4 (-77) True (WritingOutput 14)
+        controlBytes' = BS.concat [be64' 1, be64' 9, be64' 4, be64' maxBound, requestBytes', BS.pack [3, 15], le32' 0xA1B2C3D4, bias (-77), BS.pack [1, 1, 14]]
+        padded = BS.append controlBytes' (BS.replicate 22 0)
+        page es = Page TreeWork 0 (PageNo 0) (Leaf es)
+        read' = decodeFunctionControl palette
+        pocket = PocketNode (PocketId (RegionCoord (-3) 7 (-1)) 31 2 15)
+        born = BornNode (Revision 3) (tileAt 1 2 3)
+        region = RegionCoord (-3) 7 (-1)
+    it "writes a widest request and its control record as documented, and reads both back at every place the work can be" $ do
+      (BS.length requestBytes', BS.length controlBytes', functionControlBytes, functionFragments * 64) `shouldBe` (121, 170, 170, 192)
+      packFunctionRequest palette request `shouldBe` Just requestBytes'
+      encodeFunctionControl palette control `shouldBe` Just [(BS.cons 11 (be64' (fromIntegral i)), BS.take 64 (BS.drop (64 * i) padded)) | i ← [0 .. 2]]
+      forM_ ([ClearingRun 0, ClearingRun 14, WritingOutput 0, FunctionComplete]) $ \stage →
+        (read' . BS.concat . map snd =<< encodeFunctionControl palette control {functionStage = stage}) `shouldBe` Just control {functionStage = stage}
+      -- one fill apart is another request, and another control record
+      let other = [e {replaceFinal = if replaceFinal e == widest then corners [(c, material 4095, PartialCorner (if c == NorthWest then 14 else 15)) | c ← [NorthWest, NorthEast, SouthEast, SouthWest]] else replaceFinal e} | e ← request]
+      (packFunctionRequest palette other /= Just requestBytes', (BS.length <$> packFunctionRequest palette other)) `shouldBe` (True, Just 121)
+    it "writes no request of another number of tiles, of one tile twice, out of tile order, or of a cell the palette does not assign" $ do
+      let strange = CornerSolid (either (error . show) id (mkMaterialId "ice")) (either (error . show) id (mkCornerMask 15))
+      map (packFunctionRequest palette) [[], take 2 request, cycle request, request <> take 1 request, reverse request, take 2 request <> drop 1 (take 2 request), [e {replaceFinal = strange} | e ← request]] `shouldBe` replicate 7 Nothing
+    it "refuses a control record whose bytes no writer makes" $ do
+      let at i bs = setBytes i bs padded
+          refused =
+            [ ("two tiles" ∷ String, at 32 (BS.singleton 2))
+            , ("one tile twice", at 73 (BS.take 24 (BS.drop 33 padded)))
+            , ("a fill with no material", at 57 (be64' 0x1000))
+            , ("a count of changed cells that is not the request's", at 153 (BS.singleton 2))
+            , ("no output", at 154 (BS.singleton 0))
+            , ("sixteen outputs", at 154 (BS.singleton 16))
+            , ("a flag of two", at 167 (BS.singleton 2))
+            , ("another stage", at 168 (BS.singleton 3))
+            , ("a place past the outputs", at 154 (BS.singleton 14))
+            , ("complete at a place", at 168 (BS.singleton 2))
+            , ("padding", at 191 (BS.singleton 1))
+            , ("a fragment short", BS.take 128 padded)
+            , ("a fragment over", padded <> BS.replicate 64 0)
+            ]
+      read' padded `shouldBe` Just control
+      [what | (what, bs) ← refused, read' bs /= Nothing] `shouldBe` []
+    it "writes every kind of output under its own tree's key, a deletion apart from every record, and refuses the kinds function ground has none of" $ do
+      let under tree k = BS.concat [BS.pack [12, tree], k]
+          key = runKey 3 (-4) 5
+          run = RecRunWith 6 (RunValue (BodyExact widest) (Just pocket))
+          runBytes = BS.concat [bias 6, BS.singleton 4, BS.replicate 8 0xFF, BS.singleton 5, bias (-3), bias 7, bias (-1), BS.pack [31, 2, 15], BS.replicate 24 0]
+          link tag' = BS.concat [BS.singleton tag', bias (-3), bias 7, bias (-1), BS.replicate 27 0]
+          outputs =
+            [ (OutputRecord key (Just run), (under 0 (encodeKey key), BS.cons 1 runBytes))
+            , (OutputRecord key Nothing, (under 0 (encodeKey key), BS.replicate 4 0))
+            , (OutputRecord (KeyLink born) (Just (RecChild pocket)), (under 1 (encodeKey (KeyLink born)), BS.cons 1 (encodeValue cells (RecChild pocket))))
+            , (OutputRecord (KeyProcessed region) Nothing, (under 1 (link 6), BS.replicate 4 0))
+            , (OutputRecord (KeyWanted region) (Just RecWanted), (under 1 (link 7), BS.pack [1, 0]))
+            , (OutputMark region, (under 1 (markK (-3) 7 (-1)), BS.singleton 1))
+            , (OutputRecord (KeyTodo 9) (Just (todoRec 1 2 3 1)), (under 2 (be64' 9), BS.concat [BS.singleton 1, bias 1, bias 2, bias 3, BS.singleton 1]))
+            ]
+      forM_ outputs $ \(output, (k, v)) → do
+        (output, encodeFunctionOutput cells output) `shouldBe` (output, Just (k, v))
+        (output, decodeFunctionOutput cells k v) `shouldBe` (output, Just output)
+        (output, BS.length k <= maxKeyBytes, BS.length v <= maxValueBytes) `shouldBe` (output, True, True)
+      let area = KeyArea (tileAt 0 0 0)
+          bad =
+            [ (under 0 (link 6), BS.replicate 4 0) -- a chunk's key in the runs
+            , (under 3 (encodeKey area), BS.replicate 4 0) -- a closure's area
+            , (under 1 (encodeKey (KeyLink srcNodeWith)), BS.replicate 4 0) -- a recipe's void
+            , (under 2 (BS.take 7 (be64' 9)), BS.replicate 4 0)
+            , (under 1 (markK (-3) 7 (-1)), BS.replicate 4 0) -- a mark deleted
+            , (under 1 (markK (-3) 7 (-1)), BS.pack [1, 0]) -- a mark that says something
+            , (under 0 (encodeKey key), BS.cons 2 runBytes)
+            , (under 0 (encodeKey key), BS.append runBytes (BS.singleton 0))
+            , (under 0 (encodeKey key), BS.cons 1 (setBytes 9 (BS.pack [0x10, 0]) runBytes)) -- a fill with no material
+            , (under 0 (encodeKey key), BS.singleton 0)
+            ]
+      [(k, v) | (k, v) ← bad, decodeFunctionOutput cells k v /= Nothing] `shouldBe` []
+      map (encodeFunctionOutput cells) [OutputRecord area Nothing, OutputRecord (KeyLink srcNodeWith) Nothing, OutputRecord key (Just (RecRun 5))] `shouldBe` replicate 3 Nothing
+    it "is read from a page of a store that takes exact corner contents alone: in any other its keys and entries are malformed" $ do
+      let entry' output = maybe (error "no entry") id (encodeFunctionOutput cells output)
+          es = maybe (error "no control record") id (encodeFunctionControl palette control) <> [entry' (OutputRecord (runKey 3 (-4) 5) Nothing), entry' (OutputMark region)]
+          pageOf ident tree = encodePage ident tree >>= decodePage ident total (PageNo 0)
+          bytesOf = either (error . show) id (encodePage identOpen (page es))
+          inner k = buildPage 1 7 0 2 (treeCode TreeWork) 1 1 (BS.concat [BS.singleton (fromIntegral (BS.length k)), k, le64' 9, le32' 0])
+      pageOf identOpen (page es) `shouldBe` Right (page es)
+      decodePage identOpen {siExactCorners = RefuseExactCorners} total (PageNo 0) bytesOf `shouldBe` Left MalformedValue
+      [either (const False) (const True) (decodePage ident total (PageNo 0) (inner k)) | ident ← [identOpen, identOpen {siExactCorners = RefuseExactCorners}], (k, _) ← es] `shouldBe` replicate 5 True <> replicate 5 False
+      -- one page at a time, a fragment's padding is still checked, and a fragment twice is a page out of order
+      let raw entries' = decodePage identOpen total (PageNo 0) (buildPage 1 7 0 1 (treeCode TreeWork) 0 (length entries') (leafPayload entries'))
+          fragments = take 3 es
+      raw fragments `shouldBe` Right (page fragments)
+      raw [(k, if i == 2 then setBytes 63 (BS.singleton 1) v else v) | (i, (k, v)) ← zip [0 ∷ Int ..] fragments] `shouldBe` Left MalformedValue
+      raw (take 1 fragments <> fragments) `shouldBe` Left KeyOrder
   describe "a run being rebuilt" $
     it "is refused in a control record when it is exact air, as in a committed run, while a request for air is read" $ do
       let solid = BodyExact (CornerSolid (either (error . show) id (mkMaterialId "m1")) (either (error . show) id (mkCornerMask 15)))

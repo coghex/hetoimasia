@@ -243,7 +243,7 @@ leafPage ∷ Word8 → (ByteString, ByteString) → ByteString
 leafPage tree (k, v) =
   let payload = BS.concat [BS.pack [fromIntegral (BS.length k), fromIntegral (BS.length v)], k, v]
       used = 40 + BS.length payload
-      header = BS.concat [BC.pack "HTRP", le16' 7, BS.pack [1, tree], le64' 1, le64' 7, le64' 5, BS.pack [0, 0], le16' 1, le16' (fromIntegral used), le16' 0]
+      header = BS.concat [BC.pack "HTRP", le16' 8, BS.pack [1, tree], le64' 1, le64' 7, le64' 5, BS.pack [0, 0], le16' 1, le16' (fromIntegral used), le16' 0]
       unsealed = BS.concat [header, payload, BS.replicate (4092 - used) 0]
    in BS.append unsealed (le32' (refCrc32c unsealed))
 
