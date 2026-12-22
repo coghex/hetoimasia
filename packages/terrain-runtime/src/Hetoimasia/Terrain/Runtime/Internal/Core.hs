@@ -1864,6 +1864,8 @@ decide editStep svc st rid = \case
               Conflict → fixed lid ls aid CConflicted
               InFlight → pure full
               fresh → case (resolved, packed) of
+                -- an arena that takes two cells takes no third, whatever is free: said before its ground judges the cells
+                _ | length entries > receiptSlotEntries, not (takesThree arena) → pure (Left (ShortRefused (RefusedInvalid "a replacement of three cells needs an arena over a function that was opened to accept exact corner contents")))
                 (Just _, Just request)
                   -- each cell whose shape changes needs a pending obligation: more of them than the limit holds can never fit
                   | shapeChanges > obligationLimit → pure (Left (busyWhy (R.Invalid (R.EditTooLarge shapeChanges (fromIntegral obligationLimit)))))
@@ -1891,12 +1893,11 @@ decide editStep svc st rid = \case
            in editCommand lease tile precondition (CNarrow tile observed target precondition)
   where
     config = serviceConfig svc
-    -- WHY A REPLACEMENT OF THREE CELLS CAN NEVER BE ADMITTED HERE, whatever is free: an arena that takes two, a retained bank that could
-    -- not hold its record and receipt with nothing else in it, and what the model finds invalid from every state (a cell outside the
-    -- extent, more cells than its ceilings hold with their chunks or without), asked of the model's own step, which is not kept.
+    -- WHY A REPLACEMENT OF THREE CELLS CAN NEVER BE ADMITTED TO AN ARENA THAT TAKES THREE, whatever is free: what the model finds invalid from
+    -- every state (a cell outside the extent, more cells than its ceilings hold with their chunks or without), asked of the model's own step,
+    -- which is not kept; and a retained bank that could not hold its record and receipt with nothing else in it.
     wideRefusal aid arena request
       | not (packedWide request) = Nothing
-      | not (takesThree arena) = Just (ShortRefused (RefusedInvalid "a replacement of three cells needs an arena over a function that was opened to accept exact corner contents"))
       | Left (R.Invalid why) ← modelAnswer = Just (busyWhy (R.Invalid why))
       | not (fundsThree config) = Just (busyWhy (R.Invalid (R.EditTooLarge (length (packedTiles request)) (fromIntegral receiptSlotEntries))))
       | otherwise = Nothing
