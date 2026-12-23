@@ -207,7 +207,7 @@ groundBelow level =
   withGenerated
     GeneratorSpec
       { genMaterialName = materialName
-      , genBelowMaterial = Stone
+      , genBelow = BelowBlock Stone
       , genLowest = level
       , genHighest = level
       , genSkyLevel = const level

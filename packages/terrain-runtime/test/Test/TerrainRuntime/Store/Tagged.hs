@@ -13,7 +13,7 @@ import Hetoimasia.Terrain.Cell (Column, mkZRange)
 import Hetoimasia.Terrain.Changes (ChangeLimits (..), Changes, Replacement (..), changesFromReplacements, emptyChanges, narrowedCell)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord)
 import Hetoimasia.Terrain.Discovery
-import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..))
+import Hetoimasia.Terrain.Generated (Below (..), GeneratedShape (..), GeneratorSpec (..), Stretch (..))
 import Hetoimasia.Terrain.Shape (CornerMask, mkCornerMask)
 import Hetoimasia.Terrain.Residency (ArenaId (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo (..), StoreIdentity (..), TreeId (..), maxTxnPages)
@@ -40,7 +40,7 @@ tagged = groundScene "tagged" levels [(x, y, z) | (x, y) ← [(0, 0), (-1, 0), (
         { genMaterialName = \case
             Stone → "stone"
             Slab → "slab"
-        , genBelowMaterial = Stone
+        , genBelow = BelowBlock Stone
         , genLowest = 0
         , genHighest = taggedTop
         , genSkyLevel = const taggedTop

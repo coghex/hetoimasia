@@ -26,7 +26,7 @@ import Data.Word (Word64, Word8)
 import Hetoimasia.Terrain.Cell (Column (..))
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord (..), axisValue)
 import Hetoimasia.Terrain.Discovery
-import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..), packChunk, withGenerated)
+import Hetoimasia.Terrain.Generated (Below (..), GeneratedShape (..), GeneratorSpec (..), Stretch (..), packChunk, withGenerated)
 import Hetoimasia.Terrain.Pockets (PocketId (..))
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
@@ -79,7 +79,7 @@ caveSpec ∷ GeneratorSpec ()
 caveSpec =
   GeneratorSpec
     { genMaterialName = const "stone"
-    , genBelowMaterial = ()
+    , genBelow = BelowBlock ()
     , genLowest = 0
     , genHighest = 160
     , genSkyLevel = \(Column x y) → skyOf (toInteger (axisValue x)) (toInteger (axisValue y))

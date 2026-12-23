@@ -4,9 +4,10 @@
 -- == Classes of cells
 --
 -- The stated levels and the sky-level function alone class every cell of a function source, with no chunk. A cell at or above its
--- column's sky level is __open sky__ (air); a cell below the lowest level is the __named full block__; every other cell is
--- __covered__, and the chunk function decides what it holds. The bounds apply first: a cell at or above the highest level is
--- open sky, and a column whose sky level is outside the stated levels is covered between them, for this analysis alone.
+-- column's sky level is __open sky__ (air); a cell below the lowest level is what the source states there, the __named full
+-- block__ or air of the __space below__ ('InSpaceBelow'); every other cell is __covered__, and the chunk function decides what
+-- it holds. The bounds apply first: a cell at or above the highest level is open sky, and a column whose sky level is outside
+-- the stated levels is covered between them, for this analysis alone.
 --
 -- == Pockets
 --
@@ -14,8 +15,8 @@
 -- surface of a slope cell, none of a full block. A slope cell's empty space is covered air exactly as an air cell's is. Two
 -- covered cells' empty spaces are in the same __pocket__ exactly when a chain of face-neighbouring covered cells of the chunk joins
 -- them, each consecutive pair's portals overlapping over positive area as that module defines; contact along an edge or at a
--- point never connects, and nothing is decided here for a shape. Spaces that connect only through open sky, or only through
--- another chunk, are separate pockets.
+-- point never connects, and nothing is decided here for a shape. Spaces that connect only through open sky, only through
+-- another chunk, or only through the space below the lowest level, are separate pockets.
 --
 -- == What the answer gives
 --
@@ -47,6 +48,7 @@
 --
 -- * an open-sky cell gives sky contact and no opening;
 -- * the named full block below the lowest level, and a column outside the supported columns, give neither;
+-- * the space below gives an opening on the bottom, at the lowest level, also where that level lies inside the chunk;
 -- * a column whose sky level is outside the stated levels counts as covered between the stated levels, so it gives an opening and
 --   never sky contact. Its own chunk never packs.
 --

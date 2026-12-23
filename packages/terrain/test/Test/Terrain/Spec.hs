@@ -9,6 +9,7 @@ import qualified Test.Terrain.CornerAdmission as CornerAdmission
 import qualified Test.Terrain.Discovery as Discovery
 import qualified Test.Terrain.DiscoveryNarrowing as DiscoveryNarrowing
 import qualified Test.Terrain.DiscoveryFunction as DiscoveryFunction
+import qualified Test.Terrain.DiscoveryBelow as DiscoveryBelow
 import qualified Test.Terrain.DiscoveryChunks as DiscoveryChunks
 import qualified Test.Terrain.DiscoveryReveal as DiscoveryReveal
 import qualified Test.Terrain.DiscoveryReplacement as DiscoveryReplacement
@@ -61,6 +62,7 @@ spec = describe "Terrain" $ do
   DiscoveryFunction.spec
   DiscoveryChunks.spec
   DiscoveryReveal.spec
+  DiscoveryBelow.spec
   Resident.spec
   Residency.spec
   ResidencyCycle.spec

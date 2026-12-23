@@ -32,6 +32,7 @@ module Hetoimasia.Terrain.Internal.Generated
   , Stretch (..)
 
     -- * The made source
+  , Below (..)
   , GeneratorSpec (..)
   , GeneratedError (..)
   , GeneratedSource
@@ -41,6 +42,8 @@ module Hetoimasia.Terrain.Internal.Generated
   , generatedLowest
   , generatedHighest
   , generatedSky
+  , statesAir
+  , whollyBelow
 
     -- * Packed chunks
   , PackedChunk
@@ -165,14 +168,23 @@ data Stretch m
 -- ---------------------------------------------------------------------------
 -- The made source
 
+-- | What every untouched cell below a source's lowest level is.
+data Below m
+  = -- | This material, as a full block.
+    BelowBlock m
+  | -- | Air. It is one space, hidden until something known reaches it ("Hetoimasia.Terrain.Discovery").
+    BelowAir
+  deriving stock (Eq, Functor, Show)
+
 -- | What a caller supplies to make a function source over its own material type @m@.
 data GeneratorSpec m = GeneratorSpec
   { genMaterialName ∷ m → String
   -- ^ One total mapping from the material type to material identifiers, which the identifier rules of a recipe's materials govern.
-  , genBelowMaterial ∷ m
-  -- ^ The one material every cell below 'genLowest' is, as a full block.
+  , genBelow ∷ Below m
+  -- ^ What every cell below 'genLowest' is: one material as a full block, or air.
   , genLowest ∷ Integer
-  -- ^ The lowest level where anything varies: below it every cell is 'genBelowMaterial'.
+  -- ^ The lowest level where anything varies: below it every cell is what 'genBelow' states. Where that is air, it is at least 32
+  -- levels above the lowest supported level, so a whole region lies below it.
   , genHighest ∷ Integer
   -- ^ The level at and above which every cell is air.
   , genSkyLevel ∷ Column → Integer
@@ -191,7 +203,7 @@ data GeneratedError
     GeneratedInvalidMaterialId !Int !MaterialIdError
   | -- | The material at this position yields an identifier an earlier one yields.
     GeneratedDuplicateMaterialId !Int String
-  | -- | The below-lowest material is not one of the type's values: its @Enum@ position is outside the declared list.
+  | -- | The material of 'BelowBlock' is not one of the type's values: its @Enum@ position is outside the declared list.
     GeneratedBelowMaterialUnlisted
   | -- | A lowest level outside the supported levels.
     GeneratedLowestOutside !Integer
@@ -199,6 +211,8 @@ data GeneratedError
     GeneratedHighestOutside !Integer
   | -- | A lowest level above the highest: both.
     GeneratedLowestAboveHighest !Integer !Integer
+  | -- | Air stated below a lowest level that is less than 32 levels above the lowest supported level.
+    GeneratedNoRoomBelow !Integer
   deriving stock (Eq, Show)
 
 -- | A chunk's stretch as the packing reads it: a material by its position in the declared list.
@@ -210,7 +224,7 @@ data GeneratedSource s = GeneratedSource
   , gsTable ∷ !(Array Int MaterialId)
   , gsBelow ∷ !Cell
   , gsBelowCode ∷ !Word16
-  -- ^ The below material's full block as a packed chunk holds it ('cellCode').
+  -- ^ What 'gsBelow' is as a packed chunk holds it: the below material's full block ('cellCode'), or 0 for air.
   , gsLowest ∷ !Int64
   , gsHighest ∷ !Int64
   , gsSky ∷ Column → Integer
@@ -239,6 +253,15 @@ generatedHighest = toInteger . gsHighest
 generatedSky ∷ GeneratedSource s → Column → Integer
 generatedSky = gsSky
 
+-- | Whether the source states air below its lowest level.
+statesAir ∷ GeneratedSource s → Bool
+statesAir g = gsBelowCode g == 0
+
+-- | Whether a region lies wholly in the air stated below the lowest level: its top is not above that level. No chunk of such a
+-- region is ever packed or asked for. Never so for a source that states a full block below.
+whollyBelow ∷ GeneratedSource s → RegionCoord → Bool
+whollyBelow g (RegionCoord _ _ rz) = statesAir g && toInteger rz * 32 + 32 <= generatedLowest g
+
 -- | Make a function source, or the first refusal, and give it to the continuation under a brand of its own: a type @s@ that
 -- the continuation cannot name, so what it makes with the source ('packChunk', 'holdChunk', 'holding') cannot be mixed with another
 -- source's. See 'mkGenerated' for the refusals.
@@ -258,17 +281,22 @@ mkGenerated spec = do
       table = listArray (0, count - 1) identifiers
       position material = fromEnum material - fromEnum (minBound ∷ m)
       listed index = index >= 0 && index < count
-  if listed (position (genBelowMaterial spec)) then pure () else Left GeneratedBelowMaterialUnlisted
+  (below, belowCode) ← case genBelow spec of
+    BelowAir → pure (Air, 0)
+    BelowBlock material
+      | listed (position material) → pure (CornerSolid (table ! position material) (keyCorner (generatedShapeKey FullBlock)), cellCode (position material) (generatedShapeKey FullBlock))
+      | otherwise → Left GeneratedBelowMaterialUnlisted
   lowest ← level axisMaxValue GeneratedLowestOutside (genLowest spec)
   -- the highest level is an exclusive endpoint: one past the top supported level leaves the top level free to hold a solid
   highest ← level (axisMaxValue + 1) GeneratedHighestOutside (genHighest spec)
   if lowest > highest then Left (GeneratedLowestAboveHighest (genLowest spec) (genHighest spec)) else pure ()
+  if belowCode == 0 && genLowest spec < axisMinValue + 32 then Left (GeneratedNoRoomBelow (genLowest spec)) else pure ()
   pure
     GeneratedSource
       { gsMaterials = identifiers
       , gsTable = table
-      , gsBelow = CornerSolid (table ! position (genBelowMaterial spec)) (keyCorner (generatedShapeKey FullBlock))
-      , gsBelowCode = cellCode (position (genBelowMaterial spec)) (generatedShapeKey FullBlock)
+      , gsBelow = below
+      , gsBelowCode = belowCode
       , gsLowest = lowest
       , gsHighest = highest
       , gsSky = genSkyLevel spec
@@ -447,12 +475,14 @@ heldRegions (Chunks held) = Map.keys held
 data ChunkFailure
   = -- | The region lies outside the supported levels or columns.
     ChunkOutsideSupported !RegionCoord
+  | -- | The region lies wholly below the lowest level, where the source states air: it has no chunk.
+    ChunkWhollyBelow !RegionCoord
   | -- | The column's stretches pass the top of the chunk.
     StretchesPastTop !Column
   | -- | The column holds a solid at or above its sky level.
     SolidAboveSky !Column
-  | -- | The column's answer contradicts the stated levels: anything but the named material as a full block below the lowest, or
-    -- a solid at or above the highest.
+  | -- | The column's answer contradicts the stated levels: anything below the lowest but what the source states there (the
+    -- named material as a full block, or air), or a solid at or above the highest.
     ContradictsLevels !Column
   | -- | The column's sky level is outside the stated levels: below the lowest or above the highest.
     SkyOutsideLevels !Column
@@ -469,12 +499,13 @@ regionSupported (RegionCoord rx ry rz) = inside 16 rx && inside 16 ry && inside 
 
 -- | Pack one chunk of a function source: call the chunk function for each of its 256 columns, in turn, and check each answer as
 -- it is read. A column fails when its sky level is outside the stated levels, when its stretches pass the top of the chunk,
--- when it holds anything but the named full block below the lowest level (the air above its last stretch included) or a solid
--- at or above the highest, and when it holds a solid at or above its sky level. The first failure is returned and no cell of the
--- chunk exists. Every value of the function's answer it visits is forced before a result returns, so an exception among them
--- surfaces at this call; it visits nothing after a failure, in the failing column or a later one.
+-- when it holds anything below the lowest level but what the source states there (the air above its last stretch included) or a
+-- solid at or above the highest, and when it holds a solid at or above its sky level. The first failure is returned and no cell
+-- of the chunk exists. Every value of the function's answer it visits is forced before a result returns, so an exception among
+-- them surfaces at this call; it visits nothing after a failure, in the failing column or a later one.
 --
--- A region outside the supported levels or columns is refused first, before either of the game's functions is demanded. The
+-- A region outside the supported levels or columns is refused first, and then one 'whollyBelow' the lowest level, before either
+-- of the game's functions is demanded. The
 -- chunk function is applied to the region once, lazily: that one application is shared by the columns, and is first demanded
 -- when packing reaches a column whose sky-level check passes, so a chunk that fails at its first column's sky level never
 -- applies it.
@@ -488,6 +519,7 @@ regionSupported (RegionCoord rx ry rz) = inside 16 rx && inside 16 ry && inside 
 packChunk ∷ GeneratedSource s → RegionCoord → Either ChunkFailure (PackedChunk s)
 packChunk g region
   | not (regionSupported region) = Left (ChunkOutsideSupported region)
+  | whollyBelow g region = Left (ChunkWhollyBelow region)
   | otherwise = runST $ do
       buffer ← newBytes bufferBytes
       walked ← packColumn g region chunkColumn buffer 0 0
@@ -512,7 +544,7 @@ packChunk g region
 -- to step (the column's index, the codes before the column and the codes written, the column's levels covered, the end of its
 -- last solid, its run starts, the code of its last run, its sky level, and the stretches still to read) and ten it reads (the
 -- buffer, the source, the region's function, the region's two columns, the chunk's base level, the stated levels, the last
--- material and the below material's code). Those nineteen values of a word each are well within the 32 words (256 bytes) of a
+-- material and the code of what lies below). Those nineteen values of a word each are well within the 32 words (256 bytes) of a
 -- load job's scratch frame, and are dead once the walk returns, before 'packChunk' finishes the chunk. A stretch is matched,
 -- written and dropped in its own step, the value the source's adapter makes of it included, so a stretch of no thickness adds
 -- nothing, however many a column holds. No list of columns, and no list, pair or boxed number for a run, is kept from one step
@@ -546,7 +578,7 @@ packColumn g (RegionCoord rx ry rz) chunkColumn buffer = column
     stretches !index !first !at !offset !solidTop !starts !previous !sky = \case
       []
         -- Air above the last stretch is implied; it is a stretch too, as far as the levels below the lowest are concerned.
-        | offset < top && level offset < lowest → failed ContradictsLevels
+        | below /= 0 && offset < top && level offset < lowest → failed ContradictsLevels
         -- the one comparison with the sky level: no solid of the column ends above it if the highest does not
         | solidTop > 0 && level solidTop > sky → failed SolidAboveSky
         | offset == top || (at > first && previous == 0) → close at starts
@@ -557,7 +589,7 @@ packColumn g (RegionCoord rx ry rz) chunkColumn buffer = column
         RawAir thickness
           | thickness > fromIntegral (top - offset) → failed StretchesPastTop
           | thickness == 0 → stretches index first at offset solidTop starts previous sky rest
-          | level offset < lowest → failed ContradictsLevels
+          | below /= 0 && level offset < lowest → failed ContradictsLevels
           | otherwise → run 0 (offset + fromIntegral thickness) solidTop rest
         RawSolid thickness position key
           | thickness > fromIntegral (top - offset) → failed StretchesPastTop
@@ -611,10 +643,11 @@ withColumnSkies ∷ [(Column, Integer)] → GeneratedSource s → GeneratedSourc
 withColumnSkies levels g = g {gsSky = \column → fromMaybe (toInteger (gsLowest g) - 1) (lookup column levels)}
 
 -- | A held source whose reads take every column's ground between the stated levels from its held chunk, and never call the
--- sky-level function: a level below the lowest is the below material, one at or above the highest is air, and every other level
--- is the chunk's. For a column whose chunk is held that is the kernel's answer, because 'packChunk' refuses a chunk with solid
--- above a column's sky level or a sky level outside the stated levels, so a packed chunk holds air at and above every column's sky
--- level. It is 'withSkyLevel' at the stated highest, for a reader with no sky level of its own, such as a load of many columns.
+-- sky-level function: a level below the lowest is what the source states there, one at or above the highest is air, and every
+-- other level is the chunk's. For a column whose chunk is held that is the kernel's answer, because 'packChunk' refuses a chunk
+-- with solid above a column's sky level or a sky level outside the stated levels, so a packed chunk holds air at and above
+-- every column's sky level. It is 'withSkyLevel' at the stated highest, for a reader with no sky level of its own, such as a
+-- load of many columns.
 chunkGround ∷ HeldSource s → HeldSource s
 chunkGround held@(HeldSource g _) = withSkyLevel (toInteger (gsHighest g)) held
 
@@ -634,8 +667,8 @@ heldGround g chunks = HeldGround (chunkGround (HeldSource g chunks))
 statedSky ∷ Integer → HeldGround → HeldGround
 statedSky sky (HeldGround held) = HeldGround (withSkyLevel sky held)
 
--- | The lowest and the highest stated level of the ground: below the first every cell is the named material, and at and above the
--- second every cell is air.
+-- | The lowest and the highest stated level of the ground: below the first every cell is what the source states there, and at and
+-- above the second every cell is air.
 heldGroundLevels ∷ HeldGround → (Integer, Integer)
 heldGroundLevels (HeldGround (HeldSource g _)) = (generatedLowest g, generatedHighest g)
 

@@ -16,7 +16,7 @@ import Hetoimasia.Terrain.Cell (Cell (..), CornerFill (..), MaterialId, maxMater
 import Hetoimasia.Terrain.Shape (Corner (..), mkCornerMask)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, decomposeTile)
 import Hetoimasia.Terrain.Discovery (Capacity (..), DiscoveryLimits, DiscoverySpec (..), minimumRetainedBytes, mkDiscoveryLimits)
-import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..))
+import Hetoimasia.Terrain.Generated (Below (..), GeneratedShape (..), GeneratorSpec (..), Stretch (..))
 import Hetoimasia.Terrain.Palette (emptyPalette, internMaterial, packCell, packedBits)
 import Hetoimasia.Terrain.Residency (ArenaId (..), LimitsSpec (..), Revision (..), modelJobs, modelRegions, regionCoord)
 import Hetoimasia.Terrain.Runtime
@@ -601,7 +601,7 @@ spec = describe "An arena's edit receipts" $ do
               { genMaterialName = \case
                   Soil → longB
                   Stone → longA
-              , genBelowMaterial = Stone
+              , genBelow = BelowBlock Stone
               , genLowest = 0
               , genHighest = 20
               , genSkyLevel = const 20

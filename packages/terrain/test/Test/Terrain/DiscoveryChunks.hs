@@ -31,6 +31,7 @@ module Test.Terrain.DiscoveryChunks
   , wantedOf
   , caves
   , padded
+  , floodKnown
   ) where
 
 import Control.Monad (forM_)

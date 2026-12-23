@@ -129,7 +129,7 @@ supportedClient =
     , ""
     , "main :: IO ()"
     , "main = do"
-    , "  let spec = GeneratorSpec (const \"stone\") () axisMinValue axisMinValue (const axisMinValue) (\\_ _ _ -> [])"
+    , "  let spec = GeneratorSpec (const \"stone\") (BelowBlock ()) axisMinValue axisMinValue (const axisMinValue) (\\_ _ _ -> [])"
     , "      ground = withGenerated spec (error . show) (\\source -> heldGround source noChunks)"
     , "      opaquePlane = either (error . show) id (buildBinaryCoverage 96 64 (ByteString.replicate (96 * 64 * 4) 255))"
     , "      opaque = either (error . show) id (fullImageView 3 opaquePlane)"

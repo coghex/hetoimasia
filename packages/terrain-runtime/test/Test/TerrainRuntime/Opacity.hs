@@ -237,7 +237,7 @@ supportedClient =
     , "      -- soil, the one material, at every level below a sky of 10, stated from level 0"
     , "      ground = GeneratorSpec"
     , "        { genMaterialName = \\() -> \"soil\""
-    , "        , genBelowMaterial = ()"
+    , "        , genBelow = BelowBlock ()"
     , "        , genLowest = 0"
     , "        , genHighest = 10"
     , "        , genSkyLevel = const 10"

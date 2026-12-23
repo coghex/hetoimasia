@@ -15,7 +15,7 @@ import Control.Monad (forM_, void)
 import Data.Text (Text)
 import Data.Word (Word8)
 import Hetoimasia.Terrain.Cell (Cell (..), CornerFill (..), MaterialId, mkCornerCell, mkMaterialId)
-import Hetoimasia.Terrain.Generated (GeneratorSpec (..), Stretch (..))
+import Hetoimasia.Terrain.Generated (Below (..), GeneratorSpec (..), Stretch (..))
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Receipt (ReceiptEntry (..), mkOperationId, mkReceiptRequest)
 import Hetoimasia.Terrain.Shape (Corner (..))
@@ -77,7 +77,7 @@ withMore spec =
     { genMaterialName = \case
         Own m → genMaterialName spec m
         Extra n → extras !! fromIntegral n
-    , genBelowMaterial = Own (genBelowMaterial spec)
+    , genBelow = Own <$> genBelow spec
     , genLowest = genLowest spec
     , genHighest = genHighest spec
     , genSkyLevel = genSkyLevel spec
@@ -104,7 +104,7 @@ manyMaterials ∷ GeneratorSpec Many
 manyMaterials =
   GeneratorSpec
     { genMaterialName = manyName
-    , genBelowMaterial = minBound
+    , genBelow = BelowBlock minBound
     , genLowest = genLowest groundSpec
     , genHighest = genHighest groundSpec
     , genSkyLevel = genSkyLevel groundSpec

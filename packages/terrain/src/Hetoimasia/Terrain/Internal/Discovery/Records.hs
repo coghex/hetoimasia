@@ -128,8 +128,9 @@ import Hetoimasia.Terrain.Residency (ArenaId, Revision)
 -- Over a function source ("Hetoimasia.Terrain.Generated") the void of an untouched cell is in one of
 -- two spaces that take the place of a source component. A covered cell's void is in its chunk's
 -- pocket ('PocketNode', named by the pocket's 'PocketId'), and a pocket with no record is known
--- exactly when it touches open sky. A cell at or above its column's sky level is open sky
--- ('SkyNode'): one space, known from the start, which no record ever names and nothing is joined to.
+-- exactly when it touches open sky. Every void below the lowest level of a source that states air there is one space, which has
+-- the name of a pocket ('spaceBelow') and is unknown until something known reaches it. A cell at or above its column's sky
+-- level is open sky ('SkyNode'): one space, known from the start, which no record ever names and nothing is joined to.
 data Node
   = SrcNode !ComponentKey
   | RunNode !Column !Int64
@@ -360,7 +361,8 @@ faceBits = foldl' (\mask face → mask .|. faceBit face) 0
 -- * while a face is compared, the position lies within that face's cells (512 on a wall, 256 on the top or bottom), since two
 --   pockets that connect across a face share one of its cells and a cell holds one pocket a side;
 -- * once no face is left it settles, and the position lies below 256 for each face it settles, since each pocket it settles
---   opens on one of those faces; with no face left and none to settle it would have been retired.
+--   opens on one of those faces, and open sky that meets the space below takes the place of one; with no face left and none to
+--   settle it would have been retired.
 --
 -- Replay, the update and 'queryObligation' all hold an obligation to it; one that is not is malformed.
 chunkTodoPlausible ∷ ChunkTodo → Bool
