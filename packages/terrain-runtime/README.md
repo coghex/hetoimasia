@@ -119,8 +119,7 @@ every refusal. It checks, in order, the first failure deciding:
 
 1. before admission, with no function of the game: the options' allowance, and a chunk figure (`limitChunkBytes`) below `maxPackedChunkBytes`
    (`RefusedInvalid`);
-2. on the caller's thread, the specification, in `withGenerated`'s own order (a valid one that states air below its lowest level is refused for now,
-   `RefusedInvalid`), then its definition bytes against `configSourceLimits`
+2. on the caller's thread, the specification, in `withGenerated`'s own order, then its definition bytes against `configSourceLimits`
    (`definitionHeaderBytes` once and, per declared material, `materialRecordBytes` and its identifier's UTF-8 bytes);
 3. at admission: closure, identity exhaustion, then a refused, throwing or oversized specification settled at once before the name is looked at; a
    valid one meets the client, the name's form, a name in use and the caps.
@@ -160,14 +159,15 @@ every chunk it named is held.
 **Surface reads.** `surfaceAt` answers what the kernel's `highestOccupied` answers, with the answer type it has over a recipe.
 
 * *The sky level* is asked as for any read's own column, and only when the stated lowest level is below the highest; over equal levels neither
-  function is called. Before it is asked, a column outside the extent, a level under the lowest outside it, a range limit below one with such a level,
-  and the model's decision on that one tile (its step not kept) are decided: whatever refuses the tile refuses every demand the level could give.
-* *The whole demand is stated at admission*: that of a column read of its column from the level under the stated lowest, where the column has one, up
-  to the level under its sky level (or under the highest, if lower). It is admitted or refused at once, as that column read's would be:
-  `RefusedInvalid` over the range limit, the regions a query may name or the extent, `RefusedBusy` without room. Once admitted the read asks for no
-  more capacity.
-* *An empty demand* (no level under the lowest and a sky level at the lowest) takes its command slot and its place in the arena's order, submits
-  nothing to the model, whatever the caps, and settles with no cell unless a solid was placed above its sky level.
+  function is called. Before it is asked, a column outside the extent and the room for the read's record are decided, and, where the read demands the
+  level under the lowest, that level outside the extent, a range limit below one and the model's decision on that one tile (its step not kept):
+  whatever refuses the tile refuses every demand the level could give.
+* *The whole demand is stated at admission*: that of a column read of its column from the level under the stated lowest up to the level under its sky
+  level (or under the highest, if lower). It starts at the lowest level itself where the source states air below it, or where that is the lowest
+  supported level. It is admitted or refused at once, as that column read's would be: `RefusedInvalid` over the range limit, the regions a query may
+  name or the extent, `RefusedBusy` without room. Once admitted the read asks for no more capacity.
+* *An empty demand* (no level under the lowest demanded and a sky level at the lowest) takes its command slot and its place in the arena's order,
+  submits nothing to the model, whatever the caps, and settles with no cell unless a solid was placed above its sky level or in air stated below.
 * *At and above the sky level*, first and for every read: the ground there is air, so a solid cell is a stored change, read from the stored changes
   alone under the read's own charge, asking the model for no region, chunk, job or room. The first read finds the column's last run; while that ends
   above the sky level, it reads at most a region's height of levels at a time from the top down, each read stepping over a gap no run covers. The
@@ -176,12 +176,17 @@ every chunk it named is held.
 * *The walk* then goes from the top down, one region's levels a step, each once that region's part of the demand is resident, and stops at the first
   solid cell without waiting for the regions below. It gives up the rest of its demand in one transaction, admitted again for its answer's tile alone;
   jobs no interest needs end as any such job does, a dispatched one when its call ends.
-* *Below the stated lowest* only a stored change can differ from the named material. A walk that finds no solid cell down to the level under the
-  lowest reads on down through the stored changes alone, as above the sky level, a run of removed cells crossed in one step. It answers the highest
-  solid cell the stored changes leave there, giving up its demand, or no cell where none is left down to the lowest supported level. A walk that finds
-  no cell answers the named material under the lowest, or no cell where the column has no such level, with the demand it holds.
+* *Below the stated lowest, over a full block,* only a stored change can differ from the named material. A walk that finds no solid cell down to the
+  level under the lowest reads on down through the stored changes alone, as above the sky level, a run of removed cells crossed in one step. It
+  answers the highest solid cell the stored changes leave there, giving up its demand, or no cell where none is left down to the lowest supported
+  level. A walk that finds no cell answers the named material under the lowest, or no cell where the column has no such level, with the demand it
+  holds.
+* *Below the stated lowest, over air,* a solid cell is a stored change, as above the sky level. A read that found no solid cell down to the lowest
+  level looks below it, down to the lowest supported level, as it looks above the sky level: the stored changes alone, at most a region's height a
+  read, stepping over gaps, with nothing asked of the model and no part for the extent. It answers the highest solid cell there, giving up its demand,
+  or no cell, with the demand it holds.
 * Until it stops the read fails exactly when the model names it among a failed job's owners. A commit that supersedes it starts it over: it is
-  admitted again with the whole demand of its first admission and walks again from the top.
+  admitted again with the whole demand of its first admission, an empty one included, and reads again from the top.
 
 **Knowledge reads.** `knowledgeAt` answers one evaluation of the kernel's `queryCell` at one committed version, with the answer type it has over a
 recipe and the revisions it was read at. Its sky levels are those of its tile's column and of the four beside it, each where it lies in the supported
