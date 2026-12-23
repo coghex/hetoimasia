@@ -1306,7 +1306,9 @@ inSpaceBelow source (TileCoord _ _ z) = statesAir source && toInteger (axisValue
 
 -- | Refuse a region that lies wholly in the space below: it has no chunk, so a record that leads to one is damaged, which replay,
 -- having no source, cannot tell. It stands where every such path passes: where a chunk's ground is looked up ('suppliedChunk'),
--- where a want is written ('wantChunk') and where one is read for a caller ('queryChunk', 'queryWanted').
+-- where a want is written ('wantChunk'), where a visit takes up an ask ('visitMember') and where a chunk's record is read for a
+-- caller ('queryChunk', 'queryWanted'). A record that only names such a region and leads to no chunk, such as a stored root, is
+-- not looked for.
 refuseBelow ∷ RegionCoord → M ()
 refuseBelow region =
   askEnv >>= \env → case envGround env of
@@ -2708,8 +2710,9 @@ wantChunk across = do
 -- each chunk it asks for that is neither recorded as processed nor wanted made wanted, and loses its asks, staying first; a
 -- member with none is taken off the list, losing its next, and the obligation names the member that followed it, or is retired
 -- when none is left and its own work is finished. It reads no ground. It checks its member alone: a link record of a node kind
--- a function source has, in a known class, with an ask only on a pocket and never on the space below. It never advances
--- knowledge.
+-- a function source has, in a known class, with an ask only on a pocket. An ask of a pocket whose region has no chunk, the space
+-- below among them, and an ask for such a region are refused before any record of the chunk asked for is read ('refuseBelow').
+-- It never advances knowledge.
 visitMember ∷ Header → Word64 → Own → Node → M (Header, Bool, EdgeResult)
 visitMember hdr seqNo own member = netRetained $ do
   unless (ownPlausible own) (corrupt (MalformedRecord (KeyTodo seqNo)))
@@ -2717,15 +2720,13 @@ visitMember hdr seqNo own member = netRetained $ do
   (link, ring) ← getRec (KeyLink member) >>= maybe malformed pure . (>>= linkOf)
   (_, root) ← findRoot member
   unless (rootKnown root) malformed
-  -- the space below asks for nothing; the region above its name can be one that has a chunk, so the ask itself is refused
-  ground ← envGround <$> askEnv
-  case ground of
-    FunctionGround source _ _ | statesAir source && member == PocketNode spaceBelow && ringAsk ring /= 0 → malformed
-    _ → pure ()
   case member of
     PocketNode pid | ringAsk ring /= 0 → do
+      -- the region above one with no chunk can have a chunk, so the pocket that asks is tested as well as what it asks for
+      refuseBelow (pocketRegion pid)
       forM_ [(askUp, TopFace), (askDown, BottomFace)] $ \(bit, face) → when (ringAsk ring .&. bit /= 0) $ do
         across ← maybe malformed pure (chunkAcross face (pocketRegion pid))
+        refuseBelow across
         getRec (KeyProcessed across) >>= \case
           Just (RecProcessed _) → pure ()
           Just _ → corrupt (MalformedRecord (KeyProcessed across))
@@ -3910,11 +3911,12 @@ data ChunkState
     ChunkProcessed
   deriving stock (Eq, Show)
 
--- | Whether a chunk is wanted, recorded as processed, or neither.
+-- | Whether a chunk is wanted, recorded as processed, or neither. A record of either kind for a region that has no chunk is refused
+-- ('refuseBelow').
 queryChunk ∷ Env → Provider → RegionCoord → Observed ChunkState
 queryChunk env prov region = runQuery env prov $
   getRec (KeyProcessed region) >>= \case
-    Just (RecProcessed _) → pure ChunkProcessed
+    Just (RecProcessed _) → ChunkProcessed <$ refuseBelow region
     Just _ → corrupt (MalformedRecord (KeyProcessed region))
     Nothing →
       getRec (KeyWanted region) >>= \case

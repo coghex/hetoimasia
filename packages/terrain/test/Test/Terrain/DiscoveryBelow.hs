@@ -177,7 +177,8 @@ recordsSpec = describe "records and replay" $ do
         history todos records = must (retainedFromRecords (hdr fresh) {hReplaced = True, hTail = todos, hBytes = sum [entryBytes k v | (k, v) ← records]} records)
         stepped over r = either Just (const Nothing) (stepDiscovery over (hdr r) (prov r) (allowed over))
         -- a known pocket that owes the ask given, on the list of an obligation whose own work is done
-        asking pid ask faces = history 1 [(KeyLink (PocketNode pid), RecLink (LinkRoot (Root 1 True)) (Ring Nothing ask)), (KeyTodo 0, RecOwed OwnDone (PocketNode pid)), (KeyProcessed (pocketRegion pid), RecProcessed faces)]
+        asking pid ask faces = askingWith [] pid ask faces
+        askingWith more pid ask faces = history 1 $ more <> [(KeyLink (PocketNode pid), RecLink (LinkRoot (Root 1 True)) (Ring Nothing ask)), (KeyTodo 0, RecOwed OwnDone (PocketNode pid)), (KeyProcessed (pocketRegion pid), RecProcessed faces)]
         top = 0x01
         settlingTop = 0x40
         bottom = 0x20
@@ -188,13 +189,19 @@ recordsSpec = describe "records and replay" $ do
     observedValue (queryWanted env (prov wanting) Nothing 1) `shouldBe` Left (Inconsistent noChunk)
     stateOf env wanting under `shouldBe` Left (Inconsistent noChunk)
     stateOf env fresh under `shouldBe` Right ChunkUnrecorded
+    -- a processed record of a region that has no chunk: refused where it is read, and hiding no ask for that region
+    let processedUnder = (KeyProcessed (regionAt under), RecProcessed top)
+    stateOf env (history 0 [processedUnder]) under `shouldBe` Left (Inconsistent noChunk)
+    stepped env (askingWith [processedUnder] (PocketId (regionAt hollows) 0 4 4) askDown bottom) `shouldBe` Just (Corrupt noChunk)
+    -- an ask of a pocket that cannot exist, for the chunk above it, which can
+    stepped env (asking (PocketId (regionAt under) 0 4 4) askUp top) `shouldBe` Just (Corrupt noChunk)
     stepped env settling `shouldBe` Just (Corrupt noChunk)
     voidAt env naming (3, 3, 5) `shouldBe` Left (Inconsistent noChunk)
     staged env under fresh `shouldBe` Left (Corrupt noChunk)
     -- an ask on the space itself, where the region above its name holds the lowest level and so has a chunk
     let lowest = axisMinValue + 32
         space = PocketId (regionAt (axisMinValue `div` 16, axisMinValue `div` 16, axisMinValue `div` 32)) 0 0 0
-    stepped (envsOf (plate lowest) []) (asking space askUp top) `shouldBe` Just (Corrupt (MalformedRecord (KeyLink (PocketNode space))))
+    stepped (envsOf (plate lowest) []) (asking space askUp top) `shouldBe` Just (Corrupt (NoChunkBelow (pocketRegion space)))
   it "leaves the reserved name to an ordinary cave over a full block, which a dig makes known" $ do
     let corner = (axisMinValue, axisMinValue, axisMinValue)
         (x, y, z) = corner
