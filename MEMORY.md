@@ -23,13 +23,11 @@ checks merged work and changed issues against it and resumes from
   `terrain-render-2d`, `terrain-render-2d-vulkan`). The game-side terrain work
   of epic #636 (views, the authored arena) moved to the consumer project on
   2026-11-23; its designs are in [removed records](docs/removed_records.md).
-  The [world-generation split](docs/designs/world_generation_split_design.md)
-  (epic #841) is delivered except deferred WGS-45: a game supplies its ground as
-  a function, the engine generates chunks on workers and keeps edits and
-  discovery on top, and the recipe is frozen for playtests (D-8). Owner
-  2026-12-19: game rules use simulation-tick knowledge only; camera-loaded
-  terrain is display only. Owner 2026-12-20: cave knowledge is equal for the
-  same successfully staged chunks (D-13).
+  World generation (epic #841) is delivered: a game's function plus stored edits
+  is the ground, and the recipe is frozen for playtests
+  ([foundation design](docs/engine_foundation_design.md),
+  [function arenas](packages/terrain-runtime/README.md#function-arenas)). Owner
+  2026-12-19: game rules use simulation-tick knowledge only.
 - Rendering: the [2D renderer design](docs/removed_records.md) is delivered.
   #446 closed 2026-11-24 without a consumer; #868 delivered the narrower
   `copyTargetToTexture`. [GPU backend contract](docs/gpu_backend.md);
