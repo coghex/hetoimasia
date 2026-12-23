@@ -80,9 +80,9 @@ plateSpec = describe "under a plate" $
   forM_ lowestLevels $ \lowest →
     it ("stays hidden with the hollows open to it until a far dig, and then all of it is known, whatever was staged first, with the lowest level at " <> show lowest) $ do
       let env = envsOf (plate lowest) [hollows, holed]
-          before = processAll env [hollows, holed] fresh
+          untouched = processAll env [hollows, holed] fresh
           afterwards =
-            [ digThrough env lowest before
+            [ digThrough env lowest untouched
             , processAll env [hollows] (digThrough env lowest (processAll env [holed] fresh))
             ]
           content dig c@(x, y, z)
@@ -99,8 +99,8 @@ plateSpec = describe "under a plate" $
             where
               expected = floodKnown (plateSky lowest) (content dig) window
           rampCell = (12, 12, lowest)
-      wrong [] before `shouldBe` []
-      voidAt env before deepest `shouldBe` Right VoidUnknown
+      wrong [] untouched `shouldBe` []
+      voidAt env untouched deepest `shouldBe` Right VoidUnknown
       -- a staging that lacked its chunk leaves nothing behind, so trying it again is staging it for the first time
       staged (envsOf (plate lowest) [holed]) hollows fresh `shouldBe` Right (ChunkSuspended (LookupChunk (regionAt hollows)))
       forM_ afterwards $ \r → do
@@ -131,7 +131,7 @@ voidsSpec = describe "voids made below" $
   forM_ ways $ \(way, open) →
     it ("makes a block closed in by its six neighbours part of the space, opened by " <> way) $ do
       let env = envsOf (plate 0) [hollows, holed]
-          placeAll r = foldl' (\acc c → drain env (replacing env Air stone15 c acc)) r (middle : around)
+          placeAll r = foldl' (\acc c → drain env (replacing env Air stone15 c acc)) r (middle : neighbours)
           hidden = drain env (open env (placeAll fresh))
           knownBefore = placeAll (digThrough env 0 fresh)
           opened = open env knownBefore
@@ -142,7 +142,7 @@ voidsSpec = describe "voids made below" $
       (knowledgeOf opened > knowledgeOf knownBefore) `shouldBe` True
   where
     middle = (5, 5, -100)
-    around = [(4, 5, -100), (6, 5, -100), (5, 4, -100), (5, 6, -100), (5, 5, -101), (5, 5, -99)]
+    neighbours = [(4, 5, -100), (6, 5, -100), (5, 4, -100), (5, 6, -100), (5, 5, -101), (5, 5, -99)]
     ways ∷ [(String, Env → Retained → Retained)]
     ways =
       [ ("a removal", \env → removing env middle)
@@ -156,8 +156,8 @@ recordsSpec ∷ Spec
 recordsSpec = describe "records and replay" $ do
   it "rebuilds the hidden caves in one class with the space, and every state on the way to telling them" $ do
     let env = envsWith (batchOf 1) (plate 0) [hollows, holed]
-        before = processAll env [hollows, holed] fresh
-        nearly = foldl' (flip (removed env)) before (take 5 (hole 0))
+        untouched = processAll env [hollows, holed] fresh
+        nearly = foldl' (flip (removed env)) untouched (take 5 (hole 0))
         told r = r : case stepDiscovery env (hdr r) (prov r) (allowed env) of
           Right (Progress c _) → told (applied c r)
           Right Idle → []
@@ -165,9 +165,9 @@ recordsSpec = describe "records and replay" $ do
         cells = [(4, 4, 0), (8, 8, 0), (12, 12, 0), (4, 4, -1), deepest]
         final = [VoidKnown, VoidKnown, VoidUnknown, VoidKnown, VoidKnown]
         telling = told (removing env (85, 5, 0) nearly)
-    [classAt env before c == classAt env before deepest | c ← take 2 cells] `shouldBe` [True, True]
+    [classAt env untouched c == classAt env untouched deepest | c ← take 2 cells] `shouldBe` [True, True]
     any (\r → or [True | (KeyTodo _, RecOwed _ _) ← retainedRecords r]) telling `shouldBe` True
-    forM_ (before : telling) $ \r → retainedFromRecords (hdr r) (retainedRecords r) `shouldBe` Right r
+    forM_ (untouched : telling) $ \r → retainedFromRecords (hdr r) (retainedRecords r) `shouldBe` Right r
     forM_ telling $ \r → map (voidAt env (drain env (must (retainedFromRecords (hdr r) (retainedRecords r))))) cells `shouldBe` map Right final
   it "refuses each damaged record that leads below, asking for no chunk" $ do
     let env = envsOf (plate 0) []
@@ -178,9 +178,10 @@ recordsSpec = describe "records and replay" $ do
         -- a known pocket that owes the ask given, on the list of an obligation whose own work is done
         asking pid ask faces = history 1 [(KeyLink (PocketNode pid), RecLink (LinkRoot (Root 1 True)) (Ring Nothing ask)), (KeyTodo 0, RecOwed OwnDone (PocketNode pid)), (KeyProcessed (pocketRegion pid), RecProcessed faces)]
         top = 0x01
+        settlingTop = 0x40
         bottom = 0x20
         wanting = history 0 [(KeyWanted (regionAt under), RecWanted)]
-        settling = history 1 [(KeyProcessed (regionAt under), RecProcessed top), (KeyTodo 0, RecChunkTodo (ChunkTodo (regionAt under) settleTop 0 0))]
+        settling = history 1 [(KeyProcessed (regionAt under), RecProcessed top), (KeyTodo 0, RecChunkTodo (ChunkTodo (regionAt under) settlingTop 0 0))]
         naming = history 0 [(KeyRun (col 3 3) 5, runRecord 6 (RunValue BodyAir (Just (PocketNode (PocketId (regionAt under) 4 5 6)))))]
     stepped env (asking (PocketId (regionAt hollows) 0 4 4) askDown bottom) `shouldBe` Just (Corrupt noChunk)
     observedValue (queryWanted env (prov wanting) Nothing 1) `shouldBe` Left (Inconsistent noChunk)
@@ -198,7 +199,7 @@ recordsSpec = describe "records and replay" $ do
         (x, y, z) = corner
         region = (x `div` 16, y `div` 16, z `div` 32)
         env = envsOf (shapeGen "a cave in the world's first cell" z (z + 32) (\_ _ → z + 3) (carved [(corner, air)])) [region]
-        before = processAll env [region] fresh
-    classAt env before corner `shouldBe` Right (Just (PocketNode (PocketId (regionAt region) 0 0 0)))
-    voidAt env before corner `shouldBe` Right VoidUnknown
-    voidAt env (foldl' (flip (removed env)) before [(x, y, z + 2), (x, y, z + 1)]) corner `shouldBe` Right VoidKnown
+        untouched = processAll env [region] fresh
+    classAt env untouched corner `shouldBe` Right (Just (PocketNode (PocketId (regionAt region) 0 0 0)))
+    voidAt env untouched corner `shouldBe` Right VoidUnknown
+    voidAt env (foldl' (flip (removed env)) untouched [(x, y, z + 2), (x, y, z + 1)]) corner `shouldBe` Right VoidKnown

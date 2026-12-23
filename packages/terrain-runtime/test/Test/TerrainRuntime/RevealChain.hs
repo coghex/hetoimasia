@@ -34,7 +34,7 @@ import Data.Set (Set)
 import Data.Word (Word8)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord)
 import qualified Hetoimasia.Terrain.Discovery as D
-import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..), packChunk, withGenerated)
+import Hetoimasia.Terrain.Generated (Below (..), GeneratedShape (..), GeneratorSpec (..), Stretch (..), packChunk, withGenerated)
 import Hetoimasia.Terrain.Pockets (pocketList)
 import Hetoimasia.Terrain.Residency (Bank (..), CameraCount (..), Coverage, LimitsSpec (..), RegionDemand (..), RegionInfo (..), Revision, coverageBox, limitBytes, limitChunkBytes, limitExplicitResidentBytes, limitRegionStoredBytes, mkLimits, modelCameraCount, modelJobs, modelLimits, modelRegions)
 import Hetoimasia.Terrain.Runtime
@@ -302,7 +302,7 @@ caveWorld = World (const sky) chunkOfWorld
 
 -- | The chunk of 'D.groundChunk' with the most pockets a generator can return: every covered cell a slope of its own.
 slopes ∷ GeneratorSpec Mat
-slopes = GeneratorSpec (\case Rock → "rock"; Dirt → "dirt") Rock 0 1000 (const 1000) (\_ (_ ∷ Word8) (_ ∷ Word8) → replicate 32 (SolidStretch 1 Rock DipNW))
+slopes = GeneratorSpec (\case Rock → "rock"; Dirt → "dirt") (BelowBlock Rock) 0 1000 (const 1000) (\_ (_ ∷ Word8) (_ ∷ Word8) → replicate 32 (SolidStretch 1 Rock DipNW))
 
 -- ---------------------------------------------------------------------------
 -- Services and readings

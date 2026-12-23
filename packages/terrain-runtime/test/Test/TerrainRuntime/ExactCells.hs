@@ -15,7 +15,7 @@ import Control.Monad (forM_, void)
 import Data.Text (Text)
 import Data.Word (Word8)
 import Hetoimasia.Terrain.Cell (Cell (..), CornerFill (..), MaterialId, mkCornerCell, mkMaterialId)
-import Hetoimasia.Terrain.Generated (GeneratorSpec (..), Stretch (..))
+import Hetoimasia.Terrain.Generated (Below (..), GeneratorSpec (..), Stretch (..))
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Receipt (ReceiptEntry (..), mkOperationId, mkReceiptRequest)
 import Hetoimasia.Terrain.Shape (Corner (..))
