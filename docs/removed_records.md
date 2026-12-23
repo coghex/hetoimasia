@@ -201,6 +201,7 @@ packages, whose READMEs are the contracts.
 | `lua_shared_terrain_design.md` | Epic #743 delivered Lua attachments to host-published arenas (#744, PR #747) and a copy of one region's terrain and discovery at the same pair of revisions (#745, PR #746). | `8f98b85bd` |
 | `staged_read_charges_design.md` | PRs #866, #869 and #870 reduced what a staged read keeps and reserved 384 bytes per read until settlement, plus 96 bytes per run a column answer can hold. | `8f98b85bd` |
 | `world_generation_split_design.md` | Epic #841: a game supplies its ground as a pure function, the engine generates chunks on workers and keeps edits and discovery on top. All slices are delivered; planning regional knowledge by runs, first deferred, followed with #1030 (PR #1031). Foundation D-9 and the terrain and terrain-runtime READMEs hold the rules. | `c7856bf22` |
+| `terrain_corner_materials_design.md` | Epic #986: on function ground a raised corner can hold its own material and fill, and one edit changes up to three cells, also across regions, or none of them, with a receipt that survives a lost reply and an eviction. Decisions D-1 to D-4 and slices MAT-1 to MAT-11 (#987, #989, #991 to #993, #995 to #1001), all merged by 2026-12-22. Recipe terrain does not have it. The terrain, terrain-runtime and lua-engine READMEs are the contracts | `9776d5cf2` |
 
 ## Evidence of the retired side-shape family
 

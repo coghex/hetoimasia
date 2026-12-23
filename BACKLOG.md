@@ -18,11 +18,12 @@ Updated 23 December 2026 at master `35ce1fb2f`. The guide has reviewed everythin
   - Recipe terrain gets no new features (owner `MG`). It stays for predefined playtest layouts and a future testing arena.
   - Units, piling and settling are Widdershins rules.
 - **Air below the lowest level (`#1037`, `#1039`, owner `NY`):** a function world can say that there is air under its lowest level, so a floor can be dug through and a floating scene stays hidden from below until something known reaches it. Recipe terrain does not have this.
-- **Next:** Widdershins `106` qualifies `35ce1fb2f` apart from the game: its four open yards, a cut through a finite floor, and copy and loading times. The game stays on `45322544b` until then. After the scene check the engine deletes the design document (owner `ML`).
+- **Scenes checked (23 December 2026):** Widdershins `106` runs all 27 of its scenes on `35ce1fb2f`, and its independent review approved the conversion and, in a test apart from the game, a strike across regions with a lost reply, an eviction and retries. The design document is deleted (owner `ML`).
+- **Next:** Widdershins repeats `H1` and `H2` on `35ce1fb2f`, then publishes a numbered playtest. Camera timing waits for the owner's playtest. A click that got no route for 30 seconds and a drawing timeout at a low view angle were each seen once there; their causes are not known. The game stays on `45322544b` until Widdershins adopts the new engine.
 
 ## 3. Engine follow-ups
 
-No approved engine work is open. The next step is Widdershins `106`.
+No approved engine work is open. The next step is Widdershins' `H1` and `H2` check and the owner's playtest.
 
 - **Parked by earlier decisions:** `#742`, `#825` and `#831`.
 - **Waiting for a gameplay need:** over function ground a stream of reads can run ahead of an edit while the edit's chunk is analysed. Decide when a scene shows it matters.
