@@ -833,13 +833,9 @@ copyChunks st rid = maybe [] buildInHand (copyBuildOf st rid)
 
 -- | Whether a function arena holds a region's chunk and is not letting it go, as the model charges it.
 chunkHeld ∷ St → ArenaId → RegionCoord → Bool
-chunkHeld st aid region =
-  or
-    [ isJust (R.regionChunkBytes r) && not (R.regionEvicting r) && not (R.regionChunkEvicting r)
-    | r ← R.modelRegions (stateModel st)
-    , R.regionArena r == aid
-    , R.regionCoord r == region
-    ]
+chunkHeld st aid region = case R.modelRegion (stateModel st) aid region of
+  Just r → isJust (R.regionChunkBytes r) && not (R.regionEvicting r) && not (R.regionChunkEvicting r)
+  Nothing → False
 
 -- | WHETHER AN EDIT ASKS FOR ITS CELL'S CHUNK: over a function arena, exactly when the cell lies between the stated levels, whatever
 -- its column's sky level, so a cell of open sky between them asks too; below the lowest or at or above the highest it asks for none.
