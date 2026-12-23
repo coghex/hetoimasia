@@ -1018,8 +1018,8 @@ merges runs as the overlay of `Changes` does.
 
 A void that survives a replacement keeps the node it had, in whatever run now holds it. A void with no old void to keep is named by its birth, and so
 is one an ordinary removal or narrowing opens with none to join once a replacement has been made, because a void can die and its position be opened
-again, and the void opened there must not read the record of the old one. A void opened in a function source's open sky, or in its [space
-below](#over-a-function-source), belongs to that space and gets no such name. A closure writes the root record of each class it rebuilds, and a later
+again, and the void opened there must not read the record of the old one. A void opened in a function source's [space
+below](#over-a-function-source) belongs to that space and gets no such name; one opened in its open sky is named by its birth like any other. A closure writes the root record of each class it rebuilds, and a later
 closure that replaces the class deletes it.
 
 In a history that holds a closure `queryNodeClass` answers a name only while some void belongs to the name's class, and refuses it otherwise
@@ -1126,8 +1126,8 @@ detour that leaves the window is not seen.** Two entries are judged together, so
 `replacementSeals` answers the same test over a cell function, for a caller that holds the cells and no store.
 
 **Identity and knowledge.** A void that survives keeps its node, a singleton included, so what was known stays known. A void opened with no void to
-keep starts unknown under a `BornNode` (in a function source's open sky or [space below](#over-a-function-source) it is that space, and as known as it
-is), and a full solid has no void. Knowledge advances once, when the final void of a cell whose old void was known, or of any cell of the space below
+keep starts unknown under a `BornNode` (in a function source's [space below](#over-a-function-source) it is that space, and as known as it is; in its
+open sky it is a new void like any other), and a full solid has no void. Knowledge advances once, when the final void of a cell whose old void was known, or of any cell of the space below
 while that is known, has positive volume outside the old one; a partial fill and a change of material give no gain. Faces are not joined at staging.
 Each changed tile whose shape changes gets one obligation, inspected later against the cells current then, so after the first replacement an
 obligation whose cell has since been filled, restored to its source cell or narrowed joins only what it finds there (a cell with no void joins

@@ -5,11 +5,10 @@ Covered beyond the boundary: none
 
 ## Next
 
-Correct the two README sentences of GUIDE-1 with docs-push. Then the next evidence comes from Widdershins `106`, which qualifies this engine version.
+The next evidence comes from Widdershins `106`, which qualifies this engine version.
 
 ## Open findings
 
-- 2026-12-23T055158Z-35ce1fb/GUIDE-1 — terrain README says a void opened in open sky is the sky; the code names it by its birth — unprocessed
 - 2026-11-23T162528Z-b800f2f/GUIDE-2 — historical deferral. #844 removed the subject. No surviving action.
 
 ## Pending handoff
@@ -20,6 +19,7 @@ Correct the two README sentences of GUIDE-1 with docs-push. Then the next eviden
 - #1038 renames a generator field: `genBelowMaterial = m` becomes `genBelow = BelowBlock m`. Widdershins needs it when it moves to this version.
 - Before a game rule uses knowledge, a scene has to show that camera panning teaches it nothing (owner IJ).
 - Older broken links: `docs/vulkan_compatibility_record.md:3`, and line 41 of `docs/vulkan/linux-vk6.md` and `docs/vulkan/macos-vk6.md`.
+- 2026-12-23T055158Z-35ce1fb/GUIDE-1 is corrected (owner PI, no issue). In the next code change there, the header of `Discovery.hs` could name the space below for an untouched cell.
 - #742, #825 and #831 stay parked.
 
 ## Alignment

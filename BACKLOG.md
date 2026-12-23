@@ -22,13 +22,14 @@ Updated 23 December 2026 at master `35ce1fb2f`. The guide has reviewed everythin
 
 ## 3. Engine follow-ups
 
-No approved engine work is open. The guide review of 23 December found no defect in the code and one documentation error: two sentences in the terrain README about a void opened in open sky. Its correction waits for the owner.
+No approved engine work is open. The next step is Widdershins `106`.
 
 - **Parked by earlier decisions:** `#742`, `#825` and `#831`.
 - **Waiting for a gameplay need:** over function ground a stream of reads can run ahead of an edit while the edit's chunk is analysed. Decide when a scene shows it matters.
 
 ## Completed / retired
 
+- **Guide review of 23 December (owner `PF`):** no defect found in the code; two wrong sentences in the terrain README corrected (owner `PI`).
 - **Air below a function world's lowest level (owner `NY`, `PC`):** `#1037` (PR `#1038`) and `#1039` (PR `#1040`), 23 December 2026.
 - **Loading asks for a free slot first (owner `PA`):** `#1035`, PR `#1036`. Loading 780 regions with 8 slots took 5.9 s instead of 21.3 s in the engine's probe on function ground. The game itself was not measured.
 - **Loaded regions are looked up (owner `NU`):** `#1033`, PR `#1034`, with the measurement that led to `#1035`.
