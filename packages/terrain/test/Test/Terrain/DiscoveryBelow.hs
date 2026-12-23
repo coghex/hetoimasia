@@ -83,6 +83,7 @@ plateSpec = describe "under a plate" $
           untouched = processAll env [hollows, holed] fresh
           afterwards =
             [ digThrough env lowest untouched
+            , digThrough env lowest (processAll env [holed, hollows] fresh)
             , processAll env [hollows] (digThrough env lowest (processAll env [holed] fresh))
             ]
           content dig c@(x, y, z)
