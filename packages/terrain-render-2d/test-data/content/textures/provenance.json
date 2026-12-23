@@ -34,7 +34,7 @@
   },
   "kinds": {
     "importedColourArt": "loam, granite and blanktexture: authored colour art copied byte for byte from Synarchy, sRGB, binary alpha. Never normal data.",
-    "referenceOnlyMasks": "the sixteen legacy face-weight masks, retained as pinned history of the original side-identity comparison (docs/evidence/terrain/tra14); nothing generates from them. Their RGB is a right/top/left brightness weight, not a normal: they are never listed in the generated catalog or resolved as unit-normal-rgb-v1.",
+    "referenceOnlyMasks": "the sixteen legacy face-weight masks, retained as pinned history of the original side-identity comparison (its evidence is listed in docs/removed_records.md); nothing generates from them. Their RGB is a right/top/left brightness weight, not a normal: they are never listed in the generated catalog or resolved as unit-normal-rgb-v1.",
     "generatedMaps": "the 43 cutout and unit-normal maps under content/textures/facemap/ (fifteen corner-mask ordinary maps and the known and cover parts of masks 1 to 14), produced by `terrain-mapgen` (recipe terrain-mapgen/3) from the shared canonical corner solids; described by facemap/manifest.json, which records each file's dimensions, role, SHA-256 and the profile unit-normal-rgb-v1."
   },
   "importedBlank": {
