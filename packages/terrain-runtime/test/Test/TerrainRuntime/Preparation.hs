@@ -25,7 +25,7 @@ import Data.Proxy (Proxy (..))
 import GHC.TypeNats (KnownNat, Nat, SomeNat (..), natVal, someNatVal)
 import Hetoimasia.Terrain.Cell (Cell (..), zRangeHi, zRangeLo)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..))
-import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..))
+import Hetoimasia.Terrain.Generated (Below (..), GeneratedShape (..), GeneratorSpec (..), Stretch (..))
 import Hetoimasia.Terrain.Palette (Palette, PaletteError (..), emptyPalette, internMaterial, paletteMaterials)
 import Hetoimasia.Terrain.Query (Run (..))
 import Hetoimasia.Terrain.Residency (RequestId, Revision (..))
@@ -65,7 +65,7 @@ definitionOf n bytes = case someNatVal (fromIntegral n) of
     WideGround
       GeneratorSpec
         { genMaterialName = \(Wide i ∷ Wide n) → let s = 'm' : show i in s <> replicate (bytes - length s) 'x'
-        , genBelowMaterial = Wide 0
+        , genBelow = BelowBlock (Wide 0)
         , genLowest = 0
         , genHighest = 2
         , genSkyLevel = const 2

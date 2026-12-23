@@ -185,7 +185,7 @@ import qualified Data.Set as Set
 import Data.List (nub)
 import qualified Data.Map.Strict as Map
 import Data.Map.Strict (Map)
-import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe, maybeToList)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe, mapMaybe, maybeToList)
 import Data.Int (Int8)
 import Data.Word (Word64, Word8)
 import Control.Monad (forM, forM_, join, unless, when)
@@ -222,8 +222,8 @@ import Hetoimasia.Terrain.Internal.Discovery.Limits
 import Hetoimasia.Terrain.Internal.Discovery.Records
 import Hetoimasia.Terrain.Internal.Discovery.Volume (solidAdded, voidAdded, voidsOverlap)
 import Hetoimasia.Terrain.Internal.Discovery.Work (ClosureProgress (..), Open (..), Phase (..), Piece (..), WorkFetch (..), WorkKey (..), WorkLookup (..), WorkProvider (..), WorkRecord (..), backingProvider, emptyBacking, workBytes, workKeyBytes)
-import Hetoimasia.Terrain.Internal.Generated (Chunks, GeneratedSource, HeldSource (..), PackedChunk, chunkRegion, generatedHighest, generatedLowest, generatedMaterialList, generatedSky, groundCellAt, heldRegions, holdChunk, noChunks, packedRuns, readsSky, regionSupported, withColumnSkies)
-import Hetoimasia.Terrain.Internal.Pockets (CellClass (..), ChunkPockets, PocketId (..), Pocket (..), cellClass, chunkPocketsOver, pocketList)
+import Hetoimasia.Terrain.Internal.Generated (Chunks, GeneratedSource, HeldSource (..), PackedChunk, chunkRegion, generatedHighest, generatedLowest, generatedMaterialList, generatedSky, groundCellAt, heldRegions, holdChunk, noChunks, packedRuns, readsSky, regionSupported, statesAir, whollyBelow, withColumnSkies)
+import Hetoimasia.Terrain.Internal.Pockets (CellClass (..), ChunkPockets, PocketId (..), Pocket (..), cellClass, chunkPocketsOver, pocketList, spaceBelow)
 import Hetoimasia.Terrain.Internal.Source (Source, sourceMaterialList)
 import Hetoimasia.Terrain.Geometry (FaceKind (..))
 import Hetoimasia.Terrain.Shape (Side (..))
@@ -541,6 +541,9 @@ data Integrity
   | -- | What only a recipe's history holds (a closure, its areas and boundaries, a compiled component's members), met over a
     -- function source.
     RecipeOnly
+  | -- | A record that leads to a region wholly below the lowest level, where the source states air: no such region has a chunk,
+    -- so none is ever asked for or wanted.
+    NoChunkBelow !RegionCoord
   deriving stock (Eq, Show)
 
 -- | The resource an operation could not fit.
@@ -1026,7 +1029,8 @@ delRec key = stage key Nothing
 
 -- | The implicit root of a node with no record: a source component is known
 -- exactly when the compiled source calls it exterior, and a pocket exactly when it touches open sky
--- (which reads its chunk); an air run, a narrowed
+-- (which reads its chunk). The space below the lowest level, where a source states air, is unknown, and known only where the
+-- lowest level is the highest and so nothing but air exists; no chunk is read for it. An air run, a narrowed
 -- cell's void and a void born by a replacement are unknown (one reaching the top boundary is
 -- made known by its own obligation). Open sky is known.
 implicitRoot ∷ Node → M Root
@@ -1042,6 +1046,7 @@ implicitRoot node = case node of
     env ← askEnv
     case envGround env of
       RecipeGround _ → corrupt (UnknownPocket pid)
+      FunctionGround source _ _ | statesAir source && pid == spaceBelow → pure (Root 1 (generatedLowest source == generatedHighest source))
       FunctionGround _ _ ground → do
         gc ← suppliedChunk ground (pocketRegion pid)
         maybe (corrupt (UnknownPocket pid)) (pure . Root 1) (Map.lookup pid (gcSky gc))
@@ -1284,7 +1289,7 @@ readsChunk source (TileCoord x y z) = level >= lowest && level < highest && skyS
 
 -- | Whether an untouched cell is open sky: at or above the highest stated level, or at or above its
 -- column's sky level when that is inside the stated levels. Below the lowest stated level a cell is
--- solid, and the sky level is not asked for.
+-- solid or in the space below ('inSpaceBelow'), and the sky level is not asked for.
 openSkyAt ∷ GeneratedSource s → TileCoord → Bool
 openSkyAt source (TileCoord x y z) = level >= lowest && (level >= highest || (skyStated && level >= sky))
   where
@@ -1294,29 +1299,48 @@ openSkyAt source (TileCoord x y z) = level >= lowest && (level >= highest || (sk
     sky = generatedSky source (Column x y)
     skyStated = sky >= lowest && sky <= highest
 
--- | A supplied chunk, read: the operation suspends naming it when it was not supplied.
+-- | Whether a tile lies below the lowest level of a source that states air there: its void, however it came to be, is the one
+-- space below ('spaceBelow').
+inSpaceBelow ∷ GeneratedSource s → TileCoord → Bool
+inSpaceBelow source (TileCoord _ _ z) = statesAir source && toInteger (axisValue z) < generatedLowest source
+
+-- | Refuse a region that lies wholly in the space below: it has no chunk, so a record that leads to one is damaged, which replay,
+-- having no source, cannot tell. It stands where every such path passes: where a chunk's ground is looked up ('suppliedChunk'),
+-- where a want is written ('wantChunk') and where one is read for a caller ('queryChunk', 'queryWanted').
+refuseBelow ∷ RegionCoord → M ()
+refuseBelow region =
+  askEnv >>= \env → case envGround env of
+    FunctionGround source _ _ | whollyBelow source region → corrupt (NoChunkBelow region)
+    _ → pure ()
+
+-- | A supplied chunk, read: the operation suspends naming it when it was not supplied, and refuses a region that has none
+-- ('refuseBelow').
 suppliedChunk ∷ Ground s → RegionCoord → M (GroundChunk s)
-suppliedChunk (Ground _ held) region = case Map.lookup region held of
-  Nothing → stopWith (StopMissing (LookupChunk region))
-  Just gc → gc <$ noteChunk region
+suppliedChunk (Ground _ held) region = do
+  refuseBelow region
+  case Map.lookup region held of
+    Nothing → stopWith (StopMissing (LookupChunk region))
+    Just gc → gc <$ noteChunk region
 
 -- | Remember that a supplied chunk was read; it is not a provider read and is not charged.
 noteChunk ∷ RegionCoord → M ()
 noteChunk region = M (\_ _ s → Right ((), s {sChunks = Set.insert region (sChunks s)}))
 
--- | The space of the void of an untouched cell of a function source that holds one: open sky, or the
--- pocket its chunk's analysis puts it in.
+-- | The space of the void of an untouched cell of a function source that holds one: the space below the lowest level, which
+-- needs no chunk, open sky, or the pocket its chunk's analysis puts it in.
 functionSpace ∷ GeneratedSource s → Skies → Ground s → TileCoord → M Node
-functionSpace source skies ground tile = do
-  open ← (`openSkyAt` tile) <$> tileSource source skies ground tile
-  if open
-    then pure SkyNode
-    else do
-      gc ← suppliedChunk ground region
-      case cellClass (gcPockets gc) (offset localX) (offset localY) (offset localZ) of
-        Just (InPocket pid) → pure (PocketNode pid)
-        Just OpenSky → pure SkyNode
-        _ → corrupt (ConnectionWithoutComponent tile)
+functionSpace source skies ground tile
+  | inSpaceBelow source tile = pure (PocketNode spaceBelow)
+  | otherwise = do
+      open ← (`openSkyAt` tile) <$> tileSource source skies ground tile
+      if open
+        then pure SkyNode
+        else do
+          gc ← suppliedChunk ground region
+          case cellClass (gcPockets gc) (offset localX) (offset localY) (offset localZ) of
+            Just (InPocket pid) → pure (PocketNode pid)
+            Just OpenSky → pure SkyNode
+            _ → corrupt (ConnectionWithoutComponent tile)
   where
     (region, local) = decomposeTile tile
     offset ∷ (LocalCoord → Word8) → Int
@@ -1361,20 +1385,30 @@ nodeOf tile@(TileCoord x y _) now index = case nowRun now of
 
 -- | The node a level's void has when its run names none: the level's own ('CellNode'), or, over a function source at a tile of
 -- open sky, open sky itself, so a void a replacement leaves in the sky stays open sky with no record naming it. Its cost: such a
--- void is open sky, and known, even once placed solid boxes it in; knowledge is never lost in any case.
+-- void is open sky, and known, even once placed solid boxes it in; knowledge is never lost in any case. Below the lowest level of
+-- a source that states air there it is the space below, the only pocket this answers.
 impliedNode ∷ TileCoord → M Node
 impliedNode tile@(TileCoord x y z) = do
   env ← askEnv
   case envGround env of
-    FunctionGround source skies ground → do
-      open ← (`openSkyAt` tile) <$> tileSource source skies ground tile
-      pure (if open then SkyNode else cell)
+    FunctionGround source skies ground
+      | inSpaceBelow source tile → pure (PocketNode spaceBelow)
+      | otherwise → do
+          open ← (`openSkyAt` tile) <$> tileSource source skies ground tile
+          pure (if open then SkyNode else cell)
     RecipeGround _ → pure cell
   where
     cell = CellNode (Column x y) (axisValue z)
 
+-- | The node of a void an edit opens with no void to keep, given what its level implies ('impliedNode') and the name it would
+-- get. Below the lowest level of a source that states air there every void is the one space, so it gets none.
+openedNode ∷ Node → Node → Node
+openedNode implied name = case implied of
+  PocketNode _ → implied
+  _ → name
+
 -- | The node a tile's void has when no run covers it. A full block has no void and is never asked
--- for an area. Over a function source the void is open sky or its chunk's pocket.
+-- for an area. Over a function source the void is open sky, its chunk's pocket or the space below.
 sourceNodeOf ∷ TileCoord → Int → M (Maybe Node)
 sourceNodeOf tile index = do
   env ← askEnv
@@ -1777,7 +1811,8 @@ nextContent hdr = case bump (authContent (hAuthority hdr)) of
 -- inspect the cell's faces.
 --
 -- A void this edit opens with no void to join is named @fresh@: the name its key implies in a history
--- that no replacement has touched, and its birth ('BornNode') afterwards. A level that an exact run
+-- that no replacement has touched, and its birth ('BornNode') afterwards; below the lowest level of a source that states air
+-- there it is the space below and gets no name ('openedNode'). A level that an exact run
 -- holds follows the retention rule of "Hetoimasia.Terrain.Changes", so it may return to its source
 -- cell: the run then ends, or stays only to name the void the level opens.
 stageEdit ∷ Work → (Cell → Maybe Replacement) → Env → Header → Provider → Allowance → TileCoord → (Either Refusal EditOutcome, ReadSet)
@@ -1853,6 +1888,7 @@ stageEdit work decide env hdr prov0 allow tile@(TileCoord ax ay az) =
               airAbove = [airNode col lo run | (lo, _, run@(RunValue BodyAir _)) ← aboveRun]
               -- a run names its void only when its key does not imply it, so no run names open sky ('impliedNode')
               named node = if node == implied then Nothing else Just node
+              fresh = openedNode implied (fromMaybe implied born)
           -- the level's own source void is looked up only where the answer decides the run: a level
           -- that reads its source cell and keeps the void it held
           sourceNode ← if isNothing body && hasVoid && isJust oldNode then sourceNodeOf tile 0 else pure Nothing
@@ -1872,7 +1908,7 @@ stageEdit work decide env hdr prov0 allow tile@(TileCoord ax ay az) =
                       let keeps = isJust cover || hReplaced hdr
                           node = case oldNode of
                             Just x | keeps → x
-                            _ → fromMaybe implied born
+                            _ → fresh
                           absorbed = case oldNode of
                             Just x | not keeps → [x]
                             _ → []
@@ -1886,9 +1922,8 @@ stageEdit work decide env hdr prov0 allow tile@(TileCoord ax ay az) =
                       if Just x == sourceNode
                         then (sourceNode, Nothing, [])
                         else (Just x, Just (PieceRun (RunValue BodySource (Just x))), [])
-                  | otherwise →
-                      let node = fromMaybe implied born
-                       in (Just node, Just (PieceRun (RunValue BodySource (Just node))), [])
+                  -- a cell taken out of the space below is that space again, and its level reads its source cell
+                  | otherwise → (Just fresh, PieceRun (RunValue BodySource (Just fresh)) <$ named fresh, [])
               pieces =
                 sortOn
                   (\(lo, _, _) → lo)
@@ -2327,9 +2362,9 @@ data Level = Level
   { lvTile ∷ !TileCoord
   , lvPiece ∷ !(Maybe Piece)
   -- ^ The stretch the level makes, or 'Nothing' when it reads its source cell.
-  , lvKnown ∷ !Bool
-  -- ^ Whether the old void's class gains positive known volume if it is known.
-  , lvOldNode ∷ !(Maybe Node)
+  , lvGains ∷ !(Maybe Node)
+  -- ^ The void whose class gains positive known volume if it is known: the one kept, or below the lowest level of a source that
+  -- states air there the space below, kept or not.
   }
 
 stagePlacement ∷ Env → Header → [Change] → M Placed
@@ -2344,17 +2379,15 @@ stagePlacement env hdr changes = do
   let columns = Map.fromListWith (<>) [(Column x y, [l]) | l ← levels, let TileCoord x y _ = lvTile l]
   mapM_ (uncurry editColumn) (Map.toAscList columns)
   mapM_ (\(i, c) → putRec (KeyTodo (tailSeq + i)) (RecTodo (Todo (replaceTile (chEntry c)) 1))) (zip [0 ..] obligations)
-  gains ← fmap concat . forM [l | l ← levels, lvKnown l] $ \l → case lvOldNode l of
-    Nothing → pure []
-    Just node → do
-      (root, ro) ← findRoot node
-      pure [root | rootKnown ro]
+  gains ← fmap concat . forM (mapMaybe lvGains levels) $ \node → do
+    (root, ro) ← findRoot node
+    pure [root | rootKnown ro]
   pure Placed {placedKnown = nub gains, placedTodos = count, placedPoints = points, placedTiles = sort (map (replaceTile . chEntry) changes)}
 
 -- | What a change gives its level. The final cell's void keeps the node of the old void when they share
--- positive volume, and is otherwise born now. The retention rule of "Hetoimasia.Terrain.Changes" decides
--- the body; a level that equals its source cell holds a run only to name a void that the source does not
--- already imply.
+-- positive volume, and is otherwise born now, or below the lowest level of a source that states air there the space below. The
+-- retention rule of "Hetoimasia.Terrain.Changes" decides the body; a level that equals its source cell holds a run only to name
+-- a void that the source does not already imply.
 levelOf ∷ Env → Revision → Change → M Level
 levelOf _ born (Change e now) = do
   oldNode ← nodeOf tile now 0
@@ -2363,9 +2396,11 @@ levelOf _ born (Change e now) = do
   let kept = case oldNode of
         Just held | voidsOverlap (cellShapeKey old) (cellShapeKey final) → Just held
         _ → Nothing
-      node = if hasVoid then Just (fromMaybe (BornNode born tile) kept) else Nothing
-      gain = isJust kept && voidAdded (cellShapeKey old) (cellShapeKey final)
-      -- a void kept from open sky is named by its run's key alone ('impliedNode'): no record names the sky
+      opened = openedNode implied (BornNode born tile)
+      node = if hasVoid then Just (fromMaybe opened kept) else Nothing
+      -- a void born now adds to no known class; one kept can, and so can one opened in the space below, whose name is implied
+      gain = [n | Just n ← [node], isJust kept || n == implied, voidAdded (cellShapeKey old) (cellShapeKey final)]
+      -- a void kept from open sky, or of the space below, is named by its run's key alone ('impliedNode')
       perLevel body = case node of
         Just n | n /= implied → Just (PieceRun (RunValue body (Just n)))
         _ → Just (PieceRun (RunValue body Nothing))
@@ -2378,7 +2413,7 @@ levelOf _ born (Change e now) = do
       | otherwise → do
           sourceNode ← sourceNodeOf tile 0
           pure (if node == sourceNode then Nothing else Just (PieceRun (RunValue BodySource node)))
-  pure (Level tile piece gain oldNode)
+  pure (Level tile piece (listToMaybe gain))
   where
     tile = replaceTile e
     old = nowCell now
@@ -2427,13 +2462,49 @@ data ChunkOutcome
     ChunkOverRecipe
   deriving stock (Eq, Show)
 
+-- | Whether a chunk's untouched ground can meet the space below: the source states air there and the chunk holds the lowest level,
+-- itself below the highest (otherwise the space is known from the start). Such a chunk meets it through open sky at the lowest
+-- level ('skyMeetsBelow') or through a pocket that opens on the bottom, and its chunk below is never looked up or asked for.
+holdsLowest ∷ GeneratedSource s → RegionCoord → Bool
+holdsLowest source (RegionCoord _ _ rz) = statesAir source && base <= lowest && lowest < base + 32 && lowest < generatedHighest source
+  where
+    base = toInteger rz * 32
+    lowest = generatedLowest source
+
+-- | Whether open sky of one of a chunk's own columns lies on the space below ('holdsLowest'): its sky level is the lowest level.
+skyMeetsBelow ∷ GeneratedSource s → GroundChunk s → Bool
+skyMeetsBelow source gc = holdsLowest source (chunkRegion (gcChunk gc)) && or [toInteger (gcLevels gc ! slot) == generatedLowest source | slot ← [0 .. 255]]
+
+-- | The faces a chunk's processed record holds: those its pockets open on, and the bottom where its open sky meets the space below.
+-- The bottom bit of a chunk that holds the lowest level is therefore set exactly when it meets that space.
+chunkFaces ∷ GeneratedSource s → GroundChunk s → Word8
+chunkFaces source gc = openingFaceBits (gcPockets gc) .|. (if skyMeetsBelow source gc then faceBit BottomFace else 0)
+
+-- | The updates that settle a chunk's top and bottom, worked out from its ground alone, so the same each time: each pocket that
+-- opens on a face settled asks for the chunk across it. A chunk that holds the lowest level settles its bottom against the space
+-- below instead, after its top: open sky that meets the space makes it known, and then each pocket that opens on the bottom is
+-- compared with the space, as two pockets are across a face. There is at most one such pocket for each column, and none in a
+-- column whose open sky meets the space, so these updates are at most 256 and no position passes its bound
+-- ('chunkTodoPlausible').
+settlements ∷ GeneratedSource s → GroundChunk s → Word8 → [M EdgeResult]
+settlements source gc faces
+  | holdsLowest source region = asking (faces .&. complement settleBottom) <> (if faces .&. settleBottom /= 0 then below else [])
+  | otherwise = asking faces
+  where
+    region = chunkRegion (gcChunk gc)
+    asking bits = [settlePocket region pid settled | (pid, settled) ← settledPockets bits (gcPockets gc)]
+    below =
+      [markSpace | skyMeetsBelow source gc]
+        <> [comparePockets (pid, spaceBelow) | (pid, _) ← settledPockets settleBottom (gcPockets gc)]
+    markSpace = (\newly → EdgeResult (if null newly then EdgeAlready else EdgeMarked) newly) <$> markKnown (PocketNode spaceBelow)
+
 -- | Process one chunk of a function source, staged like an edit. The chunk is recorded as processed when one of its pockets
--- has an opening on a face, or when it was wanted; its want is then removed. A face it shares with a chunk recorded as processed
--- before, which has an opening on that face too, is to be compared, and its pockets that open onto the chunk above or below,
--- where that chunk is not recorded as processed, are to be settled: when there is either, the candidate holds an obligation
--- naming the chunk, which 'stepDiscovery' works. Only the chunk's own ground and its neighbours' records are read; the
--- neighbours' ground is read by the obligation. A chunk recorded as processed already, or one with no opening that was not
--- wanted, is 'ChunkUnchanged'.
+-- has an opening on a face, when its open sky meets the space below the lowest level, or when it was wanted; its want is then
+-- removed. A face it shares with a chunk recorded as processed before, which has an opening on that face too, is to be
+-- compared, and its pockets that open onto the chunk above or below, where that chunk is not recorded as processed, are to be
+-- settled, as is whatever meets the space below: when there is either, the candidate holds an obligation naming the chunk,
+-- which 'stepDiscovery' works. Only the chunk's own ground and its neighbours' records are read; the neighbours' ground is read
+-- by the obligation. A chunk recorded as processed already, or one with no opening that was not wanted, is 'ChunkUnchanged'.
 stageChunk ∷ Env → Header → Provider → Allowance → RegionCoord → Either Refusal ChunkOutcome
 stageChunk env hdr prov allow region = fst (stageChunkTraced env hdr prov allow region)
 
@@ -2465,9 +2536,9 @@ stageChunkTraced env hdr prov0 allow region
     chunkM =
       askEnv >>= \e → case envGround e of
         RecipeGround _ → corrupt RecipeOnly
-        FunctionGround _ _ ground → do
+        FunctionGround source _ ground → do
           gc ← suppliedChunk ground region
-          let opens = openingFaceBits (gcPockets gc)
+          let opens = chunkFaces source gc
           getRec (KeyProcessed region) >>= \case
             Just (RecProcessed _) → pure Nothing
             Just _ → corrupt (MalformedRecord (KeyProcessed region))
@@ -2480,8 +2551,9 @@ stageChunkTraced env hdr prov0 allow region
                 then pure Nothing
                 else do
                   -- each face it opens on: compared when the chunk across was processed with an opening on it, settled when that
-                  -- chunk is above or below and was not processed
+                  -- chunk is above or below and was not processed; the bottom that meets the space below is always settled
                   work ← forM [face | face ← cellFaces, opens .&. faceBit face /= 0] $ \face → case chunkAcross face region of
+                    _ | face == BottomFace && holdsLowest source region → pure settleBottom
                     Nothing → pure 0
                     Just across →
                       getRec (KeyProcessed across) >>= \case
@@ -2526,17 +2598,17 @@ stageChunkTraced env hdr prov0 allow region
       pure (ChunkStaged (Candidate (hAuthority hdr) next writes False False report []))
 
 -- | One structural update of a chunk's obligation: the next connecting pair of pockets across the face it compares (or that
--- face alone, when no pair connects across it), or else the next pocket it settles. The obligation then moves on, or is retired
--- when nothing is left. The pairs and the pockets are worked out from the two chunks' ground each time; the record keeps only
--- the position. The update is held to the retained limit once, against what it leaves ('netRetained').
+-- face alone, when no pair connects across it), or else the next of its 'settlements'. The obligation then moves on, or is
+-- retired when nothing is left. The pairs and the pockets are worked out from the two chunks' ground each time; the record
+-- keeps only the position. The update is held to the retained limit once, against what it leaves ('netRetained').
 inspectChunk ∷ Header → Word64 → ChunkTodo → M (Header, Bool, EdgeResult)
 inspectChunk hdr seqNo todo@(ChunkTodo region faces left at) = netRetained $ do
   unless (chunkTodoPlausible todo) (corrupt (MalformedRecord (KeyTodo seqNo)))
   askEnv >>= \e → case envGround e of
     RecipeGround _ → corrupt RecipeOnly
-    FunctionGround _ _ ground → do
+    FunctionGround source _ ground → do
       mine ← suppliedChunk ground region
-      let settlingFrom i = drop i (settledPockets faces (gcPockets mine))
+      let settlingFrom i = drop i (settlements source mine faces)
           index = fromIntegral at ∷ Int
           malformed ∷ M a
           malformed = corrupt (MalformedRecord (KeyTodo seqNo))
@@ -2555,7 +2627,7 @@ inspectChunk hdr seqNo todo@(ChunkTodo region faces left at) = netRetained $ do
               [] | index == 0 → pure (pure (EdgeResult EdgeNone []), clearBit left bit, 0)
               _ → malformed
           else case settlingFrom index of
-            (pid, settled) : _ → pure (settlePocket region pid settled, 0, at + 1)
+            update : _ → pure (update, 0, at + 1)
             [] | index == 0 → pure (pure (EdgeResult EdgeNone []), 0, at + 1)
             _ → malformed
       let finished = left' == 0 && null (settlingFrom (fromIntegral at'))
@@ -2622,9 +2694,11 @@ settlePocket region pid settled = do
     askOf BottomFace = askDown
     askOf _ = 0
 
--- | Make a chunk wanted unless it is wanted already. The caller has found it not recorded as processed.
+-- | Make a chunk wanted unless it is wanted already. The caller has found it not recorded as processed. The one writer of a want,
+-- so none is ever written for a region that has no chunk ('refuseBelow').
 wantChunk ∷ RegionCoord → M ()
-wantChunk across =
+wantChunk across = do
+  refuseBelow across
   getRec (KeyWanted across) >>= \case
     Nothing → putRec (KeyWanted across) RecWanted
     Just RecWanted → pure ()
@@ -2634,7 +2708,8 @@ wantChunk across =
 -- each chunk it asks for that is neither recorded as processed nor wanted made wanted, and loses its asks, staying first; a
 -- member with none is taken off the list, losing its next, and the obligation names the member that followed it, or is retired
 -- when none is left and its own work is finished. It reads no ground. It checks its member alone: a link record of a node kind
--- a function source has, in a known class, with an ask only on a pocket. It never advances knowledge.
+-- a function source has, in a known class, with an ask only on a pocket and never on the space below. It never advances
+-- knowledge.
 visitMember ∷ Header → Word64 → Own → Node → M (Header, Bool, EdgeResult)
 visitMember hdr seqNo own member = netRetained $ do
   unless (ownPlausible own) (corrupt (MalformedRecord (KeyTodo seqNo)))
@@ -2642,6 +2717,11 @@ visitMember hdr seqNo own member = netRetained $ do
   (link, ring) ← getRec (KeyLink member) >>= maybe malformed pure . (>>= linkOf)
   (_, root) ← findRoot member
   unless (rootKnown root) malformed
+  -- the space below asks for nothing; the region above its name can be one that has a chunk, so the ask itself is refused
+  ground ← envGround <$> askEnv
+  case ground of
+    FunctionGround source _ _ | statesAir source && member == PocketNode spaceBelow && ringAsk ring /= 0 → malformed
+    _ → pure ()
   case member of
     PocketNode pid | ringAsk ring /= 0 → do
       forM_ [(askUp, TopFace), (askDown, BottomFace)] $ \(bit, face) → when (ringAsk ring .&. bit /= 0) $ do
@@ -3838,7 +3918,7 @@ queryChunk env prov region = runQuery env prov $
     Just _ → corrupt (MalformedRecord (KeyProcessed region))
     Nothing →
       getRec (KeyWanted region) >>= \case
-        Just RecWanted → pure ChunkWanted
+        Just RecWanted → ChunkWanted <$ refuseBelow region
         Nothing → pure ChunkUnrecorded
         Just _ → corrupt (MalformedRecord (KeyWanted region))
 
@@ -3863,6 +3943,7 @@ queryWanted env prov after size = runQuery env prov (go start size [])
     go from n acc =
       nextRecord from >>= \case
         Just (key@(KeyWanted r), RecWanted) → do
+          refuseBelow r
           spend (ChargeOutput (keyBytes key))
           go (Just key) (n - 1) (r : acc)
         Just (key@(KeyWanted _), _) → corrupt (MalformedRecord key)

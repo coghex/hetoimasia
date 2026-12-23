@@ -63,7 +63,7 @@ import qualified Data.Set as Set
 import Hetoimasia.Terrain.Cell (Cell, Column (..))
 import Hetoimasia.Terrain.Changes (CellReplacement, Changes)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord (..), axisValue)
-import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratedSource, GeneratorSpec (..), HeldSource, PackedChunk, Stretch (..), generatedMaterials, holdChunk, holding, noChunks, packChunk, withGenerated)
+import Hetoimasia.Terrain.Generated (Below (..), GeneratedShape (..), GeneratedSource, GeneratorSpec (..), HeldSource, PackedChunk, Stretch (..), generatedMaterials, holdChunk, holding, noChunks, packChunk, withGenerated)
 import Hetoimasia.Terrain.Palette (emptyPalette, internMaterial)
 import Hetoimasia.Terrain.Query (cellAt)
 import Hetoimasia.Terrain.Shape (CornerMask)
@@ -285,7 +285,7 @@ stoneBut sky stated =
     { genMaterialName = \case
         Stone → "stone"
         Slab → "slab"
-    , genBelowMaterial = Stone
+    , genBelow = BelowBlock Stone
     , genLowest = 0
     , genHighest = sky
     , genSkyLevel = const sky

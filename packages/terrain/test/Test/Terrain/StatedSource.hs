@@ -28,6 +28,7 @@ import Hetoimasia.Terrain.Coordinate (RegionCoord (..))
 import Hetoimasia.Terrain.Generated
   ( GeneratedShape
   , GeneratedSource
+  , Below (..)
   , GeneratorSpec (..)
   , HeldSource
   , PackedChunk
@@ -91,7 +92,7 @@ withStatedSource ground k = cells `seq` case someNatVal (toInteger (length mater
     spec =
       GeneratorSpec
         { genMaterialName = \(Wide i) → materials !! i
-        , genBelowMaterial = Wide (index rockName)
+        , genBelow = BelowBlock (Wide (index rockName))
         , genLowest = lowestLevel
         , genHighest = sky
         , genSkyLevel = const sky

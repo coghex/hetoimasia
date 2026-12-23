@@ -154,7 +154,7 @@ makingSpec = describe "making a source" $ do
           withGenerated
             GeneratorSpec
               { genMaterialName = named
-              , genBelowMaterial = Wide 0
+              , genBelow = BelowBlock (Wide 0)
               , genLowest = 0
               , genHighest = 1
               , genSkyLevel = const 0
@@ -188,6 +188,10 @@ makingSpec = describe "making a source" $ do
     refusal (made plain {genLowest = past, genHighest = past} (const ())) `shouldBe` Just (GeneratedLowestOutside past)
     levelsOf plain {genLowest = axisMaxValue, genHighest = past} `shouldBe` Right (axisMaxValue, past)
     levelsOf plain {genLowest = axisMinValue, genHighest = past} `shouldBe` Right (axisMinValue, past)
+
+  it "refuses air stated below a lowest level that leaves no whole region under it" $ do
+    refusal (made plain {genBelow = BelowAir, genLowest = axisMinValue + 31} (const ())) `shouldBe` Just (GeneratedNoRoomBelow (axisMinValue + 31))
+    levelsOf plain {genBelow = BelowAir, genLowest = axisMinValue + 32} `shouldBe` Right (axisMinValue + 32, genHighest plain)
 
 -- | The failure of packing a chunk, if any.
 failureOf ∷ Either ChunkFailure a → Maybe ChunkFailure
@@ -246,6 +250,13 @@ packingSpec = describe "packing a chunk" $ do
     withColumn 10 64 20 [SolidStretch 8 Stone FullBlock] 0 `shouldBe` Just (ContradictsLevels columnOf)
     withColumn 10 64 20 [AirStretch 3, SolidStretch 10 Stone FullBlock] 0 `shouldBe` Just (ContradictsLevels columnOf)
 
+  it "takes nothing but air below the lowest level where air is stated, and has no chunk wholly below it, whatever the function does" $ do
+    let packed stretches rz = withSource (specOf 10 64 (const 20) (\_ _ _ → stretches)) {genBelow = BelowAir} (\g → failureOf (packChunk g (region rz)))
+    packed [AirStretch 10, SolidStretch 5 Dirt FullBlock] 0 `shouldBe` Nothing
+    packed [] 0 `shouldBe` Nothing
+    packed [AirStretch 9, SolidStretch 5 Stone FullBlock] 0 `shouldBe` Just (ContradictsLevels (col 16 (-16)))
+    packed (error "the chunk function was called") (-1) `shouldBe` Just (ChunkWhollyBelow (region (-1)))
+
   it "fails a solid at or above the highest level, naming the column" $ do
     withColumn 0 10 10 [SolidStretch 10 Dirt FullBlock] 0 `shouldBe` Nothing
     withColumn 0 10 10 [SolidStretch 11 Dirt FullBlock] 0 `shouldBe` Just (ContradictsLevels columnOf)
@@ -288,7 +299,7 @@ packingSpec = describe "packing a chunk" $ do
     let tagged material =
           GeneratorSpec
             { genMaterialName = const "tag"
-            , genBelowMaterial = Tag ()
+            , genBelow = BelowBlock (Tag ())
             , genLowest = 0
             , genHighest = 64
             , genSkyLevel = const 64
@@ -402,6 +413,17 @@ demandSpec = describe "what a read asks the caller for" $ do
     onHeld (forbidding [] allAir) [] $ \h → do
       occupantOf <$> highestOccupied h emptyChanges (col 3 4) `shouldBe` Right (Just (-1, "stone", 15))
       occupantOf <$> highestOccupied h (removeAt (-1)) (col 3 4) `shouldBe` Right (Just (-2, "stone", 15))
+
+  it "answers air below the lowest level where air is stated, with no chunk, and a block placed far below as the highest cell until it is removed" $ do
+    let empty = airGen "nothing over air" 0 64 (\_ _ → 0) (\_ _ _ → air)
+        far = tile 3 4 (-5000)
+    onHeld (forbidding [] empty) [] $ \h → do
+      let placed = replaceResult (must (must (replaceCells limitless h [CellReplacement far Air stone15] emptyChanges)))
+          removed = removeResult (must (must (removeCell limitless h far placed)))
+      [cellAt h emptyChanges (tile 3 4 z) | z ← [-1, -5000, axisMinValue]] `shouldBe` replicate 3 (Right Air)
+      occupantOf <$> highestOccupied h emptyChanges (col 3 4) `shouldBe` Right Nothing
+      occupantOf <$> highestOccupied h placed (col 3 4) `shouldBe` Right (Just (-5000, "stone", 15))
+      removed `shouldBe` emptyChanges
 
   it "finds no occupied cell in a column that has nothing below its lowest level to fall back on" $ do
     let bottom = axisMinValue
@@ -725,7 +747,7 @@ mixingClient holder =
     , "  rnf Granite = ()"
     , ""
     , "generator :: GeneratorSpec Rock"
-    , "generator = GeneratorSpec (const \"granite\") Granite 0 64 (const 10) (\\_ _ _ -> [])"
+    , "generator = GeneratorSpec (const \"granite\") (BelowBlock Granite) 0 64 (const 10) (\\_ _ _ -> [])"
     , ""
     , "mixed :: Either GeneratedError ()"
     , "mixed = withGenerated generator Left $ \\a -> withGenerated generator Left $ \\b ->"
@@ -762,7 +784,7 @@ definedClient =
     , "chunk _ _ _ = [SolidStretch 8 Granite FullBlock, SolidStretch 1 Clay RampN]"
     , ""
     , "main :: IO ()"
-    , "main = withGenerated (GeneratorSpec name Granite 0 64 (const 10) chunk) print $ \\g -> do"
+    , "main = withGenerated (GeneratorSpec name (BelowBlock Granite) 0 64 (const 10) chunk) print $ \\g -> do"
     , "  print (map materialIdString (generatedMaterials g))"
     , "  case packChunk g (RegionCoord 0 0 0) of"
     , "    Left e -> print e"

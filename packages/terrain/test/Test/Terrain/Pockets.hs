@@ -11,7 +11,7 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Hetoimasia.Terrain.Cell (Cell (..), contentsMask)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..))
-import Hetoimasia.Terrain.Generated (GeneratedShape (..), generatedShapeKey, packChunk)
+import Hetoimasia.Terrain.Generated (Below (..), GeneratedShape (..), GeneratorSpec (..), generatedShapeKey, packChunk)
 import Hetoimasia.Terrain.Geometry (FaceKind (..))
 import Hetoimasia.Terrain.Opening (CellOpenings, airOpenings, connectCells, keyOpenings)
 import Hetoimasia.Terrain.Pockets
@@ -61,7 +61,7 @@ pocketsAre ∷ [View] → [View]
 pocketsAre = sort
 
 -- | Every cell of the chunk answers as the pockets' runs, the sky level and the stated ground say: open sky at and above the
--- column's sky level, otherwise the pocket whose runs hold the cell if it holds empty space, otherwise no empty space; and no
+-- column's sky level, the space below under the lowest level of a source that states air there, otherwise the pocket whose runs hold the cell if it holds empty space, otherwise no empty space; and no
 -- run holds a cell twice or a cell that is open sky or holds no empty space.
 agrees ∷ Gen → (Integer → Integer → Integer) → Region → Expectation
 agrees gen sky region@(rx, ry, rz) = do
@@ -75,12 +75,14 @@ agrees gen sky region@(rx, ry, rz) = do
         CornerSolid _ mask → cornerMaskValue mask /= 15
         CornerExact contents → cornerMaskValue (contentsMask contents) /= 15
         Air → True
+      isBelow c = let (_, _, wz) = world c in wz < genLowest (gSpec gen) && genBelow (gSpec gen) == BelowAir
       wanted c
+        | isBelow c = Just InSpaceBelow
         | isSky c = Just OpenSky
         | holdsSpace c = InPocket <$> Map.lookup c members
         | otherwise = Just NoEmptySpace
   length claimed `shouldBe` Map.size members
-  Map.keysSet members `shouldBe` Set.fromList [c | c ← cells, not (isSky c), holdsSpace c]
+  Map.keysSet members `shouldBe` Set.fromList [c | c ← cells, not (isBelow c), not (isSky c), holdsSpace c]
   [c | c@(x, y, z) ← cells, cellClass answer x y z /= wanted c] `shouldBe` []
   cellClass answer 16 0 0 `shouldBe` Nothing
   cellClass answer 0 0 32 `shouldBe` Nothing
@@ -264,6 +266,12 @@ facesSpec = describe "openings on the faces of a chunk" $ do
     pocketsOf (floorGen (-32)) (0, 0, 0) `shouldBe` [pk (5, 5, 0) False [(5, 5, 0, 5)] [(BottomFace, 5, 5, 0, 1, FaceAir)]]
     agrees (floorGen 0) (flatSky 20) (0, 0, 0)
     agrees (floorGen (-32)) (flatSky 20) (0, 0, 0)
+  it "gives two caves on the lowest level over air an opening each at that level, on the chunk's edge and inside it, and keeps them apart" $
+    forM_ [0, 3] $ \lowest → do
+      let gen = airGen "two caves over air" lowest 64 (flatSky 20) (\x y z → if (x == 5 || x == 7) && y == 5 && z < 5 then air else rock)
+          level = fromInteger lowest
+      pocketsOf gen (0, 0, 0) `shouldBe` [pk (x, 5, level) False [(x, 5, level, 5)] [(BottomFace, x, 5, level, level + 1, FaceAir)] | x ← [5, 7]]
+      agrees gen (flatSky 20) (0, 0, 0)
 
 limitsSpec ∷ Spec
 limitsSpec = describe "the limits of the supported columns" $ do

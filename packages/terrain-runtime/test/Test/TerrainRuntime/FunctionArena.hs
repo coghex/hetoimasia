@@ -22,7 +22,7 @@ import Test.Support.Owned (withOwnedThreadOpening)
 import qualified Data.Set as Set
 import Control.DeepSeq (NFData (..))
 import Hetoimasia.Terrain.Cell (Column (..), ZRange, zRangeHi, zRangeLo)
-import Hetoimasia.Terrain.Generated (ChunkFailure (..), GeneratedError (..), GeneratorSpec (..))
+import Hetoimasia.Terrain.Generated (Below (..), ChunkFailure (..), GeneratedError (..), GeneratorSpec (..))
 import qualified Hetoimasia.Terrain.Query as Q
 import Hetoimasia.Terrain.Residency (JobInfo (..), JobPhase (..), Ledger (..), RegionInfo (..), allBanks, bankLedger, coverageSubset, modelInterests, modelJobs, modelRegions, modelRequests)
 import Hetoimasia.Terrain.Runtime
@@ -67,6 +67,10 @@ opening =
       _ ← okOf (openGeneratedArena svc client "thrown" (generator rig)) >>= await svc >>= expectSuccess
       -- the throw wins over inverted levels, and an invalid specification over a name in use
       okOf (openGeneratedArena svc client "main" (throwingNames rig) {genLowest = 200}) >>= await svc >>= (`shouldBe` Left (Failed (Generator SpecificationThrew))) . void'
+      -- air stated below the lowest level: refused with no request, while one that also throws settles as ever, and the name is free
+      refusedWith <$> openGeneratedArena svc client "over-air" (generator rig) {genBelow = BelowAir} >>= (`shouldSatisfy` isInvalid)
+      okOf (openGeneratedArena svc client "over-air" (throwingNames rig) {genBelow = BelowAir}) >>= await svc >>= (`shouldBe` Left (Failed (Generator SpecificationThrew))) . void'
+      _ ← okOf (openGeneratedArena svc client "over-air" (generator rig)) >>= await svc >>= expectSuccess
       settleChecks svc
     -- the header, two materials' records and the identifiers "rock" and "dirt"
     let count = 64 + 2 * 16 + 4 + 4
@@ -477,7 +481,7 @@ manySpec ∷ Rig → GeneratorSpec Many
 manySpec rig =
   GeneratorSpec
     { genMaterialName = \(Many n) → "m" <> show n
-    , genBelowMaterial = Many 0
+    , genBelow = BelowBlock (Many 0)
     , genLowest = 0
     , genHighest = 128
     , genSkyLevel = genSkyLevel (generator rig)

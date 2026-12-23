@@ -53,7 +53,7 @@ strata calls =
     { genMaterialName = \case
         Stone → "stone"
         Loam → "loam"
-    , genBelowMaterial = Stone
+    , genBelow = BelowBlock Stone
     , genLowest = 0
     , genHighest = 96
     , genSkyLevel = \(Column x y) → counted (if (axisValue x, axisValue y) == (5, 5) then 72 else 40)

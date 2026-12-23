@@ -19,7 +19,7 @@ import Hetoimasia.LuaEngine.Profile (fixedM1Profile)
 import Hetoimasia.LuaEngine.Terrain
 import Hetoimasia.Terrain.Cell (Cell (..), Column, contentsCorners, materialIdString, mkColumn, mkZRange, zRangeHi, zRangeLo)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), axisValue, decomposeTile, mkLocalCoord, tileCoord)
-import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..))
+import Hetoimasia.Terrain.Generated (Below (..), GeneratedShape (..), GeneratorSpec (..), Stretch (..))
 import Hetoimasia.Terrain.Query (Run (..), occupiedCell, occupiedLevel)
 import Hetoimasia.Terrain.Residency (ArenaId (..), RegionDemand (..), Revision (..), coverageTile)
 import Hetoimasia.Terrain.Runtime
@@ -104,7 +104,7 @@ rockBelowTen =
     { genMaterialName = \case
         False → "rock"
         True → "dirt"
-    , genBelowMaterial = False
+    , genBelow = BelowBlock False
     , genLowest = 0
     , genHighest = 64
     , genSkyLevel = const 40

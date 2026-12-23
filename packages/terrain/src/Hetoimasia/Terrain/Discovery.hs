@@ -69,15 +69,23 @@
 -- runs, every column on its own, from the chunks supplied ('planRegionColumns').
 -- A record may name a pocket; replay checks the name's shape ('pocketNameValid').
 --
+-- Where the source states air below its lowest level ('Hetoimasia.Terrain.Generated.BelowAir'), that air is one space of the
+-- whole world, held as a pocket whose name is reserved. It is unknown with no record (known where the lowest level is the
+-- highest), and no chunk is read, wanted or asked for below the lowest level. Every void there is that space, however an edit
+-- made it. An edit meets it by its obligation, and untouched ground by that of the chunk that holds the lowest level: open sky
+-- there makes it known, and a pocket that opens downward there is joined to it or made known with it. Blocks that close part of
+-- it off do not split it.
+--
 -- = Processing a chunk
 --
 -- 'stageChunk' processes one chunk of a function source, staged like an edit, and changes no terrain. A chunk is recorded as
--- processed ('KeyProcessed', with the faces its pockets open on) exactly when one of its pockets has an opening on a face, or it
--- was wanted; any other chunk stores nothing. Its obligation, in the queue edits use, compares each face it shares with a chunk
--- processed before it where both open, joining hidden pockets that connect across it and making known a hidden one that meets a
--- known one (known space is never joined), and then settles each of its pockets that opens onto an unprocessed chunk above or
--- below: a known one makes that chunk wanted ('KeyWanted'), and a hidden one remembers the ask in its link record ('Ring').
--- Only the untouched ground's pocket answers decide which pockets connect. 'queryChunk' and 'queryWanted' read those records.
+-- processed ('KeyProcessed', with the faces its pockets open on) exactly when one of its pockets has an opening on a face, its
+-- open sky meets the space below the lowest level, or it was wanted; any other chunk stores nothing. Its obligation, in the
+-- queue edits use, compares each face it shares with a chunk processed before it where both open, joining hidden pockets that
+-- connect across it and making known a hidden one that meets a known one (known space is never joined), and then settles each
+-- of its pockets that opens onto an unprocessed chunk above or below: a known one makes that chunk wanted ('KeyWanted'), and a
+-- hidden one remembers the ask in its link record ('Ring'). Only the untouched ground's pocket answers decide which pockets
+-- connect. 'queryChunk' and 'queryWanted' read those records.
 --
 -- Over a function source each link record of a hidden class names the next of its class, so a class's records form one ring
 -- ('RecLink'). The obligation whose step makes a class known puts its ring on a list of members owed a visit ('RecOwed'), and

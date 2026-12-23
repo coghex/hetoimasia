@@ -85,7 +85,7 @@ import Hetoimasia.Foundation.Worker (Startup (..), Worker, WorkerGroup, awaitCom
 import Hetoimasia.Terrain.Cell (Cell (..), Column (..), contentsCorners, materialIdString)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), axisValue)
 import Data.Word (Word8)
-import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..), maxPackedChunkBytes)
+import Hetoimasia.Terrain.Generated (Below (..), GeneratedShape (..), GeneratorSpec (..), Stretch (..), maxPackedChunkBytes)
 import Data.Either (isRight)
 import Hetoimasia.Terrain.Residency (Bank (..), JobInfo (..), Ledger (..), LimitsSpec (..), RegionInfo (..), allBanks, bankLedger, mkLimits, modelJobs, modelRegions)
 import Hetoimasia.Terrain.Runtime
@@ -167,7 +167,7 @@ generatorOver rig world =
     { genMaterialName = \case
         Rock → "rock"
         Dirt → "dirt"
-    , genBelowMaterial = Rock
+    , genBelow = BelowBlock Rock
     , genLowest = 0
     , genHighest = 128
     , genSkyLevel = skyOf rig world

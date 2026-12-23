@@ -18,7 +18,7 @@ import Hetoimasia.Terrain.Cell (Cell (..), Column, CornerContents, CornerFill (.
 import Hetoimasia.Terrain.Changes
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, axisValue, composeTile, mkLocalCoord, tileCoord)
 import qualified Hetoimasia.Terrain.Discovery as D
-import Hetoimasia.Terrain.Generated (GeneratedSource, GeneratorSpec (..), GroundFailure, HeldGround, heldGround, holding, noChunks, withGenerated)
+import Hetoimasia.Terrain.Generated (Below (..), GeneratedSource, GeneratorSpec (..), GroundFailure, HeldGround, heldGround, holding, noChunks, withGenerated)
 import Hetoimasia.Terrain.Palette (Palette, PaletteError (ExactCornersNotPacked), emptyPalette, internMaterial)
 import qualified Hetoimasia.Terrain.Query as Q
 import Hetoimasia.Terrain.Resident (patchResidentCell, ResidentError (ResidentHoldsExact, ResidentPalette), emptyResident, materializeReusing, residentCell, residentSegments)
@@ -75,7 +75,7 @@ flatStone ∷ GeneratorSpec ()
 flatStone =
   GeneratorSpec
     { genMaterialName = const "stone"
-    , genBelowMaterial = ()
+    , genBelow = BelowBlock ()
     , genLowest = 8192
     , genHighest = 8192
     , genSkyLevel = const 8192

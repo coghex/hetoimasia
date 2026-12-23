@@ -20,7 +20,7 @@ import Data.Text (Text)
 import Hetoimasia.Terrain.Cell (Cell (..), zRangeHi, zRangeLo)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, axisValue)
 import qualified Hetoimasia.Terrain.Discovery as D
-import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..))
+import Hetoimasia.Terrain.Generated (Below (..), GeneratedShape (..), GeneratorSpec (..), Stretch (..))
 import Hetoimasia.Terrain.Query (Run (..), occupiedLevel)
 import Hetoimasia.Terrain.Residency
   ( Bank (..)
@@ -129,7 +129,7 @@ unexpected other = expectationFailure ("an answer of another kind: " <> show oth
 gallery ∷ GeneratorSpec Ground
 gallery =
   groundSpec
-    { genBelowMaterial = Soil
+    { genBelow = BelowBlock Soil
     , genLowest = 32
     , genChunk = \(RegionCoord rx ry rz) lx ly → case compare rz 1 of
         LT → [SolidStretch 32 Soil FullBlock]

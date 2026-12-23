@@ -41,6 +41,7 @@ module Test.Terrain.GeneratedFixtures
   , rock
   , air
   , shapeGen
+  , airGen
   , carved
   , spotCell
 
@@ -142,7 +143,7 @@ specOf ∷ Integer → Integer → (Column → Integer) → (RegionCoord → Wor
 specOf lowest highest sky chunk =
   GeneratorSpec
     { genMaterialName = matName
-    , genBelowMaterial = Stone
+    , genBelow = BelowBlock Stone
     , genLowest = lowest
     , genHighest = highest
     , genSkyLevel = sky
@@ -337,7 +338,7 @@ manyRuns = Fixture "a chunk of 32 runs a column over 4,095 materials" (0, 0, 0) 
     spec =
       GeneratorSpec
         { genMaterialName = \(Wide i) → "material" <> show i
-        , genBelowMaterial = Wide 0
+        , genBelow = BelowBlock (Wide 0)
         , genLowest = 0
         , genHighest = 32
         , genSkyLevel = const 32
@@ -375,7 +376,7 @@ recordedSpec calls =
     { genMaterialName = \case
         StoneStratum → "stone"
         LoamStratum → "loam"
-    , genBelowMaterial = StoneStratum
+    , genBelow = BelowBlock StoneStratum
     , genLowest = 0
     , genHighest = 96
     , genSkyLevel = \(Column x y) → counted (if (axisValue x, axisValue y) == (5, 5) then 72 else 40)
@@ -420,10 +421,20 @@ spotCell = maybe Air (\shape → solid "stone" (cornerMaskValue (keyCorner (gene
 -- cell is air, whatever the ground says, so an example states only the cells in between. The chunk function it makes gives
 -- each column's stretches from the stated cells of the chunk's levels.
 shapeGen ∷ String → Integer → Integer → (Integer → Integer → Integer) → (Integer → Integer → Integer → Spot) → Gen
-shapeGen name lowest highest sky ground = Gen name (specOf lowest highest (\(Column x y) → sky (toInteger (axisValue x)) (toInteger (axisValue y))) chunk) at
+shapeGen = shapeOver (BelowBlock Stone)
+
+-- | 'shapeGen' over air: every cell below the lowest level is air, and nothing else differs.
+airGen ∷ String → Integer → Integer → (Integer → Integer → Integer) → (Integer → Integer → Integer → Spot) → Gen
+airGen = shapeOver BelowAir
+
+shapeOver ∷ Below Mat → String → Integer → Integer → (Integer → Integer → Integer) → (Integer → Integer → Integer → Spot) → Gen
+shapeOver under name lowest highest sky ground = Gen name spec {genBelow = under} at
   where
+    spec = specOf lowest highest (\(Column x y) → sky (toInteger (axisValue x)) (toInteger (axisValue y))) chunk
     stated x y z
-      | z < lowest = rock
+      | z < lowest = case under of
+          BelowBlock _ → rock
+          BelowAir → air
       | z >= sky x y || z >= highest = air
       | otherwise = ground x y z
     at x y z = spotCell (stated x y z)

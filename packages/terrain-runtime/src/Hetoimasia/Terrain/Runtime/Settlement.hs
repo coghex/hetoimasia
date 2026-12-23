@@ -74,7 +74,7 @@ import Control.DeepSeq (NFData)
 import Control.Exception (evaluate)
 import Hetoimasia.Terrain.Cell (materialIdBytes)
 import Hetoimasia.Terrain.Coordinate (TileCoord (..))
-import Hetoimasia.Terrain.Generated (GeneratedSource, GeneratorSpec (..), generatedHighest, generatedLowest, generatedMaterials, maxPackedChunkBytes, withGenerated)
+import Hetoimasia.Terrain.Generated (GeneratedSource, GeneratorSpec (..), statesAir, generatedHighest, generatedLowest, generatedMaterials, maxPackedChunkBytes, withGenerated)
 import qualified Hetoimasia.Terrain.Residency as R
 import Hetoimasia.Terrain.Runtime.Internal.Generation (logThrown, tryNonAsync)
 import qualified Data.Text as Text
@@ -116,7 +116,8 @@ openGeneratedArenaWith svc ep client name spec = openGeneratedArenaWithOptions s
 -- and its definition counted against the source limits as a recipe's is ('definitionHeaderBytes', and for each declared material
 -- 'materialRecordBytes' and its identifier's bytes). A specification refused, one that threw (its text goes to the log) or one
 -- over the bytes is admitted to settle with its failure once its client is checked; a valid one is admitted as a recipe's open.
--- An exception of the 'SomeAsyncException' hierarchy propagates, and nothing is admitted.
+-- A specification made that states air below its lowest level is 'RefusedInvalid' for now: a surface read does not look below that
+-- level yet. An exception of the 'SomeAsyncException' hierarchy propagates, and nothing is admitted.
 openGeneratedArenaWithOptions ∷ (Bounded m, Enum m, NFData m) ⇒ Service → Endpoint → Client → Text → GeneratorSpec m → OpenOptions → IO (Either Refused Request)
 openGeneratedArenaWithOptions svc ep client name spec = openGeneratedArenaWithCorners svc ep client name spec RefuseExactCorners
 
@@ -136,18 +137,20 @@ openGeneratedArenaWithCorners svc ep client name spec exact options = case openS
         pure (Left (RefusedInvalid "the service sets nothing aside for exact corner contents"))
     | otherwise → do
         made ← tryNonAsync (evaluate (withGenerated spec Left (Right . Made)) >>= either (pure . Left) (\(Made source) → Right (Made source) <$ forced source))
-        ground ← case made of
+        case made of
           Left thrown → do
             logThrown (serviceLogger svc) "a generator's specification threw while an arena was opened" [("arena", name)] thrown
-            pure (Left (Generator SpecificationThrew))
-          Right (Left refused) → pure (Left (Generator (SpecificationRefused refused)))
+            admitted (Left (Generator SpecificationThrew))
+          Right (Left refused) → admitted (Left (Generator (SpecificationRefused refused)))
           Right (Right (Made source))
-            | total > toInteger limit → pure (Left (Definition (DefinitionTooLarge total limit)))
-            | otherwise → Right . FunctionSource . GenSource source (genSkyLevel spec) <$> newTVarIO noGenChunks
+            | statesAir source → pure (Left (RefusedInvalid "an arena cannot state air below its lowest level yet"))
+            | total > toInteger limit → admitted (Left (Definition (DefinitionTooLarge total limit)))
+            | otherwise → newTVarIO noGenChunks >>= admitted . Right . FunctionSource . GenSource source (genSkyLevel spec)
             where
               limit = limitDefinitionBytes (configSourceLimits (serviceConfig svc))
               total = toInteger definitionHeaderBytes + sum [toInteger (materialRecordBytes + materialIdBytes m) | m ← generatedMaterials source]
-        atomically . admit svc ep $ either (SubOpenInvalid client) (\g → SubOpen client name g exact store) ground
+    where
+      admitted = atomically . admit svc ep . either (SubOpenInvalid client) (\g → SubOpen client name g exact store)
   where
     -- every value of the specification the open uses is evaluated here, so none is first evaluated later elsewhere
     forced source = do

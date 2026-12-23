@@ -48,7 +48,8 @@
 --   steps up, and a range longer than 'limitRangeLevels' is refused before any chunk is asked for;
 --
 -- * 'highestOccupied' starts at the highest level a retained run reaches or at the column's sky level, goes down one run at a
---   time and one chunk at a time, and stops at the first solid cell, or at the lowest level, where the named material answers.
+--   time and one chunk at a time, and stops at the first solid cell. Below the lowest level the named material answers,
+--   or, where the source states air there, the first solid cell a retained run gives, if any.
 --
 -- The edits of retained changes ('Hetoimasia.Terrain.Changes.removeCell', 'Hetoimasia.Terrain.Changes.narrowCell' and
 -- 'Hetoimasia.Terrain.Changes.replaceCells') take any ground of this class too. Each reads the ground through 'readingGround'

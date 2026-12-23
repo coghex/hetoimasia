@@ -89,7 +89,7 @@ import Hetoimasia.Terrain.Cell (Cell (..), Column, ZRange, contentsCorners, cont
 import Hetoimasia.Terrain.Shape (cornerMaskValue)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, tileCoord)
 import Control.Monad (forM_, void, when)
-import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..), maxPackedChunkBytes)
+import Hetoimasia.Terrain.Generated (Below (..), GeneratedShape (..), GeneratorSpec (..), Stretch (..), maxPackedChunkBytes)
 import Hetoimasia.Terrain.Residency (Bank (..), BusyReason (..), Limits, LimitsSpec (..), RequestId, Revision (..), limitBytes, minimumBytes, mkLimits)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Settlement
@@ -187,7 +187,7 @@ groundSpec =
     { genMaterialName = \case
         Soil → "soil"
         Stone → "stone"
-    , genBelowMaterial = Stone
+    , genBelow = BelowBlock Stone
     , genLowest = -3
     , genHighest = 40
     , genSkyLevel = const 40
@@ -208,7 +208,7 @@ openGround svc name = do
 -- | Soil at every level below a sky of 40 in every column, with no level stated: the lowest and the highest stated level are both
 -- 40. So no read, no load and no edit of an arena over it waits for a chunk: an edit is ready as soon as its own reads are.
 flatSpec ∷ GeneratorSpec Ground
-flatSpec = groundSpec {genBelowMaterial = Soil, genLowest = 40, genHighest = 40, genChunk = \_ _ _ → []}
+flatSpec = groundSpec {genBelow = BelowBlock Soil, genLowest = 40, genHighest = 40, genChunk = \_ _ _ → []}
 
 -- | 'openGround' over 'flatSpec'.
 openFlat ∷ Service → Text → IO (Client, ArenaLease)

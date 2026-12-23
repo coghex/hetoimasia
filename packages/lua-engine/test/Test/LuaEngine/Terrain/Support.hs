@@ -109,7 +109,7 @@ import Hetoimasia.Scripting.Lua.Value (Schema (SCapability, SInteger, SText), Va
 import Hetoimasia.LuaEngine.Terrain
 import Hetoimasia.Terrain.Cell (Cell (..), CornerContents, CornerFill (..), columnX, columnY, contentsCorners, materialIdString, mkCornerCell, mkMaterialId)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), axisValue, tileCoord)
-import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..), maxPackedChunkBytes)
+import Hetoimasia.Terrain.Generated (Below (..), GeneratedShape (..), GeneratorSpec (..), Stretch (..), maxPackedChunkBytes)
 import Hetoimasia.Terrain.Residency (Bank (StagingBank), LimitsSpec (..), Revision (..), limitBytes, mkLimits, modelJobs, RequestId)
 import Data.Maybe (fromMaybe, listToMaybe)
 import Hetoimasia.Terrain.Runtime
@@ -293,7 +293,7 @@ cellGround ∷ Eq m ⇒ (m → String) → m → (Integer, Integer) → (Integer
 cellGround named below (lowest, highest) sky cell =
   GeneratorSpec
     { genMaterialName = named
-    , genBelowMaterial = below
+    , genBelow = BelowBlock below
     , genLowest = lowest
     , genHighest = highest
     , genSkyLevel = \column → sky (toInteger (axisValue (columnX column))) (toInteger (axisValue (columnY column)))

@@ -32,6 +32,7 @@ module Hetoimasia.Terrain.Internal.Pockets
   , pocketsRegion
   , pocketList
   , cellClass
+  , spaceBelow
   ) where
 
 import Control.DeepSeq (NFData (..))
@@ -68,6 +69,7 @@ import Hetoimasia.Terrain.Internal.Generated
   , generatedShapeKey
   , generatedSky
   , packedRuns
+  , statesAir
   )
 import Hetoimasia.Terrain.Internal.Shape (ShapeKey (..), Side (..), cornerMaskValue)
 
@@ -84,6 +86,14 @@ data PocketId = PocketId
   }
   deriving stock (Eq, Ord, Show)
 
+-- | The name of the one space below the lowest level of a source that states air there: that of a pocket whose first cell is the
+-- lowest supported cell of the world, which the space holds. No chunk of such a source has a pocket of this name, since a whole
+-- region lies below the lowest level. Over a source that states a full block below, it is the name of an ordinary pocket.
+spaceBelow ∷ PocketId
+spaceBelow = PocketId (RegionCoord (lowestIn 16) (lowestIn 16) (lowestIn 32)) 0 0 0
+  where
+    lowestIn size = fromInteger (axisMinValue `div` size)
+
 -- | The levels of one column that a pocket holds consecutively: local x and y (0 to 15), the first level and one past the last
 -- (levels 0 to 32 of the chunk).
 data PocketRun = PocketRun
@@ -99,7 +109,8 @@ data FaceContent = FaceAir | FaceSlope !GeneratedShape
   deriving stock (Eq, Ord, Show)
 
 -- | A pocket's opening on a face of the chunk: the face, the local x and y of the pocket's cell, the levels of the cells in a
--- run (first, and one past the last) and what the cell holds. A run on the top or bottom face is one level.
+-- run (first, and one past the last) and what the cell holds. A run on the top or bottom face is one level: the chunk's own top
+-- or bottom level, or on the bottom, where the lowest level of a source that states air below lies in the chunk, that level.
 data FaceRun = FaceRun
   { openingFace ∷ !FaceKind
   , openingX ∷ !Int
@@ -128,6 +139,8 @@ data CellClass
     NoEmptySpace
   | -- | Covered, and its empty space is in this pocket.
     InPocket !PocketId
+  | -- | Below the lowest level, where the source states air: in the one space below ('spaceBelow').
+    InSpaceBelow
   deriving stock (Eq, Show)
 
 -- | The pockets of one chunk, and the class of each of its cells.
@@ -215,8 +228,15 @@ chunkPocketsOver source skyOf chunk =
     lowest = fromInteger lowestLevel ∷ Int64
     highest = fromInteger highestLevel ∷ Int64
 
-    -- The level at and above which a column is open sky. A level below the lowest is the named full block whatever the column
-    -- says, and a column whose sky level is outside the stated levels is covered between them: its threshold is the highest.
+    -- The first level of the chunk that is analysed. Where the source states air below the lowest level, the chunk is cut there
+    -- before anything is numbered or joined, so two pockets never join through the space below.
+    cut = if statesAir source then max base (min top lowest) else base
+    -- whether a cell under the first level analysed can hold air: one of the chunk below, or of the space below
+    opensDown = base > lowest || statesAir source
+
+    -- The level at and above which a column is open sky. A level below the lowest is what the source states there whatever the
+    -- column says, and a column whose sky level is outside the stated levels is covered between them: its threshold is the
+    -- highest.
     thresholdOf ∷ Integer → Int64
     thresholdOf sky
       | sky >= lowestLevel && sky <= highestLevel = fromInteger sky
@@ -248,9 +268,9 @@ chunkPocketsOver source skyOf chunk =
     -- piece per level where a run's kind does not join itself upward.
     rawPieces lx ly =
       concatMap split
-        [ (lo, min hi covered, kind)
+        [ (max lo cut, min hi covered, kind)
         | (lo, hi, cell) ← runsOf (lx * 16 + ly)
-        , lo < covered
+        , max lo cut < min hi covered
         , let kind = kindOfCell cell
         , kindHasVoid kind
         ]
@@ -312,11 +332,12 @@ chunkPocketsOver source skyOf chunk =
         kind = pieceKind p
 
     -- The openings of a piece on the faces of the chunk: a portal of positive area onto a covered cell across the face. A column
-    -- outside the supported columns, and a level below the lowest, give none.
+    -- outside the supported columns, and the named full block below the lowest level, give none. Air stated below the lowest
+    -- level is under the first level analysed, and gives an opening on the bottom.
     openingsOf ∷ Piece → [FaceRun]
     openingsOf p =
       [FaceRun TopFace lx ly 31 32 content | kindOpensOn TopFace kind, hi == top, hi < ownThreshold lx ly]
-        <> [FaceRun BottomFace lx ly 0 1 content | kindOpensOn BottomFace kind, lo == base, base - 1 >= lowest]
+        <> [FaceRun BottomFace lx ly (fromIntegral (cut - base)) (fromIntegral (cut - base) + 1) content | kindOpensOn BottomFace kind, lo == cut, opensDown]
         <> [ FaceRun (WallFace s) lx ly (fromIntegral (a - base)) (fromIntegral (b - base)) content
            | s ← [North, East, South, West]
            , kindOpensOn (WallFace s) kind
@@ -376,11 +397,11 @@ chunkPocketsOver source skyOf chunk =
     identities = Map.map pocketId pockets
     classes i =
       let (lx, ly) = i `divMod` 16
-          covered = max base (min top (ownThreshold lx ly))
+          covered = max cut (min top (ownThreshold lx ly))
           segment a b cl = [(fromIntegral (a - base), fromIntegral (b - base), cl) | a < b]
           go z [] = segment z covered NoEmptySpace <> segment (max z covered) top OpenSky
           go z (p : ps) = segment z (pieceLo p) NoEmptySpace <> segment (pieceLo p) (pieceHi p) (InPocket (identities Map.! (roots Unboxed.! pieceId p))) <> go (pieceHi p) ps
-       in go base (columnPieces ! i)
+       in segment base cut InSpaceBelow <> go cut (columnPieces ! i)
 
 -- | The content a face run reports: air, or the slope whose corner mask is the kind.
 faceContent ∷ Kind → FaceContent
