@@ -1,11 +1,11 @@
 # Hetoimasia manager backlog
 
-Updated 22 December 2026 after the guide review at `49f7ee5fd`. Do not start new design or implementation work from this file without explicit owner authorization.
+Updated 23 December 2026 at master `35ce1fb2f`. A guide review of everything merged since `49f7ee5fd` is running (owner `PF`). Do not start new design or implementation work from this file without explicit owner authorization.
 
 ## 1. The First Expedition (`H1`, `H2`)
 
 - **Approved private specifications:** `~/work/Overview/Analysis/first-expedition/H1.md` (terrain requests & readiness) and `~/work/Overview/Analysis/first-expedition/H2.md` (committed edits, eviction & recovery evidence), approved by Gemini 4 Neon on 15 December 2026 (`~/work/Overview/Analysis/expedition-spec-reviews.nYQB8s/record.md`).
-- **Now (owner `LJ`, 20 December 2026):** the engine work is in master. Widdershins qualifies `H1` and `H2` on flat ground at hetoimasia `93105e877` (the old pin `0bf76a266` predates the split), then redesigns from there. Request engine work only for demonstrated gaps.
+- **Now (owner `LJ`, 20 December 2026):** the engine work is in master. Widdershins qualified `H1` and `H2` again at hetoimasia `45322544b` (`#982`, PR `#984`) and has asked for nothing more; it redesigns from there. Request engine work only for demonstrated gaps.
 - **Knowledge rule (owner `IJ`, 19 December 2026):** game rules use simulation-tick knowledge only; camera-loaded terrain is display only. Camera panning never grants gameplay vision. Before a game rule uses knowledge, a scene has to show that this holds while the camera pans.
 
 ## 2. Widdershins terrain & spoil redesign
@@ -17,14 +17,21 @@ Updated 22 December 2026 after the guide review at `49f7ee5fd`. Do not start new
   - A raised corner can hold its own material and be full or partly filled (levels 1 to 15; the game decides what a level means). Only cells that use this cost more.
   - Recipe terrain gets no new features (owner `MG`). It stays for predefined playtest layouts and a future testing arena.
   - Units, piling and settling are Widdershins rules.
-- **Next:** Widdershins `106` checks its scenes. After that the engine deletes the design document (owner `ML`).
+- **Air below the lowest level (`#1037`, `#1039`, owner `NY`):** a function world can say that there is air under its lowest level, so a floor can be dug through and a floating scene stays hidden from below until something known reaches it. Recipe terrain does not have this.
+- **Next:** Widdershins `106` qualifies `35ce1fb2f` apart from the game: its four open yards, a cut through a finite floor, and copy and loading times. The game stays on `45322544b` until then. After the scene check the engine deletes the design document (owner `ML`).
 
 ## 3. Engine follow-ups
 
-- **Copies of function terrain, second step (`#1033`, owner `NU`):** look a loaded region up instead of listing them all, and find a cell's part once per kind of place. With it goes one measurement of what slows loading as more is loaded; a larger fix returns to the owner.
+No approved engine work is open. What the running guide review finds comes to the owner first.
+
+- **Parked by earlier decisions:** `#742`, `#825` and `#831`.
+- **Waiting for a gameplay need:** over function ground a stream of reads can run ahead of an edit while the edit's chunk is analysed. Decide when a scene shows it matters.
 
 ## Completed / retired
 
+- **Air below a function world's lowest level (owner `NY`, `PC`):** `#1037` (PR `#1038`) and `#1039` (PR `#1040`), 23 December 2026.
+- **Loading asks for a free slot first (owner `PA`):** `#1035`, PR `#1036`. Loading 780 regions with 8 slots took 5.9 s instead of 21.3 s in the engine's probe on function ground. The game itself was not measured.
+- **Loaded regions are looked up (owner `NU`):** `#1033`, PR `#1034`, with the measurement that led to `#1035`.
 - **Copies of function terrain planned by runs (`WGS-45`, owner `NP`):** `#1030`, PR `#1031`. A copy of 8 regions takes 205–215 ms of CPU instead of 532–575 ms. Owner `LF` stands: cave knowledge is equal for the same successfully staged chunks.
 - **Guide review of 22 December (owner `NC`):** all four findings merged: `#1024` (PR `#1027`), `#1025` (PR `#1029`), `#1026` (PR `#1028`). An edit's memory charge stays an admission figure and the README states the measured extra (owner `NM`).
 - **Shorter documentation (`#741`, owner `MU`):** documents and evidence went from 3,665,263 to 3,069,643 bytes; comments in PR `#1023`.
