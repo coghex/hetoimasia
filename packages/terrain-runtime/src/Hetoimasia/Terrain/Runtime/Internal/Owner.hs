@@ -408,18 +408,25 @@ chooseWork svc stopping host st adm = do
 
 -- | Whether the job the model would dispatch next can start its pinned read: the dispatch is
 -- applied, its arena looked at, and everything it wrote rolled back (an exception caught inside
--- the transaction discards the inner effects).
+-- the transaction discards the inner effects). WHILE EVERY LOAD-JOB SLOT IS BUSY the model dispatches nothing, so nothing is
+-- looked for. That leaves no load asleep: a slot comes free only when a job ends, which writes the state the owner's choice
+-- has read ('applyEvent').
 nextDispatchStart ∷ Service → St → A.Admission → Bool → STM ReadStart
 nextDispatchStart svc st adm held =
-  catchSTM
-    ( do
-        outcome <- applyEvent svc R.Dispatch
-        throwSTM . DispatchPeek $ case outcome of
-          Right report
-            | R.Dispatched _ (aid, _) _ _ <- R.reportDecision report → readStart (gathersPerArena (serviceConfig svc)) st adm held ReadOfLoads aid
-          _ → StartGone
-    )
-    (\(DispatchPeek fits) → pure fits)
+  -- asked of the state the dispatch below steps
+  readSt svc >>= \now →
+    if not (R.loadSlotFree (stateModel now))
+      then pure StartGone
+      else
+        catchSTM
+          ( do
+              outcome <- applyEvent svc R.Dispatch
+              throwSTM . DispatchPeek $ case outcome of
+                Right report
+                  | R.Dispatched _ (aid, _) _ _ <- R.reportDecision report → readStart (gathersPerArena (serviceConfig svc)) st adm held ReadOfLoads aid
+                _ → StartGone
+          )
+          (\(DispatchPeek fits) → pure fits)
 
 -- | The answer of 'nextDispatchStart', carried out of the transaction it rolls back.
 newtype DispatchPeek = DispatchPeek ReadStart
