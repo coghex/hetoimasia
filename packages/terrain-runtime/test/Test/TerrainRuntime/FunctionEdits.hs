@@ -20,6 +20,7 @@ module Test.TerrainRuntime.FunctionEdits
   , readColumn
   , readKnowledge
   , surfaceOf
+  , summary
   , runsOf
   , block
   , knownTile

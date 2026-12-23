@@ -15,7 +15,7 @@ module Test.TerrainRuntime.FunctionReplacements
 
 import Control.Concurrent.STM
 import Control.Exception (finally)
-import Control.Monad (forM, forM_, unless, void)
+import Control.Monad (forM, forM_, unless, void, when)
 import qualified Data.Set as Set
 import qualified Data.Text as Text
 import Hetoimasia.Terrain.Cell (Cell (..), Column (..), CornerFill (..), mkCornerCell, mkMaterialId)
@@ -37,7 +37,7 @@ import Test.Support.Bounded (bounded)
 import Test.TerrainRuntime.ExactCells (accepting, fourCorners, openAccepting, withMore)
 import Test.TerrainRuntime.Fixtures
 import Test.TerrainRuntime.FunctionArena.Rig
-import Test.TerrainRuntime.FunctionEdits (analysed, block, configOf, editConfig, knownTile, leaveMemory, onThread, onThreads, openOver, readColumn, readKnowledge, runsOf, smallConfig, solid, surfaceOf)
+import Test.TerrainRuntime.FunctionEdits (analysed, block, configOf, editConfig, knownTile, leaveMemory, onThread, onThreads, openOver, readColumn, readKnowledge, runsOf, smallConfig, solid, summary, surfaceOf)
 import Test.TerrainRuntime.FunctionKnowledge (referenceWith)
 import Test.TerrainRuntime.Replacements (Edit, answer, asking, op, replaced, tileOf)
 import Test.TerrainRuntime.RevealChain (chunksGenerated, restIdle)
@@ -150,38 +150,25 @@ settledPlacements = do
       surfaceBeside (column 1 0) `shouldReturn` Nothing
       replaced svc lease 4 (asking 3 [((1, 0, -100), Air, block "rock")]) >>= (`shouldBe` Right (answer 4 4 True))
       surfaceBeside (column 1 0) `shouldReturn` Just (-100, "rock")
+      -- that answer staged, its demand given up, and overtaken before its host takes it by a block placed above the one it found
+      host ← newHost False
+      void (okOf (surfaceWith svc (hostEndpoint svc Nothing host) lease (column 1 0)))
+      waitFor (readTVar (hostReady host) >>= check . (>= 1))
+      replaced svc lease 5 (asking 4 [((1, 0, -50), Air, block "dirt")]) >>= (`shouldBe` Right (answer 5 5 True))
+      grant host
+      waitFor (readTVar (hostSettled host) >>= check . not . null)
+      let surfacesOf = \case Succeeded (ASurface found) → Just (surfaceRevision found, summary (surfaceTop found)); _ → Nothing
+      map surfacesOf <$> settledOf host `shouldReturn` [Just (Revision 5, Just (-50, "dirt"))]
       settleChecks svc
 
 -- | A cancelled read whose preparation is held, and a replacement overtaken while its analysis is on a worker.
 heldAndOvertaken ∷ Spec
 heldAndOvertaken = do
-  it "keeps what a surface read with no demand holds, cancelled while it looks above its sky level, until its preparation ends" $ do
-    rig ← newRig
-    gate ← newDisarmedGate
-    withRigServiceUsing rig smallConfig (gatedProbe (\case PointCaptured {} → True; _ → False) gate) $ \svc → (`finally` openGate gate) $ do
-      -- both stated levels the lowest supported: the read's demand is empty, so it holds no model record, only its command slot and
-      -- record charge
-      lease ← openSpec svc ((generator rig) {genLowest = axisMinValue, genHighest = axisMinValue})
-      replaced svc lease 1 (asking 0 [((0, 0, 5), Air, block "rock")]) >>= (`shouldBe` Right (answer 1 1 True))
-      restIdle svc lease
-      let held = (\rows → [(limitRowName r, limitRowCounted r) | r ← rows, limitRowName r `elem` ["command slots", "retained bank"]]) <$> inspectLimits svc
-      idle ← held
-      armGate gate
-      surface ← okOf (surfaceAt svc lease (column 0 0))
-      -- held in its look's preparation
-      awaitReached gate
-      disarmGate gate
-      inspectInvariants svc `shouldReturn` []
-      reading ← held
-      reading `shouldNotBe` idle
-      cancel svc (pendingRequest surface) `shouldReturn` CancelWon
-      inspectInvariants svc `shouldReturn` []
-      held `shouldReturn` reading
-      -- its preparation ends: what it held goes at the owner's safe point
-      openGate gate
-      restIdle svc lease
-      held `shouldReturn` idle
-      settleChecks svc
+  it "keeps what a surface read with no demand holds, cancelled while it looks above its sky level or in the air below the lowest level, until its preparation ends" $ do
+    -- both stated levels the lowest supported: held at its first look, above
+    cancelledLooking (\given → given {genLowest = axisMinValue, genHighest = axisMinValue}) 5 0
+    -- both 32 over air: held at its second look, below
+    cancelledLooking (\given → given {genBelow = BelowAir, genLowest = 32, genHighest = 32}) (-1000) 1
 
   it "gives up the hand of a replacement a commit overtakes while its analysis is on a worker and its host withholds its outcome" $ do
     rig ← newRig
@@ -823,6 +810,42 @@ openSpec ∷ Service → GeneratorSpec Mat → IO ArenaLease
 openSpec svc given = do
   client ← okOf (registerClient svc)
   okOf (openGeneratedArena svc client "main" given) >>= await svc >>= expectSuccess
+
+-- | A surface read cancelled while it is held in a look, over a generator that gives it an empty demand, so that it holds no model
+-- record, only its command slot and record charge: the level a solid was placed at, and how many looks go by before the one held.
+cancelledLooking ∷ (GeneratorSpec Mat → GeneratorSpec Mat) → Integer → Int → IO ()
+cancelledLooking over level passed = do
+  rig ← newRig
+  gate ← newGate
+  -- the looks let by before one is held; 'Nothing' lets every one by
+  passing ← newTVarIO Nothing
+  let Probe hold = gatedProbe (const True) gate
+      looks = Probe $ \point → case point of
+        PointCaptured {} → do
+          held ← atomically (stateTVar passing (\case Just 0 → (True, Nothing); left → (False, subtract 1 <$> left)))
+          when held (hold point)
+        _ → pure ()
+  withRigServiceUsing rig smallConfig looks $ \svc → (`finally` openGate gate) $ do
+    lease ← openSpec svc (over (generator rig))
+    replaced svc lease 1 (asking 0 [((0, 0, level), Air, block "rock")]) >>= (`shouldBe` Right (answer 1 1 True))
+    restIdle svc lease
+    let held = (\rows → [(limitRowName r, limitRowCounted r) | r ← rows, limitRowName r `elem` ["command slots", "retained bank"]]) <$> inspectLimits svc
+    idle ← held
+    atomically (writeTVar passing (Just passed))
+    surface ← okOf (surfaceAt svc lease (column 0 0))
+    -- held in its look's preparation
+    awaitReached gate
+    inspectInvariants svc `shouldReturn` []
+    reading ← held
+    reading `shouldNotBe` idle
+    cancel svc (pendingRequest surface) `shouldReturn` CancelWon
+    inspectInvariants svc `shouldReturn` []
+    held `shouldReturn` reading
+    -- its preparation ends: what it held goes at the owner's safe point
+    openGate gate
+    restIdle svc lease
+    held `shouldReturn` idle
+    settleChecks svc
 
 -- | No ground, every column's sky at the lowest stated level, 0, but for the column @(1, 0)@: one cell of dirt at level 5, its sky
 -- just above it.

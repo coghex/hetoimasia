@@ -23,7 +23,7 @@ import Hetoimasia.Terrain.Cell (Cell (..), Column, Occupant (..), cellOccupant, 
 import Hetoimasia.Terrain.Changes (emptyChanges)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), axisMinValue, axisValue)
 import qualified Hetoimasia.Terrain.Generated as G
-import Hetoimasia.Terrain.Generated (GeneratorSpec (..))
+import Hetoimasia.Terrain.Generated (Below (..), GeneratorSpec (..))
 import qualified Hetoimasia.Terrain.Query as Q
 import Hetoimasia.Terrain.Residency
   ( ArenaId
@@ -146,6 +146,13 @@ surfaces = do
       chunkCalls rigS `shouldReturn` []
       modelRegions <$> inspectModel svc `shouldReturn` []
       settleChecks svc
+    -- over air the demand of a column whose sky level is the lowest, 40, is empty too: no level under it is held to the limit
+    rigA ← newRig
+    withRigService rigA negative $ \svc → do
+      (_, lease) ← openGeneratedWith svc ((generator rigA) {genBelow = BelowAir, genLowest = 40})
+      surfaceOf svc lease (column 0 0) `shouldReturn` Nothing
+      modelRegions <$> inspectModel svc `shouldReturn` []
+      settleChecks svc
     -- 41 levels, from the one under the lowest to the sky level, over a limit of 20
     rigR ← newRig
     withRigService rigR defaultConfig {configQueryLimits = Q.defaultQueryLimits {Q.limitRangeLevels = 20}} $ \svc → do
@@ -218,6 +225,12 @@ refusedSurfaces =
       surface `shouldSatisfy` isInvalid
       columnRead ← refusedWith <$> columnAt svc lease (column 0 0) (range 0 17)
       surface `shouldBe` columnRead
+      settleChecks svc
+    -- over air the levels are 32 to 47, inside that extent, and the one under the lowest, outside it, is not demanded
+    rigA ← newRig
+    withRigService rigA (configOf (\s → s {specExtentZ = 16})) $ \svc → do
+      (_, lease) ← openGeneratedWith svc ((generator rigA) {genBelow = BelowAir, genLowest = 32, genSkyLevel = \c → genSkyLevel (generator rigA) c - skyAt c + 48})
+      surfaceOf svc lease (column 0 0) `shouldReturn` Just (35, "dirt")
       settleChecks svc
 
 -- | A surface whose walk meets a failed call on a worker.
