@@ -119,7 +119,8 @@ every refusal. It checks, in order, the first failure deciding:
 
 1. before admission, with no function of the game: the options' allowance, and a chunk figure (`limitChunkBytes`) below `maxPackedChunkBytes`
    (`RefusedInvalid`);
-2. on the caller's thread, the specification, in `withGenerated`'s own order, then its definition bytes against `configSourceLimits`
+2. on the caller's thread, the specification, in `withGenerated`'s own order (a valid one that states air below its lowest level is refused for now,
+   `RefusedInvalid`), then its definition bytes against `configSourceLimits`
    (`definitionHeaderBytes` once and, per declared material, `materialRecordBytes` and its identifier's UTF-8 bytes);
 3. at admission: closure, identity exhaustion, then a refused, throwing or oversized specification settled at once before the name is looked at; a
    valid one meets the client, the name's form, a name in use and the caps.

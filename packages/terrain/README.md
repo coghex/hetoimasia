@@ -420,8 +420,8 @@ is the region: 16 × 16 columns and 32 levels. The query limits are those of a r
 | Field | Meaning |
 | --- | --- |
 | `genMaterialName` | One total mapping from the caller's material type `m` (`Bounded`, `Enum`, consecutive, `NFData`) to material identifiers, by the identifier rules of a recipe's materials. The declared materials are every value of `m`, in the type's order, so the list never depends on what a chunk emits. |
-| `genBelowMaterial` | The one material of every cell below `genLowest`, as a full block. |
-| `genLowest`, `genHighest` | Below the lowest level everything is the named material; at and above the highest everything is air. The lowest is a supported level and the highest a supported level or one past the highest (an exclusive endpoint); the lowest is not above the highest. |
+| `genBelow` | What every cell below `genLowest` is: `BelowBlock material`, that one material as a full block, or `BelowAir`, air. |
+| `genLowest`, `genHighest` | Below the lowest level everything is what `genBelow` states; at and above the highest everything is air. The lowest is a supported level and the highest a supported level or one past the highest (an exclusive endpoint); the lowest is not above the highest. With `BelowAir` the lowest is at least 32 levels above the lowest supported level, so a whole region lies below it. |
 | `genSkyLevel` | For a column, the level at and above which that column is air. |
 | `genChunk` | For a chunk and one of its columns (local x and y), the column's stretches. Packing applies it to the region once and the 256 columns share the function that gives, so what they have in common can be built at that application. |
 
@@ -449,10 +449,12 @@ generator that names a material its type lacks or a shape `GeneratedShape` lacks
 | | `GeneratedInvalidMaterialId`, `GeneratedDuplicateMaterialId` | The mapping yields an invalid or a repeated identifier, at that position of the type's values |
 | | `GeneratedBelowMaterialUnlisted` | The below material's `Enum` position is outside the declared list |
 | | `GeneratedLowestOutside`, `GeneratedHighestOutside`, `GeneratedLowestAboveHighest` | A lowest level that is not a supported level, a highest beyond one past the highest supported level, or the lowest above the highest |
+| | `GeneratedNoRoomBelow` | Air stated below a lowest level less than 32 levels above the lowest supported level |
 | `packChunk` | `ChunkOutsideSupported` | The region is outside the supported levels or columns |
+| | `ChunkWhollyBelow` | Air is stated below the lowest level and the whole region lies below it: it has no chunk, and neither of the game's functions is called |
 | (each names the column, in column order, the first one failing) | `SkyOutsideLevels` | The column's sky level is below the lowest or above the highest level |
 | | `StretchesPastTop` | The stretches pass the chunk's 32 levels |
-| | `ContradictsLevels` | Anything but the named full block below the lowest level, the air above the last stretch included, or a solid at or above the highest level |
+| | `ContradictsLevels` | Anything below the lowest level but what the source states there (the named full block, for which the air above the last stretch counts too, or air), or a solid at or above the highest level |
 | | `SolidAboveSky` | A solid at or above the column's sky level |
 | | `MaterialUnlisted` | A stretch's material has an `Enum` position outside the declared list |
 | a read | `ChunkNeeded region` | The read needs a chunk the caller does not hold |
@@ -476,9 +478,9 @@ A service that holds chunks for its callers uses five more pure exports, none of
   levels inside the stated levels and below the sky level.
 * `withSkyLevel sky held` reads a held source with that sky level for every column and never calls the sky-level function; a read of one column
   answers what it answers when the function gives that level for it.
-* `chunkGround held` reads every column's stated levels from its held chunk alone and never calls the sky-level function: below the lowest level the
-  below material, at or above the highest air, every other level the chunk's. It answers what the source answers, because a packed chunk already holds
-  air at and above every column's sky level.
+* `chunkGround held` reads every column's stated levels from its held chunk alone and never calls the sky-level function: below the lowest level what
+  the source states there, at or above the highest air, every other level the chunk's. It answers what the source answers, because a packed chunk
+  already holds air at and above every column's sky level.
 * `materializeReusing` materializes over a held source keeping the resident cells it is merged with as they are, and asks the source only for the
   levels no resident segment holds, so a load needs no chunk its own levels do not. `materializeReusingOrdinary` does the same for a caller whose
   reservations cover ordinary cells only: exact corner contents in a level read (`ExactCornersNotPacked`) or in a segment it would keep
@@ -529,10 +531,11 @@ function that makes chunks:
   `limitRangeLevels` before asking for any. Equal runs on both sides of a chunk boundary are one run before `limitReturnedRuns` applies.
 - A highest-occupied read starts at the sky level (or at the highest retained run above it), goes down one run and one chunk at a time, and stops at
   the first solid cell, or at the level just below the lowest, where the named material answers (when the lowest is the lowest supported level there
-  is none, and an empty column has no highest cell); it asks for no chunk it does not read. A removal of that cell moves the answer one level down.
-  Given its retained runs as a list (`highestOccupiedOf`, highest run first), it walks down over the runs and the ground between them. Over either
-  source kind it keeps only the run in hand and the level it is at, never forces the list past the run that settles the answer, and calls no function
-  for a level below the answer, nor the sky level where a run at or above the highest level settles it.
+  is none, and an empty column has no highest cell; where air is stated below, the read goes on through the retained runs under that level, asks for
+  no chunk there, and answers the highest solid among them, or none); it asks for no chunk it does not read. A removal of that cell moves the answer
+  one level down. Given its retained runs as a list (`highestOccupiedOf`, highest run first), it walks down over the runs and the ground between them.
+  Over either source kind it keeps only the run in hand and the level it is at, never forces the list past the run that settles the answer, and calls
+  no function for a level below the answer, nor the sky level where a run at or above the highest level settles it.
 - A change above the highest or the sky level, and a removal below the lowest level, read back as changed: **the stated levels limit untouched ground
   only**.
 - `materialize` makes known exactly the levels it is asked for, from the same reads, and returns nothing when one of them needs a chunk that is not
@@ -559,19 +562,19 @@ source](#over-a-function-source)): it reads the pockets of one chunk's covered a
 within the chunk: local x and y 0 to 15 and levels 0 to 31.
 
 **Classes.** The stated levels and the sky-level function alone class every cell, with no chunk. A cell at or above its column's sky level is *open
-sky* (air); a cell below the lowest level is the named full block; every other cell is *covered*, and the chunk function decides what it holds. The
-bounds come first: a cell at or above the highest level is open sky, and a column whose sky level is outside the stated levels is covered between
-them, for this analysis only (an ordinary read keeps its `SkyLevelOutside`).
+sky* (air); a cell below the lowest level is what the source states there, the named full block or air of the *space below*; every other cell is
+*covered*, and the chunk function decides what it holds. The bounds come first: a cell at or above the highest level is open sky, and a column whose
+sky level is outside the stated levels is covered between them, for this analysis only (an ordinary read keeps its `SkyLevelOutside`).
 
 **Pocket.** A covered cell's empty space is what `Opening` gives its content: all of an air cell, the part above the surface of a slope cell, none of
 a full block; every shape `GeneratedShape` names has at most one. Two covered cells' empty spaces are in one *pocket* exactly when a chain of
 face-neighbouring covered cells of the chunk joins them, each consecutive pair's portals overlapping over positive area as `Opening` defines; contact
-along an edge or at a point never connects. **Spaces that connect only through open sky, or only through another chunk, are separate pockets.** Every
-fact comes from `Opening`; nothing is decided by shape.
+along an edge or at a point never connects. **Spaces that connect only through open sky, only through another chunk, or only through the space below,
+are separate pockets.** Every fact comes from `Opening`; nothing is decided by shape.
 
 **The answer.** `pocketList` gives each pocket: its `pocketRuns` (consecutive levels of one column are one run, however many), `pocketId`,
-`pocketTouchesSky` and `pocketOpenings`. `cellClass x y level` gives a cell's class: `OpenSky`, `NoEmptySpace` or `InPocket` with the pocket that
-holds its empty space.
+`pocketTouchesSky` and `pocketOpenings`. `cellClass x y level` gives a cell's class: `OpenSky`, `InSpaceBelow`, `NoEmptySpace` or `InPocket` with the
+pocket that holds its empty space.
 
 **Identity.** A pocket's `PocketId` is its chunk's region and its first cell in ascending order of level, then y, then x. It depends on the source's
 untouched ground for that chunk alone, so it is the same each time the chunk is packed, whatever else is held, loaded or changed. It is a fixed-size
@@ -585,9 +588,10 @@ the chunk's top, at the supported ceiling too, where no cell above is built.
 **Face openings.** A pocket has an opening on a face of the chunk wherever one of its cells has a portal of positive area on that face and the cell
 across it is covered. For each of the six faces the answer gives the positions of the openings as runs (`FaceRun`: the cell's column, its levels, and
 what it holds there, air or which slope), so a caller holding two neighbouring chunks' answers decides with `Opening`'s rule alone, exactly and
-without either chunk's cells, which of their pockets connect across the shared face. Across a face, an open-sky cell gives sky contact and no opening;
-the named full block, and a column outside the supported columns, give neither; a column whose sky level is outside the stated levels counts as
-covered between them, so it gives an opening and never sky contact (its own chunk never packs).
+without either chunk's cells, which of their pockets connect across the shared face. Where air is stated below the lowest level, a pocket with a
+portal on it has an opening on the bottom at the lowest level, also where that level lies inside the chunk. Across a face, an open-sky cell gives sky
+contact and no opening; the named full block, and a column outside the supported columns, give neither; a column whose sky level is outside the stated
+levels counts as covered between them, so it gives an opening and never sky contact (its own chunk never packs).
 
 **Scope and cost.** The answer is a pure function of the source and the one packed chunk: stored changes play no part, and no other chunk is needed.
 It calls the sky-level function for the chunk's 256 columns and the 64 columns that border it, never the chunk function. It is total when the
@@ -601,11 +605,12 @@ covered cell, one run of a pocket per unit, and one opening run per unit and fac
 
 The three edits, `removeCell`, `narrowCell` and `replaceCells`, take any ground of `Ground` (`Hetoimasia.Terrain.Query`). Over a recipe `Source` each
 answers its value. Over a function source with its held chunks (`HeldSource`) each answers its value or a `GroundFailure`, as `cellAt` does, and every
-rule of this section holds with *the source cell* of a level read as the ground's own cell there (what `cellAt` answers with `emptyChanges`: the named
-material as a full block below the lowest stated level, air at or above the highest, air at or above the column's sky level when that is inside the
-stated levels, and the held chunk's cell otherwise), and the materials *the source declares* read as the function source's (`generatedMaterials`;
-`groundMaterials` of either). So a removal below the lowest level changes the cell, and a solid placed above the sky level or the highest level is
-retained as an exact run. What an edit reads and what a failure of the ground answers are in [What each read asks for](#what-each-read-asks-for).
+rule of this section holds with *the source cell* of a level read as the ground's own cell there (what `cellAt` answers with `emptyChanges`: what the
+source states below the lowest stated level, the named material as a full block or air, air at or above the highest, air at or above the column's sky
+level when that is inside the stated levels, and the held chunk's cell otherwise), and the materials *the source declares* read as the function
+source's (`generatedMaterials`; `groundMaterials` of either). So a removal below the lowest level changes the cell where a full block is stated there,
+and a solid placed above the sky level or the highest level is retained as an exact run. What an edit reads and what a failure of the ground answers
+are in [What each read asks for](#what-each-read-asks-for).
 
 `Changes` holds, per column, a sorted, disjoint set of half-open level runs. A run is tagged `ReplaceAir` or `ReplaceMask` with a nonzero corner mask,
 or it is an *exact* run holding one solid cell (`exactRuns`). Adjacent runs holding equal values coalesce, an exact run across a source boundary
@@ -860,7 +865,8 @@ A read of a chunk that was not supplied suspends the operation naming it (`Looku
 from the same header with the chunk supplied, it gives the fully supplied result. Ground reads are not provider reads: they are traced (`readChunks`)
 and charge no figure. A replacement validates its final materials against the source's declared materials before it reads anything.
 
-The void of an untouched cell is open sky (`SkyNode`) or its chunk's pocket (`PocketNode`):
+The void of an untouched cell is open sky (`SkyNode`), its chunk's pocket (`PocketNode`) or, below the lowest level of a source that states air there,
+the space below:
 
 * Open sky is known. It has no record, nothing links to it, and it is never joined: a class that meets it is made known instead, as one that reaches
   the world's upper boundary is.
@@ -868,6 +874,13 @@ The void of an untouched cell is open sky (`SkyNode`) or its chunk's pocket (`Po
   open sky (an untouched open-sky cell's, or one a replacement left in open sky): that connection only makes the pocket known, and the two keep their
   classes. Pockets join each other only through the edits that reach them, so a dig into a cave discovers the pocket on its side of a chunk face, not
   the one across it.
+* **The space below.** Every void below the lowest level of a source that states air there, untouched or opened by any edit, is one space. It has the
+  name of a pocket, `spaceBelow`, whose first cell is the lowest supported cell of the world; no chunk of such a source has a pocket of that name, and
+  over a source that states a full block below it is the name of an ordinary pocket. With no record it is unknown, and known from the start only where
+  the lowest level is the highest, so that nothing but air exists. It becomes known as any class does: by a dig that reaches it from known space, or
+  by the staging of a chunk that holds the lowest level ([below](#processing-a-chunk)). A solid placed there may box a void in, and it stays that
+  space: **the space is known or unknown as a whole**. A region wholly below the lowest level has no chunk: none is ever asked for or wanted, and a
+  record that leads to one is refused as corrupt (`NoChunkBelow`) by the operation that reads it, since replay has no source to tell it by.
 * A replacement is never `MaySeal` and `beginClosure` begins no preparation; the voids it leaves keep their nodes, so a block across a pocket leaves
   both sides one class. A void it leaves in open sky stays open sky: a run that names no node at an untouched open-sky position reads as open sky. So
   the void is known at once, with no knowledge advance and no record, and two such voids are one space. **The cost: it stays open sky, and known, even
@@ -884,8 +897,9 @@ The void of an untouched cell is open sky (`SkyNode`) or its chunk's pocket (`Po
 read set. It reads the chunk's ground (missing, it suspends naming the chunk: `ChunkSuspended`) and changes no terrain. Over a recipe it is refused
 (`ChunkOverRecipe`).
 
-* **What is remembered.** A chunk is recorded as processed (`KeyProcessed`) exactly when one of its pockets has an opening on one of its six faces, or
-  it was wanted; the record keeps which faces have openings. Any other chunk stores nothing, however often it is processed, and a chunk already
+* **What is remembered.** A chunk is recorded as processed (`KeyProcessed`) exactly when one of its pockets has an opening on one of its six faces,
+  when its open sky meets the space below, or when it was wanted; the record keeps which faces have openings, that contact counting as one on the
+  bottom. Any other chunk stores nothing, however often it is processed, and a chunk already
   recorded changes nothing (`ChunkUnchanged`, no candidate).
 * **Which faces are compared.** The face two chunks share is compared when both are recorded and both open on it. The chunk processed later compares
   it, once, decided at staging from its six neighbours' records. A neighbour not recorded is never asked for. Comparing reads the neighbour's ground;
@@ -898,6 +912,9 @@ read set. It reads the chunk's ground (missing, it suspends naming the chunk: `C
   recorded, is settled once: if its space is known then, that chunk becomes wanted (`KeyWanted`). A hidden pocket instead remembers the ask (`askUp`,
   `askDown` or both) in its link record, gaining a record if it had none, and the chunk is asked for when the class becomes known (below). The sides
   never ask.
+* **Meeting the space below.** Where air is stated below, the chunk that holds the lowest level settles its bottom against that space and asks for
+  nothing under it, after its top. If one of its columns has its sky level at the lowest level, open sky meets the space and makes it known. Then each
+  pocket with an opening on the bottom is compared with the space, as two pockets are across a face.
 * **Hidden space that becomes known.** Over a function source every link record of a hidden class names the next record of its class (`Ring`), so the
   records of a class form one ring; a class of one record names itself, and a root with no record is a ring of itself. Joining two hidden classes
   exchanges the two roots' nexts. A class becomes known in an edit obligation's inspection, a chunk obligation's comparison, or the staging of a
@@ -925,7 +942,8 @@ read set. It reads the chunk's ground (missing, it suspends naming the chunk: `C
 
 * **Who checks what.** Over a function source every root lookup, in an update or a query, refuses as corrupt a hidden stored root that names no next,
   and a record it walked beneath one. A join and a reveal walk no ring, and a visit checks only its member: a link record of a function source's node
-  kind, of a known class, with an ask only on a pocket. Queries never read a list. Replay alone checks rings and lists (below).
+  kind, of a known class, with an ask only on a pocket and never on the space below. Queries never read a list. Replay alone checks rings and lists
+  (below).
 * **Wanted chunks.** A chunk has a wanted record exactly while it was asked for and is not recorded as processed. Processing a wanted chunk deletes
   the want and records the chunk, whatever it holds, so solid rock under a shaft's floor is asked for once and then remembered. `queryWanted` pages
   through the wanted chunks in ascending order of region; `queryChunk` answers one chunk: `ChunkUnrecorded`, `ChunkWanted` or `ChunkProcessed`.
@@ -933,11 +951,11 @@ read set. It reads the chunk's ground (missing, it suspends naming the chunk: `C
   counted by the same limit. It keeps only its position: the faces left to compare and an index into the current face's pairs, then into the pockets
   to settle, both recomputed from ground. Faces are compared in a fixed order, so the faces left are those it compares from some face on. A position
   lies within what its list can hold: the cells of the face it compares (512 on a wall, 256 on the top or bottom), or fewer than 256 for each face it
-  settles; one with no face left and nothing to settle has no work of its own, and is retired unless it holds owed members. Replay, an update and
-  `queryObligation` hold an obligation to these, and refuse any other as malformed, as they do one naming an unsupported region or both comparing and
-  settling one face. `stepDiscovery` works it as an edit's: one structural update per connecting pair and per settled pocket (and one that retires a
-  compared face with no pair), each inspected once against the state at that time; a missing chunk stalls the batch. `queryObligation` reads its state
-  as an edit's.
+  settles (open sky that meets the space below takes the place of one); one with no face left and nothing to settle has no work of its own, and is
+  retired unless it holds owed members. Replay, an update and `queryObligation` hold an obligation to these, and refuse any other as malformed, as
+  they do one naming an unsupported region or both comparing and settling one face. `stepDiscovery` works it as an edit's: one structural update per
+  connecting pair and per settled pocket (and one that retires a compared face with no pair), each inspected once against the state at that time; a
+  missing chunk stalls the batch. `queryObligation` reads its state as an edit's.
 * **Revisions.** Knowledge advances exactly when a class is made known. A candidate that only joins hidden classes, records a chunk or a want, visits
   a member or moves an obligation on advances the store revision alone.
 * **Order.** For one set of processed chunks and one edit history in which each edit drains before the next is staged, once the queue has drained with
@@ -1000,7 +1018,8 @@ merges runs as the overlay of `Changes` does.
 
 A void that survives a replacement keeps the node it had, in whatever run now holds it. A void with no old void to keep is named by its birth, and so
 is one an ordinary removal or narrowing opens with none to join once a replacement has been made, because a void can die and its position be opened
-again, and the void opened there must not read the record of the old one. A closure writes the root record of each class it rebuilds, and a later
+again, and the void opened there must not read the record of the old one. A void opened in a function source's open sky, or in its [space
+below](#over-a-function-source), belongs to that space and gets no such name. A closure writes the root record of each class it rebuilds, and a later
 closure that replaces the class deletes it.
 
 In a history that holds a closure `queryNodeClass` answers a name only while some void belongs to the name's class, and refuses it otherwise
@@ -1107,11 +1126,13 @@ detour that leaves the window is not seen.** Two entries are judged together, so
 `replacementSeals` answers the same test over a cell function, for a caller that holds the cells and no store.
 
 **Identity and knowledge.** A void that survives keeps its node, a singleton included, so what was known stays known. A void opened with no void to
-keep starts unknown under a `BornNode`, and a full solid has no void. Knowledge advances once, when the final void of a cell whose old void was known
-has positive volume outside it; a partial fill and a change of material give no gain. Faces are not joined at staging. Each changed tile whose shape
-changes gets one obligation, inspected later against the cells current then, so after the first replacement an obligation whose cell has since been
-filled, restored to its source cell or narrowed joins only what it finds there (a cell with no void joins nothing); before one, an obligation whose
-cell holds no edit is corrupt. Exposure follows from the final geometry and the known voids, as `queryCell` derives it.
+keep starts unknown under a `BornNode` (in a function source's open sky or [space below](#over-a-function-source) it is that space, and as known as it
+is), and a full solid has no void. Knowledge advances once, when the final void of a cell whose old void was known, or of any cell of the space below
+while that is known, has positive volume outside the old one; a partial fill and a change of material give no gain. Faces are not joined at staging.
+Each changed tile whose shape changes gets one obligation, inspected later against the cells current then, so after the first replacement an
+obligation whose cell has since been filled, restored to its source cell or narrowed joins only what it finds there (a cell with no void joins
+nothing); before one, an obligation whose cell holds no edit is corrupt. Exposure follows from the final geometry and the known voids, as `queryCell`
+derives it.
 
 **Runs.** A final cell is retained as `Changes` retains it: no run when it equals the source cell, an air or mask run, or an exact run. A level that
 equals its source cell holds a `BodySource` run exactly when its void is not the source component's. A run split by a replaced level keeps its node in
