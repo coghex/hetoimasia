@@ -1,6 +1,6 @@
 # Hetoimasia manager backlog
 
-Updated 23 December 2026 at master `35ce1fb2f`. A guide review of everything merged since `49f7ee5fd` is running (owner `PF`). Do not start new design or implementation work from this file without explicit owner authorization.
+Updated 23 December 2026 at master `35ce1fb2f`. The guide has reviewed everything merged up to there ([report](docs/guide/2026-12-23T055158Z-35ce1fb.md), owner `PF`). Do not start new design or implementation work from this file without explicit owner authorization.
 
 ## 1. The First Expedition (`H1`, `H2`)
 
@@ -22,7 +22,7 @@ Updated 23 December 2026 at master `35ce1fb2f`. A guide review of everything mer
 
 ## 3. Engine follow-ups
 
-No approved engine work is open. What the running guide review finds comes to the owner first.
+No approved engine work is open. The guide review of 23 December found no defect in the code and one documentation error: two sentences in the terrain README about a void opened in open sky. Its correction waits for the owner.
 
 - **Parked by earlier decisions:** `#742`, `#825` and `#831`.
 - **Waiting for a gameplay need:** over function ground a stream of reads can run ahead of an edit while the edit's chunk is analysed. Decide when a scene shows it matters.
