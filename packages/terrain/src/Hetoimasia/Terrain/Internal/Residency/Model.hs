@@ -35,6 +35,7 @@ module Hetoimasia.Terrain.Internal.Residency.Model
   , Ledger (..)
   , bankLedger
   , slotInUse
+  , loadSlotFree
   , viewPins
   , modelLimits
   , modelClock
@@ -655,6 +656,11 @@ slotInUse ∷ Model → Slot → Word64
 slotInUse m LoadJobSlot = fromIntegral (Map.size (Map.filter (\j → jbState j /= JobPending) (mJobs m)))
 slotInUse m CommandSlot = fromIntegral (Map.size (mRequests m))
 slotInUse m ViewPinSlot = maximum (0 : [viewPins m v | v ← Set.toList (Set.fromList [v' | Hold {hdKind = Pin v'} ← Map.elems (mHolds m)])])
+
+-- | Whether a load-job slot is free. While none is, 'dispatch' dispatches nothing, whatever waits; a job being cancelled holds its
+-- slot until it is acknowledged.
+loadSlotFree ∷ Model → Bool
+loadSlotFree m = slotInUse m LoadJobSlot < limitSlot (mLimits m) LoadJobSlot
 
 -- | The pinned view revisions of one view.
 viewPins ∷ Model → ViewId → Word64
@@ -1690,7 +1696,7 @@ askChunk m a region = do
 dispatch ∷ Model → (Model, Decision)
 dispatch m =
   case sortOn rank queued of
-    _ | slotInUse m LoadJobSlot >= limitSlot (mLimits m) LoadJobSlot → (m, NothingToDispatch)
+    _ | not (loadSlotFree m) → (m, NothingToDispatch)
     [] → (m, NothingToDispatch)
     ((jid, job, _) : _) →
       let clock = mClock m
