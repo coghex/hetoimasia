@@ -240,7 +240,7 @@ import Hetoimasia.Terrain.Runtime.Backed.Regional (Build, buildAsk, buildChunks,
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Condition (..), GrowthDecision (..), buildLive, conditions, functionReady, proposeGrowth, storeVersion)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (StoreConfig, maxReaders)
 import Hetoimasia.Terrain.Source (Source)
-import Hetoimasia.Terrain.Generated (GroundFailure, Chunks, GeneratedSource, askedChunks, dropChunk, generatedHighest, generatedLowest, generatedMaterials, holding, readsSky, withSkyLevel)
+import Hetoimasia.Terrain.Generated (GroundFailure, Chunks, GeneratedSource, askedChunks, dropChunk, generatedHighest, generatedLowest, generatedMaterials, holding, readsSky, statesAir, withSkyLevel)
 
 -- ---------------------------------------------------------------------------
 -- State access
@@ -1169,10 +1169,18 @@ skyLevelOf source = \case
 
 -- | The levels @[lo, hi)@ a surface read over a function source can find its answer in, given its column's sky level as its caller
 -- asked it ('SkyNotNeeded' where the stated levels are equal, when the sky level is the lowest): from the level under the stated
--- lowest, where the column has one (the stated lowest where it is the lowest supported level), up to the sky level, which is at
--- most the stated highest. Empty when the sky level is the lowest supported level.
+-- lowest, where the read demands one ('surfaceUnder'), otherwise from the stated lowest, up to the sky level, which is at most the
+-- stated highest. Empty when the read demands no level under the lowest and the sky level is the lowest. Over air stated below the
+-- lowest level a solid cell there is a stored change, which the read finds with no demand.
 surfaceLevels ∷ GeneratedSource s → ReadSky → (Int64, Int64)
-surfaceLevels source sky = (fromInteger (if lowest > axisMinValue then lowest - 1 else lowest), fromInteger (skyLevelOf source sky))
+surfaceLevels source sky = (fromInteger (fromMaybe (generatedLowest source) (surfaceUnder source)), fromInteger (skyLevelOf source sky))
+
+-- | The level under the stated lowest, which a surface read demands because the named material answers there. None where the source
+-- states air below its lowest level, or where the lowest level is the lowest supported one.
+surfaceUnder ∷ GeneratedSource s → Maybe Integer
+surfaceUnder source
+  | statesAir source || lowest <= axisMinValue = Nothing
+  | otherwise = Just (lowest - 1)
   where
     lowest = generatedLowest source
 
@@ -2040,8 +2048,8 @@ decide editStep svc st rid = \case
     -- A SURFACE READ over a recipe is decided as ever. Over a function arena it states its whole demand at admission: a column
     -- read's of the levels its answer can lie in ('surfaceLevels'), which needs its column's sky level where the stated levels
     -- differ. Before that level is asked come the refusals that need no function of the game: a column outside the extent and,
-    -- where the column has a level under the stated lowest, that level outside it or a cap the one tile there already exceeds;
-    -- then the command slot, the record and the model's decision on that one tile, as for any read that needs no level. A read that
+    -- where the read demands the level under the stated lowest ('surfaceUnder'), that level outside it or a cap the one tile there
+    -- already exceeds; then the command slot, the record and the model's decision on that one tile, as for any read that needs no level. A read that
     -- passes them and needs the level is 'ShortNeedsSky', and nothing of it is written. With its level (or none needed) the demand is decided: over the range limit or the region cap,
     -- or meeting a cell outside the extent, it is invalid; an empty one is admitted with no demand submitted to the model, as a
     -- command that names no region is, and settles in its turn; any other is admitted as a column read of those levels is.
@@ -2055,8 +2063,8 @@ decide editStep svc st rid = \case
               -- the smallest demand it can have, the one tile under the stated lowest, is decided with the model's step not kept, as a
               -- read that needs no level is: whatever refuses that tile refuses every demand the level could give
               (SkyNotAsked, True)
-                | generatedLowest source > axisMinValue →
-                    let under = fromInteger (generatedLowest source - 1)
+                | Just level ← surfaceUnder source →
+                    let under = fromInteger level
                      in dataCommandWith preview lease (CGeneratedSurface column under (under + 1) SkyNotNeeded) <&> \case
                           Right _ → Left (ShortNeedsSky generator)
                           decided → decided
@@ -2086,7 +2094,7 @@ decide editStep svc st rid = \case
           Nothing → Just "a surface's column is outside the supported coordinates"
           Just local
             | fromIntegral (localX local) >= extentX || fromIntegral (localY local) >= extentY → Just "a surface's column is outside the configured extent"
-            | generatedLowest source > axisMinValue → case localOf (generatedLowest source - 1) of
+            | Just level ← surfaceUnder source → case localOf level of
                 Just under
                   | fromIntegral (localZ under) >= extentZ → Just "the level under a surface's stated lowest is outside the configured extent"
                   | Q.limitRangeLevels (configQueryLimits config) < 1 → Just "a surface's smallest demand exceeds the level limit"

@@ -21,7 +21,7 @@ import qualified Data.Text as Text
 import Hetoimasia.Terrain.Cell (Cell (..), Column (..), CornerFill (..), mkCornerCell, mkMaterialId)
 import Hetoimasia.Terrain.Changes (CellReplacement (..))
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, axisMaxValue, axisMinValue, axisValue)
-import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..))
+import Hetoimasia.Terrain.Generated (Below (..), GeneratedShape (..), GeneratorSpec (..), Stretch (..))
 import Hetoimasia.Terrain.Residency (ArenaId (..), Bank (..), BusyReason (..), LimitsSpec (..), RegionInfo (..), Revision (..), fundExactCorners, limitExactEditChunkCells, modelRegions)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Backed.Port (StoragePort (..))
@@ -129,6 +129,27 @@ settledPlacements = do
       replaced svc lease 1 (asking 0 [((0, 0, axisMaxValue), Air, block "rock")]) >>= (`shouldBe` Right (answer 1 1 True))
       surfaceOf svc lease (column 0 0) `shouldReturn` Just (axisMaxValue, "rock")
       readTVarIO (rigCalls high) `shouldReturn` []
+      settleChecks svc
+
+  it "answers a surface over air stated below the lowest level with the block placed deep under a column that has no ground, or none left, and with no cell once it is gone" $ do
+    rig ← newRig
+    withRigService rig smallConfig $ \svc → do
+      lease ← openSpec svc (generatorOver rig thinWorld) {genBelow = BelowAir}
+      -- a surface read leaves the model the regions below the lowest level it found there: those the edits themselves brought in
+      let surfaceBeside c = do
+            brought ← regionsBelow svc
+            surfaceOf svc lease c <* (regionsBelow svc >>= (`shouldBe` brought))
+      surfaceBeside (column 0 0) `shouldReturn` Nothing
+      replaced svc lease 1 (asking 0 [((0, 0, -1000), Air, block "rock")]) >>= (`shouldBe` Right (answer 1 1 True))
+      surfaceBeside (column 0 0) `shouldReturn` Just (-1000, "rock")
+      replaced svc lease 2 (asking 1 [((0, 0, -1000), block "rock", Air)]) >>= (`shouldBe` Right (answer 2 2 True))
+      surfaceBeside (column 0 0) `shouldReturn` Nothing
+      -- a column of one ground cell: dug away, and a block placed under it across a gap
+      surfaceBeside (column 1 0) `shouldReturn` Just (5, "dirt")
+      replaced svc lease 3 (asking 2 [((1, 0, 5), block "dirt", Air)]) >>= (`shouldBe` Right (answer 3 3 True))
+      surfaceBeside (column 1 0) `shouldReturn` Nothing
+      replaced svc lease 4 (asking 3 [((1, 0, -100), Air, block "rock")]) >>= (`shouldBe` Right (answer 4 4 True))
+      surfaceBeside (column 1 0) `shouldReturn` Just (-100, "rock")
       settleChecks svc
 
 -- | A cancelled read whose preparation is held, and a replacement overtaken while its analysis is on a worker.
@@ -802,6 +823,16 @@ openSpec ∷ Service → GeneratorSpec Mat → IO ArenaLease
 openSpec svc given = do
   client ← okOf (registerClient svc)
   okOf (openGeneratedArena svc client "main" given) >>= await svc >>= expectSuccess
+
+-- | No ground, every column's sky at the lowest stated level, 0, but for the column @(1, 0)@: one cell of dirt at level 5, its sky
+-- just above it.
+thinWorld ∷ World
+thinWorld = World (\c → if c == column 1 0 then 6 else 0) $ \r lx ly →
+  if (r, lx, ly) == (RegionCoord 0 0 0, 1, 0) then [AirStretch 5, SolidStretch 1 Dirt FullBlock] else []
+
+-- | The regions below level 0 in the model.
+regionsBelow ∷ Service → IO (Set.Set RegionCoord)
+regionsBelow svc = Set.fromList . filter (\(RegionCoord _ _ rz) → rz < 0) . map regionCoord . modelRegions <$> inspectModel svc
 
 -- | What the built-by-hand example reads: the cells it placed, the built column's levels 34 to 43, and the surfaces of both columns.
 built ∷ Service → ArenaLease → IO ([Cell], [(Integer, Integer, Maybe String)], [Maybe (Integer, String)])
