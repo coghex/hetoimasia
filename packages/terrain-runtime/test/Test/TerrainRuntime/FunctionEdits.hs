@@ -20,6 +20,7 @@ module Test.TerrainRuntime.FunctionEdits
   , readColumn
   , readKnowledge
   , surfaceOf
+  , summary
   , runsOf
   , block
   , knownTile
@@ -39,7 +40,7 @@ import qualified Data.Text as Text
 import Hetoimasia.Terrain.Cell (Cell (..), Column, Occupant (..), ZRange, contentsCorners, materialIdString, mkMaterialId, zRangeHi, zRangeLo)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, axisValue)
 import qualified Hetoimasia.Terrain.Discovery as D
-import Hetoimasia.Terrain.Generated (GeneratedShape (..), Stretch (..))
+import Hetoimasia.Terrain.Generated (Below (..), GeneratedShape (..), GeneratorSpec (..), Stretch (..))
 import qualified Hetoimasia.Terrain.Query as Q
 import Data.Either (isRight)
 import Hetoimasia.Terrain.Residency (ArenaId (..), LimitsSpec (..), RegionInfo (..), RequestInfo (..), Revision (..), limitEditChunkCells, mkLimits, modelRegions, modelRequests)
@@ -53,6 +54,8 @@ import Test.Support.Bounded (bounded)
 import Test.Support.Owned (withOwnedThread)
 import Test.TerrainRuntime.Fixtures
 import Test.TerrainRuntime.FunctionArena.Rig
+import Test.TerrainRuntime.Replacements (asking, replaced)
+import qualified Test.TerrainRuntime.Replacements as Placed (answer)
 import Test.TerrainRuntime.RevealChain (caveWorld, restIdle)
 import qualified Test.TerrainRuntime.Storage.Harness as H
 
@@ -396,6 +399,22 @@ hands = do
       answer ← await svc surface >>= expectSuccess
       (surfaceRevision answer, summary (surfaceTop answer)) `shouldBe` (Revision 1, Just (34, "dirt"))
       settleChecks svc
+    -- over air stated below the lowest level, the cell the only ground of its column: the block placed below it
+    over ← newRig
+    withRigService over editConfig $ \svc → do
+      client ← okOf (registerClient svc)
+      lease ← okOf (openGeneratedArena svc client "main" (generatorOver over loneWorld) {genBelow = BelowAir}) >>= await svc >>= expectSuccess
+      replaced svc lease 1 (asking 0 [((0, 0, -40), Air, block "rock")]) >>= (`shouldBe` Right (Placed.answer 1 1 True))
+      holdSky over (column 16 0)
+      edit ← okOf (removeAt svc lease (tile 0 0 35) Nothing)
+      awaitSkyHeld over (column 16 0)
+      surface ← okOf (surfaceAt svc lease (column 0 0))
+      waitFor (inspectModelSTM svc >>= \m → check (any (\r → not (requestRemoval r) && requestRegions r == [RegionCoord 0 0 1]) (modelRequests m)))
+      releaseSky over (column 16 0)
+      await svc edit >>= (`shouldBe` Right (RemoveAnswer (ArenaId 0) (Revision 2) True))
+      answer ← await svc surface >>= expectSuccess
+      (surfaceRevision answer, summary (surfaceTop answer)) `shouldBe` (Revision 2, Just (-40, "rock"))
+      settleChecks svc
 
 -- | What settled edits leave, under the lowest stated level and after a reload.
 committedReads ∷ Spec
@@ -448,6 +467,12 @@ between = tile 0 0 32
 lowWorld ∷ World
 lowWorld = World (\c → if c == column 32 0 then 0 else skyAt c) $ \r lx ly →
   if (regionX r, regionY r, lx, ly) == (2, 0, 0, 0) then [] else worldChunk uniformWorld r lx ly
+
+-- | One cell of dirt at level 35 of the column @(0, 0)@, its sky just above it, and no other ground: every other column's sky is at the
+-- lowest stated level, 0.
+loneWorld ∷ World
+loneWorld = World (\c → if c == column 0 0 then 36 else 0) $ \r lx ly →
+  if (r, lx, ly) == (RegionCoord 0 0 1, 0, 0) then [AirStretch 3, SolidStretch 1 Dirt FullBlock] else []
 
 -- | A dirt cell of the chunk of levels 0 to 31 of region @(4, 0)@: a knowledge read of it asks for that chunk.
 knownTile ∷ TileCoord

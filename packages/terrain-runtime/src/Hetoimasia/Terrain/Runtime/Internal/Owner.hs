@@ -49,7 +49,7 @@ import Hetoimasia.Foundation.Worker (StopToken, WorkerDefinition, stopRequested,
 import Hetoimasia.Terrain.Cell (Cell (..), Column, zRangeHi, zRangeLo)
 import Hetoimasia.Terrain.Changes (CellReplacement (..), Changes, narrowedCell)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), axisMinValue, axisValue, decomposeTile, regionLevels)
-import Hetoimasia.Terrain.Generated (Chunks, GeneratedSource, GroundFailure, chunkGround, generatedLowest, holdChunk, holding, packedChunkBytes, withSkyLevel)
+import Hetoimasia.Terrain.Generated (Chunks, GeneratedSource, GroundFailure, chunkGround, generatedLowest, holdChunk, holding, packedChunkBytes, statesAir, withSkyLevel)
 import Hetoimasia.Terrain.Runtime.Backed.LoadJob (runGeneratedJob)
 import qualified Hetoimasia.Terrain.Query as Q
 import qualified Hetoimasia.Terrain.Discovery as D
@@ -783,8 +783,9 @@ requestPrepares svc st adm holdReads = requestPreparesWith svc st notStarted
 -- (a read, a removal's gather, a retry's probe).
 requestReadNeed ∷ Service → St → A.Admission → RequestId → Req → Maybe (Maybe ArenaId)
 requestReadNeed _ st _ rid req = case reqCmd req of
-  -- an outcome already fixed, and a surface with no demand that has looked above its sky level, need no pin, gather or storage read
-  cmd | isDecided cmd || (demandlessCmd cmd && not (looksAbove st rid req)) → Just Nothing
+  -- an outcome already fixed, and a surface with no demand that has nothing left to look at above its sky level or in air below the
+  -- stated lowest, need no pin, gather or storage read
+  cmd | isDecided cmd || (demandlessCmd cmd && not (looksBeside st rid req)) → Just Nothing
   COpen {} → if Map.member rid (stateOpens st) then Nothing else Just Nothing
   CAttach {} → Just Nothing
   CAttachFrom {} → Just Nothing
@@ -853,9 +854,9 @@ requestPreparesWith _ st notStarted = needsPrepare
       -- A SURFACE'S WALK over a function arena takes its next step when that step's region's part of its demand is resident (and its
       -- chunk held, where the demand asks for it), whatever the regions below it hold; one with no demand settles in its turn
       -- below its demand's levels it reads the stored changes alone, and waits for nothing of the model; nor does its look at and above
-      -- its sky level, once it is admitted
+      -- its sky level, or below the stated lowest over air, once it is admitted
       CGeneratedSurface _ lo hi _
-        | looksAbove st rid req → lo >= hi || reqModel req
+        | looksBeside st rid req → lo >= hi || reqModel req
         | lo >= hi → True
         | otherwise → case reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st) of
             Just (aid, arena) →
@@ -1452,6 +1453,7 @@ stageFromRuns svc rid runs revision readAt = do
            Right changes → case reqCmd req of
              CGeneratedSurface column lo hi sky → case surfaceStand st rid req of
                Just (LooksAbove window) → lookAbove aid source held changes column lo hi sky window
+               Just (LooksBelow window) → lookBelow aid source held changes column lo sky window
                _ → walkStep st aid source held changes column lo hi sky
              -- AN EDIT is staged from the stored changes it read and the chunks the arena holds, by the kernel's edit over function
              -- ground read with the stated levels alone ('chunkGround'), by a recipe arena's rules of staging
@@ -1591,6 +1593,9 @@ stageFromRuns svc rid runs revision readAt = do
     -- empty sends the walk on from the bottom of that change, so a run of removed cells is crossed in one step. Found there, below
     -- its demand, the read gives up its demand in one transaction, holding none as a surface read whose demand is empty holds none,
     -- and stages its answer; at the lowest supported level it stages the answer of no cell with the demand it holds.
+    --
+    -- WHERE THE SOURCE STATES AIR BELOW its lowest level, the range ends at that level, and the read goes on with its look below
+    -- ('lookBelow') instead.
     walkStep ∷ St → ArenaId → GeneratedSource s → Chunks s → Changes → Column → Int64 → Int64 → ReadSky → IO ()
     walkStep st aid source held changes column lo hi sky = do
       let (_, top) = surfaceWalk st rid revision lo hi
@@ -1621,6 +1626,7 @@ stageFromRuns svc rid runs revision readAt = do
             !above = level + 1
         Just (Right Nothing)
           | floorAt > lo → goOn floorAt
+          | Just window ← windowBelow source floorAt → windowAt window
           | Just next ← below floorAt → goOn next
           | otherwise → void $ stage svc rid (Just aid) revision (StagedAnswer (ASurface (SurfaceAnswer aid revision Nothing)))
       where
@@ -1665,7 +1671,8 @@ stageFromRuns svc rid runs revision readAt = do
     -- Its first read finds the column's last run ('surfaceProbe'); while that ends above the sky level, it reads the levels under
     -- that end, at most a region's height and none under the sky level, from the top down, each read stepping over a gap no run
     -- covers to the nearest run below it ('surfaceStepDown'). The highest solid cell found is the answer, however high it was placed,
-    -- and the read gives up its demand in one transaction ('answerOutside'); with none, its walk goes on from the top of its demand.
+    -- and the read gives up its demand in one transaction ('answerOutside'); with none, its walk goes on from the top of its demand,
+    -- or, with no demand over air stated below, its look below ('lookBelow').
     lookAbove ∷ ArenaId → GeneratedSource s → Chunks s → Changes → Column → Int64 → Int64 → ReadSky → Maybe (Int64, Int64) → IO ()
     lookAbove aid source held changes column lo hi sky window = do
       let skyTop = snd (surfaceLevels source sky)
@@ -1689,8 +1696,22 @@ stageFromRuns svc rid runs revision readAt = do
         Just (Right (Just occupied)) → answerOutside aid column lo sky occupied
         Just (Right Nothing) → case next of
           Just top | top > skyTop → windowAt (max skyTop (top - regionLevelsI), top)
-          -- nothing at or above the sky level: the walk, from the top of its levels
-          _ → windowAt (lo, hi)
+          -- nothing at or above the sky level: the walk, from the top of its levels, or with none the look below
+          _ → windowAt (fromMaybe (lo, hi) (if lo >= hi then windowBelow source hi else Nothing))
+    -- A SURFACE READ'S LOOK BELOW THE STATED LOWEST LEVEL, last, where the source states air there: a solid cell is a stored change,
+    -- read as the look above reads one, with no region, chunk, job or room asked of the model and the extent playing no part. It
+    -- goes down to the lowest supported level, at most a region's height a read, stepping over a gap no run covers. The highest
+    -- solid cell found is the answer, and the read gives up its demand ('answerOutside'); with no run left below, it stages the
+    -- answer of no cell with the demand it holds.
+    lookBelow ∷ ArenaId → GeneratedSource s → Chunks s → Changes → Column → Int64 → ReadSky → (Int64, Int64) → IO ()
+    lookBelow aid source held changes column lo sky (from, to) =
+      running svc rid (atomically (modifySt svc (\s → s {stateSurfaceWindow = Map.delete rid (stateSurfaceWindow s)})) >> probe svc (PointCaptured rid aid revision) >> evaluate (surfaceStep source held changes column sky from to)) >>= \case
+        Nothing → pure ()
+        Just (Left failure) → atomically (terminate svc rid (Failed failure))
+        Just (Right (Just occupied)) → answerOutside aid column lo sky occupied
+        Just (Right Nothing) → case surfaceStepDown Nothing from runs >>= windowBelow source of
+          Just window → windowAt window
+          Nothing → void $ stage svc rid (Just aid) revision (StagedAnswer (ASurface (SurfaceAnswer aid revision Nothing)))
     -- the levels a surface read reads now: [lo, hi)
     surfaceWindow s column = case commandRanges (surfaceCursor s rid revision) (CSurface column) of
       [(_, lo, hi)] → Just (lo, hi)
@@ -1703,10 +1724,12 @@ surfaceWalk ∷ St → RequestId → Revision → Int64 → Int64 → (Int64, In
 surfaceWalk st rid revision lo hi = fromMaybe (lo, hi) (surfaceCursor st rid revision)
 
 -- | WHERE A SURFACE READ OVER A FUNCTION ARENA STANDS at its arena's revision: looking at and above its column's sky level, with the
--- levels @[from, to)@ it reads next, or walking its demand's levels. With no window at this revision it looks above first, from
+-- levels @[from, to)@ it reads next, walking its demand's levels, or, where the source states air there, looking below the stated
+-- lowest level, with the levels it reads next. With no window at this revision it looks above first, from
 -- the column's last run ('surfaceProbe'), and that first read is told apart by having no window, never by the levels it reads; a
--- window above the sky level is a look; any other is the walk's. 'Nothing' for any other request.
-data SurfaceStand = LooksAbove !(Maybe (Int64, Int64)) | Walks
+-- window above the sky level is a look above, one at or under the stated lowest level of a source that states air below it a look
+-- below; any other is the walk's. 'Nothing' for any other request.
+data SurfaceStand = LooksAbove !(Maybe (Int64, Int64)) | LooksBelow !(Int64, Int64) | Walks
 
 surfaceStand ∷ St → RequestId → Req → Maybe SurfaceStand
 surfaceStand st rid req = case (reqCmd req, reqArena req >>= \aid → Map.lookup aid (stateArenas st)) of
@@ -1715,17 +1738,31 @@ surfaceStand st rid req = case (reqCmd req, reqArena req >>= \aid → Map.lookup
         Just $ case surfaceCursor st rid (arenaRevision arena) of
           Nothing → LooksAbove Nothing
           Just window@(_, to) | to > snd (surfaceLevels source sky) → LooksAbove (Just window)
+          Just window@(_, to) | statesAir source, toInteger to <= generatedLowest source → LooksBelow window
           Just _ → Walks
   _ → Nothing
 
--- | Whether a surface read over a function arena looks at and above its sky level next.
-looksAbove ∷ St → RequestId → Req → Bool
-looksAbove st rid req = case surfaceStand st rid req of
+-- | The levels a surface read's look below reads next, given the level everything at and above is settled: at most a region's height
+-- under it and under the stated lowest, none below the lowest supported level. 'Nothing' where the source states a full block
+-- below, above the stated lowest, and where no level is left.
+windowBelow ∷ GeneratedSource s → Int64 → Maybe (Int64, Int64)
+windowBelow source top
+  | statesAir source, toInteger top <= generatedLowest source, top > bottom = Just (max bottom (top - regionLevelsI), top)
+  | otherwise = Nothing
+  where
+    bottom = fromInteger axisMinValue
+
+-- | Whether a surface read over a function arena reads next beside its demand, from the stored changes alone: at and above its sky
+-- level, or in the air stated below the lowest level.
+looksBeside ∷ St → RequestId → Req → Bool
+looksBeside st rid req = case surfaceStand st rid req of
   Just (LooksAbove _) → True
+  Just (LooksBelow _) → True
   _ → False
 
 -- | The floor of a walk's step whose levels end at @top@, over a demand whose levels start at @lo@: the floor of the region holding
--- the level under @top@, not below @lo@; below @lo@, where it reads on under the stated lowest, the one level under @top@.
+-- the level under @top@, not below @lo@; below @lo@, where it reads on under the stated lowest through the named material, the one
+-- level under @top@.
 surfaceStepFloor ∷ Int64 → Int64 → Int64
 surfaceStepFloor lo top
   | top <= lo = top - 1
@@ -1827,13 +1864,17 @@ prepareReq svc rid = do
        in maybe (pure False) (\aid → started aid (ReadEdited prepares (units - fromEnum prepares) regions)) (reqArena req)
     -- a surface over a function first looks at and above its sky level, reading the stored changes there, each read finding the
     -- nearest run below its levels too ('lookAbove'); then it reads the stored changes of its walk's next step, one region's levels,
-    -- and below its demand's levels one level at a time; one with no demand is then answered with no cell, as the kernel answers
-    -- it, and reads nothing more
+    -- and below its demand's levels one level at a time. Where the source states air below its lowest level it reads the stored
+    -- changes there last, as above its sky level ('lookBelow'). One with no demand and nothing to look at below is answered with no
+    -- cell, as the kernel answers it, and reads nothing more
     cmd@(CGeneratedSurface column lo hi _) → withArena req $ \(aid, arena) →
       let (_, top) = surfaceWalk st rid (arenaRevision arena) lo hi
           ranges = [(column, surfaceStepFloor lo top, top)]
+          -- a look keeps the nearest run below its levels too
+          looks (from, to) = let window = [(column, from, to)] in started aid (ReadSurface window (keepCap window (CSurface column)))
        in case surfaceStand st rid req of
-            Just (LooksAbove look) → let (from, to) = fromMaybe surfaceProbe look; window = [(column, from, to)] in started aid (ReadSurface window (keepCap window (CSurface column)))
+            Just (LooksAbove look) → looks (fromMaybe surfaceProbe look)
+            Just (LooksBelow look) → looks look
             _
               | lo >= hi → stage svc rid (Just aid) (arenaRevision arena) (StagedAnswer (ASurface (SurfaceAnswer aid (arenaRevision arena) Nothing)))
               | otherwise → started aid (ReadRuns ranges (keepCap ranges cmd))

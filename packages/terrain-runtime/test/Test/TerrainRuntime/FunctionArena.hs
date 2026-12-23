@@ -67,10 +67,6 @@ opening =
       _ ← okOf (openGeneratedArena svc client "thrown" (generator rig)) >>= await svc >>= expectSuccess
       -- the throw wins over inverted levels, and an invalid specification over a name in use
       okOf (openGeneratedArena svc client "main" (throwingNames rig) {genLowest = 200}) >>= await svc >>= (`shouldBe` Left (Failed (Generator SpecificationThrew))) . void'
-      -- air stated below the lowest level: refused with no request, while one that also throws settles as ever, and the name is free
-      refusedWith <$> openGeneratedArena svc client "over-air" (generator rig) {genBelow = BelowAir} >>= (`shouldSatisfy` isInvalid)
-      okOf (openGeneratedArena svc client "over-air" (throwingNames rig) {genBelow = BelowAir}) >>= await svc >>= (`shouldBe` Left (Failed (Generator SpecificationThrew))) . void'
-      _ ← okOf (openGeneratedArena svc client "over-air" (generator rig)) >>= await svc >>= expectSuccess
       settleChecks svc
     -- the header, two materials' records and the identifiers "rock" and "dirt"
     let count = 64 + 2 * 16 + 4 + 4

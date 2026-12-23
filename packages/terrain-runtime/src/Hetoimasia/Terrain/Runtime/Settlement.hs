@@ -74,7 +74,7 @@ import Control.DeepSeq (NFData)
 import Control.Exception (evaluate)
 import Hetoimasia.Terrain.Cell (materialIdBytes)
 import Hetoimasia.Terrain.Coordinate (TileCoord (..))
-import Hetoimasia.Terrain.Generated (GeneratedSource, GeneratorSpec (..), statesAir, generatedHighest, generatedLowest, generatedMaterials, maxPackedChunkBytes, withGenerated)
+import Hetoimasia.Terrain.Generated (GeneratedSource, GeneratorSpec (..), generatedHighest, generatedLowest, generatedMaterials, maxPackedChunkBytes, withGenerated)
 import qualified Hetoimasia.Terrain.Residency as R
 import Hetoimasia.Terrain.Runtime.Internal.Generation (logThrown, tryNonAsync)
 import qualified Data.Text as Text
@@ -116,8 +116,7 @@ openGeneratedArenaWith svc ep client name spec = openGeneratedArenaWithOptions s
 -- and its definition counted against the source limits as a recipe's is ('definitionHeaderBytes', and for each declared material
 -- 'materialRecordBytes' and its identifier's bytes). A specification refused, one that threw (its text goes to the log) or one
 -- over the bytes is admitted to settle with its failure once its client is checked; a valid one is admitted as a recipe's open.
--- A specification made that states air below its lowest level is 'RefusedInvalid' for now: a surface read does not look below that
--- level yet. An exception of the 'SomeAsyncException' hierarchy propagates, and nothing is admitted.
+-- An exception of the 'SomeAsyncException' hierarchy propagates, and nothing is admitted.
 openGeneratedArenaWithOptions ∷ (Bounded m, Enum m, NFData m) ⇒ Service → Endpoint → Client → Text → GeneratorSpec m → OpenOptions → IO (Either Refused Request)
 openGeneratedArenaWithOptions svc ep client name spec = openGeneratedArenaWithCorners svc ep client name spec RefuseExactCorners
 
@@ -137,20 +136,18 @@ openGeneratedArenaWithCorners svc ep client name spec exact options = case openS
         pure (Left (RefusedInvalid "the service sets nothing aside for exact corner contents"))
     | otherwise → do
         made ← tryNonAsync (evaluate (withGenerated spec Left (Right . Made)) >>= either (pure . Left) (\(Made source) → Right (Made source) <$ forced source))
-        case made of
+        ground ← case made of
           Left thrown → do
             logThrown (serviceLogger svc) "a generator's specification threw while an arena was opened" [("arena", name)] thrown
-            admitted (Left (Generator SpecificationThrew))
-          Right (Left refused) → admitted (Left (Generator (SpecificationRefused refused)))
+            pure (Left (Generator SpecificationThrew))
+          Right (Left refused) → pure (Left (Generator (SpecificationRefused refused)))
           Right (Right (Made source))
-            | statesAir source → pure (Left (RefusedInvalid "an arena cannot state air below its lowest level yet"))
-            | total > toInteger limit → admitted (Left (Definition (DefinitionTooLarge total limit)))
-            | otherwise → newTVarIO noGenChunks >>= admitted . Right . FunctionSource . GenSource source (genSkyLevel spec)
+            | total > toInteger limit → pure (Left (Definition (DefinitionTooLarge total limit)))
+            | otherwise → Right . FunctionSource . GenSource source (genSkyLevel spec) <$> newTVarIO noGenChunks
             where
               limit = limitDefinitionBytes (configSourceLimits (serviceConfig svc))
               total = toInteger definitionHeaderBytes + sum [toInteger (materialRecordBytes + materialIdBytes m) | m ← generatedMaterials source]
-    where
-      admitted = atomically . admit svc ep . either (SubOpenInvalid client) (\g → SubOpen client name g exact store)
+        atomically . admit svc ep $ either (SubOpenInvalid client) (\g → SubOpen client name g exact store) ground
   where
     -- every value of the specification the open uses is evaluated here, so none is first evaluated later elsewhere
     forced source = do
@@ -223,7 +220,7 @@ skyFailed svc ep lease column = atomically (admit svc ep (SubReadFailed lease (G
 
 -- | A surface read. Over a function arena whose stated levels differ, its column's sky level is asked as a cell read's is
 -- ('readWith'), after the refusals that need no function of the game; its whole demand, the column's levels from the one under
--- the stated lowest up to the sky level, is then admitted or refused at once.
+-- the stated lowest (from the lowest itself where air is stated below it) up to the sky level, is then admitted or refused at once.
 surfaceWith ∷ Service → Endpoint → ArenaLease → Column → IO (Either Refused Request)
 surfaceWith svc ep lease column = readWith svc ep lease column (SubSurface lease column)
 

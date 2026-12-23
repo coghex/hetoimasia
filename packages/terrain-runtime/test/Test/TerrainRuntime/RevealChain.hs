@@ -32,6 +32,7 @@ import Control.Monad (void)
 import qualified Data.Set as Set
 import Data.Set (Set)
 import Data.Word (Word8)
+import Hetoimasia.Terrain.Cell (Cell (..))
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord)
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Generated (Below (..), GeneratedShape (..), GeneratorSpec (..), Stretch (..), packChunk, withGenerated)
@@ -214,6 +215,31 @@ revealing = do
       chunksGenerated rig >>= (`shouldSatisfy` (\generated → all (`Set.member` generated) [mouth, under1, under2]))
       settleChecks svc
 
+  it "knows the air below a plate, however deep, once a dig goes through the plate, and rests with nothing owed and nothing asked for there" $ do
+    rig ← newRig
+    withRigService rig defaultConfig $ \svc → do
+      client ← okOf (registerClient svc)
+      lease ← okOf (openGeneratedArena svc client "main" (generatorOver rig plateWorld) {genBelow = BelowAir}) >>= await svc >>= expectSuccess
+      readCellIn svc lease (tile 8 8 3)
+      restIdle svc lease
+      -- a cell of a region far below and away from the dig, in a copy of that region and by a knowledge read
+      let far = tile 52 84 (-1273)
+          farBelow = do
+            copied ← okOf . withRegionSnapshot svc lease [RegionCoord 3 5 (-40)] $ \case
+              Right snapshot → pure (Just (regionCell snapshot far, regionCellKnowledge snapshot far))
+              Left _ → pure Nothing
+            asked ← knowledgeValue <$> (okOf (knowledgeAt svc lease far) >>= await svc >>= expectSuccess)
+            copied `shouldBe` Just (PartReady Air, PartReady asked)
+            pure (D.cellVoid asked)
+      farBelow `shouldReturn` D.VoidUnknown
+      mapM_ (\z → okOf (removeAt svc lease (tile 8 8 z) Nothing) >>= await svc >>= expectSuccess) [5, 4 .. 0]
+      restIdle svc lease
+      farBelow `shouldReturn` D.VoidKnown
+      -- at rest no chunk is wanted; and none was made below the plate
+      restIdle svc lease
+      Set.filter (\(RegionCoord _ _ rz) → rz < 0) <$> chunksGenerated rig `shouldReturn` Set.empty
+      settleChecks svc
+
 -- | The size of one chunk analysed by itself: no service runs.
 analysedSize ∷ Spec
 analysedSize =
@@ -299,6 +325,10 @@ caveWorld = World (const sky) chunkOfWorld
         let (same, others) = span (== c) rest
             n = fromIntegral (1 + length same)
          in maybe (AirStretch n) (\m → SolidStretch n m FullBlock) c : stretchesOf others
+
+-- | A plate of rock six levels thick on the lowest stated level, 0, under open sky.
+plateWorld ∷ World
+plateWorld = World (const 6) (\(RegionCoord _ _ rz) _ _ → [SolidStretch 6 Rock FullBlock | rz == 0])
 
 -- | The chunk of 'D.groundChunk' with the most pockets a generator can return: every covered cell a slope of its own.
 slopes ∷ GeneratorSpec Mat

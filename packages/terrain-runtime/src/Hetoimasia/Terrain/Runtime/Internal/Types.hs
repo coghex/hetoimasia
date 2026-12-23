@@ -858,7 +858,8 @@ data Cmd
   | CExactColumn !Column {-# UNPACK #-} !ZRange {-# UNPACK #-} !ReadSky
   | CSurface !Column
   | -- | A surface read over a function arena: its column, the levels @[lo, hi)@ its answer can lie in, which are its whole demand
-    -- (from the level under the stated lowest, or the stated lowest where the column has none, up to its column's sky level; empty
+    -- (from the level under the stated lowest, or the stated lowest where the source states air below it or the column has no
+    -- level there, up to its column's sky level; empty
     -- when it can find no cell and asks for nothing), and its sky level as a cell read keeps one (none where the stated levels are
     -- equal). Once its walk finds the answer the range is that one tile, the demand it is admitted again with. A constructor of its
     -- own, so a recipe surface's record keeps its bound.
