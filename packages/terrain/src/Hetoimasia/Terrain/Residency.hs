@@ -286,6 +286,7 @@ module Hetoimasia.Terrain.Residency
   , Ledger (..)
   , bankLedger
   , slotInUse
+  , loadSlotFree
   , viewPins
   , modelLimits
   , modelClock

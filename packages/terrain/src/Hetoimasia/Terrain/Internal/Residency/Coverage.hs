@@ -121,8 +121,9 @@ coverageDifference ∷ Coverage → Coverage → Coverage
 coverageDifference (Coverage a) (Coverage b) =
   Coverage (Map.filter (not . null) (Map.mapWithKey (\k ivs → subtractIntervals ivs (Map.findWithDefault [] k b)) a))
 
+-- | Whether the two share a cell. It stops at the first column in which they do.
 coverageIntersects ∷ Coverage → Coverage → Bool
-coverageIntersects (Coverage a) (Coverage b) = or (Map.elems (Map.intersectionWith overlap a b))
+coverageIntersects (Coverage a) (Coverage b) = any (\(column, ivs) → maybe False (overlap ivs) (Map.lookup column b)) (Map.toAscList a)
 
 coverageIsEmpty ∷ Coverage → Bool
 coverageIsEmpty (Coverage a) = Map.null a

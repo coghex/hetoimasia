@@ -750,15 +750,19 @@ readLive st key aid = Map.member aid (stateArenas st) && case key of
   ReadOfChain a → statePhase st == Running && any ((== a) . fst) (chainReads st) && Map.notMember (GatherChain a) (stateGathers st)
   ReadOfLoads → True
 
--- | The arena a waiting read reads: for the loads not yet dispatched, the arena of the one the model would dispatch next.
+-- | The arena a waiting read reads: for the loads not yet dispatched, the arena of the one the model would dispatch next. While
+-- every load-job slot is busy it would dispatch none, and none is looked for ('nextDispatchStart' says why no load is left asleep).
 lineArena ∷ St → ReadKey → Maybe ArenaId
 lineArena st = \case
   ReadOfRequest rid → Map.lookup rid (stateRequests st) >>= reqArena
   ReadOfJob jid → (\(aid, _, _) → aid) <$> Map.lookup jid (stateLoadJobs st)
   ReadOfChain aid → Just aid
-  ReadOfLoads → case snd (R.step (stateModel st) R.Dispatch) of
-    Right report | R.Dispatched _ (aid, _) _ _ ← R.reportDecision report → Just aid
-    _ → Nothing
+  ReadOfLoads
+    | R.loadSlotFree (stateModel st)
+    , Right report ← snd (R.step (stateModel st) R.Dispatch)
+    , R.Dispatched _ (aid, _) _ _ ← R.reportDecision report →
+        Just aid
+    | otherwise → Nothing
 
 -- | The key a read of this gather has in the line of reads.
 -- | How a pinned read's start went ('startGatherFor'): started; waiting, its work kept ('StartWait'); or not started, its work

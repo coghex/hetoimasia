@@ -2128,4 +2128,10 @@ contractSpec = describe "checked arithmetic and identity boundaries" $ do
     coverageSubset low u `shouldBe` True
     coverageSubset u low `shouldBe` False
     coverageIntersects low high `shouldBe` False
+    -- Three columns in common, which share cells only in the last one, or in none.
+    let below = box 0 3 0 1 0 2
+        above = box 0 3 0 1 10 12
+        meeting = coverageUnion above (box 2 3 0 1 1 3)
+    (coverageIntersects below meeting, coverageIntersects meeting below) `shouldBe` (True, True)
+    (coverageIntersects below above, coverageIntersects above below) `shouldBe` (False, False)
     coverageIsEmpty (coverageDifference low low) `shouldBe` True
