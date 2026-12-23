@@ -19,6 +19,7 @@
 --   slot within its count, and the ledgers equal the records' charges;
 -- * the structural invariants hold (nothing is evicted while in use, funding
 --   matches the victims awaited, no hold protects a missing region);
+-- * a region looked up is the region listed, and one that is not listed is not found;
 -- * a live arena's retained edit bytes never decrease;
 -- * a changed region stays resident until its handoff is confirmed or its arena
 --   is released;
@@ -248,6 +249,13 @@ check event prior latest result = case result of
           | b ← allBanks
           , let l = bankLedger latest b
           , ledgerOccupied l + ledgerReserved l > ledgerLimit l
+          ]
+      , listToMaybe
+          [ "looked up, " <> show key <> " is " <> show found <> " and listed it is " <> show listed
+          | key@(arena, region) ← [(regionArena r, regionCoord r) | r ← modelRegions latest] <> [(jobArena j, jobRegion j) | j ← modelJobs latest]
+          , let found = modelRegion latest arena region
+                listed = find (\r → (regionArena r, regionCoord r) == key) (modelRegions latest)
+          , found /= listed
           ]
       , listToMaybe
           [ "retained edits of " <> show (arenaId old) <> " decreased"

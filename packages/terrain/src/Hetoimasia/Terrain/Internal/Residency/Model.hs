@@ -43,6 +43,7 @@ module Hetoimasia.Terrain.Internal.Residency.Model
   , modelArenas
   , RegionInfo (..)
   , modelRegions
+  , modelRegion
   , JobPhase (..)
   , JobInfo (..)
   , modelJobs
@@ -695,17 +696,23 @@ data RegionInfo = RegionInfo
   deriving stock (Eq, Show)
 
 -- | Every region that holds detail or a chunk. A region with a chunk and no detail is listed with no coverage and no
--- detail bytes.
+-- detail bytes. This goes over them all: 'modelRegion' looks a single one up.
 modelRegions ∷ Model → [RegionInfo]
-modelRegions m =
-  [ case tgResident t of
-      Just x → RegionInfo a r (rsCoverage x) (rsBytes x) (rsLastUse x) (rsDirty x) (rsGeneration x) (fmap fst (rsHandoff x)) (rsEvicting x) chunkBytes chunkEvicting
-      Nothing → RegionInfo a r emptyCover 0 (maybe 0 chLastUse (tgChunk t)) False 0 Nothing False chunkBytes chunkEvicting
-  | ((a, r), t) ← Map.toAscList (mTargets m)
-  , isJust (tgResident t) || isJust (tgChunk t)
-  , let chunkBytes = fmap chBytes (tgChunk t)
-        chunkEvicting = maybe False chEvicting (tgChunk t)
-  ]
+modelRegions m = [info | (key, target) ← Map.toAscList (mTargets m), Just info ← [regionInfoOf key target]]
+
+-- | One region of one arena, looked up by its key: exactly the entry 'modelRegions' lists for it, and 'Nothing' where it lists none.
+modelRegion ∷ Model → ArenaId → RegionCoord → Maybe RegionInfo
+modelRegion m a r = Map.lookup (a, r) (mTargets m) >>= regionInfoOf (a, r)
+
+-- | What a target is listed as: 'Nothing' for one that holds neither detail nor a chunk, which the model knows only by its work.
+regionInfoOf ∷ RegionKey → Target → Maybe RegionInfo
+regionInfoOf (a, r) t = case (tgResident t, tgChunk t) of
+  (Nothing, Nothing) → Nothing
+  (Just x, _) → Just (RegionInfo a r (rsCoverage x) (rsBytes x) (rsLastUse x) (rsDirty x) (rsGeneration x) (fmap fst (rsHandoff x)) (rsEvicting x) chunkBytes chunkEvicting)
+  (Nothing, Just chunk) → Just (RegionInfo a r emptyCover 0 (chLastUse chunk) False 0 Nothing False chunkBytes chunkEvicting)
+  where
+    chunkBytes = fmap chBytes (tgChunk t)
+    chunkEvicting = maybe False chEvicting (tgChunk t)
 
 data JobPhase = JobWaiting | JobQueued | JobRunningPhase | JobCancellingPhase
   deriving stock (Eq, Show)

@@ -812,7 +812,6 @@ requestPreparesWith ∷ Service → St → (RequestId → Req → Bool) → (Req
 requestPreparesWith _ st notStarted = needsPrepare
   where
     model = stateModel st
-    regionCov = Map.fromList [((R.regionArena r, R.regionCoord r), (R.regionCoverage r, R.regionEvicting r, isJust (R.regionChunkBytes r) && not (R.regionChunkEvicting r))) | r <- R.modelRegions model]
     reqInfo = Map.fromList [(R.requestId i, i) | i <- R.modelRequests model]
     needsPrepare (rid, req) = not (behindSlot req) && not (behindGrowth req) && case reqPhase req of
       Waiting → satisfied rid req && notStarted rid req
@@ -866,8 +865,8 @@ requestPreparesWith _ st notStarted = needsPrepare
             CReplace {} → maybe False ((== 0) . R.requestResidentDeferred) (Map.lookup rid reqInfo)
             _ → True
     -- a demand that asks for its region's chunk is met once the chunk is held too
-    regionOk aid d = case Map.lookup (aid, R.demandRegion d) regionCov of
-      Just (cover, False, chunk) → R.coverageSubset (R.demandCoverage d) cover && (chunk || not (R.demandChunk d))
+    regionOk aid d = case R.modelRegion model aid (R.demandRegion d) of
+      Just r | not (R.regionEvicting r) → R.coverageSubset (R.demandCoverage d) (R.regionCoverage r) && (chunkHeld st aid (R.demandRegion d) || not (R.demandChunk d))
       _ → False
     stale rid sg = case stagedArena sg of
       Nothing → False

@@ -134,16 +134,6 @@ data Next
   | NextRead !(Maybe RegionCoord)
   | Exhausted
 
--- | Whether the arena holds the chunk, as the model charges it, and is not evicting it (as the owner's preparation reads it).
-held ∷ St → ArenaId → RegionCoord → Bool
-held st aid region =
-  or
-    [ isJust (R.regionChunkBytes r) && not (R.regionEvicting r) && not (R.regionChunkEvicting r)
-    | r ← R.modelRegions (stateModel st)
-    , R.regionArena r == aid
-    , R.regionCoord r == region
-    ]
-
 -- | Whether the slot runs a plan of the chains, as its grant recorded ('slotChain').
 chainPlanRunning ∷ St → Bool
 chainPlanRunning st = maybe False slotChain (stateSlot st)
@@ -182,7 +172,7 @@ lineMoves st h = case Map.lookup aid (stateArenas st) of
   where
     aid = headArena h
     asks = headAsks h
-    isHeld = held st aid
+    isHeld = chunkHeld st aid
     fit _ [] = True
     fit model (region : rest) = case R.step model (R.AskChunk aid region) of
       (model', Right _) → fit model' rest
@@ -257,7 +247,7 @@ chainSteps st
         named [] = []
         named (region : rest)
           | region `notElem` pieceAsks p = [Ask region]
-          | not (held st aid region) = []
+          | not (chunkHeld st aid region) = []
           | otherwise = case Map.lookup (aid, region) (stateAnalyses st) of
               Nothing
                 | Map.size (stateAnalyses st) < analysedChunkLimit → [Analyse region]
@@ -289,7 +279,7 @@ chainReady st aid = case (Map.lookup aid (stateArenas st), statePiece st) of
       Nothing → False
     targetReady p = case pieceTarget p of
       ChainStage region → Set.member region (chainUnstaged (chainOf st aid))
-      ChainWant region → region `elem` pieceAsks p && held st aid region
+      ChainWant region → region `elem` pieceAsks p && chunkHeld st aid region
       ChainBatch → True
 
 -- | Whether a plan of the slot over this arena may go on and publish: always over a recipe arena; over a function arena, while it
@@ -508,7 +498,7 @@ askFor svc region = do
   st ← readSt svc
   forM_ (statePiece st) $ \p → do
     let aid = pieceArena p
-    if not (held st aid region) && isJust (stateLineHead st) && not (pieceHeadTry p)
+    if not (chunkHeld st aid region) && isJust (stateLineHead st) && not (pieceHeadTry p)
       then endPiece svc EndHeldBack
       else
         applyEvent svc (R.AskChunk aid region) >>= \case

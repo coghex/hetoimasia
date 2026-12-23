@@ -374,7 +374,8 @@ columnsOfPart source region index =
     lowestCorner = rightly (mkLocalCoord 0 0 0) >>= rightly . composeTile region
 
 -- | Which of a region's parts a tile of it is evaluated in: the first that holds the chunks its column is planned from and those the tile
--- reads. So it is never a part before its column's, also for a tile outside the stated levels, which reads no chunk.
+-- reads. So it is never a part before its column's, also for a tile outside the stated levels, which reads no chunk. It is the same for
+-- all tiles of one place ('partsOfPlaces'), where it is asked for one of them.
 partOfTile ∷ GeneratedSource s → RegionCoord → [Part] → TileCoord → Maybe Int
 partOfTile source region parts tile = partHolding parts (sideChunks source region local tile <> asks)
   where
@@ -382,19 +383,52 @@ partOfTile source region parts tile = partHolding parts (sideChunks source regio
     faces = sideFaces local <> [(localZ local == 0, 0, 0, -1), (localZ local == 31, 0, 0, 1)]
     asks = [fst (decomposeTile read') | read' ← tile : tilesAcross faces tile, statedLevel source read']
 
+-- | THE PART OF EVERY PLACE of a region, by 'placeOf': which chunks a tile reads depends only on the faces of its region it lies on. What
+-- lies across a face is there for all of its tiles or for none, as the supported coordinates end on region borders. In a region with a
+-- level between the stated levels every tile asks for the chunks of its column, so its own level adds none; in one without, no tile
+-- asks for a chunk on its own level; and across the top or the bottom one level decides for the whole place. Made in the step that
+-- uses it and never kept.
+partsOfPlaces ∷ GeneratedSource s → RegionCoord → IntMap.IntMap Int
+partsOfPlaces source region =
+  IntMap.fromList
+    [ (placeOf local, part)
+    | x ← [0, 1, 15]
+    , y ← [0, 1, 15]
+    , z ← [0, 1, 31]
+    , Just local ← [rightly (mkLocalCoord x y z)]
+    , Just tile ← [rightly (composeTile region local)]
+    , Just part ← [partOfTile source region parts tile]
+    ]
+  where
+    parts = groundParts source region
+
+-- | A tile's place in its region: on the first face of an axis, on the last or on neither, for each axis. There are 27.
+placeOf ∷ LocalCoord → Int
+placeOf local = 9 * along 15 (localX local) + 3 * along 15 (localY local) + along 31 (localZ local)
+  where
+    along end at
+      | at == 0 = 0
+      | at == end = 2
+      | otherwise = 1
+
+-- | The part of a tile, from its region's places.
+partAt ∷ IntMap.IntMap Int → TileCoord → Maybe Int
+partAt places tile = IntMap.lookup (placeOf (snd (decomposeTile tile))) places
+
 -- | Plan a part's columns over an environment that supplies the part's chunks: the state with them planned, and the tiles the part
--- evaluates, in the plan's order; or the chunk the plan lacks. Which part a tile belongs to is decided here, once for each planned
--- tile, and everything is evaluated before it is kept, so the state keeps nothing of the chunks.
+-- evaluates, in the plan's order; or the chunk the plan lacks. Which part a planned tile belongs to is decided here, by its place
+-- ('partsOfPlaces'), and everything is evaluated before it is kept, so the state keeps nothing of the chunks.
 planPart ∷ GeneratedSource s → D.Env → RegionCoord → Parts → Either RegionCoord (Parts, [TileCoord])
 planPart source ground region parts = do
   planned ← D.planRegionColumns ground region (psEdits parts) (columnsOfPart source region index)
-  let decided = psLater parts <> [(fromMaybe index (partOfTile source region (groundParts source region) tile), tile) | tile ← concatMap D.columnTiles planned]
+  let decided = psLater parts <> [(fromMaybe index (partAt places tile), tile) | tile ← concatMap D.columnTiles planned]
       (later, now) = partition ((> index) . fst) decided
       -- the plan's order: the region's columns row by row, each ascending
       tiles = sortOn (\(TileCoord x y z) → (y, x, z)) (map snd now)
   settled later `seq` settled tiles `seq` Right (parts {psPlanned = planned <> psPlanned parts, psLater = later}, tiles)
   where
     index = length (psAnswered parts)
+    places = partsOfPlaces source region
     settled = foldr seq ()
 
 -- | The answers of every part, each in its tiles' order, as the answers of the plan's tiles in the plan's. 'Nothing' when they are not
@@ -402,11 +436,11 @@ planPart source ground region parts = do
 answersOfParts ∷ GeneratedSource s → RegionCoord → D.KnowledgePlan → [[D.CellKnowledge]] → Maybe [D.CellKnowledge]
 answersOfParts source region plan answered = go (IntMap.fromList (zip [0 ..] answered)) (D.planTiles plan)
   where
-    parts = groundParts source region
+    places = partsOfPlaces source region
     go left = \case
       [] → if all null left then Just [] else Nothing
       tile : rest → do
-        index ← partOfTile source region parts tile
+        index ← partAt places tile
         answer : others ← IntMap.lookup index left
         (answer :) <$> go (IntMap.insert index others left) rest
 

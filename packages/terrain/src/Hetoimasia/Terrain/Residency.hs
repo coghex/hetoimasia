@@ -294,6 +294,7 @@ module Hetoimasia.Terrain.Residency
   , modelArenas
   , RegionInfo (..)
   , modelRegions
+  , modelRegion
   , JobPhase (..)
   , JobInfo (..)
   , modelJobs
