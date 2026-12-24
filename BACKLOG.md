@@ -1,6 +1,6 @@
 # Hetoimasia manager backlog
 
-Updated 23 December 2026 at master `35ce1fb2f`. The guide has reviewed everything merged up to there ([report](docs/guide/2026-12-23T055158Z-35ce1fb.md), owner `PF`). Do not start new design or implementation work from this file without explicit owner authorization.
+Updated 24 December 2026 at master `35ce1fb2f`. The guide has reviewed everything merged up to there ([report](docs/guide/2026-12-23T055158Z-35ce1fb.md), owner `PF`). Do not start new design or implementation work from this file without explicit owner authorization.
 
 ## 1. The First Expedition (`H1`, `H2`)
 
@@ -19,11 +19,11 @@ Updated 23 December 2026 at master `35ce1fb2f`. The guide has reviewed everythin
   - Units, piling and settling are Widdershins rules.
 - **Air below the lowest level (`#1037`, `#1039`, owner `NY`):** a function world can say that there is air under its lowest level, so a floor can be dug through and a floating scene stays hidden from below until something known reaches it. Recipe terrain does not have this.
 - **Scenes checked (23 December 2026):** Widdershins `106` runs all 27 of its scenes on `35ce1fb2f`, and its independent review approved the conversion and, in a test apart from the game, a strike across regions with a lost reply, an eviction and retries. The design document is deleted (owner `ML`).
-- **Next:** Widdershins publishes a numbered playtest of `106`. Camera timing waits for the owner's playtest. A click that got no route for 30 seconds and a drawing timeout at a low view angle were each seen once there; their causes are not known. The game stays on `45322544b` until Widdershins adopts the new engine.
+- **Next:** the owner plays numbered `106` (published 24 December 2026, a separate build on `35ce1fb2f`) and judges the camera timing. A click that got no route for 30 seconds and a drawing timeout at a low view angle were each seen once there. They are listed as known problems, and nobody looks for their causes unless they reproduce reliably (owner `PK`). The game stays on `45322544b` until Widdershins adopts the new engine.
 
 ## 3. Engine follow-ups
 
-No approved engine work is open. The next step is Widdershins' numbered playtest of `106`.
+No approved engine work is open. The next step is the owner's playtest of Widdershins `106`.
 
 - **Parked by earlier decisions:** `#742`, `#825` and `#831`.
 - **Waiting for a gameplay need:** over function ground a stream of reads can run ahead of an edit while the edit's chunk is analysed. Decide when a scene shows it matters.
