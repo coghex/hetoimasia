@@ -19,11 +19,11 @@ Updated 24 December 2026 at master `35ce1fb2f`. The guide has reviewed everythin
   - Units, piling and settling are Widdershins rules.
 - **Air below the lowest level (`#1037`, `#1039`, owner `NY`):** a function world can say that there is air under its lowest level, so a floor can be dug through and a floating scene stays hidden from below until something known reaches it. Recipe terrain does not have this.
 - **Scenes checked (23 December 2026):** Widdershins `106` runs all 27 of its scenes on `35ce1fb2f`, and its independent review approved the conversion and, in a test apart from the game, a strike across regions with a lost reply, an eviction and retries. The design document is deleted (owner `ML`).
-- **Next:** the owner plays numbered `106` (published 24 December 2026, a separate build on `35ce1fb2f`) and judges the camera timing. A click that got no route for 30 seconds and a drawing timeout at a low view angle were each seen once there. They are listed as known problems, and nobody looks for their causes unless they reproduce reliably (owner `PK`). The game stays on `45322544b` until Widdershins adopts the new engine.
+- **In the game (25 December 2026):** the owner passed all four checks on numbered `106`. Widdershins adopted `35ce1fb2f` in its general player `116`, where `H1` and `H2` passed again (11 of 11 cases). A click that got no route for 30 seconds and a drawing timeout at a low view angle were each seen once in `106`. They stay listed as known problems, and nobody looks for their causes unless they reproduce reliably (owner `PK`). Live mixed-material digging is Widdershins' own work (`117`, `118`) and needs no engine change so far.
 
 ## 3. Engine follow-ups
 
-No approved engine work is open. The next step is the owner's playtest of Widdershins `106`.
+No approved engine work is open. Widdershins builds mixed-material digging on `35ce1fb2f`; engine work follows only from a demonstrated gap.
 
 - **Parked by earlier decisions:** `#742`, `#825` and `#831`.
 - **Waiting for a gameplay need:** over function ground a stream of reads can run ahead of an edit while the edit's chunk is analysed. Decide when a scene shows it matters.
